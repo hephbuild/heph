@@ -1,19 +1,18 @@
 //! Engine-free workspace configuration.
 //!
-//! Owns the `.hephconfig` YAML shape ([`ConfigYaml`]), the profile-layering
-//! [`load_from_root`] loader, and workspace-root discovery ([`get_root`]). It is
-//! deliberately free of any dependency on the engine so layers that run *before*
-//! the engine boots — notably the self-upgrade check in `main` — can read the
-//! config without dragging the whole engine in.
+//! Owns the `.hephconfig` YAML shape ([`ConfigYaml`]), the loader that layers
+//! the profiles ([`load_from_root`]), and the discovery of the workspace root
+//! ([`get_root`]). It does not depend on the engine. Code that runs *before* the
+//! engine starts, such as the self-upgrade check in `main`, can read the config
+//! without linking the engine.
 //!
-//! The engine resolves a [`ConfigYaml`] into its fully-populated runtime config
-//! via an extension trait on its side; everything here stops at the all-optional
-//! file shape and the merge/layer logic.
+//! This crate stops at the file shape, where every field is optional, and at the
+//! merge of the layers. The engine resolves a [`ConfigYaml`] into its runtime
+//! config through an extension trait of its own.
 
-// Test code legitimately uses panicking helpers, indexing, and fixture asserts;
-// exempt the test cfg from the workspace restriction lints rather than rewriting
-// each test. `allow` (not `expect`) since not every listed lint fires across this
-// crate's small suite.
+// Tests may panic, index and assert on fixtures, so the workspace restriction
+// lints do not apply to them. This is `allow`, not `expect`, because not every
+// listed lint fires in this crate's tests.
 #![cfg_attr(
     test,
     allow(

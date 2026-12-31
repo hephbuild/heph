@@ -1,18 +1,18 @@
 //! The index's sqlite store: the schema, its migrations, the creation of this
 //! checkout's db file, and the write transaction every commit goes through.
 //!
-//! Hygiene (spec Decision 15): the version is `PRAGMA user_version`; the pool
-//! comes from [`hsqlite::pool_builder`]; WAL with `synchronous = NORMAL`,
-//! never `OFF`; migrations are transactional and additive and run under the
-//! [`crate::migrate_lock`] flock. A newer `user_version`, a corrupt or
-//! unreadable db, or one still locked after the busy timeout is a loud error
-//! naming the file, never an empty index; there is no "writes disabled"
-//! fallback.
+//! The version is `PRAGMA user_version`, and the pool comes from
+//! [`hsqlite::pool_builder`]. The db is in WAL mode with
+//! `synchronous = NORMAL`, never `OFF`. Migrations are transactional and
+//! additive, and run under the [`crate::migrate_lock`] flock.
 //!
-//! Generations (Decision 22): every commit bumps `meta.generation` inside its
-//! transaction and tags the rows it writes with the result in `gen`, so a
-//! reader that loaded through generation `G` knows exactly which committed
-//! rows it has.
+//! These are errors that name the file, never an empty index: a newer
+//! `user_version`, a corrupt or unreadable db, and a db still locked after the
+//! busy timeout. There is no fallback that disables writes.
+//!
+//! Every commit bumps `meta.generation` inside its transaction, and tags the
+//! rows it writes with the result in `gen`. So a reader that loaded through
+//! generation `G` knows exactly which committed rows it has.
 
 use super::ImportLockGuard;
 use super::fold::{ascii_fold, fold_bytes, fold_hash};
@@ -94,9 +94,9 @@ fn add_folded(tx: &Transaction<'_>) -> rusqlite::Result<()> {
 /// gives up with an error naming the file.
 pub const DEFAULT_BUSY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The name prefix of a db being built, in `<home>/codegen/`. A file with it
-/// is only ever live under the import lock, so the next creator deletes any
-/// it finds as a crash's leftover.
+/// The name prefix of a db being built, in `<home>/codegen/`. Such a file is in
+/// use only under the import lock, so one that the next creator finds was left
+/// by a crash, and it deletes it.
 pub const TMP_PREFIX: &str = "codegen.tmp-";
 
 /// Timeouts of a [`Store`]. The defaults are the product's; tests shorten them.
@@ -146,7 +146,8 @@ impl RowKind {
 pub enum RowState {
     /// Bytes a write-back of `addr` is known to have written.
     Written,
-    /// Bytes found by the import; never deleted on this record (J5).
+    /// Bytes found by the import. Heph did not record writing them, so it
+    /// never deletes the file on this record.
     Imported,
     /// A leftover a write-back did not produce, its file kept. Never needs
     /// work again.
@@ -183,9 +184,9 @@ pub struct Record {
     pub dev: u64,
     /// `st_mode`, file-type bits included.
     pub mode: u32,
-    /// When the record was taken (ns since the epoch): a recorded mtime not
-    /// strictly older than this is checked by hash, never by stat (git's
-    /// racy-clean rule).
+    /// When the record was taken (ns since the epoch). A recorded mtime that is
+    /// not strictly older than this is checked by hash, never by stat, as in
+    /// git's racy-clean rule.
     pub written_at_ns: i64,
 }
 
@@ -391,12 +392,14 @@ impl Store {
     }
 
     /// The generation and every row at or under directory `dir`
-    /// (root-relative, non-empty) in any casing or normalisation, read in one
-    /// read transaction like [`Self::load_all`]: every row whose folded path
-    /// is `dir`'s, or under it, through the `files(folded)` index. A path
-    /// that is not UTF-8 folds by ASCII lowercase, so `dir`'s ASCII fold is
-    /// asked as well (see [`fold_bytes`]). May return a row outside `dir`
-    /// that folds into it, never miss one inside.
+    /// (root-relative, non-empty) in any casing or normalisation. Reads in one
+    /// read transaction, like [`Self::load_all`].
+    ///
+    /// Selects the rows whose folded path is `dir`'s, or under it, through the
+    /// `files(folded)` index. A path that is not UTF-8 folds by ASCII
+    /// lowercase, so the query also asks for `dir`'s ASCII fold (see
+    /// [`fold_bytes`]). It may return a row outside `dir` that folds into it,
+    /// but never misses one inside.
     pub fn load_under(&self, dir: &[u8]) -> Result<(u64, Vec<Row>)> {
         let conn = self.conn()?;
         let (folded, ascii) = (fold_bytes(dir), ascii_fold(dir));
@@ -620,10 +623,12 @@ impl WriteTxn<'_> {
         .with_context(|| format!("reading {addr}'s rows"))
     }
 
-    /// The row at `path`, whoever owns it, as this transaction sees it. A
-    /// writer holds only its own target's lock, so it rebuilds what it puts
-    /// from this read (another target may have taken the path since its
-    /// unlocked read) and ORs its `seen_in_section` into the flag found here.
+    /// The row at `path`, whoever owns it, as this transaction sees it.
+    ///
+    /// A writer holds only its own target's lock, so another target may have
+    /// taken the path since the writer's earlier read. The writer therefore
+    /// rebuilds what it puts from this read, and ORs its `seen_in_section` into
+    /// the flag found here.
     pub fn row(&self, path: &[u8]) -> Result<Option<Row>> {
         query_row_at(&self.tx, path)
             .with_context(|| format!("reading the row of {}", String::from_utf8_lossy(path)))
@@ -769,12 +774,16 @@ fn apply_migrations(conn: &Connection, from: i64, steps: &[Step]) -> Result<()> 
 /// holds the import lock (every creator does), so a rename never replaces a
 /// db. Returns whether it created one.
 ///
-/// Under the lock: delete stale `codegen.tmp-*` files a crashed creator left,
-/// re-check that the db is missing, build a complete migrated db in a temp
-/// file, checkpoint and close it so no `-wal` remains, fsync it, rename it
-/// onto `db_path`, fsync the directory. No reader ever sees a partial db, and
-/// nothing replaces `<home>/codegen/` itself, so another checkout's db in a
-/// shared home is untouched.
+/// Under the lock, in this order:
+///
+/// 1. Delete the `codegen.tmp-*` files a crashed creator left.
+/// 2. Check again that the db is missing.
+/// 3. Build a complete migrated db in a temp file.
+/// 4. Checkpoint and close it, so no `-wal` remains, and fsync it.
+/// 5. Rename it onto `db_path`, and fsync the directory.
+///
+/// No reader ever sees a partial db. Nothing replaces `<home>/codegen/` itself,
+/// so another checkout's db in a shared home is untouched.
 pub fn create(db_path: &Path, import: &ImportLockGuard) -> Result<bool> {
     create_with_rows(db_path, import, &[])
 }
@@ -863,8 +872,8 @@ fn build_fresh(tmp: &Path, rows: &[Row]) -> Result<()> {
         .with_context(|| format!("closing the codegen index {}", tmp.display()))
 }
 
-/// Remove `<home>/codegen/codegen.tmp-*`: only a creator holding the import
-/// lock writes one, so any found by the next holder is a crash's leftover.
+/// Remove `<home>/codegen/codegen.tmp-*`. Only a creator holding the import
+/// lock writes one, so any that the next holder finds was left by a crash.
 fn remove_stale_tmp(dir: &Path) -> Result<()> {
     let entries = std::fs::read_dir(dir)
         .with_context(|| format!("listing the codegen index directory {}", dir.display()))?;

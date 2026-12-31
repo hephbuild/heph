@@ -8,11 +8,11 @@ use crate::process_supervisor::protocol::Msg;
 /// A sink a [`ProcessTracker`] forwards its messages to instead of writing the
 /// supervisor socket itself.
 ///
-/// Exists for the dlopen'd cdylib plugins: a plugin statically links its OWN copy
-/// of this crate, so its `TRACKER` static is a *different* `OnceLock` that
-/// [`super::init`] never touches — and its children would go unregistered. The
+/// Exists for the dlopen'd cdylib plugins. A plugin statically links its own copy
+/// of this crate, so its `TRACKER` static is a different `OnceLock` that
+/// [`super::init`] never touches, and nothing would register its children. The
 /// host hands each plugin a sink backed by the host's socket-owning tracker, so
-/// every plugin-spawned child lands in the same supervisor as a host-spawned one.
+/// one supervisor tracks the children of the host and of every plugin.
 pub trait SupervisorSink: std::fmt::Debug + Send + Sync {
     fn track(&self, pgid: i32) -> anyhow::Result<()>;
     fn untrack(&self, pgid: i32) -> anyhow::Result<()>;
@@ -25,30 +25,29 @@ pub trait SupervisorSink: std::fmt::Debug + Send + Sync {
 /// the `__supervisor` process waits until something needs it. Every path that
 /// could leave work behind on a hard kill starts it *before* that work exists:
 /// `proc_exec` before it spawns a child, the plugin loader before a cdylib can
-/// spawn one, and any `TRACK`/`FUSEROOT` write before it is sent. So the
-/// kill-on-death guarantee is the eager one's: a child that exists has a live
-/// supervisor holding the socket, and — exactly as before — only the
-/// microseconds between `spawn` returning and its `TRACK` line are uncovered.
+/// spawn one, and any `TRACK`/`FUSEROOT` write before it is sent. So every child
+/// has a live supervisor holding the socket. Only the microseconds between
+/// `spawn` returning and its `TRACK` line are uncovered.
 ///
-/// **The binary is re-read at the first child, not at startup.** The sidecar is
-/// `posix_spawn`ed from the path `current_exe` reported at startup. If that file
-/// was replaced or unlinked in between — an upgrade landing mid-run — the start
-/// runs a different binary or fails with `ENOENT`. Accepted: the window is one
-/// invocation's lifetime, a failed start fails the spawn loudly rather than
-/// leaving a child untracked, and the behaviour is the same on every OS (no
-/// `/proc/self/exe` special case on Linux).
+/// **The binary is read at the first child, not at startup.** The supervisor is
+/// `posix_spawn`ed from the path `current_exe` reported at startup. If an
+/// upgrade replaces or unlinks that file during the run, the start runs a
+/// different binary or fails with `ENOENT`. This is accepted: it can only
+/// happen within one invocation, a failed start fails the spawn and leaves no
+/// child untracked, and every OS behaves the same (no `/proc/self/exe` special
+/// case on Linux).
 ///
-/// **A failed start is not sticky.** It fails the spawn that needed it and is
-/// latched for a backoff window ([`RETRY_INITIAL`], doubling up to
-/// [`RETRY_MAX`]); a spawn inside the window gets the latched error without a
-/// new attempt, and the first one after it tries again. So a transient failure
-/// (`EAGAIN` from a process limit, `EMFILE`) heals, and a permanent one (the
-/// binary gone) costs one `posix_spawn` per window rather than one per child.
+/// **A failed start is retried.** It fails the spawn that needed it, and its
+/// error is kept for a backoff window ([`RETRY_INITIAL`], doubling up to
+/// [`RETRY_MAX`]). A spawn inside the window gets that error without a new
+/// attempt, and the first one after it tries again. So heph recovers from a
+/// transient failure (`EAGAIN` from a process limit, `EMFILE`), and a permanent
+/// one (the binary is gone) costs one `posix_spawn` per window, not per child.
 #[derive(Debug)]
 pub(super) struct Sidecar {
     exe: std::path::PathBuf,
-    /// The supervisor's pid, set once a start succeeds — the lock-free fast path
-    /// every later spawn and `TRACK` takes.
+    /// The supervisor's pid, set once a start succeeds. Every later spawn and
+    /// `TRACK` checks it without taking a lock.
     started: std::sync::OnceLock<i32>,
     /// Serialises start attempts; concurrent callers wait for the one in flight.
     attempt: Mutex<Attempt>,
@@ -66,7 +65,7 @@ struct Attempt {
     /// across a failed start (the retry needs it) and closed after a successful
     /// one, when the supervisor holds its own copy.
     child_end: Option<std::os::fd::OwnedFd>,
-    /// The last failed start, latched until `retry_at`.
+    /// The last failed start, kept until `retry_at`.
     failed: Option<Failure>,
 }
 
@@ -96,8 +95,8 @@ impl Sidecar {
         self.ensure_started_at(std::time::Instant::now())
     }
 
-    /// [`Self::ensure_started`] at a given instant — the clock is a parameter so
-    /// the backoff can be tested without sleeping.
+    /// [`Self::ensure_started`] at a given instant. The clock is a parameter so
+    /// that a test of the backoff does not sleep.
     pub(super) fn ensure_started_at(&self, now: std::time::Instant) -> anyhow::Result<()> {
         if self.started.get().is_some() {
             return Ok(());
@@ -125,8 +124,8 @@ impl Sidecar {
             .ok_or_else(|| anyhow::anyhow!("supervisor socket already handed off"))?;
         match super::spawn_sidecar(&self.exe, child_end) {
             Ok(pid) => {
-                // The supervisor holds its own copy now; ours must close so the
-                // supervisor is the only reader of its end.
+                // The supervisor holds its own copy. This one must close so that
+                // the supervisor is the only reader of its end.
                 attempt.child_end = None;
                 attempt.failed = None;
                 // Set under the lock, so a waiter that takes it next sees it.
@@ -175,7 +174,7 @@ enum Backend {
 /// Client-side handle for talking to the supervisor sidecar.
 ///
 /// Methods are cheap, non-async, and safe to call from any thread. A poisoned
-/// mutex or `EPIPE` flips `alive` to `false` permanently — once the supervisor
+/// mutex or `EPIPE` sets `alive` to `false` permanently: once the supervisor
 /// dies there is no recovery, only an early failure on the next `track` call.
 #[derive(Debug)]
 pub struct ProcessTracker {
@@ -195,8 +194,8 @@ impl ProcessTracker {
 
     /// Make sure a supervisor is running to receive this tracker's messages.
     ///
-    /// Call before creating anything that must die with heph — a child process
-    /// above all. A no-op for a sink-backed tracker (the host's tracker owns the
+    /// Call before creating anything that must die with heph, such as a child
+    /// process. A no-op for a sink-backed tracker (the host's tracker owns the
     /// supervisor; see `process_supervisor::ensure_started`) and for a no-op one.
     pub fn ensure_started(&self) -> anyhow::Result<()> {
         match &self.backend {
@@ -213,9 +212,9 @@ impl ProcessTracker {
         }
     }
 
-    /// A tracker that forwards to `sink` — the plugin-side handle. Liveness is
-    /// owned by whoever holds the socket: a dead supervisor surfaces as an `Err`
-    /// from the sink, so this handle stays `alive` and never latches.
+    /// A tracker that forwards to `sink`: the plugin-side handle. The holder of
+    /// the socket tracks whether the supervisor is alive. A dead supervisor
+    /// shows up as an `Err` from the sink, and this handle stays `alive`.
     pub fn from_sink(sink: Box<dyn SupervisorSink>) -> Self {
         Self {
             backend: Backend::Sink(sink),
@@ -223,7 +222,7 @@ impl ProcessTracker {
         }
     }
 
-    /// A tracker that does nothing — used when supervisor init was skipped
+    /// A tracker that does nothing, for when supervisor init was skipped
     /// (e.g. inside the supervisor child process itself, or in unit tests).
     pub fn noop() -> Self {
         Self {
@@ -251,9 +250,9 @@ impl ProcessTracker {
     }
 
     /// Register a sandboxfuse root with the supervisor. On parent EOF the
-    /// supervisor will `umount -f <root>/lower` so a crash doesn't leave
-    /// the FUSE kext wedged. One-shot: registrations accumulate; there
-    /// is no unregister verb (the dir is per-pid and reaped on exit).
+    /// supervisor runs `umount -f <root>/lower`, so that a crash does not
+    /// leave the FUSE kext stuck. Registrations accumulate. There is no
+    /// message to unregister one: the dir is per-pid and reaped on exit.
     pub fn register_fuse_root(&self, root: std::path::PathBuf) -> anyhow::Result<()> {
         match &self.backend {
             Backend::Sink(sink) => sink.register_fuse_root(&root),
@@ -268,8 +267,8 @@ impl ProcessTracker {
         let Backend::Socket(sock, sidecar) = &self.backend else {
             anyhow::bail!("process supervisor unavailable");
         };
-        // Normally already started by the caller (before the child existed);
-        // this is the backstop for any path that reports without having done so.
+        // Normally the caller has already started it, before the child existed.
+        // This covers a path that reports without having done so.
         sidecar.ensure_started()?;
         let mut guard = sock
             .lock()

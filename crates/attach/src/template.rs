@@ -1,4 +1,4 @@
-//! Bind templates: how a match becomes a param's value (D7).
+//! Bind templates: how a match becomes a param's value.
 //!
 //! | Placeholder | Value |
 //! | --- | --- |
@@ -241,7 +241,6 @@ mod tests {
             .to_owned()
     }
 
-    /// `bind_templates`, the parse/validation half plus rendering.
     #[test]
     fn bind_templates() {
         let input = BindInput {

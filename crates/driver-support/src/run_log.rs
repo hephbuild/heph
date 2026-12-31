@@ -1,20 +1,24 @@
 //! A plugin's side of a run's log: where the output of the processes it runs
 //! goes, and which of that output is log at all.
 //!
-//! Two hosts, one call site. On a host that sets `RunRequest::log_capture`, the
-//! request's `stdout`/`stderr` writers **are** the run's log: the engine scrubs
-//! them, appends them to its live file and promotes that file to the cache entry
-//! or the failure slot, so the plugin writes there and nowhere else. On an older
-//! host the plugin still keeps its own log file in the sandbox and returns its
-//! path, scrubbed here with the same [`crate::redact`] scrubber the engine uses,
-//! while the writers stay whatever live sinks that host handed over.
+//! The same call works on two kinds of host:
 //!
-//! A process's stdout is sometimes an output, not a log — `docker image inspect`
-//! prints a digest, `go list -json` prints the package graph. [`Streams`] names
-//! which streams are log; the others are left to the caller, never written to
-//! either destination. A log path or handle never reaches a hash, the sandbox or
-//! a target's env, argv or files: the only file this module names is the
-//! plugin's own log, and only when the host asked for one.
+//! - A host that sets `RunRequest::log_capture`: the request's `stdout`/`stderr`
+//!   writers **are** the run's log. The engine scrubs the bytes, appends them to
+//!   its live file and promotes that file to the cache entry or the failure
+//!   slot. The plugin writes there and nowhere else.
+//! - An older host: the plugin keeps its own log file in the sandbox and returns
+//!   its path. The log is scrubbed here with [`crate::redact`], the scrubber the
+//!   engine uses. The writers are the live sinks that the host handed over.
+//!
+//! The stdout of a process is sometimes an output, not a log: `docker image
+//! inspect` prints a digest, `go list -json` prints the package graph.
+//! [`Streams`] names which streams are log. The others go to the caller and are
+//! never written to either destination.
+//!
+//! A log path or handle never reaches a hash, the sandbox or a target's env,
+//! argv or files. The only file this module names is the plugin's own log, and
+//! only on an older host.
 
 use crate::redact::{Needles, Redactor};
 use anyhow::Context as _;
@@ -27,9 +31,9 @@ use std::process::ExitStatus;
 use std::sync::Arc;
 use tokio::io::AsyncWriteExt as _;
 
-/// A child's merged output, one chunk at a time, a read error naming its
-/// stream. [`OutputReader`] in a run; a scripted sequence in a test, since a
-/// pipe that fails to read or never reaches EOF cannot be had on demand.
+/// A child's merged output, one chunk at a time. A read error names its stream.
+/// A run uses [`OutputReader`]. A test uses a scripted sequence, because it
+/// cannot make a real pipe fail to read or never reach EOF on demand.
 trait Chunks {
     async fn next_chunk(&mut self) -> Result<Option<(StreamId, Vec<u8>)>, ReadError>;
 }
@@ -37,10 +41,11 @@ trait Chunks {
 /// A failed read, and the stream it ended.
 type ReadError = (StreamId, std::io::Error);
 
-/// The longest a drain may run once the child is reaped, however much of it
-/// was spent waiting. The waiting budget alone ([`proc_exec::DRAIN_DEADLINE`])
-/// never runs out against a descendant that keeps the pipe full (`yes >&2 &`):
-/// every read is ready at once, and the drain would copy its output forever.
+/// The longest a drain may run once the child is reaped, waiting or not.
+///
+/// The waiting budget ([`proc_exec::DRAIN_DEADLINE`]) is not enough alone. It
+/// never runs out when a descendant keeps the pipe full (`yes >&2 &`): every
+/// read is ready at once, and the drain would copy its output forever.
 const DRAIN_WALL_CAP: std::time::Duration = proc_exec::DRAIN_DEADLINE.saturating_mul(10);
 
 /// Why a drain after the reap was cut short.
@@ -58,9 +63,9 @@ impl Chunks for OutputReader {
     }
 }
 
-/// One scrubber per stream, never shared: the held-back tail belongs to one
-/// byte sequence, and two streams through one buffer would splice. `None` under
-/// `log_capture`.
+/// One scrubber per stream, never shared: a scrubber holds back the tail of one
+/// byte sequence, and a shared one would mix the bytes of two streams. `None`
+/// under `log_capture`.
 struct Redactors {
     out: Option<Redactor>,
     err: Option<Redactor>,
@@ -117,9 +122,9 @@ pub struct RunLog<'io> {
     stdout: Option<Writer<'io>>,
     stderr: Option<Writer<'io>>,
     own: Option<OwnLog>,
-    /// Whether a writer has refused output, per stream. Warned once, at the
-    /// first refusal: a log that lost its tail with no note reads as a run that
-    /// printed nothing.
+    /// Whether a writer has refused output, per stream. Only the first refusal
+    /// is warned. With no warning, a log that lost its tail looks like a run
+    /// that printed nothing.
     refused_out: bool,
     refused_err: bool,
 }
@@ -136,9 +141,10 @@ impl std::fmt::Debug for RunLog<'_> {
 }
 
 impl<'io> RunLog<'io> {
-    /// Take the writers out of a run request — they are single-owner, so this
-    /// consumes them for the run — and, on a host that did not set
-    /// `log_capture`, open `<sandbox_dir>/<file_name>` for appending.
+    /// Take the writers out of a run request. They have a single owner, so
+    /// nothing else in the run can use them after this call. On a host that did
+    /// not set `log_capture`, also open `<sandbox_dir>/<file_name>` for
+    /// appending.
     pub fn from_request(req: &mut RunRequest<'_, 'io>, file_name: &str) -> Self {
         let (stdout, stderr) = (req.stdout.take(), req.stderr.take());
         if req.log_capture {
@@ -160,9 +166,9 @@ impl<'io> RunLog<'io> {
         }
     }
 
-    /// The plugin keeps its own log at `path` (appended to, so one run's several
-    /// processes share it), scrubbed of `needles`; the writers are live sinks
-    /// and get the same scrubbed bytes.
+    /// The plugin keeps its own log at `path`, scrubbed of `needles`. The file is
+    /// appended to, so the processes of one run share it. The writers are live
+    /// sinks and get the same scrubbed bytes.
     pub fn own_file(
         stdout: Option<Writer<'io>>,
         stderr: Option<Writer<'io>>,
@@ -196,9 +202,11 @@ impl<'io> RunLog<'io> {
     }
 
     /// The plugin's own log as a `Log` artifact, for a run to return (on
-    /// failure, through `hplugin::error::with_failure_artifacts`). `None` under
-    /// `log_capture` — the engine already holds the log, and no path crosses the
-    /// plugin boundary — and when the file could not be opened.
+    /// failure, through `hplugin::error::with_failure_artifacts`).
+    ///
+    /// `None` when the file could not be opened or a write to it failed. Also
+    /// `None` under `log_capture`: the engine already holds the log, and no path
+    /// crosses the plugin boundary.
     pub fn log_artifact(&self) -> Option<OutputArtifact> {
         let own = self.own.as_ref()?;
         own.file.as_ref()?;
@@ -222,29 +230,31 @@ impl<'io> RunLog<'io> {
     /// Wait for a spawned child while copying its output to the log as it
     /// arrives, in arrival order, and return the wait's result.
     ///
-    /// Only the streams in `streams` are written; every chunk of both streams,
-    /// log or data, is first passed to `observe` unchanged (to keep a tail for an
-    /// error message, or to collect the data stream).
+    /// Only the streams in `streams` are written. Every chunk of both streams,
+    /// log or data, is first passed to `observe` unchanged, to keep a tail for an
+    /// error message or to collect the data stream.
     ///
-    /// The drain is bounded the way `proc_exec::output` bounds it, on both OSes:
-    /// once the child has exited, the streams get [`proc_exec::DRAIN_DEADLINE`]
-    /// more to reach EOF, after which they are abandoned with a warning — a
-    /// descendant that inherited the pipe (an ssh `ControlPersist` master, a
-    /// shell's background job) would otherwise hold the run open for as long as
-    /// it lives. The deadline counts only time spent waiting for output, not
-    /// time spent writing it to the log; a descendant that keeps the pipe full
-    /// is cut off instead by a wall-clock cap of ten deadlines. A wait that ends in cancellation (or
-    /// fails) skips the drain altogether; one that returned a status always
-    /// drains, even if the token was cancelled after the reap.
+    /// The drain is bounded as in `proc_exec::output`, on both OSes. Once the
+    /// child has exited, the streams get [`proc_exec::DRAIN_DEADLINE`] more to
+    /// reach EOF, and are then abandoned with a warning. Otherwise a descendant
+    /// that inherited the pipe (an ssh `ControlPersist` master, a shell's
+    /// background job) would hold the run open for as long as it lives.
+    ///
+    /// The deadline counts only the time spent waiting for output, not the time
+    /// spent writing it to the log. A wall-clock cap of ten deadlines cuts off a
+    /// descendant that keeps the pipe full.
+    ///
+    /// A wait that fails or ends in cancellation skips the drain. A wait that
+    /// returned a status always drains, even if the token was cancelled after the
+    /// reap.
     ///
     /// A read error on a log stream is warned and the other stream is still
-    /// read (stopping would SIGPIPE the child). One on a data stream fails the
-    /// call: the caller's answer would be truncated, and a truncated answer
-    /// must never pass for a whole one.
+    /// read, because stopping would SIGPIPE the child. A read error on a data
+    /// stream fails the call: a truncated answer must never pass for a whole one.
     ///
-    /// The outer error is a failed read of a data stream or a lost wait task;
-    /// the inner one is the wait's own (a cancellation among them), left for the
-    /// caller to describe.
+    /// The outer error is a failed read of a data stream or a lost wait task.
+    /// The inner error is the wait's own, a cancellation included, and the caller
+    /// describes it.
     pub async fn drive(
         &mut self,
         mut handle: proc_exec::Handle,
@@ -253,8 +263,8 @@ impl<'io> RunLog<'io> {
         mut observe: impl FnMut(StreamId, &[u8]),
     ) -> anyhow::Result<std::io::Result<ExitStatus>> {
         let reader = handle.take_output();
-        // The wait runs on its own task: it parks until the child exits, and a
-        // reader sharing its task would stop draining a pipe the child fills.
+        // The wait runs on its own task because it parks until the child exits. A
+        // reader on the same task would stop draining a pipe that the child fills.
         let wait = handle.spawn_wait(ctoken.clone_arc());
         match reader {
             Some(mut reader) => {
@@ -265,14 +275,14 @@ impl<'io> RunLog<'io> {
         }
     }
 
-    /// [`drive`](Self::drive) over any chunk source and wait, so the drain's
-    /// bound and its error handling are testable without a real pipe.
+    /// [`drive`](Self::drive) over any chunk source and wait, so that tests can
+    /// cover the drain's bound and its error handling without a real pipe.
     ///
-    /// Whether to drain after the reap is decided by the wait's result, never
-    /// by the token: a cancel that lands after the wait returned a status must
-    /// not cut the answer short. The deadline bounds the time spent waiting for
-    /// the next chunk, not writing one to the log, so a slow writer cannot cost
-    /// the data stream either.
+    /// The wait's result decides whether to drain after the reap, never the
+    /// token: a cancel that lands after the wait returned a status must not
+    /// truncate the answer. The deadline bounds the time spent waiting for the
+    /// next chunk, not the time spent writing one to the log. Otherwise a slow
+    /// writer could truncate the data stream.
     async fn drive_chunks(
         &mut self,
         chunks: &mut impl Chunks,
@@ -294,8 +304,8 @@ impl<'io> RunLog<'io> {
         let mut abandoned = None;
         loop {
             let next = match &status {
-                // `next_chunk` is cancel-safe on both OSes, so the wait winning
-                // the race loses no chunk.
+                // `next_chunk` is cancel-safe on both OSes, so no chunk is lost
+                // when the wait finishes first.
                 None => tokio::select! {
                     s = &mut wait => {
                         status = Some(s);
@@ -303,10 +313,10 @@ impl<'io> RunLog<'io> {
                     }
                     next = chunks.next_chunk() => next,
                 },
-                // The child is reaped: anything it wrote is read or sitting in
-                // the pipe, so EOF is moments away unless a descendant holds the
-                // write end. `timeout` polls the read before the delay, so what
-                // is already available is read even once the budget is spent.
+                // The child is reaped, so all it wrote is read or in the pipe.
+                // EOF comes soon unless a descendant holds the write end.
+                // `timeout` polls the read before the delay, so output that is
+                // already available is read even once the budget is spent.
                 Some(Ok(Ok(_))) => {
                     let started = std::time::Instant::now();
                     if drain_started.get_or_insert(started).elapsed() >= DRAIN_WALL_CAP {
@@ -325,8 +335,8 @@ impl<'io> RunLog<'io> {
                     }
                 }
                 // A wait that returned no status (a cancellation, a failed wait,
-                // a lost task) skips the drain, as in `proc_exec::output`, which
-                // keeps `tokio::time` off a cancelled run's teardown.
+                // a lost task) skips the drain, as in `proc_exec::output`. The
+                // teardown of a cancelled run then never uses `tokio::time`.
                 Some(_) => break,
             };
             match next {
@@ -361,8 +371,8 @@ impl<'io> RunLog<'io> {
             ),
             None => {}
         }
-        // The held-back tails, after the drain however it ended, or the last
-        // bytes of the output disappear.
+        // Write the held-back tails however the drain ended. Otherwise the last
+        // bytes of the output are lost.
         self.flush(reds).await;
         let status = status.context("wait task for the child")?;
         if status.is_ok()
@@ -408,9 +418,9 @@ impl<'io> RunLog<'io> {
         }
     }
 
-    /// `hexecrunner::output`, with the `streams` that are log written as they
-    /// arrive: spawn `spec` under `runner`, [`drive`](Self::drive) it, and
-    /// return its status and both streams whole, as `output` would.
+    /// Like `hexecrunner::output`, but writes the log `streams` as they arrive.
+    /// It spawns `spec` under `runner`, [`drive`](Self::drive)s it, and returns
+    /// its status and both streams whole.
     ///
     /// For a tool whose stdout is its answer (a store path, an environment) and
     /// whose stderr is progress worth watching while it runs.
@@ -422,8 +432,8 @@ impl<'io> RunLog<'io> {
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<std::process::Output> {
         let (spawned, spawned_as) = hexecrunner::spawn_io(runner, spec, ctoken).await?;
-        // The spawn's `io::Error` stays in the chain, as `output` keeps it, and
-        // a named runner says what it actually executed, as `output` does.
+        // As in `hexecrunner::output`: the spawn's `io::Error` stays in the
+        // chain, and a named runner says what it actually executed.
         let handle = spawned.map_err(|e| match runner.addr {
             Some(addr) => anyhow::Error::new(e).context(format!(
                 "exec runner {addr} spawned {:?}",
@@ -445,8 +455,8 @@ impl<'io> RunLog<'io> {
         })
     }
 
-    /// A fresh scrubber for one stream, on the own-file path only: under
-    /// `log_capture` the engine scrubs, and scrubbing twice would only cost.
+    /// A new scrubber for one stream, only when the plugin keeps its own file.
+    /// Under `log_capture` the engine scrubs, and a second pass is wasted work.
     fn redactor(&self) -> Option<Redactor> {
         let needles = self.own.as_ref()?.needles.clone()?;
         Some(Redactor::new(needles))
@@ -488,9 +498,9 @@ impl<'io> RunLog<'io> {
 ///
 /// For a tool whose stdout is its answer (a store path, an environment) and
 /// whose stderr is progress. Under `log_capture` (`log` is `Some`) the stderr
-/// reaches the run's log live; the stdout is data, never the log, on either
-/// host. An older host keeps no log: the output is captured whole. Pair it
-/// with [`exit_failure`].
+/// reaches the run's log live. On an older host (`log` is `None`) there is no
+/// log, and the output is captured whole. The stdout is data on both hosts and
+/// never reaches the log. Use it with [`exit_failure`].
 pub async fn output_logging_stderr(
     log: Option<&mut RunLog<'_>>,
     spec: proc_exec::Spec,
@@ -503,10 +513,11 @@ pub async fn output_logging_stderr(
     }
 }
 
-/// The error for a tool run by [`output_logging_stderr`] that exited
-/// non-zero. `captured` is whether a log was passed: its stderr is then
-/// already in the run's log, so the error is the exit status under `what`; an
-/// older host gets the stderr in the message instead.
+/// The error for a tool run by [`output_logging_stderr`] that exited non-zero.
+///
+/// `captured` is whether a log was passed. If so, the stderr is already in the
+/// run's log, and the error is the exit status under `what`. Otherwise (an older
+/// host) the message holds the stderr.
 pub fn exit_failure(output: &std::process::Output, captured: bool, what: String) -> anyhow::Error {
     if captured {
         return anyhow::Error::new(hplugin::error::ProcessFailed::from_status(output.status))
@@ -567,7 +578,7 @@ mod tests {
         }
     }
 
-    /// Run `script` under `/bin/sh`, driving its output into `log`; returns
+    /// Run `script` under `/bin/sh` and drive its output into `log`. Returns
     /// the wait's result and what `observe` saw of each stream.
     async fn drive_script_with(
         log: &mut RunLog<'_>,
@@ -605,13 +616,13 @@ mod tests {
         (out, err)
     }
 
-    /// A scripted chunk source: its items in order, then EOF — or, with
-    /// `hang`, a pipe some descendant never closes.
+    /// A scripted chunk source: its items in order, then EOF. With `hang`, EOF
+    /// never comes, as with a pipe that a descendant never closes.
     struct Script {
         items: std::collections::VecDeque<Result<(StreamId, Vec<u8>), ReadError>>,
         hang: bool,
-        /// Yield once before the first item, so a wait that is already
-        /// resolved wins the race and every item is still queued after it.
+        /// Yield once before the first item. A wait that is already resolved
+        /// then finishes first, with every item still queued.
         gated: bool,
     }
 
@@ -659,8 +670,8 @@ mod tests {
         Ok(std::os::unix::process::ExitStatusExt::from_raw(code << 8))
     }
 
-    /// Drive `script` with a wait that has already resolved to `status`;
-    /// returns the result, the time it took and what the observer saw.
+    /// Drive `script` with a wait that has already resolved to `status`.
+    /// Returns the result, the time it took and what the observer saw.
     async fn drive_scripted(
         log: &mut RunLog<'_>,
         mut script: Script,
@@ -689,7 +700,7 @@ mod tests {
     }
 
     /// Once the child has exited, a pipe that never reaches EOF is read for
-    /// `DRAIN_DEADLINE` more and then abandoned, on every OS — the bytes read
+    /// `DRAIN_DEADLINE` more and then abandoned, on every OS. The bytes read
     /// before are kept, the redactor's held-back tail included.
     #[tokio::test]
     async fn drive_abandons_a_pipe_left_open_after_exit() {
@@ -712,8 +723,8 @@ mod tests {
 
     /// A pipe that is always ready after exit (a descendant keeping it full)
     /// spends none of the waiting budget, so only the wall-clock cap ends the
-    /// drain. Without the cap this drained forever: every read was ready at
-    /// once and the time went to writing the log.
+    /// drain. Without the cap the drain never ends: every read is ready at once
+    /// and the time goes to writing the log.
     #[tokio::test]
     async fn a_pipe_that_keeps_producing_after_exit_is_cut_off() {
         let mut slow = SlowWriter::default();
@@ -744,23 +755,23 @@ mod tests {
     /// A background job that keeps writing to stderr after the shell exits.
     ///
     /// It writes its first line before the shell may exit: the shell waits on
-    /// the fifo the job opens only after that write. `yes >&2 & exit 0` let
-    /// the shell exit first, and on a loaded runner `yes` had not written
-    /// within the drain's 500ms after the reap, so the drain gave up on a
-    /// quiet pipe with nothing read (linux/arm64, run 44844861205). The loop
-    /// runs in the job itself rather than an exec'd `yes`, so no new process
-    /// starts between that line and the flood.
+    /// the fifo, which the job opens only after that write. With
+    /// `yes >&2 & exit 0` the shell can exit first. On a loaded machine `yes`
+    /// may then write nothing within the drain's 500ms after the reap, and the
+    /// drain gives up on a quiet pipe with nothing read. The loop runs in the
+    /// job itself, not in an exec'd `yes`, so no new process starts between that
+    /// line and the flood.
     const FLOOD_AFTER_EXIT: &str = "mkfifo ready; \
         ( echo y; echo > ready; while :; do echo y; done ) >&2 & \
         read _ < ready; exit 0";
 
-    /// The same against a real child: a background job that keeps the
-    /// stderr pipe full after the shell exits does not hold the run open.
+    /// With a real child, a background job that keeps the stderr pipe full
+    /// after the shell exits does not hold the run open.
     #[test]
     fn drive_returns_when_a_descendant_floods_the_pipe() {
-        // The drive runs on its own thread and runtime, watched from here: a
-        // drain whose every read is ready never yields to a tokio timeout, so
-        // a regression would hang rather than fail.
+        // The drive runs on its own thread and runtime, and this thread watches
+        // it. A drain whose every read is ready never yields to a tokio timeout,
+        // so with one a regression would hang instead of failing.
         let (tx, rx) = std::sync::mpsc::channel();
         let started = std::time::Instant::now();
         std::thread::spawn(move || {
@@ -791,7 +802,7 @@ mod tests {
                     .expect("drive");
                 (status, bytes)
             });
-            // The watcher gone means it already failed the test.
+            // If the watcher is gone, it already failed the test.
             if tx.send(res).is_err() {
                 tracing::debug!("the watcher gave up on the drive");
             }
@@ -869,8 +880,8 @@ mod tests {
     }
 
     /// A cancel that lands after the child was reaped does not skip the drain:
-    /// the wait returned a status, so every chunk still queued is read. Skipping
-    /// on the token returned `Ok` with a truncated answer.
+    /// the wait returned a status, so every chunk still queued is read. A drain
+    /// skipped because of the token would return `Ok` with a truncated answer.
     #[tokio::test]
     async fn a_cancel_after_the_reap_still_drains() {
         let mut log = RunLog::captured(None, None);
@@ -901,7 +912,7 @@ mod tests {
     }
 
     /// A log writer that stalls for longer than the drain deadline does not
-    /// cost the data stream: the deadline bounds waiting for the next chunk,
+    /// truncate the data stream: the deadline bounds waiting for the next chunk,
     /// not writing one to the log.
     #[tokio::test]
     async fn a_slow_log_writer_does_not_truncate_the_data_stream() {
@@ -962,9 +973,9 @@ mod tests {
         }
     }
 
-    /// A real child that exits while a background job holds its stdout
-    /// returns within the drain deadline (plus whatever the OS's own reap
-    /// takes), not when the job ends; what it printed before exit is kept.
+    /// When a real child exits while a background job holds its stdout, the
+    /// drive returns within the drain deadline (plus the time of the OS's own
+    /// reap), not when the job ends. What the child printed before exit is kept.
     #[tokio::test(flavor = "multi_thread")]
     async fn drive_returns_when_a_descendant_holds_the_pipe() {
         let mut log = RunLog::captured(None, None);
@@ -1025,8 +1036,8 @@ mod tests {
         );
     }
 
-    /// A read error on a data stream fails the call — the answer would be
-    /// truncated — while one on a log stream is only warned.
+    /// A read error on a data stream fails the call, because the answer would be
+    /// truncated. A read error on a log stream is only warned.
     #[tokio::test]
     async fn a_data_stream_read_error_fails_and_a_log_one_does_not() {
         let err_w = Shared::default();
@@ -1115,8 +1126,8 @@ mod tests {
     }
 
     /// `output` answers as `hexecrunner::output` does (status, both streams
-    /// whole) while only the log stream reaches the writers; a missing program
-    /// keeps its `NotFound` in the chain.
+    /// whole), and only the log stream reaches the writers. The error for a
+    /// missing program keeps its `NotFound` in the chain.
     #[tokio::test]
     async fn output_returns_both_streams_and_logs_only_the_log() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1206,7 +1217,7 @@ mod tests {
         let mut s = sink.clone();
         let needles = Needles::new([secret]);
         let mut log = RunLog::own_file(None, Some(&mut s), path.clone(), needles);
-        // The secret split across two chunks, deterministically.
+        // A script always splits the secret across two chunks. A real pipe may not.
         let script = Script::new(
             [
                 Ok((StreamId::Stderr, "a s3cr3t-tok")),
@@ -1279,9 +1290,9 @@ mod tests {
         assert_eq!(out_w.text(), "b\n");
     }
 
-    /// Bytes reach the log as the child wrote them: invalid UTF-8 untouched,
-    /// and a multibyte character split across reads rejoined, on the scrubbed
-    /// own-file path as under `log_capture`.
+    /// Bytes reach the log as the child wrote them, both in the plugin's own
+    /// scrubbed file and under `log_capture`. Invalid UTF-8 is unchanged, and a
+    /// multibyte character split across reads is whole again.
     #[tokio::test]
     async fn non_utf8_and_split_multibyte_output_reach_the_log_unchanged() {
         let chunks: [(StreamId, &[u8]); 3] = [
@@ -1309,8 +1320,8 @@ mod tests {
         assert_eq!(std::fs::read(&path).expect("log"), want);
     }
 
-    /// A child that prints nothing leaves an empty log and an untouched
-    /// writer; an empty write is no write.
+    /// A child that prints nothing leaves an empty log and an unchanged writer.
+    /// A write of zero bytes does the same.
     #[tokio::test]
     async fn empty_output_writes_nothing() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1341,9 +1352,9 @@ mod tests {
         assert_eq!(sink.text(), "compile error\n");
     }
 
-    /// Under `log_capture` a failed tool is its exit status under `what`, as
-    /// a typed `ProcessFailed`, the stderr left to the log; an older host gets
-    /// the stderr in the message.
+    /// Under `log_capture` the error of a failed tool is its exit status under
+    /// `what`, as a typed `ProcessFailed`, and the stderr is only in the log. On
+    /// an older host the message holds the stderr.
     #[test]
     fn exit_failure_shapes_both_hosts() {
         let output = std::process::Output {

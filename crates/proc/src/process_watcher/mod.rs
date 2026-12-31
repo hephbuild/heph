@@ -1,23 +1,22 @@
 //! macOS child-exit watcher.
 //!
-//! A single dedicated OS thread owns one `kqueue` fd with `EVFILT_PROC` /
-//! `NOTE_EXIT` filters per registered pid plus a 1-second `waitpid(WNOHANG)`
-//! backstop for events the kernel silently dropped under load.
+//! One dedicated OS thread owns one `kqueue` fd, with an `EVFILT_PROC` /
+//! `NOTE_EXIT` filter for each registered pid. Every second it also probes the
+//! pids with `waitpid(WNOHANG)`, because the kernel can drop events under load.
 //!
-//! Compared to `tokio::process::Child::wait` this bypasses tokio's
-//! SIGCHLD-based reaper, which is unreliable on macOS for session leaders
-//! and starves under heavy runtime load (see the macOS waker hazard in
+//! This bypasses the SIGCHLD-based reaper behind `tokio::process::Child::wait`.
+//! That reaper is unreliable on macOS for session leaders, and starves when the
+//! runtime is under heavy load (see the macOS waker hazard in
 //! `crate::proc_exec`).
 //!
-//! Registration ordering: callers must register the pid **immediately**
-//! after `Command::spawn` and before any other code can race-reap it.
-//! If the child has already exited by the time the watcher's `EV_ADD`
-//! runs, the backend reaps it inline with `waitpid(WNOHANG)` and resolves
-//! the std mpsc receiver synchronously.
+//! Callers must register the pid **immediately** after `Command::spawn`,
+//! before any other code can reap it. If the child has already exited when the
+//! watcher's `EV_ADD` runs, the backend reaps it inline with
+//! `waitpid(WNOHANG)` and resolves the receiver at once.
 //!
-//! This module is macOS-only. Linux uses vanilla `tokio::process` via
-//! `proc_exec::imp_linux`; the `EVFILT_USER` reliability bug that motivates
-//! this watcher does not exist on Linux.
+//! This module is macOS-only. Linux uses plain `tokio::process` through
+//! `proc_exec::imp_linux`, because it does not have the `EVFILT_USER`
+//! reliability bug that this watcher works around.
 
 use std::io;
 use std::process::ExitStatus;
@@ -53,8 +52,8 @@ fn get_or_init() -> &'static Watcher {
 /// when the kernel reports the child has exited. Must be called before
 /// anyone else attempts `waitpid` on `pid`.
 ///
-/// The returned channel is `std::sync::mpsc` — `recv` blocks on a kernel
-/// condvar, bypassing tokio's cross-thread waker entirely.
+/// The returned channel is a `std::sync::mpsc`: `recv` blocks on a kernel
+/// condvar and does not use tokio's cross-thread waker.
 pub fn register(pid: i32) -> mpsc::Receiver<io::Result<ExitStatus>> {
     let w = get_or_init();
     let (tx, rx) = mpsc::channel();
@@ -67,10 +66,10 @@ pub fn register(pid: i32) -> mpsc::Receiver<io::Result<ExitStatus>> {
     rx
 }
 
-/// Test-only register variant that intentionally does NOT call `wake()`.
-/// Simulates the macOS bug where the kqueue `EVFILT_USER` trigger is
-/// silently dropped. The watcher must still pick up the registration via
-/// its unconditional per-iteration drain (within the 1s kevent timeout).
+/// Like [`register`], but does not call `wake()`. It simulates the macOS bug
+/// that drops the kqueue `EVFILT_USER` trigger. The watcher must still pick up
+/// the registration, through the drain it does in every iteration (within the
+/// 1s kevent timeout).
 #[cfg(test)]
 pub(crate) fn register_no_wake(pid: i32) -> mpsc::Receiver<io::Result<ExitStatus>> {
     let w = get_or_init();
@@ -89,16 +88,16 @@ mod tests {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    /// Regression: a dropped EVFILT_USER wake must not strand a
-    /// registration. The pre-kevent unconditional drain in
-    /// `kqueue_macos::run_loop` should pick it up within ~1s (the kevent
-    /// timeout) and arm NOTE_EXIT before — or `poll_pending` should reap
-    /// it inline if it has already exited.
+    /// A dropped EVFILT_USER wake must not lose a registration, or the caller
+    /// waits forever. The drain before each `kevent` call in
+    /// `kqueue_macos::run_loop` picks it up within about 1s (the kevent
+    /// timeout). It then arms NOTE_EXIT, or reaps the child inline if it has
+    /// already exited.
     #[test]
     fn register_no_wake_still_resolves() {
-        // Long-running child so the watcher gets a chance to arm
-        // EVFILT_PROC NOTE_EXIT *after* the registration is drained
-        // (rather than going through the inline `ESRCH` path).
+        // The child runs for a while, so that the watcher can arm
+        // EVFILT_PROC NOTE_EXIT after it drains the registration, instead of
+        // taking the inline `ESRCH` path.
         let mut child = Command::new("sleep")
             .arg("0.3")
             .spawn()
@@ -107,13 +106,12 @@ mod tests {
 
         let rx = register_no_wake(pid);
 
-        // Generous deadline: must exceed the kevent timeout (1s) plus
-        // the child's own sleep (300ms) plus scheduling slack.
+        // The deadline must exceed the kevent timeout (1s) plus the child's
+        // own sleep (300ms), with room for scheduling delays.
         let deadline = Instant::now() + Duration::from_secs(3);
         loop {
             match rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(Ok(status)) => {
-                    // sleep 0.3 exits cleanly.
                     assert!(
                         status.success() || status.code() == Some(0),
                         "unexpected exit: {status:?}"
@@ -133,9 +131,9 @@ mod tests {
             }
         }
 
-        // Watcher already reaped via waitpid; `try_wait` here will most
-        // likely return ECHILD. We just want to make sure we don't leave
-        // a dangling Child handle that tries to wait on Drop.
+        // The watcher already reaped the child, so `try_wait` most likely
+        // returns ECHILD. The call only makes sure that no `Child` handle is
+        // left that tries to wait on drop.
         drop(child.try_wait());
     }
 }

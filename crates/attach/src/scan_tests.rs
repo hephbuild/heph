@@ -1,5 +1,4 @@
-//! The scan, its caches and the rows it places: the `Scan` table and the
-//! cache rows of the spec's Tests.
+//! Tests of the scan, its caches and the rows it places.
 
 use crate::rows::{Applied, At, EntryGlobs, EntryRow, Expanded, Row, ScanSkip, expand, sort_dedup};
 use crate::scan::{
@@ -73,7 +72,8 @@ fn go_lines(names: impl IntoIterator<Item = String>) -> String {
     s
 }
 
-/// `scan_adversarial`: the spec's Scan table, one case per row.
+/// Inputs that a line scan easily gets wrong: near-miss names, line endings,
+/// a BOM, and files, lines and matches at and over each limit.
 #[tokio::test(flavor = "multi_thread")]
 async fn scan_adversarial() {
     let scanner = Scanner::default();
@@ -295,7 +295,7 @@ async fn scan_adversarial() {
     assert_eq!(codes(&e), ["pattern_too_large"]);
 }
 
-/// `bind_templates`, the application half: what a match binds, per form.
+/// What a match binds, for each form of template.
 #[tokio::test(flavor = "multi_thread")]
 async fn bind_templates() {
     let scanner = Scanner::default();
@@ -413,8 +413,8 @@ async fn bind_templates() {
     ));
 }
 
-/// `ranges`: a symbol row runs to the line before its entry's next match, the
-/// last to the end of the file; another entry's matches do not end it; a line
+/// A symbol row runs to the line before its entry's next match, and the last
+/// one to the end of the file. Another entry's matches do not end it. A line
 /// before the first match selects file rows only.
 #[tokio::test(flavor = "multi_thread")]
 async fn ranges() {
@@ -466,7 +466,6 @@ async fn ranges() {
     assert!(e.rows[0].at.holds(4) && !e.rows[0].at.holds(5));
 }
 
-/// `scan_cache_keyed_by_content`.
 #[tokio::test(flavor = "multi_thread")]
 async fn scan_cache_keyed_by_content() {
     let counters = Arc::new(ScanCounters::default());
@@ -515,9 +514,9 @@ async fn scan_cache_keyed_by_content() {
     assert!(scanner.cached_scans() >= 1);
 }
 
-/// `scan_single_flight_off_loop`: two concurrent scans of one key run once,
-/// on the blocking pool. The scan cache keeps nothing, so a single run means
-/// the second waited on the first rather than hit the cache.
+/// Two concurrent scans of one key run once, on the blocking pool. The scan
+/// cache of this test keeps nothing, so a single run means the second waited
+/// on the first rather than hit the cache.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn scan_single_flight_off_loop() {
     let counters = Arc::new(ScanCounters::default());
@@ -546,8 +545,7 @@ async fn scan_single_flight_off_loop() {
     assert_eq!((counters.runs(), counters.runs_off_loop()), (2, 2));
 }
 
-/// `pattern_cache_shared`: 5,000 identical patterns compile once; decode
-/// validation does not compile.
+/// 5,000 identical patterns compile once, and validation does not compile.
 #[tokio::test(flavor = "multi_thread")]
 async fn pattern_cache_shared() {
     let counters = Arc::new(ScanCounters::default());
@@ -575,8 +573,7 @@ async fn pattern_cache_shared() {
     assert_eq!((counters.compiles(), counters.set_compiles()), (2, 2));
 }
 
-/// `regexset_over_limit_falls_back`: a union over 4 MiB scans pattern by
-/// pattern, with the same rows.
+/// A union over 4 MiB scans pattern by pattern, with the same rows.
 #[tokio::test(flavor = "multi_thread")]
 async fn regexset_over_limit_falls_back() {
     // Each compiles under 1 MiB; eight of them are over 4 MiB together.
@@ -653,8 +650,8 @@ fn compiled_caches_are_bounded() {
     }
 }
 
-/// `pattern_invalid`, the scan half: a pattern that fails to compile anyway is
-/// skipped as `pattern_invalid`, and its entry's other rows are unaffected.
+/// A pattern that passed validation and still fails to compile is skipped as
+/// `pattern_invalid`. The rows of other entries stay.
 #[test]
 fn pattern_invalid() {
     let counters = Arc::new(ScanCounters::default());
@@ -713,8 +710,8 @@ fn row(addr: &str, at: At) -> Row {
     }
 }
 
-/// `file_targets_sort_dedup`: rows sorted by `(line, addr)`, file rows first,
-/// deduplicated by `(addr, line)`.
+/// Rows are sorted by `(line, addr)`, file rows first, and deduplicated by
+/// `(addr, line)`.
 #[test]
 fn file_targets_sort_dedup() {
     let sym = |line| At::Symbol {
@@ -756,8 +753,8 @@ fn file_targets_sort_dedup() {
     assert!(matches!(rows[4].at, At::Symbol { .. }));
 }
 
-/// `attach_wax_semantics`, compiled once: the resolver's [`EntryGlobs`] agrees
-/// with [`AttachGlob::matches`](crate::AttachGlob::matches).
+/// The resolver's [`EntryGlobs`], compiled once, agrees with
+/// [`AttachGlob::matches`](crate::AttachGlob::matches).
 #[test]
 fn attach_wax_semantics_compiled() {
     let globs = |files: &[&str]| EntryGlobs::new(&entry(files, None, &[])).expect("compiles");

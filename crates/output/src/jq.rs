@@ -1,19 +1,18 @@
 //! `--jq`: a jq filter, through jaq, run on a thread of its own.
 //!
 //! The filter compiles while arguments are parsed, so a bad one exits 1 before
-//! any engine work (I2). The document reaches the filter as the bytes the
-//! compact writer produced, parsed with `jaq_json::read::parse_single`: key
-//! order is kept, and `--jq .` equals `--json | jq .` by construction.
+//! any engine work. The document reaches the filter as the bytes the
+//! compact writer produced, parsed with `jaq_json::read::parse_single`. So key
+//! order is kept, and `--jq .` equals `--json | jq .`.
 //!
 //! The evaluation runs on a dedicated `std::thread`: jaq's values are `Rc`
 //! based (`!Send`), and jaq has no interrupt hook. On cancellation the thread
-//! is abandoned, not joined — never `spawn_blocking`, whose pool the runtime
-//! joins on drop, which would hang exit on a filter that never ends.
+//! is abandoned, not joined. Do not use `spawn_blocking`: the runtime joins its
+//! pool on drop, so a filter that never ends would hang the exit.
 //!
-//! The filter is pure (I7): `input`/`inputs` are never registered, and `env`,
-//! `$ENV`, `halt` and `halt_error` are removed by name, so a filter cannot
-//! read stdin or the environment, or exit the process. `now` and `debug` (to
-//! stderr) stay.
+//! A filter cannot read stdin or the environment, or exit the process:
+//! `input`/`inputs` are never registered, and `env`, `$ENV`, `halt` and
+//! `halt_error` are removed. `now` and `debug` (to stderr) stay.
 
 use crate::error::OutputError;
 use anyhow::Context as _;
@@ -76,12 +75,12 @@ impl Jq {
     }
 
     /// Run the filter over `doc` (one JSON value) and write each result on
-    /// its own line: a string raw, anything else as compact JSON (D6).
+    /// its own line: a string raw, anything else as compact JSON.
     ///
     /// A runtime error is [`OutputError::JqRuntime`], after the results
-    /// before it were written and flushed; so is an eval thread that ended
-    /// without saying it was done (a panic), rather than a short output that
-    /// exits 0. `cancelled` is polled while the filter runs; once it is true
+    /// before it were written and flushed. An eval thread that panicked gives
+    /// the same error, because its output is short and must not exit 0.
+    /// `cancelled` is polled while the filter runs; once it is true
     /// the eval thread is abandoned and this returns
     /// [`OutputError::Cancelled`]. A broken pipe stops the filter and returns
     /// `Ok`.
@@ -161,7 +160,7 @@ fn drain(
                 return Err(OutputError::JqRuntime("the filter panicked".to_owned()).into());
             }
             Err(mpsc::RecvTimeoutError::Timeout) => {
-                // Nothing came in a while: let what came so far out.
+                // The filter is quiet: flush the results it has produced.
                 if crate::write::closed(out.flush())? {
                     return Ok(());
                 }
@@ -178,7 +177,8 @@ fn eval(filter: &Filter, doc: Vec<u8>, tx: &mpsc::SyncSender<Msg>, stop: &Atomic
     let input = match parsed {
         Ok(input) => input,
         Err(e) => {
-            // Our own writer produced `doc`; this is a bug, reported.
+            // This crate's writer produced `doc`, so an error here is a bug
+            // in it.
             let _sent = tx.send(Msg::Error(format!("reading the JSON document: {e}")));
             return;
         }

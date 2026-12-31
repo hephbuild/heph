@@ -29,8 +29,8 @@ unicode-case-mapping = "1"
 # The upgrade's import reads the older heph's provenance stamps. Removed in
 # v1.1.0 with the import itself.
 xattr = "1"
-# The codegen index's overlay: a persistent hash map, so a publish path-copies
-# the entries it writes instead of cloning the whole overlay (Decision 22).
+# The codegen index's overlay is a persistent hash map. A publish copies only
+# the paths to the entries it writes, not the whole overlay.
 rpds = "1"
 
 [dev-dependencies]

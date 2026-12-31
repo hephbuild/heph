@@ -1,14 +1,18 @@
 //! Two-lock bridge providing atomic upgrade/downgrade out of a non-transformable
-//! outer [`Lock`] and inner [`RWLock`]. Port of `heph`'s `tmutex.go`.
+//! outer [`Lock`] and inner [`RWLock`].
 //!
 //! Plain read locks acquire only the inner lock. Upgradable reads and write
-//! locks acquire the outer lock *first*, then the inner lock — so the outer
-//! lock is the single gateway to the write lock, held continuously across every
-//! read↔write transition. Because that gateway is never awaited while an inner
-//! guard is held, upgrade/downgrade cannot deadlock against each other: an
-//! upgrader already owns the gateway, so its `inner.write()` only waits on plain
-//! readers draining, and a downgrader's `inner.read()` cannot block on any
-//! writer (no other task can reach the write lock without the gateway it holds).
+//! locks acquire the outer lock *first*, then the inner lock. So the outer lock
+//! is the only gateway to the write lock, and it stays held across every
+//! read↔write transition.
+//!
+//! No task waits for the gateway while it holds an inner guard, so upgrade and
+//! downgrade cannot deadlock against each other:
+//!
+//! - An upgrader already owns the gateway, so its `inner.write()` waits only for
+//!   the plain readers to finish.
+//! - The `inner.read()` of a downgrader cannot block on a writer: no other task
+//!   can reach the write lock without the gateway that the downgrader holds.
 
 use crate::hlock::mem::{MemLock, MemRWLock};
 use crate::hlock::traits::{
@@ -40,8 +44,8 @@ pub fn mem_tlock() -> TBridge<MemLock, MemRWLock> {
 }
 
 /// Plain shared read guard from a [`TBridge`]: holds only the inner read lock.
-/// Cannot be upgraded — acquire a [`TBridgeUpgradableGuard`] for that. The inner
-/// guard is held purely for RAII; dropping this releases the read lock.
+/// Cannot be upgraded: acquire a [`TBridgeUpgradableGuard`] for that. Dropping
+/// this releases the read lock.
 pub struct TBridgeReadGuard<I: RWLock> {
     _inner_read: I::ReadGuard,
 }
@@ -67,24 +71,23 @@ pub struct TBridgeWriteGuard<O: Lock, I: RWLock> {
 
 impl<O: Lock, I: RWLock> TBridgeUpgradableGuard<O, I> {
     /// Borrow the held outer (gateway) guard, so a caller can act on the
-    /// gateway lock itself — e.g. write through its already-open file
-    /// description instead of re-opening the lock file by path.
+    /// gateway lock itself. For example, it can write through the lock file's
+    /// open file description instead of opening the file again by path.
     ///
-    /// `Some` for this guard's whole observable lifetime. Two things empty the
-    /// option: [`upgrade`](TUpgradableReadGuard::upgrade), which consumes `self`
-    /// and hands the gateway to the write guard it returns, and `Drop`, which
-    /// takes `&mut self` but is the end of the guard — nothing can call this
-    /// accessor after it.
+    /// Always `Some` for a caller. Only two things empty the option:
+    /// [`upgrade`](TUpgradableReadGuard::upgrade), which consumes `self` and
+    /// moves the gateway to the write guard it returns, and `Drop`, after which
+    /// nothing can call this accessor.
     pub fn outer_guard(&self) -> Option<&O::Guard> {
         self.outer_guard.as_ref()
     }
 }
 
 impl<O: Lock, I: RWLock> TBridgeWriteGuard<O, I> {
-    /// Borrow the held outer (gateway) guard. See
-    /// [`TBridgeUpgradableGuard::outer_guard`] — same invariant, with
-    /// [`downgrade`](TWriteGuard::downgrade) in place of `upgrade` as the
-    /// transition that moves the gateway on.
+    /// Borrow the held outer (gateway) guard. Always `Some` for a caller, as in
+    /// [`TBridgeUpgradableGuard::outer_guard`]. Here it is
+    /// [`downgrade`](TWriteGuard::downgrade) that moves the gateway to the guard
+    /// it returns.
     pub fn outer_guard(&self) -> Option<&O::Guard> {
         self.outer_guard.as_ref()
     }
@@ -100,7 +103,7 @@ impl<O: Lock, I: RWLock> Drop for TBridgeUpgradableGuard<O, I> {
 
 impl<O: Lock, I: RWLock> Drop for TBridgeWriteGuard<O, I> {
     fn drop(&mut self) {
-        // Release inner first, then outer (matches tmutex.go Unlock).
+        // Release inner first, then outer.
         self.inner_write.take();
         self.outer_guard.take();
     }
@@ -136,10 +139,11 @@ where
     type WriteGuard = TBridgeWriteGuard<O, I>;
 
     async fn upgrade(mut self, ctoken: Ctoken<'_>) -> Result<Self::WriteGuard> {
-        // We already hold `outer` — the sole gateway to the inner write lock —
-        // so we never wait on it here. Drop our inner read, then take the inner
-        // write; it can only block on *plain* readers draining, never on
-        // another would-be writer (they all queue on `outer`). No deadlock.
+        // We already hold `outer`, the only gateway to the inner write lock, so
+        // we never wait on it here. Drop our inner read, then take the inner
+        // write. It can block only until the *plain* readers finish, never on
+        // another writer, because all writers queue on `outer`. So there is no
+        // deadlock.
         let outer_guard = self.outer_guard.take();
         self.inner_read.take();
         let inner_write = self
@@ -165,9 +169,9 @@ where
     type UpgradableGuard = TBridgeUpgradableGuard<O, I>;
 
     async fn downgrade(mut self, ctoken: Ctoken<'_>) -> Result<Self::UpgradableGuard> {
-        // Keep `outer` held throughout: no other writer can slip in, and the
-        // inner read below cannot block (we own the only write-lock gateway, so
-        // no writer can be holding the inner lock against us).
+        // Keep `outer` held throughout. It is the only gateway to the write lock,
+        // so no other writer can take the inner lock between the two steps, and
+        // the inner read below cannot block.
         let outer_guard = self.outer_guard.take();
         self.inner_write.take();
         let inner_read = self
@@ -370,11 +374,10 @@ mod tests {
         assert!(l.try_write().unwrap().is_some(), "writer after read drains");
     }
 
-    // The gateway guard is *moved* between guard types by `upgrade` and
-    // `downgrade`, and callers reach through `outer_guard()` to write the holder
-    // pid into the gateway lock file. A transition that dropped it on the floor
-    // would turn that stamp into a permanent silent no-op with nothing failing,
-    // so pin the invariant the accessor's doc comment claims.
+    // `upgrade` and `downgrade` *move* the gateway guard between guard types, and
+    // callers use `outer_guard()` to write the holder pid into the gateway lock
+    // file. If a transition lost the guard, the pid would never be written and
+    // nothing would fail.
     #[tokio::test]
     async fn outer_guard_survives_every_acquire_and_transition() {
         let l = mem_tlock();
@@ -435,10 +438,10 @@ mod tests {
         );
     }
 
-    // Two concurrent upgraders must serialize, never deadlock. Under the old
-    // lazy-outer design each held an inner read while parked on outer, so the
-    // outer holder could never drain readers — a circular wait. Holding the
-    // gateway across the whole upgradable lifetime removes it.
+    // Two concurrent upgraders must run one after the other, never deadlock. An
+    // upgradable guard holds the gateway for its whole lifetime. If it took the
+    // gateway only in `upgrade`, each upgrader would wait for it while holding an
+    // inner read, and the one that got it would wait for that read forever.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn two_concurrent_upgraders_no_deadlock() {
         let l = Arc::new(mem_tlock());
@@ -470,9 +473,10 @@ mod tests {
         );
     }
 
-    // An upgrader and a downgrader hammering the same lock must not deadlock —
-    // the old design's mirror-image circular wait (downgrader holds outer +
-    // awaits inner read; upgrader holds inner read + awaits outer).
+    // An upgrader and a downgrader that use the same lock repeatedly must not
+    // deadlock. They would if `upgrade` waited for the outer lock: the downgrader
+    // holds the outer lock and waits for the inner read, while the upgrader holds
+    // an inner read and waits for the outer lock.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn upgrade_vs_downgrade_no_deadlock() {
         let l = Arc::new(mem_tlock());

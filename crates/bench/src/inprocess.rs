@@ -1,20 +1,20 @@
-//! Tier A: engine linked in-process, no process spawn, no plugin cdylib —
-//! the `crates/e2e` pattern applied to timing instead of assertions.
+//! Tier A: engine linked in-process, no process spawn, no plugin cdylib. It
+//! runs the engine as `crates/e2e` does, to time it instead of testing it.
 //!
 //! Isolates engine-internals cost (cache lookup, hashing, DAG resolution,
 //! BUILD-file/Starlark eval) from process-startup and dlopen cost, which
 //! Tier B (`run dist`) measures instead. Only `bash`/`exec` builtins are
-//! registered — real users' most common path, and the one that never
-//! crosses the plugin ABI seam.
+//! registered: they are the most common path of real users, and never cross
+//! the plugin protocol.
 //!
 //! Exposes two primitives, [`prepare`] and [`measure_once`], rather than a
 //! self-contained "do N reps" loop. The engine under test is compiled into
-//! *this* binary, so candidate and baseline are necessarily two different
-//! compiled artifacts — orchestrating warmup counts, rep counts, and
-//! interleaving order belongs in one stable place (the `run inprocess`
-//! orchestrator in `main.rs`, always built from the current checkout), not
-//! duplicated inside every historical binary that gets fetched as a
-//! baseline. See that orchestrator's doc comment for the full rationale.
+//! *this* binary, so candidate and baseline are two different compiled
+//! artifacts. Warmup counts, rep counts and interleaving order belong in one
+//! place: the `run inprocess` orchestrator in `main.rs`, always built from the
+//! current checkout. Otherwise every older binary fetched as a baseline would
+//! carry its own copy of them. See that orchestrator's doc comment for the
+//! full reason.
 
 use anyhow::{Context, Result};
 use bench_corpus::CorpusManifest;
@@ -41,8 +41,8 @@ pub enum Scenario {
 impl Scenario {
     /// The scenario a subject binary is asked to run a rep of. An
     /// `incremental` rep is a `full-hit` rep over sources the orchestrator
-    /// has already edited: a baseline released before it did would edit them
-    /// itself if asked for `incremental`, and rebuild two edits, not one.
+    /// has already edited. An older baseline edits the sources itself when
+    /// asked for `incremental`, and would rebuild two edits, not one.
     pub fn subject(self) -> Self {
         match self {
             Scenario::Incremental => Scenario::FullHit,
@@ -105,13 +105,15 @@ pub(crate) fn cache_dir(corpus: &Path) -> Result<HomeDir> {
 }
 
 /// The heph home of the binary (or dist dir) at `subject`, a name under the
-/// corpus root: one per side of a comparison. In one shared home the
-/// baseline's prepare wipes what the candidate's just built, which goes
-/// unnoticed only while both compute the same cache keys. When they don't,
-/// the candidate's first "full-hit" rep is a cold build (#876), and in Tier B
-/// each side's writes trim the other's only revision, so no rep hits at all.
-/// The name is under `.heph*`, which every tree walk prunes, both binaries'
-/// included.
+/// corpus root: one per side of a comparison.
+///
+/// In one shared home, the baseline's prepare wipes what the candidate's
+/// prepare built. That does no harm only while both compute the same cache
+/// keys. When they differ, the candidate's first "full-hit" rep is a cold
+/// build. In Tier B each side's writes also trim the other's only revision, so
+/// no rep hits at all. See https://github.com/hephbuild/heph/issues/876.
+///
+/// The name starts with `.heph`, which the tree walks of both binaries prune.
 pub(crate) fn side_home(subject: &Path) -> String {
     use sha2::{Digest as _, Sha256};
     use std::os::unix::ffi::OsStrExt as _;
@@ -140,12 +142,11 @@ pub(crate) fn wipe_cache(corpus: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Get the corpus into the state `measure_once` expects, once. Cold has
-/// nothing to share across calls (every `measure_once` is independently
-/// cold) but still benefits from a throwaway build to warm the OS/page
-/// cache. `full-hit`/`incremental` wipe and do one real build here — that
-/// build's cache is what every subsequent `measure_once` on this corpus
-/// hits.
+/// Get the corpus into the state `measure_once` expects, once: wipe its home
+/// and do one build. For `full-hit` and `incremental`, every later
+/// `measure_once` on this corpus hits that build's cache. For `cold`, each
+/// `measure_once` wipes the home again, and the build only warms the page
+/// cache of the OS.
 pub async fn prepare(corpus: &Path, scenario: Scenario) -> Result<()> {
     match scenario {
         Scenario::Cold | Scenario::FullHit | Scenario::Incremental => {
@@ -186,9 +187,9 @@ mod tests {
     use super::*;
 
     /// A freshly generated corpus must take a whole Tier A rep: `corpus`, then
-    /// `prepare`, then `measure_once` — the sequence CI runs. Each stage has
-    /// broken on its own while the Perf job stayed green (most recently: no
-    /// `.hephconfig` at the corpus root, so every `prepare` failed).
+    /// `prepare`, then `measure_once`, the sequence CI runs. The Perf job can
+    /// stay green when one of these steps fails. For example, every `prepare`
+    /// fails when the corpus root has no `.hephconfig`.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_generated_corpus_runs_a_full_hit_rep() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -211,10 +212,10 @@ mod tests {
         assert!(ms > 0.0, "a rep that resolved targets took no time: {ms}");
     }
 
-    /// A side's prepare must leave the other side's cache alone: the baseline
-    /// is prepared after the candidate, so in a shared home its wipe made the
-    /// candidate's first full-hit rep a cold build whenever the two computed
-    /// different cache keys (#876).
+    /// A side's prepare must leave the other side's cache alone. The baseline
+    /// is prepared after the candidate, so in a shared home its wipe makes the
+    /// candidate's first full-hit rep a cold build whenever the two compute
+    /// different cache keys. See https://github.com/hephbuild/heph/issues/876.
     #[tokio::test(flavor = "multi_thread")]
     async fn preparing_one_side_keeps_the_others_cache() {
         let dir = hcore::fsutil::tempdir().expect("tempdir");
@@ -247,8 +248,8 @@ mod tests {
     }
 
     /// A Tier B build leaves read-only directories in the corpus home (the Go
-    /// module cache is `0555`); the next wipe must still clear it. A plain
-    /// `remove_dir_all` failed here with `Permission denied` on every push.
+    /// module cache is `0555`), and the next wipe must still clear it. A plain
+    /// `remove_dir_all` fails here with `Permission denied`.
     #[test]
     fn wipe_cache_clears_a_home_holding_read_only_dirs() {
         use std::os::unix::fs::PermissionsExt as _;

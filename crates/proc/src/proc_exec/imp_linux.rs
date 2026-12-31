@@ -1,8 +1,7 @@
-//! Linux subprocess pipeline: vanilla `tokio::process`.
+//! Linux subprocess pipeline: plain `tokio::process`.
 //!
-//! Linux uses `epoll` + `pidfd` and is unaffected by the macOS `EVFILT_USER`
-//! wake reliability bug described in the [`super`] module docs. No
-//! workarounds — plain `tokio::process::Command` + `.wait().await`.
+//! Linux uses `epoll` + `pidfd`, so the lost `EVFILT_USER` wakes of macOS (see
+//! the [`super`] module docs) do not affect it. It needs no workaround.
 
 use crate::process_supervisor;
 use hcore::hasync::Cancellable;
@@ -14,9 +13,9 @@ use tokio::process::{Child, ChildStdin, Command};
 use super::{CHUNK_SIZE, Spec, StreamId};
 
 /// Single-stream reader. Internal: the streaming consumer takes an
-/// [`OutputReader`], which carries both streams. `output` keeps using the two
-/// halves separately because it drives them under one `join!` and wants a
-/// per-stream verdict.
+/// [`OutputReader`], which carries both streams. `output` uses the two halves
+/// separately because it drives them under one `join!` and needs a result per
+/// stream.
 struct ChunkReader {
     src: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
     buf: Vec<u8>,
@@ -42,20 +41,18 @@ impl ChunkReader {
 
 /// Async reader over **both** of the child's output streams.
 ///
-/// Same *delivery* contract as the macOS type of the same name, reached
-/// differently: here each stream is a genuine `AsyncRead` over its pipe, so a
-/// `select!` over the two is all the merge needs. There is no intermediate
-/// buffer at all — a consumer that stalls simply stops reading and the 64 KiB
-/// kernel pipe backpressures the child, which is the behaviour the macOS
-/// backend's bounded drain channel reproduces.
+/// It delivers output under the same contract as the macOS type of the same
+/// name. Here each stream is an `AsyncRead` over its pipe, so a `select!` over
+/// the two is enough to merge them. There is no buffer in between: when a
+/// consumer stops reading, the 64 KiB kernel pipe fills and blocks the child.
+/// The bounded drain channel of the macOS backend gives the same behaviour.
 ///
-/// **Termination differs, and callers that care must know it.** This `recv`
-/// stays `Pending` when a stray descendant holds the pipe write end open, so
-/// it never ends on its own — the caller's `timeout`/`select!` ends it, which
-/// is what `pluginexec`'s post-wait drain does. The macOS reader cannot be
-/// dropped mid-park (`block_in_place` is never `Pending`) and so self-
-/// terminates on an `abandoned` flag instead. Both give "the tee always
-/// ends"; neither mechanism is available on the other platform.
+/// **How it ends differs from macOS.** This `recv` stays `Pending` when a stray
+/// descendant holds the write end of the pipe open, so it never ends on its own.
+/// The caller must end it with a `timeout` or a `select!`, as the drain that
+/// `pluginexec` does after the wait. The macOS reader cannot be dropped while it
+/// is parked (`block_in_place` is never `Pending`), so it ends itself on an
+/// `abandoned` flag. Neither way works on the other platform.
 pub struct OutputReader {
     stdout: Option<ChunkReader>,
     stderr: Option<ChunkReader>,
@@ -65,16 +62,16 @@ impl OutputReader {
     /// Wait for the next chunk from either stream. Returns `Ok(None)` once
     /// **both** streams have hit EOF.
     ///
-    /// Cancel-safe: each arm bottoms out in `AsyncReadExt::read`, which loses
-    /// nothing when its branch is dropped, so an abandoned `recv` can be
-    /// retried without a gap in the stream.
+    /// Cancel-safe: each arm awaits only `AsyncReadExt::read`, which loses
+    /// nothing when its branch is dropped. So a caller can retry a dropped
+    /// `recv` without a gap in the stream.
     pub async fn recv(&mut self) -> io::Result<Option<(StreamId, Vec<u8>)>> {
         self.recv_tagged().await.map_err(|(_, e)| e)
     }
 
-    /// [`recv`](Self::recv), with a read error naming the stream it ended:
-    /// a caller for which one stream is data and the other log treats the
-    /// two differently. Same cancel-safety.
+    /// [`recv`](Self::recv), with a read error that names the stream it ended.
+    /// A caller needs the name when one stream is data and the other is a log.
+    /// Cancel-safe in the same way.
     pub async fn recv_tagged(
         &mut self,
     ) -> Result<Option<(StreamId, Vec<u8>)>, (StreamId, io::Error)> {
@@ -133,13 +130,13 @@ impl StdinPump {
 ///
 /// # Invariant: never poll a wait on the same task as [`OutputReader::recv`]
 ///
-/// Harmless here — both are ordinary futures — but the macOS backend
-/// deadlocks on it, and this is the same public API. See the macOS `Handle`
-/// docs for the mechanism.
+/// It is harmless here, because both are ordinary futures. But this is the same
+/// public API as on macOS, where it deadlocks. The docs of the macOS `Handle`
+/// say why.
 pub struct Handle {
     pid: i32,
     /// Spawned with `setsid`, so `pid` is also the id of a group that holds
-    /// only the child's own descendants — the one a cancel kills.
+    /// only the child and its descendants. A cancel kills that group.
     own_group: bool,
     child: Child,
     stdin: Option<StdinPump>,
@@ -186,9 +183,9 @@ impl Handle {
             res = self.child.wait() => {
                 let status = res?;
                 // The select is unbiased, so the child's exit can win against
-                // a cancel that had already fired. A cancel is a cancel
-                // whenever it lands before the reap — as on macOS, which only
-                // looks at the token once the child is reaped.
+                // a cancel that had already fired. A cancel that comes before
+                // the reap must still count as one, as on macOS, which looks
+                // at the token only once the child is reaped.
                 if cancel.is_cancelled() {
                     self.kill_what_is_left();
                     return Err(io::Error::other("cancelled"));
@@ -199,12 +196,11 @@ impl Handle {
                 // Graceful: SIGINT the child (and its pgid) first, then give
                 // it a grace window to exit before escalating to SIGKILL.
                 process_supervisor::interrupt_child(self.pid);
-                // The grace deadline is a blocking-pool `thread::sleep`, NOT
-                // `tokio::time` — `child.wait()` rides the pidfd/epoll IO
-                // driver, so nothing here touches the time driver. A Ctrl-C
-                // that races runtime teardown therefore can't poll a timer on a
-                // shutting-down runtime (the "context found, but it is being
-                // shutdown" panic).
+                // The grace deadline is a `thread::sleep` on the blocking pool,
+                // not `tokio::time`. A Ctrl-C can race the teardown of the
+                // runtime, and a timer polled then panics with "context found,
+                // but it is being shutdown". `child.wait()` uses the IO driver
+                // (pidfd/epoll), so nothing here touches the time driver.
                 let grace = tokio::task::spawn_blocking(|| {
                     std::thread::sleep(super::CANCEL_GRACE);
                 });
@@ -221,10 +217,10 @@ impl Handle {
         }
     }
 
-    /// The cancelled child is gone, but a descendant that ignored the SIGINT
-    /// (a shell's `&` job starts with it ignored) is not: kill what is left
-    /// of the group. Only right after the reap, which is what makes the id
-    /// safe to signal (see `kill_group`).
+    /// Kill what is left of the group of a cancelled child. A descendant that
+    /// ignored the SIGINT is still alive, and a shell starts its `&` jobs with
+    /// SIGINT ignored. Call this only right after the reap, which is what makes
+    /// the id safe to signal (see `kill_group`).
     fn kill_what_is_left(&self) {
         if self.own_group {
             process_supervisor::kill_group(self.pid);
@@ -235,10 +231,10 @@ impl Handle {
 impl Drop for Handle {
     fn drop(&mut self) {
         // `id()` is `None` once the child has been reaped. Until then the pid
-        // (and a group it leads) is still held, so it names nobody else.
-        // Dropped mid-wait — a cancel whose grace is still running, say — the
-        // child dies here, and so does its group, as on macOS. `kill_on_drop`
-        // alone would reach only the child, leaving every descendant behind.
+        // (and a group it leads) is still held, so it names no other process.
+        // A handle can be dropped during the wait, for example while the grace
+        // of a cancel runs. The child and its group then die here, as on macOS.
+        // `kill_on_drop` alone would kill only the child, not its descendants.
         if self.child.id().is_some() {
             process_supervisor::kill_unreaped(self.pid, self.own_group);
         }
@@ -281,17 +277,18 @@ fn make_reader<R: tokio::io::AsyncRead + Send + Unpin + 'static>(s: R) -> ChunkR
 /// Read `reader` to EOF, appending into `out` and recording the outcome in
 /// `res`.
 ///
-/// Both are borrowed rather than owned so that abandoning this future on the
-/// post-exit deadline still leaves every byte read so far — and any error a
-/// stream hit before the other one stalled — in the caller's hands.
+/// Both are borrowed, not owned. When the caller drops this future at the
+/// deadline after the exit, it still has every byte read so far, and any error
+/// a stream hit before the other one stalled.
 ///
-/// This deliberately stays on `ChunkReader::recv` rather than calling
-/// `AsyncReadExt::read_to_end` directly. It costs one 8 KiB allocation and
-/// one extra copy per chunk, and buys two things: `output` reads through the
-/// exact same path as the streaming consumer (`pluginexec`), and
-/// partial-data-on-drop is a property of this loop rather than an internal
-/// detail of tokio's `read_to_end` that a version bump could change under a
-/// correctness argument that depends on it.
+/// This uses `ChunkReader::recv` and not `AsyncReadExt::read_to_end`, at the
+/// cost of one 8 KiB allocation and one extra copy per chunk. There are two
+/// reasons:
+/// - `output` reads through the same path as the streaming consumer
+///   (`pluginexec`).
+/// - This loop itself keeps the partial data when it is dropped, which
+///   `output` depends on. In `read_to_end` that is an internal detail of tokio,
+///   which a new version could change.
 async fn read_into(
     reader: Option<&mut ChunkReader>,
     out: &mut Vec<u8>,
@@ -320,16 +317,16 @@ pub(super) async fn output(
 
     let mut stdout = Vec::new();
     let mut stderr = Vec::new();
-    // Per-stream, so a stream that finished still reports its error even when
-    // the other one is stalled behind a stray descendant. A single combined
-    // result would only exist once *both* halves completed, which is exactly
-    // the case abandonment rules out.
+    // Per stream, so a stream that finished still reports its error even when
+    // a stray descendant stalls the other one. A combined result would exist
+    // only once *both* halves completed, which never happens when the readers
+    // are abandoned.
     let mut stdout_res: Option<io::Result<()>> = None;
     let mut stderr_res: Option<io::Result<()>> = None;
 
     let (status, abandoned) = {
         // Both pipes must be drained *while* the child runs: the kernel pipe
-        // buffer is 64 KiB, and a child that outruns it blocks in `write`
+        // buffer is 64 KiB, and a child that fills it blocks in `write`
         // forever if nobody is reading.
         let readers = async {
             tokio::join!(
@@ -345,45 +342,41 @@ pub(super) async fn output(
             tokio::pin!(wait);
             loop {
                 tokio::select! {
-                    // The readers reaching EOF does not end the wait, and the
-                    // wait ending does not (yet) end the readers — whichever
-                    // lands first, we keep polling the other. The guard is
-                    // load-bearing: polling `readers` again after it resolved
-                    // panics with "`async fn` resumed after completion".
+                    // The readers can reach EOF before the wait ends, so keep
+                    // polling the wait. The guard is required: polling
+                    // `readers` again after it resolved panics with "`async fn`
+                    // resumed after completion".
                     res = &mut wait => break res?,
                     () = &mut readers, if !all_drained => all_drained = true,
                 }
             }
         };
 
-        // The child is reaped. Anything it wrote is already read or sitting
-        // in the pipe, so EOF is moments away — unless a descendant it
-        // double-forked inherited the write end, in which case it never
-        // comes. Bound the wait and abandon the readers if it does not.
+        // The child is reaped. Everything it wrote is already read or still in
+        // the pipe, so EOF comes soon. It never comes when a descendant the
+        // child double-forked inherited the write end. So bound the wait, and
+        // abandon the readers at the deadline.
         //
-        // The timer is armed only on the success path. A cancelled wait
-        // returns above, which keeps `tokio::time` off the runtime-teardown
-        // path for the same reason `wait_or_cancel` sleeps on the blocking
-        // pool rather than the time driver.
+        // The timer is armed only on the success path: a cancelled wait
+        // returns above. A cancel can race the teardown of the runtime, and a
+        // `tokio::time` timer polled then panics (see `wait_or_cancel`).
         let abandoned = if all_drained {
             false
         } else {
             // `Timeout` polls the inner future before it polls the delay, and
-            // `read_into` loops until `recv` is `Pending`. So the poll that
-            // precedes `Elapsed` has already drained the pipe to `EAGAIN`:
-            // bytes lost here can only be bytes written *after* the child was
-            // reaped and the pipe ran dry — i.e. a descendant's, never the
-            // child's.
+            // `read_into` loops until `recv` is `Pending`. So the poll before
+            // `Elapsed` has already drained the pipe to `EAGAIN`. Bytes lost
+            // here were written *after* the child was reaped and the pipe was
+            // empty, so a descendant wrote them, never the child.
             tokio::time::timeout(super::DRAIN_DEADLINE, &mut readers)
                 .await
                 .is_err()
         };
 
         (status, abandoned)
-        // The borrows end here. The read ends themselves close a few
-        // statements later when `stdout_reader` / `stderr_reader` drop at
-        // function exit, at which point a descendant still holding the write
-        // end gets EPIPE on its next write.
+        // The borrows end here. The read ends close when `stdout_reader` and
+        // `stderr_reader` drop at the end of the function. A descendant that
+        // still holds the write end then gets EPIPE on its next write.
     };
 
     if abandoned {
@@ -398,9 +391,9 @@ pub(super) async fn output(
         );
     }
 
-    // Surface a genuine read error from either stream that ran to completion.
-    // An abandoned stream has no verdict to report; it is covered by the
-    // warning above rather than by failing the child.
+    // Return a read error from either stream that ran to completion. An
+    // abandoned stream has no result: the warning above reports it, and the
+    // child does not fail for it.
     if let Some(res) = stdout_res {
         res?;
     }

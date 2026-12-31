@@ -1,17 +1,17 @@
 //! `grep`, over ripgrep's search engine.
 //!
 //! macOS has no `grep -P`, and `--include`, `-z`, recursion through symlinks
-//! and the colour defaults all differ between the two hosts. This is a POSIX
-//! front-end over [`grep_searcher`] and [`grep_regex`] — the engine ripgrep
-//! uses — so the matching is battle-tested and the flag surface is ours.
+//! and the colour defaults all differ between Linux and macOS. This is a POSIX
+//! front-end over [`grep_searcher`] and [`grep_regex`], the engine of ripgrep.
+//! The engine does the matching, and this module defines the flags.
 //!
-//! Two deliberate departures from GNU, both because the alternative is worse:
+//! It differs from GNU on purpose in two ways:
 //!
 //! * **No backreferences or lookaround.** The `regex` crate does not have them,
-//!   by design. A pattern using them is a clear error naming the construct
-//!   rather than a silently different match.
-//! * **Never colourised.** Output goes into build logs and gets parsed; a
-//!   `--color=auto` that guessed from a tty would make a recipe's behaviour
+//!   by design. A pattern that uses them is an error that names the construct,
+//!   not a silently different match.
+//! * **Never colourised.** Recipes parse the output and build logs hold it. A
+//!   `--color=auto` that looks for a tty would make the behaviour of a recipe
 //!   depend on how it was invoked.
 
 use grep_regex::RegexMatcherBuilder;
@@ -60,8 +60,8 @@ fn usage(program: &str) -> String {
 /// Parse argv the way POSIX utilities do: options until the first operand,
 /// with `--` ending them.
 ///
-/// Hand-rolled rather than clap, because `grep -e -v` must treat `-v` as the
-/// *pattern*, and a declarative parser fights that.
+/// It does not use clap, because `grep -e -v` must treat `-v` as the
+/// *pattern*, which is hard to declare in clap.
 fn parse(argv: &[OsString]) -> Result<Options, (i32, String)> {
     let program = argv
         .first()
@@ -209,9 +209,9 @@ fn parse(argv: &[OsString]) -> Result<Options, (i32, String)> {
 
 /// Whether each matching line is prefixed with its file name.
 ///
-/// GNU's rule, which recipes depend on: on by default once more than one file
-/// is in play (including anything reached by `-r`), off for a single file,
-/// and forced either way by `-H`/`-h`.
+/// This is GNU's rule, and recipes depend on it: on by default for more than one
+/// file (including anything reached by `-r`), off for a single file, and forced
+/// on by `-H` or off by `-h`.
 fn show_filenames(o: &Options, file_count: usize) -> bool {
     if o.no_filename {
         return false;
@@ -291,9 +291,9 @@ pub fn main(argv: Vec<OsString>) -> i32 {
 
     let paths = collect_paths(&o);
     let with_names = show_filenames(&o, paths.len());
-    // Line numbers are always *counted*, and only printed under `-n`: the
-    // `UTF8` sink asks the match for its line number unconditionally and errors
-    // with "line numbers not enabled" if the searcher was not tracking them.
+    // Line numbers are always counted, and only printed under `-n`. The `UTF8`
+    // sink always asks for the line number of a match, and fails with "line
+    // numbers not enabled" if the searcher does not count them.
     let mut searcher = SearcherBuilder::new()
         .line_number(true)
         .invert_match(o.invert)
@@ -335,9 +335,9 @@ pub fn main(argv: Vec<OsString>) -> i32 {
         let sink = UTF8(|lnum, line| {
             count += 1;
             emit(o.line_number.then_some(lnum), line)?;
-            // `-q` and `-l` only need to know *whether* something matched, and
-            // `-m` caps the count: stopping early is the difference between
-            // reading a byte and reading a gigabyte.
+            // `-q` and `-l` only need to know whether something matched, and
+            // `-m` caps the count. An early stop avoids reading the rest of a
+            // large file.
             let stop = o.quiet || o.files_with_matches || o.max_count.is_some_and(|m| count >= m);
             Ok(!stop)
         });
@@ -360,9 +360,8 @@ pub fn main(argv: Vec<OsString>) -> i32 {
         if count > 0 {
             any_match = true;
         }
-        // A write failure here is a closed pipe in practice (`grep x | head`),
-        // which is not something to report — but it is a reason to stop writing
-        // rather than to keep going and ignore it.
+        // A write failure here is almost always a closed pipe (`grep x | head`).
+        // That is not reported, but it stops the writing.
         let summary = (|| -> std::io::Result<()> {
             if o.count {
                 if with_names && let Some(name) = &label {
@@ -434,8 +433,8 @@ mod tests {
 
     #[test]
     fn perl_regexp_is_refused_with_a_reason() {
-        // -P silently missing on macOS is one of the divergences this exists to
-        // remove; failing with an explanation beats failing with "invalid option".
+        // macOS has no `-P`. The error must say why it is refused, not just
+        // "invalid option".
         let (code, msg) = parse(&argv(&["grep", "-P", "\\d+", "f"])).expect_err("must refuse");
         assert_eq!(code, ERROR);
         assert!(msg.contains("backreferences"), "{msg}");

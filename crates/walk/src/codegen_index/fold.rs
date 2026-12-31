@@ -1,11 +1,12 @@
 //! The fold key: which recorded paths are other casings or normalisations of
-//! a walked one (Decision 13).
+//! a walked one.
 //!
-//! NFC, then Unicode **simple** case folding (`CaseFolding.txt` statuses C and
-//! S), never a locale lowering: `ß` stays `ß`, `İ` stays `İ`. A name that is not
-//! UTF-8 is folded by ASCII lowercase of its bytes. Over-folding only adds
-//! candidates, which the inode check rejects; a key collision is caught the
-//! same way. Computed without allocating, into a streaming hash.
+//! The key is NFC, then Unicode **simple** case folding (`CaseFolding.txt`
+//! statuses C and S). It never lowercases by locale: `ß` stays `ß`, `İ` stays
+//! `İ`. A name that is not UTF-8 is folded by ASCII lowercase of its bytes.
+//! Folding too much only adds candidates, which the inode check rejects. The
+//! same check catches a key collision. The key is computed without
+//! allocating, into a streaming hash.
 
 use unicode_normalization::UnicodeNormalization as _;
 use xxhash_rust::xxh3::Xxh3;
@@ -20,10 +21,10 @@ pub fn fold_hash(path: &[u8]) -> u64 {
 /// The folded form of a path, as the index stores it to load one directory
 /// with every other casing of it ([`super::store::Store::load_under`]).
 ///
-/// Folding a `/`-joined path folds each side of the `/` on its own (NFC
-/// composes nothing across `/`, and case folding is per char), so a path
-/// under directory `d` folds to something under `fold_bytes(d)` — when both
-/// are UTF-8. A path that is not UTF-8 folds by ASCII lowercase of its bytes,
+/// Folding a `/`-joined path folds each side of the `/` on its own: NFC
+/// composes nothing across `/`, and case folding is per char. So a path under
+/// directory `d` folds to something under `fold_bytes(d)` when both are
+/// UTF-8. A path that is not UTF-8 folds by ASCII lowercase of its bytes,
 /// so it is under [`ascii_fold`]`(d)` instead.
 pub fn fold_bytes(path: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(path.len());

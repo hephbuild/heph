@@ -9,9 +9,9 @@
 //! description of both.
 //!
 //! [`Format`] and [`Limits`] serialize, so a driver can carry them in its def.
-//! They are all that is left with the default `codec` feature off: a crate that
-//! only names a format (the `gh` plugin, inferring one from an asset's name)
-//! does not compile or link the codecs.
+//! With the default `codec` feature off, the crate holds only these two. So a
+//! crate that only names a format (the `gh` plugin infers one from an asset's
+//! name) does not compile or link the codecs.
 
 #[cfg(feature = "codec")]
 pub mod decode;
@@ -64,14 +64,16 @@ impl std::error::Error for LimitExceeded {}
 /// How much one archive may unpack to. Exceeding either fails the run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Limits {
-    /// Total bytes decoded for the archive's entries, whether written or
-    /// read past: files written (hard-link copies included), and in a tar
-    /// the data of entries `include` or `strip_components` left out, which
-    /// are decoded to reach the next entry (and, in a `tar.xz`, what the
-    /// stream holds after tar's end marker). A zip entry left out is never
-    /// read and is not counted. This bounds the decoding, not only the disk:
-    /// an excluded entry of terabytes of zeros fails instead of decoding
-    /// forever.
+    /// Total bytes decoded for the archive's entries, written or not:
+    ///
+    /// - the files written, hard-link copies included;
+    /// - in a tar, the data of entries that `include` or `strip_components`
+    ///   leaves out, which is decoded to reach the next entry;
+    /// - in a `tar.xz`, what the stream holds after tar's end marker.
+    ///
+    /// A zip entry left out is never read and is not counted. The limit is on
+    /// the decoding, not only on the disk: an excluded entry of terabytes of
+    /// zeros fails instead of decoding forever.
     pub max_bytes: u64,
     /// Entries read from the archive, whatever their kind.
     pub max_entries: u64,
@@ -178,8 +180,8 @@ impl Format {
     /// The format a file name's suffix implies, matched case-insensitively
     /// (`TOOL.TGZ` is a `tar.gz`). The longest matching suffix wins, so
     /// `x.tar.gz` is a `tar.gz` and `x.gz` a bare `gz`. `None` when no suffix
-    /// matches — the suffix must end the name, so `x.tar.gz.sha256` is not an
-    /// archive — or when the name is all suffix (`.tar.gz`).
+    /// matches, or when the name is all suffix (`.tar.gz`). The suffix must end
+    /// the name, so `x.tar.gz.sha256` is not an archive.
     ///
     /// `archive.extract` keys an inferred format by these rules: a change to
     /// what a name infers bumps its `INFERENCE_VERSION`
@@ -190,8 +192,8 @@ impl Format {
             .filter_map(|f| f.strip_suffix(file_name).map(|stem| (f, stem)))
             // The shortest stem is the longest suffix.
             .min_by_key(|(_, stem)| stem.len())
-            // A name that is only its suffix (`.tar.gz`) names nothing: not
-            // even the shorter suffix inside it.
+            // A name that is only a suffix (`.tar.gz`) implies no format, not
+            // even the one of the shorter suffix inside it (`.gz`).
             .filter(|(_, stem)| !stem.is_empty())
             .map(|(f, _)| f)
     }

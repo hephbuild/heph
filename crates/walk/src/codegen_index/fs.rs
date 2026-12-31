@@ -50,8 +50,8 @@ pub trait IndexFs: Send + Sync {
     /// The content hash of a regular file as lookups read it: cached, so a
     /// changed file is hashed once (`CachedWalker::file_hash`).
     fn content_hash(&self, path: &Path) -> Result<String>;
-    /// A fresh, uncached content hash (`file_hashout`): the only hash a delete
-    /// may rest on (J5).
+    /// A fresh, uncached content hash (`file_hashout`). Only this hash may
+    /// justify a delete.
     fn fresh_hash(&self, path: &Path, x: bool) -> Result<String>;
     /// `unlink(2)`.
     fn unlink(&self, path: &Path) -> io::Result<()>;

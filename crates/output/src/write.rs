@@ -1,7 +1,7 @@
 //! The writers: one record, or a list written as it is found.
 //!
 //! Writes are synchronous, into a `BufWriter` over stdout, so a slow reader
-//! slows the producer instead of growing a buffer (rule 2). `BufferedStdout`
+//! slows the producer instead of growing a buffer. `BufferedStdout`
 //! is not used: it drops write errors. Under `--jq` the document is collected
 //! instead, compact, and handed to the filter at the end.
 
@@ -14,7 +14,7 @@ use serde::Serialize;
 use std::io::{self, Write};
 use std::marker::PhantomData;
 
-/// How the document is laid out. Only whitespace differs (I5).
+/// How the document is laid out. Only whitespace differs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Style {
     /// For a terminal: indented.
@@ -101,7 +101,7 @@ impl<'a, R: Record, W: Write> Printer<'a, R, W> {
         write_document(&mut self.w, buf, self.jq, cancelled)
     }
 
-    /// Start a list: `[` is written now, each [`ListWriter::push`] adds an
+    /// Start a list: this writes `[`, each [`ListWriter::push`] adds an
     /// element, and [`ListWriter::finish`] closes it.
     pub fn start_list(self) -> anyhow::Result<ListWriter<'a, R, W>> {
         let mut list = ListWriter {
@@ -147,7 +147,7 @@ impl<'a, R: Record, W: Write> Printer<'a, R, W> {
 }
 
 /// A list being written. Dropping it without [`ListWriter::finish`] leaves
-/// the list without its `]` (D10): what was pushed reaches stdout (the
+/// the list without its `]`: what was pushed reaches stdout (the
 /// `BufWriter` flushes on drop), and a `jq` reading it fails.
 pub struct ListWriter<'a, R: Record, W: Write> {
     printer: Printer<'a, R, W>,
@@ -273,7 +273,7 @@ impl<R: Record, W: Write> ListWriter<'_, R, W> {
         Ok(())
     }
 
-    /// Let what was written so far out. A no-op under `--jq`.
+    /// Flush what was written so far. A no-op under `--jq`.
     pub fn flush(&mut self) -> anyhow::Result<Flow> {
         if self.stopped {
             return Ok(Flow::Stop);
@@ -345,8 +345,9 @@ pub(crate) fn value_document<T: Serialize + ?Sized>(
     write_document(w, buf, jq, cancelled)
 }
 
-/// `value` with only `selection`, appended to `buf` in `style`. Into a buffer
-/// first, so a serialization error never leaves half an element on stdout.
+/// `value` with only `selection`, appended to `buf` in `style`. It goes into a
+/// buffer first, so a serialization error never leaves half an element on
+/// stdout.
 fn serialize<T: Record + Serialize>(
     buf: &mut Vec<u8>,
     value: &T,

@@ -31,15 +31,16 @@ enum Cmd {
         #[command(subcommand)]
         cmd: RunCmd,
     },
-    /// Tier A's minimal, stable "subject" primitive — see its own doc
-    /// comment. Not meant to be run by hand; `run inprocess` spawns it.
+    /// Prepare or measure one Tier A scenario on this build's own engine.
+    /// Not meant to be run by hand; `run inprocess` spawns it.
     MeasureInprocess(MeasureInprocessArgs),
     /// Decide regression between two `run` result files.
     Compare(CompareArgs),
-    /// The codegen index's exact bars on a codegen corpus, on this build's
-    /// own engine (no baseline): a warm build commits nothing and takes no
-    /// lock, a publish copies only its own rows, and `status` on a miss
-    /// stays flat as the section grows. Exits non-zero when one fails.
+    /// Check the codegen index's exact limits on a codegen corpus, on this
+    /// build's own engine (no baseline). A warm build commits nothing and
+    /// takes no lock. A publish copies only its own rows. The cost of
+    /// `status` on a miss stays flat as the section grows. Exits non-zero
+    /// when one fails.
     CheckCodegen(CheckCodegenArgs),
 }
 
@@ -79,7 +80,7 @@ enum MeasureMode {
     /// throwaway build). Prints nothing.
     Prepare,
     /// One measured rep. Prints ONLY the elapsed milliseconds, as a single
-    /// line — the entire contract a caller can rely on.
+    /// line. A caller can rely on nothing else.
     Once,
 }
 
@@ -99,27 +100,23 @@ enum RunCmd {
     Dist(RunDistArgs),
 }
 
-/// Why this orchestrates both sides in one call instead of being invoked
-/// once per side: the engine under test is compiled into the `heph-bench`
-/// binary itself for Tier A, so candidate and baseline are two different
-/// compiled artifacts — there is no single binary that can link both
-/// engines to compare them in-process. Baseline's binary is always fetched
-/// from a past release, so it is compiled from OLDER source than whatever
-/// orchestration logic (warmup counts, rep counts, interleaving order,
-/// output format) the current PR wants — asking baseline's binary to
-/// understand new orchestration flags means every such change needs a
-/// bootstrap PR before it can be exercised (this crate hit that twice).
+/// One call runs both sides. For Tier A the engine under test is compiled
+/// into the `heph-bench` binary itself, so candidate and baseline are two
+/// different binaries, and no single binary can link both engines.
 ///
-/// The fix: shrink what a per-commit binary needs to expose to the smallest
-/// possible stable contract — `measure-inprocess --mode prepare|once`,
-/// which prints only a single elapsed-ms number and needs no format changes
-/// to support new orchestration ideas — and keep ALL orchestration in the
-/// current checkout's own `heph-bench`, spawned fresh for every run. This
-/// command spawns that primitive on `--candidate-bin` AND `--baseline-bin`
-/// symmetrically (never calling in-process on itself, even though it could
-/// for the candidate side) so both sides pay identical process-spawn
-/// overhead — that overhead is then symmetric noise on both sides of every
-/// rep, not a fixed advantage for whichever side skips it.
+/// The baseline binary comes from a past release, so its source is older than
+/// the current checkout. It does not understand a new orchestration flag
+/// (warmup count, rep count, order, output format). If it had to, each such
+/// change would need a release before it could run.
+///
+/// So a per-commit binary exposes only a small, stable contract:
+/// `measure-inprocess --mode prepare|once`, which prints one elapsed-ms
+/// number. ALL orchestration stays in the current checkout's `heph-bench`.
+///
+/// This command spawns `measure-inprocess` on `--candidate-bin` AND on
+/// `--baseline-bin`. It never measures the candidate in its own process,
+/// although it could: both sides must run under the same conditions, or one
+/// of them gets a fixed advantage.
 #[derive(Args)]
 struct RunInprocessArgs {
     #[arg(long)]
@@ -140,13 +137,11 @@ struct RunInprocessArgs {
     out_baseline: PathBuf,
 }
 
-/// Unlike Tier A, `heph`/the go plugin are already prebuilt artifacts on
-/// both sides and the code driving them (`dist::prepare`/`measure_once`) is
-/// always the current checkout's own — there is no per-commit "subject"
-/// binary to keep compatible here, so this calls into that module directly
-/// rather than spawning anything. Still orchestrates both sides in one
-/// command, interleaved, for the same symmetric-noise reasoning as
-/// `RunInprocessArgs` — and for a uniform shape between the two tiers.
+/// Unlike in Tier A, `heph` and the go plugin are prebuilt artifacts on both
+/// sides, and the code that drives them (`dist::prepare`/`measure_once`) is
+/// always the current checkout's own. No per-commit `heph-bench` has to stay
+/// compatible, so this calls that module directly. One command still runs
+/// both sides, interleaved, so that noise on the runner reaches both alike.
 #[derive(Args)]
 struct RunDistArgs {
     /// Directory containing the prebuilt `heph` binary and plugin cdylibs
@@ -178,7 +173,7 @@ struct CheckCodegenArgs {
     /// `status` calls per microbench sample.
     #[arg(long, default_value_t = 200_000)]
     status_iters: usize,
-    /// Interleaved microbench rounds; the bar is on the medians.
+    /// Interleaved microbench rounds; the limit applies to the medians.
     #[arg(long, default_value_t = 5)]
     status_rounds: usize,
 }
@@ -201,15 +196,15 @@ struct CompareArgs {
     noise_k: f64,
     #[arg(long)]
     out: Option<PathBuf>,
-    /// Write the per-scenario verdicts as JSON — machine-readable numbers
-    /// (mean_ms, delta_pct, threshold_pct, regression) for a caller that
-    /// wants to push them somewhere (a metrics backend, a dashboard) rather
-    /// than parse the markdown table.
+    /// Write the per-scenario verdicts as JSON (mean_ms, delta_pct,
+    /// threshold_pct, regression). It is for a caller that sends the numbers
+    /// to a metrics backend or a dashboard, and so does not have to parse the
+    /// markdown table.
     #[arg(long)]
     json: Option<PathBuf>,
-    /// Print the verdict but always exit 0 — the local escape hatch. In CI
-    /// the equivalent is the repo admin's existing bypass on required
-    /// checks, not a flag baked into the job.
+    /// Print the verdict but always exit 0. This is for local runs. In CI, a
+    /// repo admin bypasses the required check instead; the job does not pass
+    /// this flag.
     #[arg(long)]
     allow_regression: bool,
 }
@@ -225,7 +220,7 @@ fn main() -> Result<()> {
     }
 }
 
-/// Drive `f` to completion on a fresh multi-threaded runtime — for the
+/// Drive `f` to completion on a fresh multi-threaded runtime, for the
 /// commands that run the engine in-process. The `run` orchestrators only
 /// spawn and wait, so they get none.
 fn block_on(f: impl Future<Output = Result<()>>) -> Result<()> {
@@ -300,10 +295,9 @@ async fn run_measure_inprocess(args: MeasureInprocessArgs) -> Result<()> {
 }
 
 /// Spawns `bin measure-inprocess ...` against `bin`'s own heph home and, for
-/// `Once`, parses its one line of stdout as the elapsed milliseconds. `corpus` must already be
-/// absolute — this never changes the child's cwd, but staying consistent
-/// with the rest of this crate's (hard-won) path handling avoids relying on
-/// that.
+/// `Once`, parses its one line of stdout as the elapsed milliseconds.
+/// `corpus` must already be absolute, as everywhere in this crate, so that
+/// nothing relies on the child's cwd.
 fn spawn_measure_inprocess(
     bin: &Path,
     corpus: &Path,
@@ -378,17 +372,20 @@ impl Side {
 }
 
 /// Runs `warmup` prepare rounds, then interleaves `reps` measured rounds
-/// (candidate, baseline, candidate, baseline, ...) so a systematic drift on
-/// the runner — thermal state ramping up, a noisy neighbor arriving
-/// mid-job — lands on both sides symmetrically instead of biasing whichever
-/// side happens to run its whole batch second. Round `i` starts with one
-/// `mutate(i)`, before either side: each side has its own cache, so an edit
-/// per side would have the candidate rebuild two edits and the baseline one.
+/// (candidate, baseline, candidate, baseline, ...). A drift on the runner,
+/// such as rising temperature or another job that starts, then affects both
+/// sides alike, not only the side that runs second.
+///
+/// Round `i` starts with one `mutate(i)`, before either side: each side has
+/// its own cache, so an edit per side would have the candidate rebuild two
+/// edits and the baseline one.
+///
 /// With `settle`, one round is measured, printed and dropped before the
 /// counted ones. The baseline is prepared last, so without it only the
 /// candidate's first rep comes right after a long build by the other binary,
 /// and pays for whatever the OS dropped about its files meanwhile (macOS
 /// checks a binary it does not remember: ~500ms, against ~10ms afterwards).
+///
 /// Returns the (candidate, baseline) timings, in rep order.
 fn interleave(
     warmup: usize,
@@ -418,9 +415,8 @@ fn interleave(
     Ok((candidate_ms, baseline_ms))
 }
 
-/// [`interleave`]s spawns of each side's `measure-inprocess`. `blocking
-/// spawn` per rep is deliberate: there is nothing to overlap (the whole
-/// point is serialized, alternating timing), so async buys nothing here.
+/// [`interleave`]s spawns of each side's `measure-inprocess`. Each rep is a
+/// blocking spawn, not an async one, because reps must never overlap.
 fn run_inprocess_both(args: RunInprocessArgs) -> Result<()> {
     let corpus = args
         .corpus
@@ -472,9 +468,9 @@ fn run_inprocess_both(args: RunInprocessArgs) -> Result<()> {
     Ok(())
 }
 
-/// The same [`interleave`] as `run_inprocess_both`, calling straight into
-/// `dist::prepare`/`measure_once` (no subprocess spawn of `heph-bench`
-/// itself needed — see `RunDistArgs`'s doc comment for why).
+/// The same [`interleave`] as `run_inprocess_both`, but it calls
+/// `dist::prepare`/`measure_once` directly and spawns no `heph-bench`.
+/// [`RunDistArgs`] says why.
 fn run_dist_both(args: RunDistArgs) -> Result<()> {
     let corpus = args
         .corpus
@@ -592,10 +588,11 @@ mod tests {
         Measure(Side),
     }
 
-    /// Every warmup prepares candidate then baseline, and every round edits
-    /// the sources once, with its index as seed, then measures candidate then
-    /// baseline: the alternation that keeps a drifting runner from biasing
-    /// one side, and one edit so neither rebuilds more than the other.
+    /// Every warmup prepares candidate then baseline. Every round edits the
+    /// sources once, with its index as seed, then measures candidate then
+    /// baseline. The alternation keeps a drifting runner from biasing one
+    /// side. The single edit keeps one side from rebuilding more than the
+    /// other.
     #[test]
     fn interleave_alternates_sides_in_order() {
         let calls = RefCell::new(Vec::new());

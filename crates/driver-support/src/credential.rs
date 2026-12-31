@@ -1,35 +1,34 @@
-//! The producer→host channel for credential references.
+//! How a driver tells the host that a target references a credential.
 //!
-//! A target referencing a credential records it as an ordinary [`Input`] with
-//! `hashed: false, runtime: false` — a graph edge that materializes nothing
-//! through the normal input path and contributes nothing to the parent's key —
-//! marked with the annotation below.
+//! The reference is an ordinary [`Input`] with `hashed: false, runtime: false`,
+//! marked with the annotation below. That graph edge stages no files through the
+//! normal input path and adds nothing to the parent's key.
 //!
-//! This is the same channel [`scratch`](crate::scratch) uses, and for the same
-//! reason: annotations are how a driver already tells the *host* something about
-//! a dependency edge, so a credential reference needs no new `TargetDef` field
-//! and no change to the shape of an `Input`.
+//! [`scratch`](crate::scratch) works the same way. Annotations are how a driver
+//! tells the *host* something about a dependency edge, so a credential reference
+//! needs no field of its own on `TargetDef` or `Input`.
 //!
-//! What is *not* the same is what happens afterwards. A scratch reaches the
-//! sandbox as a symlink the driver places; a credential reaches it as a
-//! [`CredentialMount`](hplugin::driver::CredentialMount) the host resolved,
-//! acquired and materialized — because the material is the host's and must never
-//! be visible to the graph. The edge exists so `heph query revdeps` and
-//! `heph inspect deps` can see it, and so the engine knows which credentials a
-//! target is allowed to receive.
+//! The two differ in what reaches the sandbox. For a scratch it is a symlink
+//! that the driver places. For a credential it is a
+//! [`CredentialMount`](hplugin::driver::CredentialMount) that the host resolved,
+//! acquired and wrote, because the material belongs to the host and must never
+//! be visible to the graph. The edge lets `heph query revdeps` and
+//! `heph inspect deps` show the reference, and tells the engine which
+//! credentials a target may receive.
 //!
-//! The *settings* never travel this way. They live on the referenced `credential`
-//! target's spec config, which the host reads directly — so there is exactly one
-//! copy of them and two consumers cannot disagree about which identity to use.
+//! The *settings* never travel this way. They are in the spec config of the
+//! referenced `credential` target, which the host reads directly. So there is
+//! one copy of them, and two consumers cannot disagree about which identity to
+//! use.
 //!
 //! [`Input`]: hplugin::driver::targetdef::Input
 
 /// Input annotation marking a dep edge as a credential reference. Value must be
 /// the string `"true"`.
 ///
-/// Set by a driver whose target declared the reference (pluginexec's
-/// `credentials` attribute); read by the engine, which resolves the referenced
-/// declaration, walks its source chain and presents the material. An input
+/// The driver of the target that declared the reference sets it (pluginexec's
+/// `credentials` attribute). The engine reads it, resolves the referenced
+/// declaration, tries its sources in order and presents the material. An input
 /// without it is an ordinary dependency.
 pub use hplugin::driver::input_facts::CREDENTIAL_ANNOTATION;
 
@@ -37,9 +36,8 @@ pub use hplugin::driver::input_facts::CREDENTIAL_ANNOTATION;
 /// reference's position. A credential is unhashed, so its position reaches no
 /// cache key.
 ///
-/// Distinct from the dep prefixes so a credential can never collide with a dep
-/// group literally named `credential`, and so the id reads as what it is in
-/// `heph inspect`.
+/// It differs from the dep prefixes, so a credential can never collide with a
+/// dep group named `credential`, and `heph inspect` shows what the id is.
 pub const CREDENTIAL_ORIGIN_PREFIX: &str = "credential";
 
 /// True when `annotations` marks an input as a credential reference.
@@ -60,11 +58,11 @@ pub fn declared(target: hplugin::driver::RunDef<'_>) -> usize {
 /// Whether a run of `target` authenticates with the `mounts` the host
 /// presented: `false` when it declared no credentials and received none.
 ///
-/// For a driver that consumes mounts itself rather than handing them to a
+/// For a driver that uses the mounts itself and does not give them to a
 /// subprocess. A target that declared credentials and received fewer mounts is
-/// refused rather than run anonymously: a mount lost between host and driver
-/// would otherwise turn a declared identity into none, and the 401 that
-/// follows would point at the server rather than at the lost mount.
+/// refused. Without this check, a mount lost between host and driver would make
+/// the run anonymous, and the 401 that follows would point at the server, not at
+/// the lost mount.
 pub fn check_presented(
     target: hplugin::driver::RunDef<'_>,
     mounts: &[hplugin::driver::CredentialMount],
@@ -86,18 +84,17 @@ pub fn check_presented(
 /// The dep edges for a target's `credentials` attribute, resolved against
 /// `package`.
 ///
-/// Both flags false is not an optimization, it is the contract: nothing about a
-/// credential may enter `hashin` — not the material, not the chosen source, not
-/// the declaration, not even the names of the variables it presents. Because the
-/// exclusion is structural, adding a credential to a target cannot move its
+/// Both flags must be false: nothing about a credential may enter `hashin`. That
+/// covers the material, the chosen source, the declaration and the names of the
+/// variables it presents. So adding a credential to a target cannot move its
 /// cache key.
 ///
-/// What the edge *does* buy is the graph: `heph query revdeps` answers "who
+/// The edge puts the credential in the graph. `heph query revdeps` answers "who
 /// needs this identity?", `heph inspect deps` shows it, and a bad addr is an
-/// ordinary `TargetNotFoundError` rather than a 403 much later.
+/// ordinary `TargetNotFoundError`, not a 403 much later.
 ///
-/// One function for every driver that takes the attribute, so the origin ids,
-/// the annotation and the duplicate refusal cannot drift between them.
+/// Every driver that takes the attribute calls this function, so they all have
+/// the same origin ids, annotation and refusal of duplicates.
 pub fn inputs(
     refs: &[String],
     package: &hmodel::htpkg::PkgBuf,
@@ -152,9 +149,8 @@ mod tests {
         assert!(is_credential(&ann(&[("credential", "true")])));
         assert!(!is_credential(&ann(&[])));
         assert!(!is_credential(&ann(&[("credential", "false")])));
-        // Not truthy-parsed: an annotation is a string channel, and accepting
-        // near-misses would make a typo silently mean "yes" — which here would
-        // route an ordinary dependency through the credential path.
+        // Only the exact string `true` counts. Otherwise a typo could make the
+        // engine treat an ordinary dependency as a credential.
         assert!(!is_credential(&ann(&[("credential", "1")])));
         assert!(!is_credential(&ann(&[("credential", "True")])));
     }
@@ -184,8 +180,8 @@ mod tests {
         }
     }
 
-    /// Nothing declared and nothing presented is anonymous; a declaration
-    /// that arrived without its mount is refused, never run anonymously.
+    /// A target that declared nothing and received nothing runs anonymously. A
+    /// declaration without its mount is refused, never run anonymously.
     #[test]
     fn check_presented_refuses_a_lost_mount() {
         let [none, one, two] = [def(0), def(1), def(2)];

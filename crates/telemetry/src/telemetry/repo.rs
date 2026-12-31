@@ -1,10 +1,10 @@
 //! Anonymous repository fingerprint.
 //!
 //! A stable, repo-level identifier that lets PostHog group events by *project*
-//! without learning which project it is. Two clones of the same repository — on
-//! any machine, under any name, hosted anywhere — produce the same fingerprint,
-//! because it is derived from the repository's **root commit** (the parentless
-//! initial commit). Different repos almost never share a root commit.
+//! without learning which project it is. Two clones of the same repository
+//! produce the same fingerprint, whatever the machine, the name or the host. It
+//! is derived from the repository's **root commit** (the initial commit, which
+//! has no parent). Different repos almost never share a root commit.
 //!
 //! The root commit hash is itself hashed (SHA-256) before it leaves the machine,
 //! so the fingerprint is opaque: it cannot be reversed to look up the actual
@@ -12,56 +12,54 @@
 //!
 //! Sources for the root commit, in order:
 //! 1. Local git: `git rev-list --max-parents=0 HEAD`.
-//! 2. On a shallow clone whose history can't reach the root (the default depth-1
-//!    GitHub Actions checkout), the GitHub REST API: ask for one commit (starting
-//!    from `GITHUB_SHA`/HEAD so the walk follows HEAD's ancestry, matching local
-//!    git), read the `Link` header to jump to the last page, and read the first
-//!    commit's SHA from there. Because this yields the *same* root SHA a full
-//!    clone would, the fingerprint is identical to one computed locally — same
-//!    namespace, no special-casing downstream. Gated to GitHub Actions with a
-//!    token present.
+//! 2. The GitHub REST API, on a shallow clone whose history does not reach the
+//!    root (the default depth-1 GitHub Actions checkout). Only on GitHub Actions,
+//!    with a token present. Ask for one commit, starting from `GITHUB_SHA`/HEAD
+//!    so that the walk follows HEAD's ancestry, as local git does. The `Link`
+//!    header gives the last page, and the first commit there is the root. In a
+//!    repo with one root, this is the root SHA that a full clone finds, so the
+//!    fingerprint is identical to one computed locally.
 //!
-//! Everything here is strictly best-effort. No git, not a repo, no token, a
-//! failed API call, an unreadable cache — any of these just yields `None`, and
-//! the attr is omitted. API failures are logged at `trace`.
+//! Everything here is best-effort. With no git, no repo, no token, a failed API
+//! call or an unreadable cache, the result is `None` and the event has no
+//! fingerprint. API failures are logged at `trace`.
 //!
-//! The work never runs on the exit path: a startup warmer ([`prewarm`]) computes
-//! and caches the fingerprint on a detached thread, while the exit path
-//! ([`cached`]) only ever reads the cache. A cold cache just omits the attr for
-//! that run; it lands on the next.
+//! The work never runs on the exit path. At startup, [`prewarm`] computes and
+//! caches the fingerprint on a detached thread. The exit path ([`cached`]) only
+//! reads the cache. While the cache is empty, events have no fingerprint.
 //!
 //! Caching (under the config dir, keyed by the working directory):
-//! - A success is cached forever, so the (O(history) git walk or two API hops)
-//!   runs at most once per repo per machine.
-//! - A *failure* is cached too, with a timestamp and a [`NEGATIVE_TTL`]: a huge
-//!   monorepo whose root walk keeps hitting [`GIT_TIMEOUT`], or a transient API
-//!   failure, would otherwise re-pay the cost on every warm-up. The negative
-//!   entry expires so a later full fetch / fixed token is eventually picked up.
+//! - A success is cached forever, so the work (an O(history) git walk or two API
+//!   requests) runs at most once per checkout.
+//! - A *failure* is cached too, with a timestamp and a [`NEGATIVE_TTL`].
+//!   Otherwise every startup would repeat the cost, in a huge monorepo whose root
+//!   walk keeps hitting [`GIT_TIMEOUT`], or after a transient API failure. The
+//!   entry expires, so that a later full fetch or a fixed token takes effect.
 
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// Cap on a single git subprocess. On a giant monorepo the root walk can be slow,
-/// so we bound it and give up rather than block the warmer indefinitely.
+/// Time limit for one git subprocess. On a very large monorepo the root walk can
+/// be slow, and it must not block the thread of [`prewarm`] indefinitely.
 const GIT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Cap on the GitHub API round-trips, so a hung endpoint can't pin the warmer.
+/// Time limit for each GitHub API request, so an endpoint that does not answer
+/// cannot block the thread of [`prewarm`].
 const API_TIMEOUT: Duration = Duration::from_secs(5);
 
-/// How long a cached *failure* suppresses recomputation. Keeps a repo whose root
-/// walk keeps timing out (or whose API call keeps failing) from re-paying it
-/// every run, while still letting a later full fetch be picked up within a day.
+/// How long a cached *failure* prevents a new computation. A repo whose root walk
+/// keeps timing out (or whose API call keeps failing) does not repeat it every
+/// run, and a later full fetch still takes effect within a day.
 const NEGATIVE_TTL: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Default GitHub REST API host (overridden by `GITHUB_API_URL`, e.g. on GHES).
 const API_DEFAULT: &str = "https://api.github.com";
 
 /// Read-only lookup for the exit path: the cached fingerprint if one was already
-/// computed (by a prior run or this run's [`prewarm`]). Never runs git or the
-/// network, never blocks — a cold cache just yields `None` and the attr is
-/// omitted this run, then appears once the warmer lands.
+/// computed (by a prior run or this run's [`prewarm`]). Never runs git, uses the
+/// network or waits for [`prewarm`]. `None` when nothing is cached yet.
 pub fn cached(config_dir: &Path) -> Option<String> {
     let cwd = std::env::current_dir().ok()?;
     match read_cache(&cache_path_for(config_dir, &cwd), now_ms()) {
@@ -71,10 +69,9 @@ pub fn cached(config_dir: &Path) -> Option<String> {
 }
 
 /// Compute the fingerprint for the process's working directory and cache it.
-/// Meant to run off the hot path (a startup warmer thread) so the exit path only
-/// ever reads the cache. Honors the cache, so it's free once warm. Falls back to
-/// the GitHub API (see [`github_root_commit`]) only when local git can't reach
-/// the root.
+/// Call it on a separate thread at startup, so the exit path only reads the
+/// cache. A cached result makes it one file read. Falls back to the GitHub API
+/// (see [`github_root_commit`]) only when local git cannot reach the root.
 pub fn prewarm(config_dir: &Path) {
     let Ok(cwd) = std::env::current_dir() else {
         return;
@@ -82,10 +79,9 @@ pub fn prewarm(config_dir: &Path) {
     let _ = fingerprint_in(config_dir, &cwd, github_root_commit, now_ms());
 }
 
-/// Inner form taking the working directory, a lazy GitHub-API fallback, and the
-/// current time explicitly (the public entries supply the process cwd / env /
-/// clock). Split out so tests can target a specific repo, fallback, and clock
-/// without global state. The fallback is invoked only when local git fails.
+/// [`prewarm`] over an explicit working directory, GitHub API fallback and
+/// current time, so tests can choose them without global state. The fallback is
+/// called only when local git fails.
 fn fingerprint_in(
     config_dir: &Path,
     work_dir: &Path,
@@ -106,7 +102,7 @@ fn fingerprint_in(
 }
 
 /// Compute the fingerprint from scratch: hash the root commit id(s) from local
-/// git, or — when those are unreachable — from the GitHub API fallback.
+/// git, or from the GitHub API fallback when local git cannot reach them.
 fn compute(work_dir: &Path, gh_root: impl FnOnce() -> Option<String>) -> Option<String> {
     let root = root_commit(work_dir).or_else(gh_root)?;
     Some(hex::encode(Sha256::digest(root.as_bytes())))
@@ -127,17 +123,17 @@ fn cache_path_for(config_dir: &Path, work_dir: &Path) -> PathBuf {
 enum Cached {
     /// A previously computed fingerprint.
     Hit(String),
-    /// A recent failure — still within the negative TTL, so don't recompute.
+    /// A failure still within [`NEGATIVE_TTL`]: do not recompute.
     FreshMiss,
-    /// A failure older than the TTL — recompute.
+    /// A failure older than [`NEGATIVE_TTL`]: recompute.
     Stale,
     /// No (or unreadable) cache entry.
     Absent,
 }
 
 /// Parse the cache file. Two record shapes, tab-separated:
-/// - `ok\t<value>` — a computed fingerprint.
-/// - `none\t<unix_ms>` — a failure, stamped so it can expire.
+/// - `ok\t<value>`: a computed fingerprint.
+/// - `none\t<unix_ms>`: a failure, with its time so that it can expire.
 fn read_cache(path: &Path, now: u64) -> Cached {
     let Ok(raw) = std::fs::read_to_string(path) else {
         return Cached::Absent;
@@ -163,8 +159,8 @@ fn read_cache(path: &Path, now: u64) -> Cached {
     Cached::Absent
 }
 
-/// Persist the computation outcome. Best-effort — a failure here just means the
-/// next warm-up recomputes.
+/// Persist the outcome of the computation. Best-effort: after a failure here, the
+/// next [`prewarm`] computes it again.
 fn write_cache(path: &Path, value: Option<&str>, now: u64) {
     let body = match value {
         Some(v) => format!("ok\t{v}"),
@@ -178,15 +174,15 @@ fn write_cache(path: &Path, value: Option<&str>, now: u64) {
 }
 
 /// The repository's root commit id(s): the output of
-/// `git rev-list --max-parents=0 HEAD`, sorted and joined (a repo can have
-/// several roots from merged histories — sorting keeps the value stable
-/// regardless of git's enumeration order).
+/// `git rev-list --max-parents=0 HEAD`, sorted and joined. A repo can have
+/// several roots from merged histories, and sorting makes the value independent
+/// of the order in which git lists them.
 ///
-/// Shallow-aware: a default `actions/checkout` is a depth-1 clone, where the
-/// grafted boundary commit *masquerades* as a root. Those grafts (listed in
-/// `.git/shallow`) are filtered out, so a shallow clone yields the true root only
-/// when its history actually reaches it — otherwise `None`, and the caller falls
-/// back to the GitHub API.
+/// A default `actions/checkout` is a depth-1 clone, where git reports the grafted
+/// boundary commit as a root. Those grafts (listed in `.git/shallow`) are
+/// filtered out. A shallow clone thus yields the true root only when its history
+/// reaches it. Otherwise the result is `None`, and the caller falls back to the
+/// GitHub API.
 fn root_commit(work_dir: &Path) -> Option<String> {
     let out = git(work_dir, &["rev-list", "--max-parents=0", "HEAD"])?;
     let mut roots: Vec<&str> = out
@@ -278,11 +274,12 @@ fn git(work_dir: &Path, args: &[&str]) -> Option<String> {
     Some(buf.trim().to_string())
 }
 
-/// The repository's root commit SHA via the GitHub REST API — the shallow-CI
-/// fallback. Returns `None` unless we're in GitHub Actions with a token and a
-/// known `owner/repo`; every failure is logged at `trace` and swallowed.
+/// The repository's root commit SHA via the GitHub REST API: the fallback for a
+/// shallow clone on CI. Returns `None` unless heph runs in GitHub Actions with a
+/// token and a known `owner/repo`. A failed request is logged at `trace` and
+/// also gives `None`.
 ///
-/// Two hops: GET one commit (starting from `GITHUB_SHA`/HEAD when known), read
+/// Two requests: GET one commit (starting from `GITHUB_SHA`/HEAD when known), read
 /// the `Link` header's `rel="last"` URL (the oldest commit's page), then GET that
 /// and read its SHA. A repo with a single page (≤1 commit) has no `Link` header,
 /// so the first response already holds it.
@@ -294,12 +291,12 @@ fn github_root_commit() -> Option<String> {
     let repo = nonempty_env("GITHUB_REPOSITORY")?; // "owner/name"
     let api = nonempty_env("GITHUB_API_URL").unwrap_or_else(|| API_DEFAULT.to_string());
     // Walk HEAD's own ancestry (so the root matches local `rev-list HEAD`), not
-    // the default branch's. `GITHUB_SHA` is the checked-out commit; absent, the
-    // API defaults to the default branch.
+    // the default branch's. `GITHUB_SHA` is the checked-out commit. Without it,
+    // the API uses the default branch.
     let head = nonempty_env("GITHUB_SHA");
 
-    // reqwest::blocking spins up its own runtime; we're already on a dedicated
-    // warmer thread (never the async runtime), so this is safe.
+    // reqwest::blocking starts its own runtime, which is not allowed on a thread
+    // of an async runtime. This runs on the thread of `prewarm`, so it is safe.
     let client = match reqwest::blocking::Client::builder()
         .timeout(API_TIMEOUT)
         .build()
@@ -330,13 +327,13 @@ fn nonempty_env(name: &str) -> Option<String> {
     }
 }
 
-/// The bits of an HTTP response we care about: the `Link` header and the body.
+/// The parts of an HTTP response that the lookup reads.
 struct HttpResp {
     link: Option<String>,
     body: String,
 }
 
-/// Orchestrate the two-hop root-commit lookup over an injected fetcher (so the
+/// The two requests of [`github_root_commit`] over an injected fetcher (so the
 /// pagination/JSON logic is testable without the network). When `head` is set,
 /// the listing starts from it (HEAD's ancestry) instead of the default branch.
 fn root_via_api(
@@ -356,9 +353,9 @@ fn root_via_api(
     }
     let first = fetch(&first_url)?;
     let body = match first.link.as_deref().and_then(parse_rel_last) {
-        // Jump straight to the last page — its single commit is the root.
+        // The single commit of the last page is the root.
         Some(last) => fetch(&last)?.body,
-        // No pagination => ≤1 commit total => the first page already holds it.
+        // No pagination means at most one commit, so the first page holds it.
         None => first.body,
     };
     first_sha(&body)
@@ -421,7 +418,7 @@ fn first_sha(body: &str) -> Option<String> {
     }
 }
 
-/// Current wall-clock as unix milliseconds (for stamping negative cache entries).
+/// Current wall-clock time in unix milliseconds, for the negative cache entries.
 fn now_ms() -> u64 {
     hcore::events::now_unix_ms()
 }
@@ -459,7 +456,7 @@ mod tests {
 
     const T0: u64 = 1_000_000_000_000;
 
-    /// A gh fallback that must never be called.
+    /// A GitHub API fallback that finds no root.
     fn no_gh() -> Option<String> {
         None
     }
@@ -474,15 +471,15 @@ mod tests {
         // SHA-256 hex is 64 chars, and is *not* the raw 40-char commit hash.
         assert_eq!(fp.len(), 64);
 
-        // Same answer on a repeat call (now served from cache).
+        // Same answer on a repeat call, which reads the cache.
         let again = fingerprint_in(cfg.path(), repo.path(), no_gh, T0).expect("fingerprint");
         assert_eq!(fp, again);
     }
 
     #[test]
     fn two_clones_share_a_fingerprint() {
-        // The whole point: same root commit -> same fingerprint, independent of
-        // path/name. Two independent clones must agree.
+        // The same root commit gives the same fingerprint, whatever the path or
+        // the name of the clone.
         let cfg = tempfile::tempdir().unwrap();
         let origin = tempfile::tempdir().unwrap();
         init_repo(origin.path(), 2);
@@ -510,7 +507,7 @@ mod tests {
         init_repo(repo.path(), 1);
 
         let fp = fingerprint_in(cfg.path(), repo.path(), no_gh, T0).expect("fingerprint");
-        // Destroy the repo: a non-cached path would now fail. The cache (keyed
+        // Delete the repo, so that a new computation would fail. The cache (keyed
         // by work dir) must still return the original value.
         std::fs::remove_dir_all(repo.path().join(".git")).unwrap();
         let cached = fingerprint_in(cfg.path(), repo.path(), no_gh, T0).expect("cached");
@@ -553,8 +550,8 @@ mod tests {
 
     #[test]
     fn github_api_root_used_when_local_git_fails() {
-        // No local root reachable -> the API fallback supplies the root SHA, and
-        // it hashes into the *same namespace* as a local clone would.
+        // Local git finds no root, so the API fallback supplies the root SHA. It
+        // is hashed in the same way as a root from local git.
         let cfg = tempfile::tempdir().unwrap();
         let plain = tempfile::tempdir().unwrap(); // not a repo
         let api_sha = "e83c5163316f89bfbde7d9ab23ca2e25604af290";
@@ -594,12 +591,12 @@ mod tests {
         let cache = cache_path_for(cfg.path(), repo.path());
         std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
 
-        // A *fresh* negative entry short-circuits computation: even though the
-        // repo has a perfectly good root, we honor the recent failure and skip.
+        // A *fresh* negative entry prevents the computation, although the repo
+        // has a root.
         std::fs::write(&cache, format!("none\t{T0}")).unwrap();
         assert!(fingerprint_in(cfg.path(), repo.path(), no_gh, T0).is_none());
 
-        // Past the TTL the entry is stale -> recompute, and now we get a value.
+        // Past the TTL the entry is stale, so the value is computed.
         let later = T0 + NEGATIVE_TTL.as_millis() as u64 + 1;
         let fp = fingerprint_in(cfg.path(), repo.path(), no_gh, later).expect("recomputed");
         assert_eq!(fp.len(), 64);
@@ -613,10 +610,10 @@ mod tests {
         init_repo(repo.path(), 1);
         let path = cache_path_for(cfg.path(), repo.path());
 
-        // Cold: nothing computed yet -> the read-only lookup misses.
+        // Nothing is computed yet, so the read-only lookup misses.
         assert!(matches!(read_cache(&path, T0), Cached::Absent));
 
-        // Warm it (the prewarm path), then the read-only lookup hits.
+        // Compute it as `prewarm` does, then the read-only lookup hits.
         fingerprint_in(cfg.path(), repo.path(), no_gh, T0).expect("warm");
         assert!(matches!(read_cache(&path, T0), Cached::Hit(_)));
     }
@@ -627,8 +624,8 @@ mod tests {
         let plain = tempfile::tempdir().unwrap();
         assert!(fingerprint_in(cfg.path(), plain.path(), no_gh, T0).is_none());
 
-        // The miss is recorded so a giant repo that keeps timing out doesn't
-        // re-pay the walk every run.
+        // The failure is recorded, so a very large repo that keeps timing out
+        // does not repeat the walk every run.
         let cache = cache_path_for(cfg.path(), plain.path());
         let body = std::fs::read_to_string(&cache).expect("negative entry written");
         assert!(body.starts_with("none\t"), "got: {body}");
@@ -643,7 +640,7 @@ mod tests {
             parse_rel_last(header).as_deref(),
             Some("https://api.github.com/repositories/123/commits?per_page=1&page=845")
         );
-        // No `last` relation (single page) -> nothing to jump to.
+        // A single page has no `last` relation.
         assert!(parse_rel_last("<https://x/y>; rel=\"self\"").is_none());
     }
 
@@ -659,8 +656,8 @@ mod tests {
 
     #[test]
     fn root_via_api_jumps_to_last_page() {
-        // Multi-page: the first hop yields a `last` link; the second hop's body
-        // carries the root commit.
+        // Several pages: the first response has a `last` link, and the body of the
+        // second response holds the root commit.
         let last_url = "https://api.test/repositories/9/commits?per_page=1&page=42";
         let fetch = |url: &str| {
             if url.ends_with("/repos/o/r/commits?per_page=1") {
@@ -700,7 +697,7 @@ mod tests {
 
     #[test]
     fn root_via_api_pins_to_head_sha() {
-        // A HEAD ref is threaded into the listing as `&sha=`, so the walk follows
+        // A HEAD ref is passed to the listing as `&sha=`, so the walk follows
         // HEAD's ancestry rather than the default branch.
         let seen = Cell::new(false);
         let fetch = |url: &str| {

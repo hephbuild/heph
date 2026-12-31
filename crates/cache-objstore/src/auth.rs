@@ -7,10 +7,10 @@ use hplugin::cache_backend::{BackendFailure, FailureKind};
 /// reason other than the network (an expired login, a revoked key, an
 /// unreadable credential file).
 ///
-/// Failures only this backend can classify (a token-endpoint rejection arrives
-/// as an opaque store error) carry it in their chain; [`is_auth_chain`]
-/// recognizes it, and the store's own 401/403 variants, and [`mark`] turns
-/// either into the [`BackendFailure`] the host acts on.
+/// Failures only this backend can classify carry it in their chain. For example,
+/// a token-endpoint rejection arrives as an opaque store error.
+/// [`is_auth_chain`] recognizes it, and the store's own 401/403 variants.
+/// [`mark`] turns either into the [`BackendFailure`] the host acts on.
 #[derive(Debug)]
 pub struct AuthError(Box<dyn std::error::Error + Send + Sync>);
 

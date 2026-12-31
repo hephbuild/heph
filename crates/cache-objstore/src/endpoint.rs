@@ -1,7 +1,8 @@
-//! A store's endpoint, and keeping what may be secret in it out of every
-//! error. An endpoint's query is sent with a cache's requests (a signature in
-//! one may be what signs them), and object_store quotes each request's URL in
-//! its errors and holds the endpoint in its `Debug`.
+//! A store's endpoint, and how its secret parts are kept out of every error.
+//!
+//! An endpoint's query is sent with the requests of a cache, and a signature in
+//! it may be what signs them. object_store quotes the URL of each request in its
+//! errors, and prints the endpoint in its `Debug`.
 
 use anyhow::Context as _;
 use hplugin::cache_backend::{BackendFailure, FailureKind};
@@ -11,23 +12,23 @@ use url::{Position, Url, form_urlencoded};
 /// Shown in place of what is hidden.
 const HIDDEN: &str = "…";
 
-/// The shortest value hidden wherever it stands, not only behind its name. A
-/// shorter one is no secret, and hiding it would take ordinary words and
-/// numbers out of an error (`comp=list`, `v=1`).
+/// The shortest value, in characters, that is hidden everywhere and not only
+/// after its name. A shorter one is no secret, and hiding it would remove
+/// ordinary words and numbers from an error (`comp=list`, `v=1`).
 const BARE_VALUE_MIN: usize = 8;
 
-/// A store's endpoint, as its builder takes it and as an error may tell it.
+/// A store's endpoint, as its builder takes it and as an error may show it.
 ///
 /// Its query is kept, since it is sent. Its user part and its fragment are
-/// left out: neither was ever sent.
+/// removed, since neither is ever sent.
 pub struct Endpoint {
     url: String,
     hidden: Hidden,
 }
 
 impl Endpoint {
-    /// Refused, and not quoted: a text no request could be sent to, since it
-    /// is no URL or names no host.
+    /// Refuses a text that is no URL or names no host. The error does not quote
+    /// it.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let url = Url::parse(text)
             .context("parse the remote cache's endpoint (not shown: it may hold a password)")?;
@@ -54,8 +55,7 @@ impl Endpoint {
         Ok(Self { url, hidden })
     }
 
-    /// The endpoint for the store's builder, and for nobody else: its query
-    /// may be a secret.
+    /// The endpoint, for the store's builder only: its query may be a secret.
     pub fn url(&self) -> &str {
         &self.url
     }
@@ -73,16 +73,18 @@ impl fmt::Debug for Endpoint {
     }
 }
 
-/// The texts no error may hold, each with what is shown instead, the longest
-/// first. Empty for nearly every cache.
+/// The texts that no error may hold, each with what is shown instead. The longest
+/// is first. Empty for nearly every cache.
 #[derive(Default)]
 pub(crate) struct Hidden(Vec<(String, String)>);
 
 impl Hidden {
-    /// What hides a query, `written` in the config and `parsed` by [`Url`],
-    /// which escapes some characters. The whole is hidden, and each value on
-    /// its own: a store may quote one in its answer, or in the text it checked
-    /// a signature against, in another order and escaped otherwise.
+    /// What hides a query, both as `written` in the config and as `parsed` by
+    /// [`Url`], which escapes some characters.
+    ///
+    /// The whole query is hidden, and each value on its own. A store may quote a
+    /// value in its answer, or in the text it checked a signature against, in
+    /// another order and with other escapes.
     fn query(written: &str, parsed: &str) -> Self {
         let mut texts = Vec::new();
         for query in [written, parsed] {
@@ -91,9 +93,10 @@ impl Hidden {
             }
             texts.push((format!("?{query}"), format!("?{HIDDEN}")));
             for pair in query.split('&') {
-                // A token may be all there is, with no name.
+                // A query may be a bare token, with no name.
                 let (name, value) = pair.split_once('=').unwrap_or(("", pair));
-                // `+` stays one: a base64 signature is often not escaped.
+                // Decoding must not turn a `+` into a space: a base64 signature
+                // is often not escaped.
                 let plain: String = form_urlencoded::parse(value.replace('+', "%2B").as_bytes())
                     .map(|(k, v)| if v.is_empty() { k } else { v })
                     .collect();
@@ -120,7 +123,7 @@ impl Hidden {
             .sort_by_key(|(text, _)| std::cmp::Reverse(text.len()));
     }
 
-    /// `text` with nothing hidden in it.
+    /// `text`, with what is shown in place of each hidden text.
     pub(crate) fn text(&self, text: String) -> String {
         self.0.iter().fold(text, |text, (hidden, shown)| {
             if text.contains(hidden) {
@@ -131,11 +134,11 @@ impl Hidden {
         })
     }
 
-    /// `e` link by link, with nothing hidden in it. Its kind is all of its
-    /// type that is kept, and all the host reads of it.
+    /// `e` with each link passed through [`text`](Self::text). Of its types only
+    /// the failure kind is kept, which is all the host reads.
     pub(crate) fn error(&self, e: anyhow::Error) -> anyhow::Error {
         let kind = BackendFailure::kind_of(&e);
-        // A skip is the host's own error, told before any request.
+        // A skip is the host's own error, from before any request.
         if self.0.is_empty() || kind == FailureKind::Skip {
             return e;
         }
@@ -190,8 +193,9 @@ mod tests {
         }
     }
 
-    /// The whole query, a value under its name, and a value alone, however a
-    /// store or a debug output writes them; nothing else of the error.
+    /// The whole query, a value after its name and a value alone are hidden,
+    /// however a store or a debug output writes them. The rest of the error
+    /// stays.
     #[test]
     fn a_query_is_hidden_wherever_it_is_quoted() {
         let at = "https://h/?v=1&sig=hunt/er2+%3D&name=a b\"cdefgh";

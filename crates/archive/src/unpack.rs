@@ -1,42 +1,42 @@
 //! Unpacking an untrusted archive into a fresh directory: [`unpack`], and the
 //! [`Limits`] it enforces.
 //!
-//! It runs in-process, with the same code on every supported platform: no host
-//! `tar` or `unzip`, whose flags, defaults and symlink handling differ between
-//! GNU, BSD and busybox. Two entries whose names differ only by case (or
-//! Unicode normalization) are two files on Linux and extract there; on a Mac
-//! they are one, so the second is refused ([`hcore::case_clash`]).
+//! It runs in-process, with the same code on every supported platform. It uses
+//! no host `tar` or `unzip`, whose flags, defaults and symlink handling differ
+//! between GNU, BSD and busybox. Two entries whose names differ only by case (or
+//! Unicode normalization) are two files on Linux and extract there. On a Mac
+//! they are one file, so the second is refused ([`hcore::case_clash`]).
 //!
-//! The threat model: the archive is untrusted input (it came off the network,
-//! or out of a target nobody audited), and its author wants to write outside
-//! `dest`, leave something behind that reaches outside it later, or exhaust
-//! the disk. So the rules are about what it may not do, each enforced per
-//! entry, before anything is written for it:
+//! The archive is untrusted input: it came off the network, or out of a target
+//! nobody audited. Its author may want to write outside `dest`, to leave
+//! something behind that reaches outside it later, or to exhaust the disk.
+//! These rules prevent that. Except where a rule says otherwise, it is enforced
+//! per entry, before anything is written for that entry:
 //!
 //! - **Nothing lands outside `dest`.** An absolute path or a `..` component is
-//!   refused (zip-slip), and so is writing *through* a symlink the archive
-//!   created earlier: a link is the other way an entry reaches outside.
+//!   refused (zip-slip). Writing *through* a symlink the archive created
+//!   earlier is refused too, because a link can also lead outside.
 //! - **A link stays inside `dest`.** A symlink with an absolute target is
-//!   refused at its entry; once everything is written, every symlink is resolved
-//!   component by component through the extracted tree (following the links it
-//!   meets, as the OS would) and refused if that ever climbs above `dest`. A
-//!   hard link names an entry already extracted, and is materialized as a copy.
+//!   refused at its entry. Once everything is written, every symlink is resolved
+//!   component by component through the extracted tree, following the links it
+//!   meets, as the OS would. It is refused if that ever climbs above `dest`. A
+//!   hard link names an entry already extracted, and is written as a copy.
 //! - **Only files, directories and links.** A device or fifo entry is refused.
 //! - **Nothing about the host leaks in or out.** Modes are normalized (`0o755`
-//!   when any execute bit is set, else `0o644`; directories `0o755`); owners and
+//!   when any execute bit is set, else `0o644`; directories `0o755`). Owners and
 //!   mtimes are never applied. Two machines unpacking one archive get the same
 //!   tree.
 //! - **A path appears once.** A second entry for a path already written is an
-//!   error rather than last-wins: which copy an archive "means" is not something
-//!   to guess. A directory entry for a directory that already exists is fine —
-//!   archivers routinely emit those. A zip whose central directory names one
-//!   path twice is refused outright (the zip crate keys entries by name, so it
-//!   would otherwise yield only the last).
+//!   error, because the unpacker cannot know which copy the author meant. A
+//!   directory entry for a directory that already exists is fine: archivers
+//!   often emit those. A zip whose central directory names one path twice is
+//!   refused as a whole, because the zip crate keys entries by name and would
+//!   yield only the last.
 //! - **The output and the decoding are bounded.** At most
-//!   [`Limits::max_bytes`] bytes decoded for the archive's entries, whether
-//!   written or read past, and [`Limits::max_entries`] entries, counted while
-//!   copying, so a decompression bomb fails instead of filling the disk or
-//!   decoding forever.
+//!   [`Limits::max_bytes`] bytes are decoded for the archive's entries, whether
+//!   written or read past, and at most [`Limits::max_entries`] entries are
+//!   accepted. Both are counted while copying, so a decompression bomb fails
+//!   instead of filling the disk or decoding forever.
 //! - **A decoder's memory is bounded.** An xz stream whose dictionary and
 //!   decoder overhead need more than [`XZ_MEM_LIMIT_KIB`] is refused before
 //!   it is allocated.
@@ -44,54 +44,58 @@
 //!   entry's bytes are read through [`StopRead`], which polls the token on
 //!   every read.
 //!
-//! What integrity check is verified depends on the format. A `tar.xz` and a
-//! bare `gz` are decoded to the end of the stream, so a corrupted payload
-//! fails on the xz block check, index and footer, or on the gzip CRC32 and
-//! length; bytes an xz stream decodes to after tar's end marker count against
-//! [`Limits::max_bytes`]. A `tar.gz` and a `tar.zst` stop at tar's end
-//! marker, as they always have: their gzip trailer or zstd checksum is not
-//! verified, and bytes after the marker are not read. A `zip` entry's CRC32
-//! is checked by the zip reader as the entry is read.
+//! What integrity check is verified depends on the format:
+//!
+//! - A `tar.xz` and a bare `gz` are decoded to the end of the stream. A
+//!   corrupted payload fails on the xz block check, index and footer, or on
+//!   the gzip CRC32 and length. Bytes an xz stream decodes to after tar's end
+//!   marker count against [`Limits::max_bytes`].
+//! - A `tar.gz` and a `tar.zst` stop at tar's end marker. Their gzip trailer or
+//!   zstd checksum is not verified, and bytes after the marker are not read.
+//! - A `zip` entry's CRC32 is checked by the zip reader as the entry is read.
 //!
 //! `strip_components` drops that many leading components from every entry, as
-//! `tar --strip-components` does — a `.` counts, as in GNU tar and bsdtar, so
-//! `./tool-1.0/bin/tool` with 1 is `tool-1.0/bin/tool`; an entry with no more
+//! `tar --strip-components` does. A `.` counts, as in GNU tar and bsdtar, so
+//! `./tool-1.0/bin/tool` with 1 is `tool-1.0/bin/tool`. An entry with no more
 //! components than that (the top-level directory itself, usually) is skipped.
-//! A hard link's target is stripped too; a symlink's is not (it is relative to
-//! the link). An archive from which nothing remains is an error, not an empty
-//! output.
+//! A hard link's target is stripped too. A symlink's is not, because it is
+//! relative to the link. An archive from which nothing remains is an error, not
+//! an empty output.
 //!
-//! `include` ([`UnpackOptions::include`]) picks entries by path: each pattern
-//! is a glob in `relocate`'s `include` syntax ([`Globs`]), matched against the
-//! entry's path below `dest` (after `strip_components`, `/`-separated:
-//! `./bin/tool` and `bin/./tool` are both `bin/tool`). Set, only the files,
-//! symlinks and hard links whose own path matches are extracted; directory
-//! entries are skipped, and the parents an extracted entry needs are
-//! created. An entry left out is still checked by the rules above and counts
-//! towards [`Limits::max_entries`]. In a tar its bytes are decoded to reach
-//! the next entry, and count towards [`Limits::max_bytes`] as written ones
-//! do; a zip entry left out is never read, and costs nothing. A hard link
-//! whose target is left out is an error; so is a symlink that does not
-//! resolve to an extracted path (its target, or a link on the way, was left
-//! out, or the archive never held it), and a pattern that matches nothing (a
-//! typo guard: the error lists the first entry paths it was matched
-//! against).
+//! `include` ([`UnpackOptions::include`]) picks entries by path. Each pattern
+//! is a glob in `relocate`'s `include` syntax ([`Globs`]). It is matched
+//! against the entry's path below `dest`, after `strip_components` and
+//! `/`-separated: `./bin/tool` and `bin/./tool` are both `bin/tool`. With
+//! `include` set:
 //!
-//! `executable` ([`UnpackOptions::executable`]) only ever adds the bit: every
-//! extracted regular file, hard-link copies included ([`Executable::All`]),
-//! or those whose path matches ([`Executable::Matching`], each pattern of
-//! which must match one), is `0o755`; every other file keeps its normalized
-//! mode. A hard-link copy is its target's file in the archive, so it takes
-//! the mode its target was written with, a raised bit included, and `0o755`
-//! when its own path matches. Symlinks are untouched.
+//! - Only the files, symlinks and hard links whose own path matches are
+//!   extracted. Directory entries are skipped, and the parents an extracted
+//!   entry needs are created.
+//! - An entry left out is still checked by the rules above and counts towards
+//!   [`Limits::max_entries`]. In a tar its bytes are decoded to reach the next
+//!   entry, and count towards [`Limits::max_bytes`] as written ones do. A zip
+//!   entry left out is never read, and costs nothing.
+//! - A hard link whose target is left out is an error.
+//! - A symlink that does not resolve to an extracted path is an error: its
+//!   target, or a link on the way, was left out, or the archive never held it.
+//! - A pattern that matches nothing is an error, to catch typos. The error
+//!   lists the first entry paths the pattern was matched against.
+//!
+//! `executable` ([`UnpackOptions::executable`]) only ever adds the bit. It
+//! gives `0o755` to every extracted regular file, hard-link copies included
+//! ([`Executable::All`]), or to those whose path matches
+//! ([`Executable::Matching`], each pattern of which must match one). Every
+//! other file keeps its normalized mode. A hard-link copy is its target's file
+//! in the archive, so it takes the mode its target was written with, a raised
+//! bit included, and `0o755` when its own path matches. Symlinks are untouched.
 //!
 //! `support` ([`UnpackOptions::support`]) names the entries a caller keeps
-//! apart from the rest (`archive.extract`'s `support_files`): they are
-//! patterns in `include`'s syntax, an entry matching one is extracted
-//! whether or not `include` matches it, and each must match a file or link
-//! the archive holds. It needs `include`, and a path both match is refused:
-//! the caller collects the two lists as separate artifacts, so every
-//! extracted file must belong to exactly one.
+//! apart from the rest (`archive.extract`'s `support_files`). They are
+//! patterns in `include`'s syntax. An entry matching one is extracted whether
+//! or not `include` matches it, and each must match a file or link the archive
+//! holds. It needs `include`, and a path both match is refused: the caller
+//! collects the two lists as separate artifacts, so every extracted file must
+//! belong to exactly one.
 //!
 //! A bare `gz` is one entry: a file named after the archive (see
 //! [`gz_file_name`]), held to the same rules as a tar's file entry, `include`
@@ -130,9 +134,9 @@ const XZ_MEM_LIMIT_KIB: u32 = 256 << 10;
 /// `strip_components`, `/`-separated (`bin/tool`). No pattern is empty or
 /// holds a NUL; the list may be empty.
 ///
-/// Matching is wax's, on the path's bytes: case-sensitive, `*` matches a
-/// leading `.` (dotfiles), `**/x` matches a top-level `x` too, and a name
-/// is compared as written, so an NFD name (a zip made on macOS) needs an NFD
+/// Matching is wax's, on the path's bytes. It is case-sensitive, `*` matches a
+/// leading `.` (dotfiles), and `**/x` matches a top-level `x` too. A name is
+/// compared as written, so an NFD name (a zip made on macOS) needs an NFD
 /// pattern, or a `*`. The `matching_is_pinned` test holds those answers.
 ///
 /// `archive.extract` keys a target by its pattern strings, not by what they
@@ -279,11 +283,11 @@ pub fn unpack(
     unpack_impl(archive, format, opts, dest, cancelled, false).map(|(n, _)| n)
 }
 
-/// [`unpack`] in `decode`'s mode: no directory is created but as a file's
-/// parent (so the tree holds no empty one), each file is hashed as it is
-/// written, a `tar.gz` or `tar.zst` stream is read to its end so trailing
-/// garbage or a corrupt frame fails, and the files are returned sorted by
-/// their path's bytes.
+/// [`unpack`] in `decode`'s mode. A directory is created only as a file's
+/// parent, so the tree holds no empty one. Each file is hashed as it is
+/// written. A `tar.gz` or `tar.zst` stream is read to its end, so trailing
+/// garbage or a corrupt frame fails. The files are returned sorted by their
+/// path's bytes.
 pub(crate) fn unpack_recorded(
     archive: &Path,
     format: Format,
@@ -417,9 +421,9 @@ fn xz_context(e: anyhow::Error) -> anyhow::Error {
 
 /// The name a bare `gz`'s file takes: the archive's own name with a trailing
 /// `.gz` removed (any case), as `gzip -d` names it, or the whole name when
-/// it has none or is nothing else (`.gz`). Never the name the gzip header
-/// records: that is the archive author's to choose, the archive's file name
-/// is the build's.
+/// it has none or is nothing else (`.gz`). The name the gzip header records is
+/// never used: the archive's author chooses that one, and the build chooses the
+/// archive's file name.
 ///
 /// `archive.extract` keys a tree by these rules: a change to the naming rule
 /// or to a gz's mode rule bumps its `EXTRACT_FORMAT_VERSION`
@@ -500,10 +504,10 @@ fn unpack_tar(reader: impl Read, tree: &mut Tree<'_>) -> anyhow::Result<()> {
                 .and_then(|()| Err(anyhow::anyhow!("device and fifo entries are refused"))),
             other => Err(anyhow::anyhow!("unsupported tar entry type {other:?}")),
         }
-        // Whatever the entry left unread (all of a file left out or
-        // stripped, a directory's or a link's stray data) is decoded by tar
-        // to reach the next header; read it here instead, so it is counted
-        // against `max_bytes`.
+        // tar decodes whatever the entry left unread to reach the next header:
+        // all of a file left out or stripped, or a directory's or a link's
+        // stray data. Read it here instead, so it is counted against
+        // `max_bytes`.
         .and_then(|()| tree.skip(&mut entry).context("read past the entry"));
         result.with_context(|| format!("tar entry {path:?}"))?;
     }
@@ -609,9 +613,8 @@ struct Tree<'a> {
     /// when there are none.
     support: Option<Selector>,
     /// The first [`STRIPPED_SHOWN`] paths `include` and `support` were
-    /// matched against,
-    /// and how many there were, so a pattern that matches none says what it
-    /// could have matched.
+    /// matched against, and how many there were, so a pattern that matches
+    /// none says what it could have matched.
     candidates: Vec<String>,
     candidate_count: u64,
     exec: Exec,
@@ -837,10 +840,10 @@ impl<'a> Tree<'a> {
     }
 
     /// Decode what is left of `data` into nothing, counting it against
-    /// [`Limits::max_bytes`] and polling cancellation on every read: a tar
+    /// [`Limits::max_bytes`] and polling cancellation on every read. A tar
     /// entry left out, or removed whole by `strip_components`, is decoded to
-    /// reach the next one, and without the bound an excluded entry of
-    /// terabytes of zeros would decode forever.
+    /// reach the next one. Without the bound, an excluded entry of terabytes
+    /// of zeros would decode forever.
     fn skip(&mut self, data: &mut dyn Read) -> anyhow::Result<()> {
         let left = self.bytes_left();
         let n = std::io::copy(
@@ -896,8 +899,9 @@ impl<'a> Tree<'a> {
     }
 
     /// Create every parent directory of `comps`, which is about to be written,
-    /// refusing to pass through a symlink or a file. On a Mac so is a path that
-    /// is one already written there, before the disk is asked.
+    /// refusing to pass through a symlink or a file. On a Mac, a path that is
+    /// the same file as one already written there is refused too, before any
+    /// disk access.
     fn parents(&mut self, comps: &[String]) -> anyhow::Result<()> {
         // `portable` has checked the entry's name already, on every system.
         if !self.portable && hcore::case_clash::refused_here() {
@@ -1154,8 +1158,9 @@ impl<'a> Tree<'a> {
         {
             bail!("`executable` pattern {p:?} matches no extracted regular file");
         }
-        // Under `include` a link must resolve: a dangling one is likelier a
-        // target the patterns left out than one the archive meant.
+        // Under `include` a link must resolve: a dangling link most likely means
+        // that the patterns left its target out, not that the archive has a
+        // dangling link on purpose.
         let must_resolve = self.include.is_some();
         for link in &self.links {
             if (self.cancelled)() {
@@ -1168,11 +1173,11 @@ impl<'a> Tree<'a> {
     }
 }
 
-/// Resolve the symlink at `link` (components below `root`) the way the OS
-/// would — component by component, following every link met on the way — and
-/// fail if the walk ever climbs above `root`. A component that does not exist
-/// ends the physical walk: nothing below it can be a link, so the rest is
-/// lexical — unless `must_resolve`, when it is an error (the link dangles).
+/// Resolve the symlink at `link` (components below `root`) as the OS would,
+/// component by component, following every link met on the way. Fail if the
+/// walk ever climbs above `root`. A component that does not exist ends the
+/// physical walk: nothing below it can be a link, so the rest is lexical. With
+/// `must_resolve` such a component is an error instead (the link dangles).
 fn stays_inside(root: &Path, link: &[String], must_resolve: bool) -> anyhow::Result<()> {
     let split = |t: &Path| -> anyhow::Result<VecDeque<String>> {
         let t = t
@@ -1250,9 +1255,9 @@ mod tests {
     }
 
     /// One tar entry to build. `kind` decides the header; `raw` writes the
-    /// path (and link target) straight into the header bytes, bypassing the
-    /// builder's own refusal of `..` and absolute paths — an attacker's
-    /// archive is not built with a careful builder.
+    /// path (and link target) straight into the header bytes. The builder
+    /// itself refuses `..` and absolute paths, but an attacker's archive can
+    /// hold them.
     enum E<'a> {
         File(&'a str, &'a [u8], u32),
         Dir(&'a str, u32),
@@ -2027,7 +2032,7 @@ mod tests {
     }
 
     /// A zip entry left out is never read: it is not counted against
-    /// `max_bytes`, and a corrupted one is not even noticed; a corrupted
+    /// `max_bytes`, and a corrupted one does not fail the run. A corrupted
     /// entry that is included still fails its CRC.
     #[test]
     fn an_excluded_zip_entry_is_not_read() {
@@ -2273,7 +2278,8 @@ mod tests {
         }
     }
 
-    /// The promise of `pattern_table`.
+    /// A pattern that heph accepts keeps its meaning in every later version.
+    /// `pattern_table` lists the patterns.
     #[test]
     fn patterns_keep_their_meaning() {
         for (pattern, hits, misses) in pattern_table::GLOBS {
@@ -2689,8 +2695,8 @@ mod tests {
         assert!(err(r).contains("absolute path"));
     }
 
-    /// Lexically `b -> a/..` stays at the root; physically `a` is a link to
-    /// `.`'s parent chain, so `b` resolves above the output.
+    /// Lexically `b -> d/up/..` stays inside the output. But `d/up` is a link
+    /// to the root of the output, so `b` resolves above it.
     #[test]
     fn a_symlink_escaping_through_another_link_is_refused() {
         let bytes = tar_bytes(&[
@@ -2790,8 +2796,9 @@ mod tests {
         assert!(err(r).contains("cancelled"));
     }
 
-    /// The flag flips once the big entry's file exists, i.e. mid-copy: the
-    /// copy stops within a chunk instead of running to the end of the entry.
+    /// `cancelled` turns true once the big entry's file exists, so during the
+    /// copy. The copy stops within a chunk instead of running to the end of the
+    /// entry.
     #[test]
     fn cancellation_stops_mid_entry() {
         let big = vec![b'x'; 4 << 20];
@@ -2951,8 +2958,9 @@ mod tests {
         assert_eq!(read(&dir, "tool-1.0/bin/tool"), "t");
     }
 
-    /// Link targets are relative to the link, so they are never stripped; a
-    /// target that climbed to the stripped top now climbs out.
+    /// Link targets are relative to the link, so they are never stripped. A
+    /// target that climbs to the stripped top directory climbs out of the
+    /// output.
     #[test]
     fn strip_components_leaves_symlink_targets_alone() {
         let bytes = tar_bytes(&[E::File("top/a", b"a", 0o644), E::Symlink("top/l", "a")]);

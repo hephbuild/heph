@@ -14,9 +14,9 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// FUSE-backed managed driver. Holds a shared `LayeredFs` (one process-wide
-/// mount) injected at construction; per-target inputs register/unregister
-/// slots in that filesystem instead of being copied to disk.
+/// The FUSE-backed runner of a managed driver. It holds a shared `LayeredFs`,
+/// one mount for the whole process. Each run registers a slot with its inputs in
+/// that filesystem, so they are not copied to disk.
 pub struct ManagedDriverFuse {
     pub(crate) driver: Arc<Box<dyn ManagedDriver>>,
     pub(crate) shell_fallback: Arc<ShellFallback>,
@@ -49,13 +49,12 @@ impl ManagedDriverFuse {
             }),
         );
 
-        // Cleanup targets the upper-side path directly, bypassing the
-        // live FUSE mount. The FUSE handlers' `unlink` swallows
-        // `IsADirectory` errors and marks the entry deleted without
-        // removing the upper-side dir, so a recursive walk through the
-        // mount leaves orphans that fail the outer `rmdir` with
-        // ENOTEMPTY. Direct rm on upper avoids that path entirely. A
-        // sandbox outside the plain root is not redirected, and is its own.
+        // The cleanup removes the upper-side path directly, not through the
+        // live FUSE mount. The `unlink` of the FUSE handlers ignores
+        // `IsADirectory` errors: it marks the entry deleted but leaves the
+        // upper-side dir. A recursive removal through the mount would then
+        // fail the outer `rmdir` with ENOTEMPTY. A sandbox outside the plain
+        // root is not redirected, so its plain path is removed.
         let upper_cleanup_dir = upper.unwrap_or_else(|| plain_sandbox_dir.clone());
         let mut sandbox_cleanup: Option<hplugin::driver::SandboxCleanupJob> =
             Some(Box::new(move || {
@@ -68,10 +67,10 @@ impl ManagedDriverFuse {
             groups,
         } = group_inputs(std::mem::take(&mut req.inputs), &sandbox_dir)?;
 
-        // Build every group's layers, then reject two distinct targets
-        // producing the same sandbox file, before we register any slot —
-        // overlapping layer paths would otherwise silently shadow by
-        // registration order. See `prepare_groups_blocking`.
+        // Build every group's layers, then reject two distinct targets that
+        // produce the same sandbox file, before any slot is registered.
+        // Otherwise one of two layers with the same path would silently hide
+        // the other, by registration order. See `prepare_groups_blocking`.
         let target = req.target.whole()?;
         let outputs = DeclaredOutputs::new(target, &ws_dir);
         let (groups, staged) =
@@ -98,7 +97,7 @@ impl ManagedDriverFuse {
                         &unpack_root,
                         layers,
                     )?);
-                    // Slot registered; inputs served via layers — no per-input unpack.
+                    // The layers of the slot serve the inputs, so none is unpacked.
                     for input in group {
                         let list_path = lists.path_for(&input)?;
                         inputs.push(ManagedRunInput {
@@ -110,8 +109,8 @@ impl ManagedDriverFuse {
                     }
                 }
                 None => {
-                    // Fallback (e.g. input lacks seekable reader): unpack
-                    // into the FUSE upper layer just like OS mode.
+                    // An input has no seekable reader: unpack the group into the
+                    // FUSE upper layer, as the OS runner does on disk.
                     for input in group {
                         let list_path = lists.path_for(&input)?;
                         // The same shared helper the OS runner uses.
@@ -133,9 +132,9 @@ impl ManagedDriverFuse {
         fs::create_dir_all(&sandbox_pkg_dir)
             .with_context(|| format!("create pkg dir: {:?}", sandbox_pkg_dir))?;
 
-        // Off the worker, as the OS runner already does it: an input that opts in
-        // costs an `entry_paths()` per artifact, a header scan over a sqlite blob
-        // that can park on that key's queued write.
+        // Not on the tokio worker, as in the OS runner. An input that opts in
+        // costs an `entry_paths()` per artifact. That is a header scan over a
+        // sqlite blob, which can wait for a queued write of the same key.
         let inputs = write_source_map_blocking(inputs, &ws_dir, &sandbox_pkg_dir, ctoken).await?;
 
         let hashin = req.hashin;
@@ -154,16 +153,17 @@ impl ManagedDriverFuse {
         .await;
         let res = match invoked {
             Ok(res) => res,
-            // Read through the mount while the slot guards still hold the
-            // inputs; packed under the *plain* sandbox dir, a real directory
-            // that outlives the slot, for the engine to unpack into the
-            // failure slot.
+            // Read the files through the mount while the slot guards still hold
+            // the inputs. Pack them under the *plain* sandbox dir, a real
+            // directory that outlives the slot. The engine unpacks them from
+            // there into the failure slot.
             Err(err) => {
                 // A FUSE run writes nothing under the plain dir, so it may not
-                // exist yet; the packs create only their own directory under
-                // it (never a removed sandbox), so it is made here, by the run
-                // itself, never by a job that could outlive it. A failure here
-                // surfaces as the pack's own error, with its path.
+                // exist yet. The packs create only their own directory under it,
+                // so that they never recreate a removed sandbox. The run itself
+                // creates the plain dir here, not a job that could outlive the
+                // run. If this fails, the pack fails too, and its error has the
+                // path.
                 drop(fs::create_dir_all(&plain_sandbox_dir));
                 let err = hdriver_support::failure_out::keep_failure_write_back(
                     err,
@@ -191,9 +191,9 @@ impl ManagedDriverFuse {
             }
         };
 
-        // Type-erase the slot guards into the contract's opaque `SandboxGuard`
-        // so `hplugin` need not depend on `sandboxfuse`; the engine only holds
-        // and drops them (drop deregisters the slot).
+        // Turn the slot guards into the opaque `SandboxGuard` of `hplugin`, so
+        // that `hplugin` does not depend on `sandboxfuse`. The engine only holds
+        // and drops them. Dropping one deregisters its slot.
         let erase = |guards: Vec<sandboxfuse::SlotGuard>| -> Vec<SandboxGuard> {
             guards
                 .into_iter()
@@ -201,8 +201,8 @@ impl ManagedDriverFuse {
                 .collect()
         };
 
-        // Exhaustive, so a field added to the managed response cannot be
-        // dropped here without the compiler saying so.
+        // Name every field, so that the compiler refuses this code when the
+        // managed response gets a new one.
         let ManagedRunResponse {
             mut artifacts,
             host_paths,
@@ -251,14 +251,14 @@ struct PreparedGroup {
 /// Build every group's FUSE layers, then run the output-collision check, off
 /// the runtime workers. Registers nothing: see [`register_slot`].
 ///
-/// [`build_slot_layers`] is the expensive half — a `par_iter` that opens a
-/// seekable reader and builds a `TarIndex` per input, i.e. cache reads that park
-/// on any queued sqlite write to those keys. The rayon workers parking is their
-/// contract; the tokio worker pinned on the join for the whole group is the
-/// runtime stall `hcore::blocking` exists to remove.
+/// [`build_slot_layers`] is the expensive part: a `par_iter` that opens a
+/// seekable reader and builds a `TarIndex` per input. Those cache reads wait for
+/// any queued sqlite write to the same keys. Rayon workers may block like that.
+/// But a tokio worker that joined the `par_iter` would be blocked for the whole
+/// group and stall the runtime, so this runs in an `hcore::blocking` job.
 ///
 /// The collision check reads a layered group's paths from its layers'
-/// indexes, so each input's index is built once; enumerating them through
+/// indexes, so each input's index is built once. Enumerating them through
 /// `entry_paths` would build it again. A group that falls back to unpacking
 /// enumerates its inputs as the OS runner does. Groups are claimed in order,
 /// and inputs in group order, as [`detect_output_collisions`] claims them.
@@ -320,19 +320,18 @@ fn claim_outputs<'a>(
     Ok(claims)
 }
 
-/// Register a group's slot and write its list files, here on the caller's
-/// frame.
+/// Register a group's slot and write its list files, in the caller's own frame.
 ///
-/// **The registration deliberately stays out of the blocking job.**
-/// `register_slot` is a map insert keyed by the sandbox prefix, and that prefix
-/// is stable per addr rather than per attempt — while an `hcore::blocking` job
-/// runs to completion even when its caller's future is dropped. Registering
-/// inside the job would let an abandoned attempt insert its layers over a
-/// *successor's* live slot, and then, when its unwanted `SlotGuard` was dropped
-/// on the pool thread, remove the prefix outright — the successor's sandbox
-/// would lose its inputs mid-run. Done here, a slot is only ever registered by
-/// a frame that is alive to own its guard. The insert itself is one `RwLock`
-/// write; there is nothing to offload.
+/// **Never register a slot inside the blocking job.** `register_slot` is a map
+/// insert keyed by the sandbox prefix, which is the same for every attempt at an
+/// addr. An `hcore::blocking` job runs to completion even when its caller's
+/// future is dropped. So an abandoned attempt could insert its layers over the
+/// live slot of the *next* attempt. The drop of its `SlotGuard` on the pool
+/// thread would then remove the prefix, and the next attempt would lose its
+/// inputs in the middle of its run.
+///
+/// Here, only a frame that is alive to own the guard registers a slot. The
+/// insert is one `RwLock` write, so it does not need a blocking job.
 fn register_slot(
     fs: &Arc<sandboxfuse::LayeredFs>,
     fuse_lower: &Path,
@@ -361,12 +360,12 @@ fn register_slot(
 /// Build one `TarIndex`-backed [`sandboxfuse::Layer`] per input, plus the list
 /// files the group's inputs want written. An input with the tree of an earlier
 /// one shares its layer and only gets its own list file. `None` if any input
-/// lacks a seekable reader (the FUSE path requires random-access bytes) — the
-/// caller falls back to unpack-into-upper for that group.
+/// lacks a seekable reader, because FUSE needs random access to the bytes. The
+/// caller then unpacks that group into the upper layer.
 ///
-/// Synchronous and I/O-bound: reached from `run_inner` only through
-/// [`prepare_groups_blocking`]. Writes nothing; `stop` is polled before
-/// each input's index build so a cancelled run is not held up by the rest.
+/// This blocks on I/O, so `run_inner` calls it only through
+/// [`prepare_groups_blocking`]. It writes nothing. It polls `stop` before each
+/// input's index build, so that a cancelled run does not wait for the rest.
 fn build_slot_layers(
     unpack_root: &Path,
     lists: &ListPaths,
@@ -374,7 +373,7 @@ fn build_slot_layers(
     stop: &(dyn Fn() -> bool + Sync),
 ) -> anyhow::Result<Option<SlotLayers>> {
     use rayon::prelude::*;
-    // Each input's first with the same tree: itself, or an earlier one.
+    // For each input, the first one with the same tree: itself, or an earlier one.
     let mut trees: HashMap<InputTree, usize> = HashMap::new();
     let firsts: Vec<usize> = group
         .iter()
@@ -409,9 +408,9 @@ fn build_slot_layers(
                 index.entries.retain(|p, _| filters.matches(p));
             }
             let content = input.artifact.content.clone();
-            // No plain file behind the blob (compressed, or inline in
-            // sqlite): every open re-reads the seek table and a read decodes
-            // a whole frame, so read whole frames and keep them.
+            // Without a plain file behind the blob (compressed, or inline in
+            // sqlite), every open reads the seek table again and every read
+            // decodes a whole frame. So read whole frames and keep them.
             let chunked = content.file_path().is_none();
             let source_addr = input.source_addr.clone();
             let opener: sandboxfuse::LayerOpener = Box::new(move || {
@@ -487,14 +486,13 @@ mod tests {
     }
 
     /// A tar-backed input whose `seekable_reader` records whether it was
-    /// opened inside a `blocking::run` job. Both the reader open and the
-    /// `TarIndex` build happen inside `try_register_slot`'s `par_iter`, so
-    /// this witnesses the whole fan-out. (A single-input `par_iter` runs on
-    /// the calling thread — the job's — which is also what kept the old
-    /// thread-name witness deterministic here.)
+    /// opened inside a `blocking::run` job. The reader open and the `TarIndex`
+    /// build both happen inside the `par_iter` of `build_slot_layers`, so the
+    /// record covers all of that work. A `par_iter` over one input runs on the
+    /// calling thread, which is the thread of the job.
     ///
-    /// It also counts its `seekable_reader` opens, and enumerates its paths as
-    /// the cache artifact does — an index built over a seekable reader — so a
+    /// It also counts its `seekable_reader` opens. It enumerates its paths as
+    /// the cache artifact does, from an index built over a seekable reader, so a
     /// second index build shows up as a second open.
     struct ThreadRecordingTar {
         bytes: Vec<u8>,
@@ -536,8 +534,8 @@ mod tests {
             Ok(format!("{:?}", self.bytes))
         }
         fn seekable_reader(&self) -> anyhow::Result<Option<Box<dyn ReadSeek + Send>>> {
-            // Not an `expect`: this returns a `Result`, and a poisoned slot would
-            // only hide the assertion rather than signal anything.
+            // Ignore a poisoned lock: a panic here would only hide the assertion
+            // that failed first.
             let mut slot = self.in_job.lock().unwrap_or_else(|e| e.into_inner());
             *slot = Some(hcore::blocking::in_blocking_job());
             drop(slot);
@@ -576,9 +574,8 @@ mod tests {
         (unpack_root, list_dir)
     }
 
-    /// Preparing a layered group builds each input's index once: the
-    /// collision check reads the layers' indexes rather than enumerating the
-    /// content again.
+    /// Preparing a layered group builds each input's index once. The collision
+    /// check reads the layers' indexes and does not enumerate the content again.
     #[tokio::test]
     async fn prepare_opens_each_layered_input_once() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -600,8 +597,8 @@ mod tests {
         }
     }
 
-    /// A target that two places of a declaration name is one layer, and a list
-    /// file for each of them.
+    /// A target named in two places of a declaration gives one layer, and one
+    /// list file for each place.
     #[tokio::test]
     async fn an_input_of_two_places_is_one_layer_with_two_lists() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -657,8 +654,8 @@ mod tests {
         );
     }
 
-    /// A layer's file and an output that are one file on a Mac are refused
-    /// there, too. Linux has two files.
+    /// A layer's file and an output whose names differ only in case are one file
+    /// on a Mac, so they are refused there. On Linux they are two files.
     #[tokio::test]
     async fn an_output_that_is_an_input_on_a_mac_is_rejected_there() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -692,9 +689,9 @@ mod tests {
         assert!(err.contains(want), "{err}");
     }
 
-    /// Two layers whose files are one on a Mac, or whose directories are, are
-    /// refused there as the copied and linked sandboxes refuse them. Linux has
-    /// both.
+    /// Files or directories of two layers whose names differ only in case are
+    /// one on a Mac. They are refused there, as the copied and linked sandboxes
+    /// refuse them. On Linux both exist.
     #[tokio::test]
     async fn a_case_clash_between_layered_inputs_is_rejected_on_a_mac() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -731,8 +728,8 @@ mod tests {
         }
     }
 
-    /// A layered group is refused for what a copied one is refused for, in the
-    /// same words: a mode two outputs disagree on, and a path below a file.
+    /// A layered group is refused for the same reasons as a copied one, with the
+    /// same message: a mode two outputs disagree on, and a path below a file.
     #[tokio::test]
     async fn a_layered_clash_reads_as_the_copied_one() {
         let one_target =
@@ -773,9 +770,8 @@ mod tests {
         }
     }
 
-    /// A view has no seekable tar, so its group is unpacked rather than
-    /// layered, and it collides where it puts a file, not where its source has
-    /// it.
+    /// A view has no seekable tar, so its group is unpacked, not layered. It
+    /// collides at the path where it puts a file, not at the path in its source.
     #[tokio::test]
     async fn a_view_is_unpacked_and_collides_at_its_new_path() {
         let view = || {
@@ -860,14 +856,14 @@ mod tests {
         }
     }
 
-    /// The FUSE runner keeps `failure_out` on a process exit exactly as the OS
-    /// one does, read from the redirected workspace while the run's slot is
-    /// live, and staged under the **plain** sandbox dir — a real directory the
-    /// engine's sandbox roots name, which outlives the slot.
+    /// The FUSE runner keeps `failure_out` on a process exit as the OS one does.
+    /// It reads the files from the redirected workspace while the run's slot is
+    /// live, and stages them under the **plain** sandbox dir. That is a real
+    /// directory under the engine's sandbox roots, and it outlives the slot.
     ///
-    /// Needs no FUSE mount: without one the redirected `lower` is a plain
-    /// directory, and this is the runner's own code path either way. No
-    /// `crates/e2e` test mounts FUSE, so this is that runner's coverage.
+    /// This needs no FUSE mount: without one the redirected `lower` is a plain
+    /// directory, and the runner's code is the same. No `crates/e2e` test mounts
+    /// FUSE, so only this test covers that code.
     #[tokio::test]
     async fn failure_out_is_staged_under_the_plain_sandbox() -> anyhow::Result<()> {
         let dir = tempfile::tempdir()?;
@@ -964,12 +960,11 @@ mod tests {
 
     /// Building a FUSE slot's layers must not run on a tokio worker.
     ///
-    /// It is the heaviest of the moved sites: a `par_iter` that opens a seekable
-    /// reader and builds a `TarIndex` per input. The rayon workers parking on
-    /// those cache reads is their contract — the tokio worker pinned on the join
-    /// for the whole group is not.
+    /// It is a `par_iter` that opens a seekable reader and builds a `TarIndex`
+    /// per input. Rayon workers may block on those cache reads. A tokio worker
+    /// that joined it would be blocked for the whole group.
     ///
-    /// Needs no FUSE mount: `LayeredFs::new_empty` + `register_slot` are a map
+    /// This needs no FUSE mount: `LayeredFs::new_empty` + `register_slot` are a map
     /// insert in both the real backend and the stub, so this runs on every
     /// supported target and under either `fuse-sandbox` setting.
     #[tokio::test]

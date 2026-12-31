@@ -1,6 +1,6 @@
-//! Plugin option parsing: the small slice of config every provider/driver
-//! factory uses to read its `options:` map. Lives in the foundational config
-//! crate; `hplugin::config` re-exports it so plugin authors keep their import.
+//! Plugin option parsing: what every provider and driver factory uses to read
+//! its `options:` map. Plugin authors import it from `hplugin::config`, which
+//! re-exports it.
 
 use anyhow::Context as _;
 use serde::Deserialize;
@@ -27,7 +27,7 @@ pub fn decode_opt<T: for<'de> Deserialize<'de>>(
 }
 
 /// Verify that `opts` contains only the keys listed in `allowed`. Errors
-/// otherwise, naming the nearest allowed key (D4, CLI-27):
+/// otherwise, naming the nearest allowed key:
 /// "unknown option `pattern`; did you mean `patterns`? (allowed: …)".
 pub fn deny_unknown(plugin: &str, opts: &Options, allowed: &[&str]) -> anyhow::Result<()> {
     for key in opts.keys() {

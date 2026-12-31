@@ -153,8 +153,8 @@ impl WorkspaceBuilder {
         self
     }
 
-    /// Register an exec runner as a peer of the builtins — what a cdylib does
-    /// through `NamedRunner`, done directly for an in-process harness.
+    /// Register an exec runner beside the builtins. A cdylib does this through
+    /// `NamedRunner`; an in-process harness does it directly.
     pub fn with_exec_runner(mut self, runner: Arc<dyn hexecrunner::registry::ExecRunner>) -> Self {
         self.setups.push(Box::new(move |e: &mut Engine| {
             e.register_exec_runner(runner)
@@ -266,8 +266,8 @@ impl Workspace {
         self.run_addr(addr).await
     }
 
-    /// Resolve a single addr restricted to a subset of its outputs — the exact
-    /// path `heph run --output NAME` takes. Returns the engine error verbatim
+    /// Resolve a single addr restricted to a subset of its outputs, by the same
+    /// path as `heph run --output NAME`. Returns the engine error as it is
     /// (e.g. "output not found") without the failure-registry rewrite, so callers
     /// can assert on validation failures.
     pub async fn run_addr_outputs(
@@ -337,10 +337,10 @@ impl Workspace {
             .await
         {
             Ok(r) => Ok(r),
-            // result_addr returns a lightweight `UpstreamFailed` marker; the rich
-            // root-cause diagnostics live in the request's failure registry (the
-            // CLI drains and renders them at end-of-run). Mirror that here so
-            // direct engine consumers get the actual cause, not "dependency failed".
+            // result_addr returns only an `UpstreamFailed` marker. The root cause
+            // is in the request's failure registry, which the CLI drains and
+            // renders at the end of a run. Do the same here, so that a test gets
+            // the actual cause and not "dependency failed".
             Err(err) => {
                 let failures = rs.take_failures();
                 if failures.is_empty() {
@@ -370,11 +370,11 @@ impl Workspace {
         }
     }
 
-    /// Build every target matching `matcher` as one batch — the exact path the
-    /// `run` CLI takes for `heph r build ./pkg` (a Label/Package query, not a
-    /// single addr). Concurrent whole-graph resolution; surfaces per-addr
-    /// failures as an aggregated error so cycle bugs that only appear under
-    /// fan-out are visible. Returns the successful results on full success.
+    /// Build every target matching `matcher` as one batch, by the same path as
+    /// `heph r build ./pkg` (a Label/Package query, not a single addr). It
+    /// resolves the whole graph concurrently, so it also shows cycle bugs that
+    /// need many targets at once. The failures of all addrs come back as one
+    /// error; the results come back only when every target succeeds.
     pub async fn run_matcher(
         &self,
         matcher: &heph::htmatcher::Matcher,
@@ -383,8 +383,8 @@ impl Workspace {
             .await
     }
 
-    /// [`run_matcher`](Self::run_matcher) with explicit options — `heph r
-    /// <selector> --force` is `force: true` here.
+    /// [`run_matcher`](Self::run_matcher) with explicit options: `force: true`
+    /// is `heph r <selector> --force`.
     pub async fn run_matcher_with(
         &self,
         matcher: &heph::htmatcher::Matcher,

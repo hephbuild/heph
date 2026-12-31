@@ -1,24 +1,23 @@
 //! SQLite-backed telemetry spool.
 //!
-//! Commands never pay network latency at exit: the event is appended to a
-//! machine-local SQLite spool (a single fast insert), and once a flush is due
-//! (see `flush_due`) the command spawns a detached `heph __telemetry-flush` and
+//! A command never waits for the network at exit. It appends the event to a
+//! machine-local SQLite spool (a single fast insert). When a flush is due (see
+//! `flush_due`), it also spawns a detached `heph __telemetry-flush` and
 //! returns. That flusher sends the pending rows to PostHog in batches.
 //!
-//! The protocol, which is what makes the flush safe to run detached:
+//! These rules make the flush safe to run detached:
 //! - **One flusher at a time.** It holds an exclusive `flock` on
 //!   `telemetry-flush.lock` for its whole run, so two flushers never read and
 //!   send the same rows.
-//! - **Delete only what was confirmed.** A flusher reads a batch by row id,
-//!   sends it, and only after PostHog confirms deletes exactly those ids, in one
-//!   transaction. Rows appended meanwhile have higher ids and are untouched; a
-//!   send that fails leaves the batch spooled for the next flush. Nothing is
-//!   ever lost to a crash.
-//! - **A resend is a no-op.** The one window the protocol cannot close is a
-//!   crash after PostHog accepted a batch and before the delete commits:
-//!   exactly-once delivery over HTTP does not exist. Those rows are sent again
-//!   by the next flush, carrying the same per-event UUID, which PostHog dedupes
-//!   on. At-least-once spool, exactly-once ingestion.
+//! - **Delete only what was confirmed.** A flusher reads a batch by row id and
+//!   sends it. Only after PostHog confirms does it delete exactly those ids, in
+//!   one transaction. Rows appended meanwhile have higher ids and are untouched.
+//!   A send that fails leaves the batch spooled for the next flush. A crash of
+//!   the flusher loses no event.
+//! - **A resend is a no-op.** A crash after PostHog accepts a batch and before
+//!   the delete commits cannot be prevented: HTTP has no exactly-once delivery.
+//!   The next flush sends those rows again with the same per-event UUID, and
+//!   PostHog removes the duplicates by that UUID.
 //! - **Bounded.** Past [`MAX_ROWS`] the oldest rows are dropped at enqueue.
 
 use anyhow::Context;
@@ -42,8 +41,7 @@ pub struct SpooledEvent {
 }
 
 /// Keep at most this many rows; oldest beyond the cap are dropped at enqueue.
-/// Bounds the spool for a machine that is offline (or opted out of nothing but
-/// has no network) for a long stretch.
+/// Bounds the spool of a machine that has no network for a long time.
 pub const MAX_ROWS: i64 = 200;
 
 /// How many rows one flush attempt sends in a single batch request.
@@ -70,11 +68,11 @@ const LAST_FLUSH_ERROR_KEY: &str = "last_flush_error";
 /// The spool schema's version, stored in the file's `PRAGMA user_version`.
 ///
 /// A spool at this version has its tables and WAL mode, so opening it runs no
-/// DDL — the open sits on the exit path of every command, and re-running the
-/// `CREATE … IF NOT EXISTS` batch made each one parse the schema on a
-/// read-write connection. A spool below it (a fresh file, or one written
-/// before the version existed: `0`) gets the idempotent DDL once. Bump it with
-/// any schema change.
+/// DDL. Every command opens the spool as it exits, and the
+/// `CREATE … IF NOT EXISTS` batch would make each one parse the schema on a
+/// read-write connection. A spool below this version gets the idempotent DDL
+/// once: a fresh file, or an older one without a version, both `0`. Bump it
+/// with any schema change.
 const SCHEMA_VERSION: i64 = 1;
 
 /// What the last flush that ran to completion did.
@@ -130,8 +128,8 @@ impl Spool {
             .with_context(|| format!("opening telemetry spool {}", path.display()))?;
         conn.busy_timeout(std::time::Duration::from_millis(500))
             .context("setting telemetry spool busy timeout")?;
-        // Per connection, not persisted: every open sets it. Cheap — it reads
-        // no schema.
+        // Per connection, not persisted, so every open sets it. It is cheap:
+        // it reads no schema.
         conn.execute_batch("PRAGMA synchronous = OFF;")
             .context("setting telemetry spool synchronous mode")?;
         let version: i64 = conn
@@ -144,20 +142,20 @@ impl Spool {
     }
 
     /// Bring a spool below [`SCHEMA_VERSION`] up to it. Idempotent, so two
-    /// processes doing it at once both end at the same schema; at worst the
-    /// loser of the WAL switch (which takes the database's exclusive lock
-    /// without consulting the busy handler) fails this one open, and that
-    /// command's event is dropped — telemetry is best-effort.
+    /// processes that do it at once both end at the same schema. The WAL switch
+    /// takes the database's exclusive lock without consulting the busy handler.
+    /// At worst, the process that loses that race fails this one open and drops
+    /// its command's event, which best-effort telemetry allows.
     fn migrate(conn: &Connection) -> anyhow::Result<()> {
         // Outside the transaction: the journal mode cannot change inside one.
-        // It persists in the file. (No `page_size` is set; one would have to
-        // come first, since it cannot change once the file is in WAL mode.)
+        // It persists in the file. A `page_size`, if one is ever set, must come
+        // first: it cannot change once the file is in WAL mode.
         conn.execute_batch("PRAGMA journal_mode = WAL;")
             .context("switching telemetry spool to WAL")?;
-        // `meta.v` is declared without a type: it holds integers (timestamps)
-        // and text (the last flush error) alike. A `meta` table created by an
-        // earlier build with `v INTEGER` stores either just the same — a
-        // non-numeric string keeps TEXT storage under INTEGER affinity.
+        // `meta.v` is declared without a type: it holds both integers
+        // (timestamps) and text (the last flush error). An older spool may have
+        // `v INTEGER`, which stores both too: a non-numeric string keeps TEXT
+        // storage under INTEGER affinity.
         conn.execute_batch(&format!(
             "BEGIN IMMEDIATE;
              CREATE TABLE IF NOT EXISTS events (
@@ -250,10 +248,10 @@ impl Spool {
         })
     }
 
-    /// Record a flusher spawn at `now_ms` — but only if the last one recorded
-    /// is still `seen` (what [`Self::state`] returned). One statement, so of
-    /// several commands that all decided a flush was due, exactly one wins and
-    /// spawns; the rest see `false`.
+    /// Record a flusher spawn at `now_ms`, but only if the last one recorded
+    /// is still `seen` (what [`Self::state`] returned). It is one statement, so
+    /// when several commands decide that a flush is due, exactly one gets
+    /// `true` and spawns. The others get `false`.
     pub fn claim_spawn(&self, seen: Option<i64>, now_ms: i64) -> anyhow::Result<bool> {
         let changed = self
             .conn
@@ -328,7 +326,7 @@ impl Spool {
         Ok(out)
     }
 
-    /// Delete the given rows — called only after a successful send.
+    /// Delete the given rows. Call it only after a successful send.
     pub fn delete(&self, ids: &[i64]) -> anyhow::Result<()> {
         let tx = self
             .conn
@@ -421,9 +419,9 @@ mod tests {
             == 1
     }
 
-    /// A fresh spool is created in WAL mode at the current schema version,
-    /// and a spool already at that version is opened without running the DDL
-    /// again: a table dropped behind its back stays dropped.
+    /// A fresh spool is created in WAL mode at the current schema version. A
+    /// spool already at that version is opened without running the DDL again,
+    /// so a table that the test drops stays dropped.
     #[test]
     fn a_current_spool_opens_without_ddl() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -447,8 +445,8 @@ mod tests {
         );
     }
 
-    /// A spool written before the version existed (`user_version` 0, the
-    /// `events` table only) is brought up on open, keeping its rows.
+    /// An older spool without a version (`user_version` 0, the `events` table
+    /// only) is migrated on open and keeps its rows.
     #[test]
     fn a_pre_version_spool_is_migrated_with_its_rows() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -478,9 +476,9 @@ mod tests {
         assert_eq!(batch[0].1.uuid, "uuid-old");
     }
 
-    /// The last flush outcome round-trips, and a success clears the error a
-    /// failure left — including over a `meta` table an earlier build created
-    /// with an INTEGER-typed value column.
+    /// The last flush outcome reads back as written, and a success clears the
+    /// error a failure left. Both also hold for the `meta` table of an older
+    /// spool, whose value column has the type INTEGER.
     #[test]
     fn last_flush_records_the_latest_outcome() {
         let dir = tempfile::tempdir().expect("tempdir");

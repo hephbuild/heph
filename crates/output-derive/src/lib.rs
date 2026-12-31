@@ -2,17 +2,20 @@
 //!
 //! Reads the struct through `serde_derive_internals`, serde's own attribute
 //! model, so the names in the table are exactly the keys `derive(Serialize)`
-//! writes: `rename` and `rename_all` are honoured, `skip`/`skip_serializing`
-//! fields are left out, `skip_serializing_if` is allowed (it only ever drops a
-//! key, so the keys stay a subset of the table), and `flatten` is refused
-//! (its keys are not known here).
+//! writes:
+//!
+//! * `rename` and `rename_all` are honoured.
+//! * `skip`/`skip_serializing` fields are left out.
+//! * `skip_serializing_if` is allowed. It only ever drops a key, so the keys
+//!   stay a subset of the table.
+//! * `flatten` is refused, because its keys are not known here.
 //!
 //! Per field, `#[record(...)]` takes one ident:
 //!
-//! * nothing — `free`, in the default set: the command already computes it;
-//! * `opt_in` — `free`, but only printed when `--fields` names it;
-//! * `resolved` — needs a spec or def the command would not otherwise fetch;
-//! * `built` — needs the target's inputs hashed, so its dependencies build.
+//! * nothing: `free`, in the default set. The command already computes it.
+//! * `opt_in`: `free`, but only printed when `--fields` names it.
+//! * `resolved`: needs a spec or def the command would not otherwise fetch.
+//! * `built`: needs the target's inputs hashed, so its dependencies build.
 //!
 //! A misspelt ident is a compile error. The doc comment on a field is its
 //! description in `--help` and `--fields help`.
@@ -47,11 +50,13 @@ pub fn derive_record(input: TokenStream) -> TokenStream {
 /// It emits no `::output` path, so a crate that does not depend on `output`
 /// can derive it.
 ///
-/// Each entry is `(path, kind)`, the path relative to the value: `.key` for a
-/// struct's field; for an externally tagged enum, `("", "\"name\"")` per unit
-/// variant, `.name` per newtype variant, `.name.key` per struct-variant
-/// field; for an internally tagged one, `(".tag", "\"name\"")` per variant and
-/// `{tag=name}.key` per variant field.
+/// Each entry is `(path, kind)`, the path relative to the value:
+///
+/// * a struct: `.key` per field;
+/// * an externally tagged enum: `("", "\"name\"")` per unit variant, `.name`
+///   per newtype variant, `.name.key` per struct-variant field;
+/// * an internally tagged enum: `(".tag", "\"name\"")` per variant and
+///   `{tag=name}.key` per variant field.
 #[proc_macro_derive(Shape)]
 pub fn derive_shape(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);
@@ -72,10 +77,10 @@ fn expand(input: &DeriveInput) -> syn::Result<TokenStream2> {
     let cx = Ctxt::new();
     let private = syn::Ident::new("__private", Span::call_site());
     let container = ast::Container::from_ast(&cx, input, Derive::Serialize, &private);
-    // A bad serde attribute is reported twice, by serde's derive and here:
-    // `check` must run (a `Ctxt` dropped unchecked panics), and once it has
-    // failed the container is half-read, so expanding on would only add
-    // errors of our own about a type that does not compile anyway.
+    // A bad serde attribute is reported twice, by serde's derive and here,
+    // because `check` must run: a `Ctxt` dropped unchecked panics. After a
+    // failed check the container is half-read. To expand it would only add
+    // errors about a type that does not compile anyway.
     cx.check()?;
     let Some(container) = container else {
         return Err(syn::Error::new_spanned(
@@ -294,14 +299,17 @@ fn doc_string(attrs: &[syn::Attribute]) -> String {
     lines.join(" ").trim().to_string()
 }
 
-/// The JSON kind a field's type serializes as: what the snapshot pins, so a
-/// `use` rename, a borrow turned owned (`&str` → `String`) or `PathBuf` for
-/// `String` moves nothing. `string`, `number`, `bool`, `any`
-/// (`serde_json::Value`), `null`; `K?` nullable, `[K]` array, `{K}` map;
-/// `@Name` any other type, which the snapshot test resolves through its
-/// registry of nested types (their `__OUTPUT_SHAPE`, from this derive or
-/// `derive(Shape)`). A `serialize_with` is trusted to keep the type's kind
-/// (`output::ser`'s do).
+/// The JSON kind a field's type serializes as. The snapshot pins this kind, not
+/// the Rust type. So a `use` rename, a borrow turned owned (`&str` → `String`)
+/// or `PathBuf` for `String` does not change the snapshot.
+///
+/// * `string`, `number`, `bool`, `any` (`serde_json::Value`), `null`;
+/// * `K?` nullable, `[K]` array, `{K}` map;
+/// * `@Name` any other type, which the snapshot test resolves through its
+///   registry of nested types (their `__OUTPUT_SHAPE`, from this derive or
+///   `derive(Shape)`).
+///
+/// A `serialize_with` is trusted to keep the type's kind (`output::ser`'s do).
 fn kind(ty: &syn::Type) -> String {
     match ty {
         syn::Type::Reference(r) => kind(&r.elem),

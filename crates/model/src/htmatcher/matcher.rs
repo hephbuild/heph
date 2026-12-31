@@ -11,7 +11,7 @@ pub enum MatchResult {
 
 impl MatchResult {
     /// The tri-state `Or`: Yes if any term is Yes, else Shrug if any shrugs,
-    /// else No — so no terms at all is No. Stops at the first Yes, so terms
+    /// else No. With no terms it is No. Stops at the first Yes, so terms
     /// after it are never evaluated.
     pub fn any(terms: impl IntoIterator<Item = MatchResult>) -> MatchResult {
         let mut shrug = false;
@@ -30,7 +30,7 @@ impl MatchResult {
     }
 
     /// The tri-state `And`: No if any term is No, else Shrug if any shrugs,
-    /// else Yes — so no terms at all is Yes. Stops at the first No, so terms
+    /// else Yes. With no terms it is Yes. Stops at the first No, so terms
     /// after it are never evaluated.
     pub fn all(terms: impl IntoIterator<Item = MatchResult>) -> MatchResult {
         let mut shrug = false;
@@ -59,8 +59,7 @@ impl MatchResult {
 }
 
 /// Matcher predicates over a target. `TreeOutputTo(pkg)` selects targets whose
-/// codegen-tree outputs land inside (or contain) the package `pkg` — mirrors
-/// heph's `CodegenPackage` (see `internal/tmatch/match.go::MatchDef`). The
+/// codegen-tree outputs land inside (or contain) the package `pkg`. The
 /// argument is a package path (e.g. `cmd/foo/gen`), **not** an output group
 /// name. Resolution requires the target's `def` because the output paths and
 /// their `codegen_tree` modes are only known after `Driver::parse`.
@@ -81,19 +80,19 @@ pub enum Matcher {
 
 impl Matcher {
     /// Whether package `pkg` can hold a match, decided from the package path
-    /// alone — no `list`, no `probe`, no spec or def resolution.
+    /// alone, with no `list`, no `probe` and no spec or def resolution.
     ///
     /// The tri-state is about the *whole package*, not one target:
-    /// `MatchNo` — no addr in `pkg` can match, so the package can be skipped
-    /// outright; `MatchYes` — every addr in it matches; `MatchShrug` — it
-    /// depends on the individual target.
+    /// - `MatchNo`: no addr in `pkg` can match, so the package can be skipped.
+    /// - `MatchYes`: every addr in it matches.
+    /// - `MatchShrug`: it depends on the individual target.
     ///
-    /// Only `MatchNo` is load-bearing: callers use it to prune a package
-    /// before paying for it, and every arm that cannot decide shrugs, so an
-    /// over-inclusive answer costs time and never correctness.
+    /// Only `MatchNo` must be exact: callers use it to skip a package. Every
+    /// arm that cannot decide shrugs, so an answer that includes too much
+    /// costs time and never correctness.
     pub fn matches_pkg(&self, pkg: &PkgBuf) -> MatchResult {
         match self {
-            // One addr out of the package matches — never all of them.
+            // One addr of the package matches, never all of them.
             Matcher::Addr(a) => {
                 if &a.package == pkg {
                     MatchResult::MatchShrug
@@ -134,9 +133,9 @@ impl Matcher {
         }
     }
 
-    /// Whether `self` is the whole-graph selector `//...` — a `PackagePrefix`
-    /// rooted at the empty package. Syntactic: a composite that happens to
-    /// select everything (`//... || //a/...`) is not it.
+    /// Whether `self` is the whole-graph selector `//...`: a `PackagePrefix`
+    /// rooted at the empty package. Decided from the syntax alone: a composite
+    /// that also selects everything (`//... || //a/...`) does not count.
     pub fn is_whole_graph(&self) -> bool {
         matches!(self, Matcher::PackagePrefix(p) if p.is_empty())
     }
@@ -145,15 +144,14 @@ impl Matcher {
         self.matches_listed(addr, &ListedFacts::UNKNOWN)
     }
 
-    /// Whether every node of `self` can be decided from an address alone, so
-    /// [`matches_addr`](Self::matches_addr) never shrugs and nothing about a
-    /// target need be resolved to select it.
+    /// Whether every node of `self` can be decided from an address alone. Then
+    /// [`matches_addr`](Self::matches_addr) never shrugs, and selecting a
+    /// target resolves nothing about it.
     ///
     /// [`Matcher::Label`], [`Matcher::Driver`] and [`Matcher::TreeOutputTo`]
-    /// are the ones that cannot: a label set, a driver and a target's output
-    /// paths only exist on its spec or def. Decided by node kind on the whole
-    /// tree, so a composite of allowed kinds (`//a/... && !//b/...`) still
-    /// counts.
+    /// cannot: a label set, a driver and a target's output paths only exist on
+    /// its spec or def. Decided by node kind on the whole tree, so a composite
+    /// of allowed kinds (`//a/... && !//b/...`) still counts.
     pub fn is_addr_only(&self) -> bool {
         match self {
             Matcher::Label(_) | Matcher::Driver(_) | Matcher::TreeOutputTo(_) => false,
@@ -166,11 +164,11 @@ impl Matcher {
     /// Whether `self` names `addr` outright: some [`Matcher::Addr`] equal to it,
     /// reached through `Or` and `And` but not through `Not`.
     ///
-    /// This is what tells a target asked for by name from one a selection
-    /// swept in. A named target that does not exist is the caller's error; a
-    /// swept-in candidate that does not exist was never a target (a provider's
-    /// listing is a candidate set). Syntactic: `!!//a:x` selects `//a:x`
-    /// without naming it.
+    /// This separates a target that the user asked for by name from one that a
+    /// selection found. A named target that does not exist is the caller's
+    /// error. A found candidate that does not exist is not an error, because a
+    /// provider's listing is only a candidate set. Decided from the syntax
+    /// alone: `!!//a:x` selects `//a:x` without naming it.
     pub fn names_addr(&self, addr: &Addr) -> bool {
         match self {
             Matcher::Addr(a) => a == addr,
@@ -207,8 +205,8 @@ impl Matcher {
     }
 
     /// Whether evaluating `self` can read a listed fact. A walk merges listings
-    /// only for a matcher that will act on them — an `Addr` clone and a map
-    /// entry per candidate otherwise bought nothing.
+    /// only for such a matcher, because the merge costs an `Addr` clone and a
+    /// map entry per candidate.
     pub fn reads_listed_facts(&self) -> bool {
         match self {
             Matcher::Label(_) | Matcher::Driver(_) | Matcher::TreeOutputTo(_) => true,
@@ -225,7 +223,7 @@ impl Matcher {
     /// decide Yes or No, `TreeOutputTo` decides No from `has_codegen == false`.
     /// With every field unknown it is exactly `matches_addr`. The facts are
     /// conditional on the target existing, so a Yes is a candidate and a No is
-    /// final — `Not` needs no special case, since both are exact for this one
+    /// final. `Not` needs no special case, since both are exact for this one
     /// target.
     pub fn matches_listed(&self, addr: &Addr, facts: &ListedFacts) -> MatchResult {
         match self {
@@ -319,7 +317,7 @@ mod tests {
     }
 
     /// `any` stops at the first Yes and `all` at the first No: a term after
-    /// it is never evaluated, which is what makes a cheap leading term pay.
+    /// it is never evaluated, so a cheap first term can save the costly ones.
     #[test]
     fn any_and_all_short_circuit() {
         let mut evaluated = 0;
@@ -352,10 +350,10 @@ mod tests {
         assert!(!Matcher::Not(Box::new(root)).is_whole_graph());
     }
 
-    /// What `heph run` asks `--dangerously-allow-all` for, over the expressions a user types:
-    /// bounded by a package path alone, or by a negation, is whole packages;
-    /// an address, label, driver or codegen tree anywhere in a conjunction
-    /// bounds it.
+    /// The expressions for which `heph run` asks for `--dangerously-allow-all`.
+    /// One bounded only by package paths, or by a negation, selects whole
+    /// packages. An address, label, driver or codegen tree anywhere in a
+    /// conjunction bounds it.
     #[test]
     fn selects_whole_packages_by_expression() {
         let cases = [
@@ -369,7 +367,7 @@ mod tests {
             ("//a/... && !label(slow)", true),
             ("//a:b || //c", true),
             ("label(test) || //c/...", true),
-            // Syntactic: a double negation is not seen through.
+            // Decided from the syntax alone: a double negation is not reduced.
             ("!!label(x)", true),
             ("//pkg && !//pkg:x", true),
             // A driver names a class of target, as a label does.
@@ -416,9 +414,9 @@ mod tests {
 
     #[test]
     fn only_label_driver_and_tree_output_are_not_addr_only() {
-        // Decided by node kind over the whole tree — the property `clean` and
-        // `labels` rely on to skip resolution for every form a user can write
-        // without naming a label.
+        // Decided by node kind over the whole tree. `clean` and `labels` rely
+        // on this to skip resolution for every matcher made only of addresses
+        // and package patterns.
         let everything = Matcher::PackagePrefix(PkgBuf::from(""));
         assert!(everything.is_addr_only());
         assert!(Matcher::Addr(addr("", "t")).is_addr_only());
@@ -530,8 +528,7 @@ mod tests {
         Matcher::Not(Box::new(m))
     }
 
-    /// C6 and the adversarial rows: a driver is compared whole and
-    /// case-sensitively, never by prefix.
+    /// A driver is compared whole and case-sensitively, never by prefix.
     #[test]
     fn driver_compares_whole_string() {
         use MatchResult::{MatchNo as No, MatchShrug as Shrug, MatchYes as Yes};
@@ -552,8 +549,8 @@ mod tests {
         assert_eq!(label("test").matches_listed(&a, &race), No);
     }
 
-    /// C34: a listed `""` is unknown, so `driver("")` shrugs there and is No
-    /// against every known driver.
+    /// A listed `""` is an unknown driver, so `driver("")` shrugs there. It is
+    /// No against every known driver.
     #[test]
     fn driver_empty_matches_nothing() {
         use MatchResult::{MatchNo as No, MatchShrug as Shrug};
@@ -577,8 +574,8 @@ mod tests {
         );
     }
 
-    /// C9, C10: `has_codegen == false` is a No; anything else leaves the addr
-    /// check, then the def, to decide. Never a Yes.
+    /// `has_codegen == false` is a No. With any other value the addr check
+    /// decides, then the def. Never a Yes.
     #[test]
     fn tree_output_to_reads_has_codegen() {
         use MatchResult::{MatchNo as No, MatchShrug as Shrug};
@@ -592,8 +589,8 @@ mod tests {
         assert_eq!(far.matches_listed(&a, &facts(None, None, Some(true))), No);
     }
 
-    /// C11–C15 and the empty-combinator rows: `And`/`Or`/`Not` fold
-    /// three-valued per entry.
+    /// `And`, `Or` and `Not` combine the tri-state answers for each entry,
+    /// empty combinators included.
     #[test]
     fn boolean_folds_over_listed_facts() {
         use MatchResult::{MatchNo as No, MatchShrug as Shrug, MatchYes as Yes};
@@ -608,7 +605,7 @@ mod tests {
         assert_eq!(c11.matches_listed(&a, &test), Yes);
         assert_eq!(c11.matches_listed(&a, &lib), No);
         assert_eq!(c11.matches_listed(&a, &format), No);
-        // C12: the driver decides the `And` for the others.
+        // The driver matches, but the unknown labels leave the `And` open.
         assert_eq!(c11.matches_listed(&a, &test_labels_unknown), Shrug);
         let c13 = Matcher::Or(vec![label("deploy"), driver("credential")]);
         for f in [&lib, &test, &format] {
@@ -661,7 +658,8 @@ mod tests {
         }
     }
 
-    /// C18: only a matcher with a fact-reading arm makes the walk merge.
+    /// Only a matcher with an arm that reads facts makes the walk merge
+    /// listings.
     #[test]
     fn fact_free_matcher_reads_no_facts() {
         let a = addr("pkg", "x");
@@ -830,8 +828,8 @@ mod tests {
 
     #[test]
     fn tree_output_to_addr_shrugs_when_packages_overlap() {
-        // matcher pkg `foo/gen` and target at pkg `foo` may or may not match
-        // — need def to inspect outputs.
+        // Matcher pkg `foo/gen` and a target at pkg `foo` may or may not
+        // match: only the def has the output paths.
         let a = addr("foo", "bar");
         assert_eq!(
             Matcher::TreeOutputTo(PkgBuf::from("foo/gen")).matches_addr(&a),
@@ -887,7 +885,7 @@ mod tests {
         let m = Matcher::Addr(addr("foo/bar", "baz"));
         // Its own package holds one match out of possibly many targets.
         assert_eq!(m.matches_pkg(&pkg("foo/bar")), MatchResult::MatchShrug);
-        // Nothing else can hold it — not even a parent or child package.
+        // No other package can hold it, not even a parent or child package.
         assert_eq!(m.matches_pkg(&pkg("foo")), MatchResult::MatchNo);
         assert_eq!(m.matches_pkg(&pkg("foo/bar/deep")), MatchResult::MatchNo);
         assert_eq!(m.matches_pkg(&pkg("other")), MatchResult::MatchNo);
@@ -903,9 +901,9 @@ mod tests {
 
     #[test]
     fn pkg_and_prunes_on_the_deciding_arm() {
-        // The motivating query: `label(lint) && //foo/...`. The label arm can
-        // never prune, but the package arm must still prune the whole graph
-        // outside `foo` — regardless of which arm is written first.
+        // For `label(lint) && //foo/...` the label arm can never prune. The
+        // package arm must still prune the whole graph outside `foo`,
+        // whichever arm is written first.
         let m = Matcher::And(vec![
             Matcher::Label("lint".to_string()),
             Matcher::PackagePrefix(pkg("foo")),
@@ -963,7 +961,7 @@ mod tests {
         let l = Matcher::Not(Box::new(Matcher::Label("x".to_string())));
         assert_eq!(l.matches_pkg(&pkg("foo")), MatchResult::MatchShrug);
 
-        // `!//foo:bar` must NOT prune `foo` — the package's other targets match.
+        // `!//foo:bar` must NOT prune `foo`: the package's other targets match.
         let a = Matcher::Not(Box::new(Matcher::Addr(addr("foo", "bar"))));
         assert_eq!(a.matches_pkg(&pkg("foo")), MatchResult::MatchShrug);
         assert_eq!(a.matches_pkg(&pkg("other")), MatchResult::MatchYes);

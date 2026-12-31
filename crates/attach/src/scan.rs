@@ -1,10 +1,10 @@
 //! The symbol scan: every pattern that applies to one file, over that file's
-//! bytes, in one pass (D5). Pure in (patterns, bytes), so each cache here is
-//! keyed by content and cannot go stale (I6).
+//! bytes, in one pass. The result depends only on the patterns and the bytes,
+//! so each cache here is keyed by content and cannot go stale.
 //!
-//! The caches are owned by a [`Scanner`], which the engine owns: no statics,
-//! and the counters are injectable for tests (`no_scan_outside_file_targets`
-//! reads them, I5).
+//! The caches are owned by a [`Scanner`], which the engine owns: no statics.
+//! A test can inject the counters, to check that only `file_targets` scans
+//! files (`no_scan_outside_file_targets`).
 //!
 //! | Cache | Key | Bound |
 //! | --- | --- | --- |
@@ -149,8 +149,8 @@ pub struct ScanCounters {
 }
 
 impl ScanCounters {
-    /// Calls to [`Scanner::scan`], cached or not. I5's witness: zero outside
-    /// `file_targets`.
+    /// Calls to [`Scanner::scan`], cached or not. Only `file_targets` may scan
+    /// files, so this stays zero for every other operation.
     pub fn requests(&self) -> u64 {
         self.requests.load(Ordering::Relaxed)
     }
@@ -176,7 +176,7 @@ impl ScanCounters {
     }
 }
 
-/// The scanner's bounds. [`Default`] is the spec's.
+/// The scanner's bounds. [`Default`] gives the ones in the module's table.
 #[derive(Debug, Clone, Copy)]
 pub struct ScannerConfig {
     pub pattern_entries: usize,
@@ -314,8 +314,8 @@ impl Scanner {
         (self.inner.patterns.len(), self.inner.sets.len())
     }
 
-    /// A scan of raw sources, on the calling thread: lets a test reach a
-    /// pattern validation would have refused.
+    /// A scan of raw sources, on the calling thread. It lets a test scan with
+    /// a pattern that validation refuses.
     #[cfg(test)]
     pub(crate) fn scan_sources(&self, bytes: &[u8], sources: &[Arc<str>]) -> Arc<Scan> {
         self.inner.scan_blocking(bytes, sources)

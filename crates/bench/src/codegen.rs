@@ -1,27 +1,27 @@
-//! The codegen-index checks with exact bars (spec: Tests, Bench): what the
-//! candidate's own engine must do on the codegen corpus, asserted rather than
-//! timed against a baseline, so they run on the candidate alone.
+//! The codegen-index checks with exact bars: what the candidate's own engine
+//! must do on the codegen corpus. They are asserted rather than timed against
+//! a baseline, so they run on the candidate alone.
 //!
 //! - **Warm build**: rebuilding every `copy` target after a full build commits
 //!   nothing (the index db's `generation` does not move) and takes no codegen
 //!   lock (no file appears under `<home>/lock/codegen`).
 //! - **Snapshot publish**: a publish copies its own rows, never the base and
 //!   never the rest of the overlay (it is a persistent map). A write-back
-//!   publishes twice (pending, then settled), so over a loaded base a
+//!   publishes twice (pending, then settled). So over a loaded base a
 //!   write-back of k rows copies exactly 2k entries, whatever the overlay
-//!   already holds: checked for two write-backs in a row, each on its own,
-//!   with no fold and no reload.
+//!   already holds. This is checked for two write-backs in a row, each on its
+//!   own, with no fold and no reload.
 //! - **`status` on a miss**: a microbench with 0, 1, 100 and 5,000 section
-//!   lines, interleaved; the median at 5,000 lines must be within 1.5 x the
-//!   1-line median. The gating floor is 1 line, not the spec's 0: with no
-//!   line a miss takes an early exit (~100 ns against ~1.5 µs with any line,
-//!   debug build), so a 0-line floor measures that exit, not how the section
-//!   test scales, and the ratio would fail on the exit's speed alone. The
-//!   spec's literal ratio, 5,000 lines over 0, is still measured and
-//!   reported beside the bar, never gating.
+//!   lines, interleaved. The median at 5,000 lines must be within 1.5 x the
+//!   1-line median. The gating floor is 1 line, not 0: with no line a miss
+//!   takes an early exit (~100 ns against ~1.5 µs with any line, debug
+//!   build). A 0-line floor would measure that exit, not how the section test
+//!   scales, and the ratio would fail on the exit's speed alone. The ratio of
+//!   5,000 lines over 0 is measured and reported beside the bar, and never
+//!   gates.
 //!
-//! Their timed counterparts (glob, warm build, import) are Tier B scenarios
-//! in `dist.rs`, compared against N-1 by `compare`.
+//! The timed codegen checks (glob, warm build) are Tier B scenarios in
+//! `dist.rs`, compared against N-1 by `compare`.
 
 use crate::{compare, inprocess};
 use anyhow::{Context, Result, bail, ensure};
@@ -169,10 +169,10 @@ fn rows_of(manifest: &CorpusManifest, pkg: &str) -> Result<u64> {
     u64::try_from(n).context("row count")
 }
 
-/// Over a base holding every row, write back target A then target B (both
-/// retagged so each must commit): each write-back's two publishes copy its
-/// own rows and nothing else. B's publishes land on an overlay that already
-/// holds A's rows, so a copy of the overlay would show there.
+/// Over a base holding every row, write back target A then target B, both
+/// retagged so each must commit. Each write-back's two publishes copy its own
+/// rows and nothing else. B's publishes land on an overlay that already holds
+/// A's rows, so a copy of the overlay would show there.
 async fn publish(corpus: &Path, manifest: &CorpusManifest) -> Result<Check> {
     let (a, b) = match manifest.codegen_addrs.as_slice() {
         [a, b, ..] => (a.as_str(), b.as_str()),
@@ -248,10 +248,10 @@ fn section_of(lines: usize) -> Result<String> {
 }
 
 /// `Snapshot::status` of paths no row records and no section line matches
-/// (a walk's common case), over a section of 0, 1, 100 and 5,000 lines. No
-/// db, so no fold map: the miss is the row probe plus the section test, and
-/// the bar is on how the section test scales (5,000 over 1); 5,000 over 0 is
-/// reported, not gating (module docs).
+/// (a walk's common case), over a section of 0, 1, 100 and 5,000 lines. There
+/// is no db, so no fold map: the miss is the row probe plus the section test.
+/// The bar is on how the section test scales (5,000 over 1). The ratio of
+/// 5,000 over 0 is reported and does not gate (see the module docs).
 async fn status_miss(iters: usize, rounds: usize) -> Result<Check> {
     ensure!(
         iters > 0 && rounds > 0,
@@ -334,8 +334,9 @@ fn ratio_of(top: f64, floor: f64) -> f64 {
 mod tests {
     use super::*;
 
-    /// The corpus generator copies the section markers rather than linking
-    /// walk; a drift here would make every codegen bench read a stale section.
+    /// The corpus generator has its own copy of the section markers, so that it
+    /// does not link `walk`. If the two differ, every codegen bench reads a
+    /// stale section.
     #[test]
     fn corpus_markers_are_walks() {
         use bench_corpus::{CODEGEN_BEGIN_MARKER, CODEGEN_END_MARKER};
@@ -344,8 +345,8 @@ mod tests {
         assert_eq!(CODEGEN_END_MARKER, END_MARKER);
     }
 
-    /// The microbench's section keeps the shape it was hand-formatted in: five
-    /// outputs per package, each under its attribution line.
+    /// The microbench's section lists five outputs per package, each output
+    /// under its own attribution line.
     #[test]
     fn section_of_lists_five_outputs_per_package() {
         use bench_corpus::{CODEGEN_BEGIN_MARKER, CODEGEN_END_MARKER};
@@ -368,7 +369,7 @@ mod tests {
     }
 
     /// The microbench measures every size, gates on 5,000 over 1, and reports
-    /// the spec's 5,000 over 0 beside it as not gating.
+    /// 5,000 over 0 beside it as not gating.
     #[tokio::test]
     async fn status_miss_reports_the_zero_line_ratio_without_gating_on_it() {
         let check = status_miss(50, 1).await.expect("microbench");

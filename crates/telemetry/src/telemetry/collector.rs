@@ -1,16 +1,15 @@
-//! Per-request telemetry counters.
+//! Per-process telemetry counters.
 //!
-//! A lock-free aggregator threaded through `RequestState`. The engine bumps it
-//! from the same chokepoint that emits build events ([`RequestState::emit`])
-//! plus one explicit artifact-record call per resolved target. The reporting
-//! command reads a [`TelemetrySnapshot`] at the end of a run and ships it to
-//! PostHog. Collection is always cheap (relaxed atomics); the opt-out only gates
-//! whether the snapshot is *sent*, never whether it is gathered.
+//! The engine updates them from the one function that emits build events
+//! ([`RequestState::emit`]), plus one explicit artifact-record call per resolved
+//! target. A [`TelemetrySnapshot`] is read at the end of a run and sent to
+//! PostHog. Collection is always on, and cheap (relaxed atomics). The opt-out
+//! only decides whether the snapshot is *sent*, never whether it is gathered.
 //!
-//! Artifact sizes feed a fixed power-of-two **histogram** (65 atomic buckets,
-//! constant memory regardless of artifact count) rather than a growing list, so
-//! the p99 is approximate (within a factor of 2) but the collector never holds
-//! more than a few hundred bytes even for a build with millions of artifacts.
+//! Artifact sizes go into a fixed power-of-two **histogram** of 65 atomic
+//! buckets, not into a growing list. The p99 is therefore approximate (within a
+//! factor of 2), but memory stays constant even for a build with millions of
+//! artifacts.
 //!
 //! [`RequestState::emit`]: RequestState::emit
 
@@ -29,10 +28,9 @@ fn add_signed(counter: &AtomicU64, d: i64) {
     }
 }
 
-/// Per-node counts of a parsed query `--expr` matcher tree. Filled by the
-/// command that actually parses the expression (so the real parser is the only
-/// thing that ever interprets the syntax) and folded into the collector. Counts
-/// only — never any pattern/label/addr text.
+/// Per-node counts of a parsed query `--expr` matcher tree. The command that
+/// parses the expression fills them, so only the real parser interprets the
+/// syntax. They are counts only, never any pattern/label/addr text.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct QueryExprCounts {
     pub addr: u32,
@@ -61,9 +59,9 @@ fn bucket_index(v: u64) -> usize {
     (u64::BITS - v.leading_zeros()) as usize
 }
 
-/// Inclusive upper edge of bucket `i`, reported as the percentile estimate
-/// (conservative — never undercounts a large tail). Saturates for the top bucket
-/// so `1 << 64` never overflows.
+/// Inclusive upper edge of bucket `i`, reported as the percentile estimate, so
+/// the estimate is never below the true value. Saturates for the top bucket so
+/// `1 << 64` never overflows.
 fn bucket_upper(i: usize) -> u64 {
     match i {
         0 => 0,
@@ -72,8 +70,8 @@ fn bucket_upper(i: usize) -> u64 {
 }
 
 /// Fixed-memory, lock-free power-of-two histogram. Records in O(1), reports an
-/// approximate (within a factor of 2) percentile. ~520 bytes regardless of how
-/// many values are recorded — bounds memory on builds with millions of samples.
+/// approximate (within a factor of 2) percentile. It takes about 520 bytes,
+/// however many values are recorded.
 #[derive(Debug)]
 struct AtomicHistogram {
     buckets: [AtomicU64; HISTOGRAM_BUCKETS],
@@ -92,9 +90,8 @@ impl AtomicHistogram {
         }
     }
 
-    /// Approximate nearest-rank 99th percentile: walk buckets low→high until the
-    /// cumulative count reaches the 99th-rank threshold, report that bucket's
-    /// upper edge. `0` for an empty histogram.
+    /// Approximate nearest-rank 99th percentile: the upper edge of the bucket
+    /// that holds the 99th-rank value. `0` for an empty histogram.
     fn percentile_99(&self) -> u64 {
         let counts: [u64; HISTOGRAM_BUCKETS] =
             std::array::from_fn(|i| self.buckets.get(i).map_or(0, |b| b.load(Ordering::Relaxed)));
@@ -116,23 +113,23 @@ impl AtomicHistogram {
 }
 
 /// Counters accumulated over the lifetime of the process. A single `static`
-/// instance backs the free functions in the parent module; the engine bumps it
+/// instance backs the free functions in the parent module. The engine updates it
 /// from `RequestState::emit` and `result_addr`, and the CLI reads a snapshot
-/// once, at exit. Everything is lock-free atomics — including the artifact-size
-/// histogram, which is fixed-size, so memory never grows with the build.
+/// once, at exit. Everything is lock-free and of fixed size, the histograms
+/// included, so memory never grows with the build.
 #[derive(Debug)]
 pub struct TelemetryCollector {
-    /// Targets that passed through `result_addr` — one per non-memoized resolve.
+    /// Targets that passed through `result_addr`, one per non-memoized resolve.
     targets: AtomicU64,
-    /// **Tier events, not targets** (deprecated for hit rates): a target that
-    /// misses locally and then hits a remote counts here as a local miss. Kept
-    /// under their old names so existing dashboards keep working; per-target
-    /// numbers are the `target_*` counters.
+    /// **Tier events, not targets**, so do not compute a hit rate from them: a
+    /// target that misses locally and then hits a remote counts here as a local
+    /// miss. They keep these names because existing dashboards read them. The
+    /// per-target numbers are the `target_*` counters.
     local_cache_hits: AtomicU64,
     local_cache_misses: AtomicU64,
-    /// Per-target cache outcomes, folded through `CacheCounts::delta` so they
-    /// agree with the TUI and the GitHub Actions report. A rebuilt hit has
-    /// already been moved from its hit counter to `target_misses`.
+    /// Per-target cache outcomes, computed by `CacheCounts::delta` so they agree
+    /// with the TUI and the GitHub Actions report. A rebuilt hit counts in
+    /// `target_misses`, not in its hit counter.
     target_local_hits: AtomicU64,
     target_remote_hits: AtomicU64,
     target_misses: AtomicU64,
@@ -151,18 +148,17 @@ pub struct TelemetryCollector {
     executes: AtomicU64,
     /// Targets whose hit outcome was taken back because the revision's bytes
     /// could not be read (`CacheHitRebuilt`, once per addr per request). A
-    /// subset of `target_misses`. Its meaning changed to once per addr per
-    /// request (older binaries counted per rebuilding caller), so values are
-    /// not comparable with theirs.
+    /// subset of `target_misses`. Older binaries count once per rebuilding
+    /// caller, so their values are not comparable with these.
     cache_hits_rebuilt: AtomicU64,
     /// Power-of-two histogram of per-target execute wall time (ms), for p99.
     execute_ms_histogram: AtomicHistogram,
     /// Total target count of a whole-graph (`//...`) query, when one ran. `0`
     /// means no whole-graph query was issued this process.
     graph_size: AtomicU64,
-    /// Remote (shared) cache **tier events, not targets** (deprecated for hit
-    /// rates): `remote_cache_misses` follows a `local_cache_misses` for the
-    /// same target.
+    /// Remote (shared) cache **tier events, not targets**, so do not compute a
+    /// hit rate from them: `remote_cache_misses` follows a `local_cache_misses`
+    /// for the same target.
     remote_cache_hits: AtomicU64,
     remote_cache_misses: AtomicU64,
     /// Pushes to the remote cache (one per `RemoteCacheWriteStart`).
@@ -170,8 +166,8 @@ pub struct TelemetryCollector {
     /// Approval-gated targets that asked for a decision. The rest of the
     /// approval counters partition the resolved subset of these.
     approvals_requested: AtomicU64,
-    /// Granted vs denied; their sum is at most `approvals_requested` (the
-    /// shortfall was cancelled/errored before a decision landed).
+    /// Granted vs denied. Their sum is at most `approvals_requested`: the rest
+    /// were cancelled or failed before a decision.
     approvals_granted: AtomicU64,
     approvals_denied: AtomicU64,
     /// Interactive sandbox shell sessions actually entered (`--shell`).
@@ -186,8 +182,8 @@ pub struct TelemetryCollector {
     /// The per-node counts of the `--expr` query parsed this run, if one was
     /// (recorded by the command that parses it).
     query_expr: OnceLock<QueryExprCounts>,
-    /// Interactive-TUI decision, recorded where `should_use_tui` makes it (tri-
-    /// state — see the `INTERACTIVE_*` constants).
+    /// Interactive-TUI decision, recorded where `should_use_tui` makes it. One of
+    /// the `INTERACTIVE_*` constants.
     interactive: AtomicU8,
 }
 
@@ -231,9 +227,9 @@ impl TelemetryCollector {
         }
     }
 
-    /// Fold one build event into the counters. Called from `RequestState::emit`,
-    /// the single point every progress event flows through, so the cache and
-    /// target tallies stay in lockstep with what the renderer sees.
+    /// Add one build event to the counters. Called from `RequestState::emit`,
+    /// which every progress event goes through, so the cache and target counts
+    /// agree with what the renderer sees.
     pub fn observe_event(&self, kind: &BuildEventKind) {
         if let Some(d) = CacheCounts::delta(kind) {
             add_signed(&self.target_local_hits, d.local_hits);
@@ -267,9 +263,8 @@ impl TelemetryCollector {
 
     /// Record one resolved target's artifacts: `count` is the total artifact
     /// count (including those whose size is unknown); `sizes` are the known
-    /// per-artifact `byte_size()`s. Artifact size lives on the result, not the
-    /// event stream, so this is recorded explicitly where `result_addr` produces
-    /// the `EResult`. Sizes fold into the fixed histogram — constant memory.
+    /// per-artifact `byte_size()`s. The event stream does not carry artifact
+    /// sizes, so `result_addr` calls this where it produces the `EResult`.
     pub fn record_artifacts(&self, count: u64, sizes: impl IntoIterator<Item = u64>) {
         // Most calls record nothing (a meta edge reads no outputs); skip the
         // shared RMW for those.
@@ -305,14 +300,14 @@ impl TelemetryCollector {
     }
 
     /// Record that an approval-gated target asked the user for a decision.
-    /// Bumped before the prompt so a cancelled/errored gate is still counted as
-    /// requested even though no decision follows.
+    /// Called before the prompt, so a request that is cancelled or fails still
+    /// counts as requested even though no decision follows.
     pub fn record_approval_requested(&self) {
         self.approvals_requested.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Record the resolved outcome of an approval prompt. Not called when the
-    /// gate is cancelled or errors before a decision.
+    /// Record the outcome of an approval prompt. Not called when the request is
+    /// cancelled or fails before a decision.
     pub fn record_approval_decision(&self, granted: bool) {
         let c = if granted {
             &self.approvals_granted
@@ -404,7 +399,7 @@ impl TelemetryCollector {
 #[derive(Debug, Clone, Copy)]
 pub struct TelemetrySnapshot {
     pub targets: u64,
-    /// Tier events, not targets — see the collector's field docs.
+    /// Tier events, not targets. See the collector's field docs.
     pub local_cache_hits: u64,
     pub local_cache_misses: u64,
     /// Per-target outcomes; see [`target_cache`](Self::target_cache).
@@ -422,14 +417,14 @@ pub struct TelemetrySnapshot {
     /// Targets that actually executed (cache misses); population behind the
     /// execute p99. `0` means `p99_execute_ms` is not meaningful.
     pub executes: u64,
-    /// Hit outcomes taken back and rebuilt (the revision's bytes were gone),
-    /// once per addr per request. A subset of `target_misses`. Not comparable
-    /// with older binaries', which counted it per rebuilding caller.
+    /// Hit outcomes taken back and rebuilt because the revision's bytes could
+    /// not be read, once per addr per request. A subset of `target_misses`. Not
+    /// comparable with older binaries, which count once per rebuilding caller.
     pub cache_hits_rebuilt: u64,
     /// Approximate 99th percentile per-target execute wall time (ms).
     pub p99_execute_ms: u64,
     pub graph_size: u64,
-    /// Tier events, not targets — see the collector's field docs.
+    /// Tier events, not targets. See the collector's field docs.
     pub remote_cache_hits: u64,
     pub remote_cache_misses: u64,
     pub remote_cache_writes: u64,
@@ -448,7 +443,7 @@ pub struct TelemetrySnapshot {
 }
 
 impl TelemetrySnapshot {
-    /// The per-target counters as the fold every other surface uses.
+    /// The per-target counters as the type that the TUI and the reports use.
     pub fn target_cache(&self) -> CacheCounts {
         CacheCounts::from_parts(
             self.target_local_hits,
@@ -463,9 +458,9 @@ impl TelemetrySnapshot {
 mod tests {
     use super::*;
 
-    /// The collector's atomics reach the same numbers as the shared fold, on
-    /// the shared stream — including the `LocalCacheMiss`-then-`RemoteCacheHit`
-    /// target the tier counters call a miss.
+    /// The collector's atomics reach the same numbers as `CacheCounts` for the
+    /// same events. That includes a target with a `LocalCacheMiss` and then a
+    /// `RemoteCacheHit`, which the tier counters count as a local miss.
     #[test]
     fn cache_counts_agree_across_consumers() {
         let c = TelemetryCollector::new();
@@ -486,7 +481,7 @@ mod tests {
             hcore::events::test_support::CACHE_STREAM_EXPECTED
         );
         assert_eq!(got.hit_rate(), fold.hit_rate());
-        // The tier counters keep their old meaning: every tier event once.
+        // The tier counters count every tier event once.
         let s = c.snapshot();
         assert_eq!((s.local_cache_hits, s.local_cache_misses), (2, 4));
         assert_eq!((s.remote_cache_hits, s.remote_cache_misses), (2, 1));

@@ -9,8 +9,8 @@
 //!
 //! Same seed + same params => byte-identical tree. A CI run generates the
 //! corpus once (from the PR-head generator) and points both the baseline and
-//! candidate binaries at it, so the generator never needs to be stable across
-//! commits — only within one comparison run.
+//! candidate binaries at it. So the generator must be stable within one
+//! comparison run, but not across commits.
 
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
@@ -19,8 +19,7 @@ use std::path::{Path, PathBuf};
 
 /// Minimal deterministic PRNG (SplitMix64). The generator only needs
 /// reproducible index/count selection, not cryptographic or statistical
-/// quality, so a hand-rolled generator avoids pulling in `rand` for a new,
-/// still-unreviewed crate.
+/// quality, so it does not need the `rand` crate.
 struct Rng(u64);
 
 impl Rng {
@@ -96,18 +95,17 @@ impl Default for CorpusParams {
 }
 
 /// `tools/gorepogen`, resolved relative to this crate's location in the
-/// workspace (`crates/bench-corpus/../../tools/gorepogen`) — not the
-/// process's cwd, which a CLI invocation may have anywhere. The location is
+/// workspace (`crates/bench-corpus/../../tools/gorepogen`), not to the
+/// process's cwd, which can be anywhere. The location is
 /// the build machine's, baked in: a binary run elsewhere sets
 /// [`CorpusParams::gorepogen_dir`] instead.
 pub fn default_gorepogen_dir() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tools/gorepogen")
 }
 
-/// File name `generate` persists the manifest under, inside the corpus root
-/// — so a `run` invocation in a separate process (the normal case: corpus
-/// generation and Tier A/B runs are separate `heph-bench` invocations) can
-/// recover it with [`load_manifest`].
+/// File name `generate` persists the manifest under, inside the corpus root.
+/// Corpus generation and Tier A/B runs are separate `heph-bench` processes, so
+/// a run recovers the manifest with [`load_manifest`].
 pub const MANIFEST_FILE: &str = ".bench-manifest.json";
 
 /// The workspace config file [`generate`] writes at the corpus root.
@@ -118,10 +116,9 @@ pub struct CorpusManifest {
     /// Addrs of every generated bash target, in generation order.
     pub bash_addrs: Vec<String>,
     /// Package-path prefix (for `Matcher::PackagePrefix`) covering every
-    /// generated bash package. Always `""` — bash packages sit at the corpus
-    /// root, the go subtree under `go/`, so an empty prefix matches only the
-    /// former today; kept explicit rather than assumed so callers don't have
-    /// to know that layout.
+    /// generated bash package. Always `""`, because bash packages sit at the
+    /// corpus root. An empty prefix matches every package, so it also covers
+    /// the subtree under `go/`.
     pub bash_prefix: String,
     /// Number of go packages generated under `go/` (0 if `go_packages == 0`).
     pub go_package_count: usize,
@@ -129,8 +126,8 @@ pub struct CorpusManifest {
     /// `//go/...`-shaped build against real Go packages, dlopening the real
     /// plugin cdylib.
     pub go_prefix: String,
-    /// The BUILD package directories that hold bash targets — the mutation
-    /// unit for [`incrementalize`].
+    /// The BUILD package directories that hold bash targets.
+    /// [`incrementalize`] mutates whole packages from this list.
     pub bash_packages: Vec<String>,
     /// Addrs of the codegen mode's `copy` targets, one per package that got
     /// outputs (empty when [`CorpusParams::codegen_files`] is 0).
@@ -146,7 +143,7 @@ pub struct CorpusManifest {
 /// it (`BEGIN_MARKER` in `crates/walk/src/gitignore_section.rs`). Copied rather
 /// than imported, because this crate links no heph crate; `crates/bench`, which
 /// links both, asserts the two are equal. heph finds a section by its
-/// `# BEGIN heph-generated` prefix alone, so text drift here only makes
+/// `# BEGIN heph-generated` prefix alone, so a different text here only makes
 /// `codegen gitignore --check` call the corpus stale; it never hides the section.
 pub const CODEGEN_BEGIN_MARKER: &str =
     "# BEGIN heph-generated (managed by `heph tool codegen gitignore` — do not edit)";
@@ -316,10 +313,10 @@ pub fn generate(params: &CorpusParams, root: &Path) -> Result<CorpusManifest> {
             "target(\n    name = \"t{i}\",\n    driver = \"bash\",\n"
         )
         .context("format target")?;
-        // The run body never reads dep content — dependency cost (DAG
-        // wiring, hashing, cache-key propagation) comes entirely from the
-        // `deps` field below; the script itself only needs to produce a
-        // unique, cheap output.
+        // The run body never reads dep content. All dependency cost (DAG
+        // wiring, hashing, cache-key propagation) comes from the `deps`
+        // field below; the script only needs to produce a unique, cheap
+        // output.
         writeln!(src, "    run = \"echo {i} > $OUT\",").context("format run")?;
         if !deps.is_empty() {
             let dep_list = deps
@@ -329,20 +326,18 @@ pub fn generate(params: &CorpusParams, root: &Path) -> Result<CorpusManifest> {
                 .join(", ");
             writeln!(src, "    deps = [{dep_list}],").context("format deps")?;
         }
-        // Unique per target, not a fixed "out": two sibling targets from the
-        // same package can both be deps of one downstream consumer, and the
-        // sandbox mounts each dep's output at ws/<pkg>/<out-path> — a shared
-        // literal path collides the moment that happens (caught by an actual
-        // `heph r build //...` run against the generated corpus).
+        // Unique per target, not a fixed "out": one consumer can depend on
+        // two targets of the same package, and the sandbox mounts each dep's
+        // output at ws/<pkg>/<out-path>. A shared path would collide there.
         writeln!(src, "    out = \"t{i}.out\",\n)\n").context("format out")?;
     }
 
     let (codegen_addrs, codegen_outputs) = add_codegen_targets(params.codegen_files, &mut pkg_src)?;
 
     // The corpus is a workspace, so it carries the root marker every config
-    // load requires — Tier A reads it before Tier B has written its own. An
-    // empty file is the default config. Without it every Tier A rep failed
-    // ("reading config file …/.hephconfig"), and the Perf job still went green.
+    // load requires. Tier A reads it before Tier B has written its own. An
+    // empty file is the default config. Without it every Tier A rep fails
+    // with "reading config file …/.hephconfig".
     std::fs::create_dir_all(root).with_context(|| format!("create {}", root.display()))?;
     let config = root.join(CONFIG_FILE);
     std::fs::write(&config, "").with_context(|| format!("write {}", config.display()))?;
@@ -406,12 +401,11 @@ pub fn load_manifest(root: &Path) -> Result<CorpusManifest> {
     serde_json::from_slice(&bytes).with_context(|| format!("parse {}", path.display()))
 }
 
-/// A `go/` subtree the go provider discovers from `go.mod` — generated by
-/// `tools/gorepogen` rather than hand-rolled here,
-/// so the corpus and any Go-side stress testing share one generator instead
-/// of two drifting implementations. Note gorepogen's packages are libraries
-/// (no `package main`); the go provider still builds/compiles every one,
-/// which is what exercises the real go plugin cdylib.
+/// Generate a `go/` subtree, which the go provider discovers from `go.mod`.
+/// `tools/gorepogen` writes it, so the corpus and any Go-side stress testing
+/// share one generator. Its packages are libraries (no `package main`). The go
+/// provider still compiles every one, and that exercises the real go plugin
+/// cdylib.
 fn generate_go_tree(params: &CorpusParams, root: &Path) -> Result<()> {
     // Checked here: a missing cwd fails the spawn below with the same "No
     // such file or directory" a missing `go` does.
@@ -430,7 +424,7 @@ fn generate_go_tree(params: &CorpusParams, root: &Path) -> Result<()> {
         .canonicalize()
         .with_context(|| format!("canonicalize {}", go_root.display()))?;
 
-    // `go run <dir>` does NOT make `<dir>` the module context — Go still
+    // `go run <dir>` does NOT make `<dir>` the module context. Go still
     // resolves the main module by walking up from the process's cwd, so
     // running this from the corpus root (no go.mod there) fails with "cannot
     // find main module". Run with cwd = gorepogen_dir instead, so `.`
@@ -455,10 +449,9 @@ fn generate_go_tree(params: &CorpusParams, root: &Path) -> Result<()> {
         anyhow::bail!("gorepogen exited with {status}");
     }
 
-    // Resolve third-party deps now, at generation time — not during a
-    // measured Tier B rep, and not deferred to the hermetic go toolchain's
-    // first build (which would fold network/module-cache latency into
-    // whatever scenario happens to run first).
+    // Resolve third-party deps at generation time. Otherwise the first build
+    // of the hermetic go toolchain does it, and the first measured scenario
+    // includes network and module-cache latency.
     let status = std::process::Command::new("go")
         .arg("mod")
         .arg("tidy")
@@ -474,27 +467,24 @@ fn generate_go_tree(params: &CorpusParams, root: &Path) -> Result<()> {
     Ok(())
 }
 
-/// The BUILD file [`write_go_variant_build`] installs, kept as real Starlark in
-/// this crate's source rather than a Rust string literal: it is constant, and a
-/// `.BUILD` file gets syntax highlighting, formatting and review as the language
-/// it actually is instead of one escaped `\"` at a time.
+/// The BUILD file [`write_go_variant_build`] installs. It is a file, not a Rust
+/// string literal, so that editors highlight and format it as Starlark.
 const GO_VARIANT_BUILD: &str = include_str!("./go_variant.BUILD");
 
 /// Declare the `host` Go build variant at the corpus module root.
 ///
 /// The go provider has **no implicit default variant**: `ProviderInner::list`
 /// emits no build targets for a package with no variant in ancestry. Without
-/// this file the whole `go/` subtree lists nothing, so a Tier B scenario
-/// matched zero targets, built nothing, and still exited 0 — a perf gate that
-/// reads as passing while timing only package discovery.
+/// this file the whole `go/` subtree lists nothing. A Tier B scenario then
+/// matches zero targets, builds nothing, and still exits 0: the perf gate
+/// passes while it times only package discovery.
 ///
-/// The platform is resolved by `heph.core.os()` / `heph.core.arch()` at BUILD
-/// evaluation time rather than baked in here. Two reasons: this crate promises
-/// `same seed + same params => byte-identical tree`, which a host-dependent
-/// literal would break; and the same generated corpus can then be measured on
-/// any of the three supported targets without regenerating it. Both builtins
-/// already return canonical Go naming (`darwin`/`linux`, `arm64`/`amd64`), so
-/// they drop straight into the variant's factors.
+/// `heph.core.os()` / `heph.core.arch()` resolve the platform at BUILD
+/// evaluation time. A literal written here would depend on the host and break
+/// the promise `same seed + same params => byte-identical tree`. It would also
+/// tie the corpus to one of the three supported targets. Both builtins return
+/// canonical Go names (`darwin`/`linux`, `arm64`/`amd64`), which the variant's
+/// factors take as they are.
 ///
 /// Written after `go mod tidy` so a stray BUILD file is never in the tree while
 /// the go tooling walks it.
@@ -516,9 +506,9 @@ fn fraction_count(len: usize, fraction: f64) -> usize {
     (((len as f64) * fraction.clamp(0.0, 1.0)).ceil() as usize).min(len)
 }
 
-/// Mutate a deterministic fraction of the generated bash packages (rewrite
-/// each target's `run` line) so a re-run busts the cache for just that
-/// fraction — the incremental scenario's "one file changed" step.
+/// Mutate a deterministic fraction of the generated bash packages: append a
+/// trailing comment to the BUILD file of each. This is the edit step of the
+/// incremental scenario.
 pub fn incrementalize(
     manifest: &CorpusManifest,
     root: &Path,
@@ -635,8 +625,8 @@ mod tests {
         super::write_go_variant_build(dir.path()).expect("write BUILD");
         let got = std::fs::read_to_string(dir.path().join("BUILD")).expect("read BUILD");
 
-        // These three are what make the subtree list any build target at all —
-        // the go provider has no implicit default variant.
+        // Without these three the subtree lists no build target at all: the
+        // go provider has no implicit default variant.
         assert!(got.contains("provider_state("), "{got}");
         assert!(got.contains(r#"provider = "go""#), "{got}");
         assert!(got.contains(r#""host""#), "{got}");
@@ -713,10 +703,9 @@ mod tests {
         let manifest = generate(&params, dir.path()).expect("generate");
         assert_eq!(manifest.bash_addrs.len(), 200);
 
-        // Every referenced dep addr must name a target generated in an
-        // earlier layer (i < its own index is not guaranteed by addr alone,
-        // but every addr referenced must exist in the manifest — proves no
-        // dangling deps).
+        // Every referenced dep addr must exist in the manifest. This does not
+        // check that the dep is in an earlier layer: an addr does not say
+        // which layer it is in.
         let known: std::collections::HashSet<_> = manifest.bash_addrs.iter().collect();
         for pkg in &manifest.bash_packages {
             let src =
@@ -729,14 +718,10 @@ mod tests {
         }
     }
 
-    // Ignored like `cache_load`/FUSE e2e: `go mod tidy` over gorepogen's
-    // output needs network (or a warm module cache) for its k8s.io/etc
-    // third-party imports. Not run by `tst`; run manually with `--ignored`
-    // when touching the go-subtree path.
-    /// Codegen mode at the bench shape: 5,000 outputs over 1,000 packages, a
-    /// `copy` target per package, and a section that is exactly one
-    /// attribution line plus one pattern per output, sorted, between the
-    /// markers, each pattern naming an output its package's BUILD declares.
+    /// Codegen mode at the bench shape: 5,003 outputs over 1,000 packages, with
+    /// a `copy` target per package. Between the markers, the section has
+    /// exactly one attribution line and one pattern per output, sorted. Each
+    /// pattern names an output its package's BUILD declares.
     #[test]
     fn codegen_mode_writes_one_section_line_per_copy_output() {
         let params = CorpusParams {
@@ -805,8 +790,8 @@ mod tests {
         );
     }
 
-    /// Off by default: no `.gitignore`, no copy target, and the BUILD files
-    /// are the ones the corpus has always produced.
+    /// Off by default: no `.gitignore`, no copy target, and nothing about
+    /// codegen in the BUILD files.
     #[test]
     fn codegen_mode_is_off_by_default() {
         let params = CorpusParams {
@@ -871,6 +856,8 @@ mod tests {
         retag_codegen(dir.path(), "pkg2", "x-").expect_err("pkg2 has no codegen target");
     }
 
+    /// Run this by hand with `--ignored` after a change to the go subtree. It
+    /// needs network, or a warm Go module cache.
     #[test]
     #[ignore = "needs network for `go mod tidy` on gorepogen's third-party imports"]
     fn go_tree_produces_requested_package_count() {
@@ -889,12 +876,11 @@ mod tests {
         assert!(dir.path().join("go/go.mod").is_file());
     }
 
-    /// The deep-graph shape the memoizer redesign's bench gate runs against:
-    /// one target per layer, exactly one dep each — a 200-deep linear chain.
-    /// Depth is the point (the stack-overflow and depth-serialization
-    /// pathologies scale with it), so the chain being unbroken is asserted,
-    /// not assumed: with `fan_out = 1` every non-root layer picks exactly one
-    /// dep from the layer below.
+    /// A deep graph: one target per layer with exactly one dep each, so a
+    /// linear chain 200 deep. Stack overflows and work serialized by depth get
+    /// worse with depth, so the test asserts that the chain is unbroken: with
+    /// `fan_out = 1` every non-root layer picks exactly one dep from the layer
+    /// below.
     #[test]
     fn generate_supports_a_deep_thin_chain_corpus() {
         let params = CorpusParams {

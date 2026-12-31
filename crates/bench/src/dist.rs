@@ -1,17 +1,17 @@
 //! Tier B: the real, prebuilt `heph` binary spawned as a child process,
-//! dlopening the real `go` plugin cdylib — the seam `crates/bin-e2e` exists
-//! to cover and an in-process test structurally cannot reach.
+//! dlopening the real `go` plugin cdylib. `crates/bin-e2e` covers the same
+//! path, which an in-process test cannot reach.
 //!
 //! Only prebuilt artifacts are used, located the same way
 //! `crates/bin-e2e/tests/common/mod.rs`'s `Dist` does: a normalized
 //! directory (`heph`, `plugin-<name>.<ext>`), never rebuilt here.
 //!
 //! Unlike Tier A, the thing under test here (the real `heph` binary) is
-//! already a prebuilt artifact on both sides, and the code driving it
-//! (this module) is always the current checkout's own — there is no
-//! per-commit "subject" binary to keep a stable contract with. `prepare`/
-//! `measure_once` still split the same way as `inprocess`'s for a uniform
-//! orchestrator shape, not because a compatibility seam requires it here.
+//! already a prebuilt artifact on both sides, and the code driving it (this
+//! module) is always the current checkout's own. So there is no per-commit
+//! "subject" binary to keep a stable contract with. `prepare` and
+//! `measure_once` are split as in `inprocess` only so that both orchestrators
+//! have the same shape.
 
 use crate::inprocess::{cache_dir, side_home, wipe_cache};
 use anyhow::{Context, Result, bail};
@@ -29,8 +29,8 @@ const DYLIB_EXT: &str = if cfg!(target_os = "macos") {
 
 pub struct Dist {
     root: PathBuf,
-    /// The go plugin's manifest, written into `root` on first use: the probe
-    /// behind it spawns `heph`, which every rep need not pay again.
+    /// The go plugin's manifest, written into `root` on first use and kept,
+    /// because writing it spawns `heph` to probe the library.
     go_manifest: std::sync::OnceLock<PathBuf>,
 }
 
@@ -40,10 +40,9 @@ impl Dist {
         if !heph.is_file() {
             bail!("{} does not contain a `heph` binary", dir.display());
         }
-        // Absolute: `build_go_tree` spawns `heph` with `current_dir(corpus)`,
-        // so a relative `--dist` path (the common case — CI passes plain
-        // `candidate-dist`) would silently resolve against the corpus dir
-        // instead of the caller's cwd once that happens.
+        // Absolute: `build_go_tree` spawns `heph` with `current_dir(corpus)`.
+        // A relative `--dist` path (CI passes plain `candidate-dist`) would
+        // then resolve against the corpus dir instead of the caller's cwd.
         let root = dir
             .canonicalize()
             .with_context(|| format!("canonicalize {}", dir.display()))?;
@@ -80,8 +79,8 @@ fn host_arch() -> &'static str {
 
 /// What `heph tool probe-native` prints: what the library requires of
 /// `core.native`, and the component kinds its `create` returns. Each of the two
-/// builds has a heph of its own, so either form comes: a heph from before
-/// `requires` prints `abi` for every library.
+/// builds has its own heph, so both forms must parse: an older heph, which
+/// does not know `requires`, prints `abi` for every library.
 #[derive(serde::Deserialize)]
 struct NativeProbe {
     #[serde(alias = "abi")]
@@ -147,10 +146,10 @@ fn write_go_manifest(dist: &Dist) -> Result<PathBuf> {
     Ok(manifest_path)
 }
 
-/// Write the go-plugin manifest + a `.hephconfig` pointing at it, into
-/// `corpus` — a real config a real `heph` invocation loads, forcing the
-/// dlopen + ABI-negotiation + store path. `corpus` must already be
-/// absolute (see `Dist::locate`'s comment for why).
+/// Write the go plugin's manifest if it is not there yet, and a `.hephconfig`
+/// pointing at it into `corpus`. With it a `heph` run opens the library,
+/// agrees on a protocol with it and goes through the plugin store. `corpus`
+/// must already be absolute (see `Dist::locate`'s comment for why).
 fn write_go_config(corpus: &Path, dist: &Dist) -> Result<()> {
     let manifest_path = match dist.go_manifest.get() {
         Some(path) => path.clone(),
@@ -167,16 +166,15 @@ fn write_go_config(corpus: &Path, dist: &Dist) -> Result<()> {
 }
 
 /// The `.hephconfig` Tier B runs under. Every `builtin:` here must be one the
-/// shipped `heph` registers (`bootstrap::register_builtin_factories`) — an
+/// shipped `heph` registers (`bootstrap::register_builtin_factories`). An
 /// unknown one fails `prepare` before a single target runs; the test below
 /// holds that.
 ///
-/// `gotool: host` — the go provider requires an explicit choice (host /
-/// pinned version / a toolchain-producing target) and has no default.
-/// `host` uses the Go `actions/setup-go` already installed for
-/// `tools/gorepogen`, so this stays offline and pays no extra hermetic-
-/// SDK download — same choice `bin-e2e`'s own go-plugin fixture makes,
-/// and for the same reason.
+/// The go provider has no default for `gotool`: it requires a choice between
+/// the host's Go, a pinned version and a target that produces a toolchain.
+/// `host` uses the Go that `actions/setup-go` already installed for
+/// `tools/gorepogen`, so this stays offline and downloads no hermetic SDK.
+/// `bin-e2e`'s own go-plugin fixture uses `host` for the same reason.
 ///
 /// `bash` is not optional: the go provider's generated targets (stdlib
 /// `build_lib` included) are bash-driven.
@@ -247,9 +245,9 @@ impl Scenario {
 }
 
 /// The label carried by the go plugin's compile targets (`build_lib`,
-/// `build_test`, `build_xtest`). NOT `build` — that is a *target name* in the go
-/// provider, not a label, and the bare `//pkg:build` magic group only resolves
-/// for a `package main`, which this corpus has none of.
+/// `build_test`, `build_xtest`). It is not `build`, which is a *target name* in
+/// the go provider. The bare `//pkg:build` group only resolves for a
+/// `package main`, and this corpus has none.
 const GO_BUILD_LABEL: &str = "go-build";
 
 /// Number of targets `heph` reported matching, parsed from its `matched N
@@ -296,10 +294,9 @@ fn run_heph(dist: &Dist, corpus: &Path, args: &[&str]) -> Result<(f64, String)> 
 
 fn build_go_tree(dist: &Dist, corpus: &Path) -> Result<f64> {
     let (ms, stderr) = run_heph(dist, corpus, &["r", GO_BUILD_LABEL, "//go/..."])?;
-    // A selection that matches nothing still exits 0, so without this a broken
-    // corpus or a renamed label reads as a passing — and very fast — benchmark.
-    // That is not hypothetical: this scenario spent its whole life matching zero
-    // targets and timing only package discovery.
+    // A selection that matches nothing still exits 0. Without this check, a
+    // broken corpus or a renamed label reads as a passing and very fast
+    // benchmark, which times only package discovery.
     match matched_targets(&stderr) {
         Some(0) | None => bail!(
             "heph r {GO_BUILD_LABEL} //go/... matched no targets — the corpus built nothing, so \
@@ -363,9 +360,9 @@ pub(crate) fn write_codegen_config(corpus: &Path) -> Result<()> {
 }
 
 /// The codegen config for `dist`'s binary, with its own home
-/// ([`side_home`]): in a shared one the baseline's prepare also deleted the
-/// candidate's `<home>/codegen` db. Written before each of its prepares and reps, so
-/// `cache_dir` resolves the home of the binary about to run.
+/// ([`side_home`]): in a shared one, the baseline's prepare would delete the
+/// candidate's `<home>/codegen` db. Written before each of its prepares and
+/// reps, so `cache_dir` resolves the home of the binary about to run.
 fn write_dist_codegen_config(dist: &Dist, corpus: &Path) -> Result<()> {
     let config = format!("{CODEGEN_CONFIG}homeDir: {}\n", side_home(&dist.root));
     std::fs::write(corpus.join(".hephconfig"), config).context("write .hephconfig")
@@ -409,7 +406,8 @@ fn check_index_rows(corpus: &Path, home: &Path, expected: usize) -> Result<()> {
 }
 
 /// Codegen scenarios' prepare: a wiped home and one full build of every
-/// `copy` target, which writes the files back and records (N-1: stamps) them.
+/// `copy` target, which writes the files back and records them. A baseline
+/// that has no codegen index stamps the files instead.
 fn prepare_codegen(dist: &Dist, corpus: &Path, manifest: &CorpusManifest) -> Result<()> {
     write_dist_codegen_config(dist, corpus)?;
     if manifest.codegen_addrs.is_empty() {
@@ -443,9 +441,8 @@ fn measure_codegen(
     }
 }
 
-/// `corpus` must already be absolute (canonicalize before calling — see
-/// `write_go_config`'s comment on why a relative path breaks once `heph`
-/// runs with `current_dir(corpus)`).
+/// `corpus` must already be absolute, so canonicalize it before calling. A
+/// relative path breaks because `heph` runs with `current_dir(corpus)`.
 pub fn prepare(
     dist: &Dist,
     corpus: &Path,
@@ -467,9 +464,8 @@ pub fn prepare(
 /// every round edits the same files.
 pub fn mutate(corpus: &Path, scenario: Scenario, seed: u64) -> Result<()> {
     if let Scenario::Incremental = scenario {
-        // Mutates the go/ subtree being built here, not the bash pkgN
-        // packages `bench_corpus::incrementalize` touches — Tier B only
-        // builds `//go/...`.
+        // Tier B only builds `//go/...`, so this edits the go/ subtree, not
+        // the bash pkgN packages that `bench_corpus::incrementalize` edits.
         bench_corpus::incrementalize_go(&corpus.join("go"), 0.01, 0xDEC1 ^ seed)
             .context("mutate go corpus for incremental scenario")?;
     }
@@ -504,7 +500,8 @@ pub fn measure_once(
 mod tests {
     use super::matched_targets;
 
-    /// Of a heph from before `requires`, and of one that has it.
+    /// The probe of a heph that prints `abi`, and of one that prints
+    /// `requires`.
     #[test]
     fn either_probe_is_what_the_manifest_requires() {
         use std::os::unix::fs::PermissionsExt as _;
@@ -536,8 +533,8 @@ mod tests {
     }
 
     /// Two binaries get two homes, each pruned from every walk by its
-    /// `.heph` prefix, and the written config resolves `cache_dir` to the
-    /// home of the binary it was written for: a baseline prepare's wipe
+    /// `.heph` prefix. The written config resolves `cache_dir` to the home of
+    /// the binary it was written for, so the wipe in a baseline's prepare
     /// cannot reach the candidate's db.
     #[test]
     fn each_binary_gets_its_own_home() {
@@ -627,7 +624,7 @@ mod tests {
 
     #[test]
     fn a_zero_match_is_reported_as_zero_not_as_absent() {
-        // The whole point of the guard: this run exits 0 and must still fail.
+        // Such a run exits 0, and the benchmark must still fail on it.
         assert_eq!(matched_targets(" INFO matched 0 targets\n"), Some(0));
     }
 
@@ -637,8 +634,8 @@ mod tests {
     }
 
     /// Every `builtin:` in the generated config must be one `heph` registers.
-    /// Removing the `sh` driver left `builtin: sh` here, and Tier B failed at
-    /// `prepare` on every master push with `unknown builtin plugin 'sh'`.
+    /// Without this, removing a builtin from heph and not from this config
+    /// makes every Tier B run fail at `prepare` with `unknown builtin plugin`.
     #[tokio::test]
     async fn generated_config_names_only_registered_builtins() {
         use heph::engine::config_yaml::{self, PluginIdentifier};
@@ -661,9 +658,9 @@ mod tests {
         heph::commands::bootstrap::register_builtin_factories(&mut e, dir.path())
             .expect("register");
 
-        // Through the path a run takes. The manifest entries point at the
-        // prepared dist's plugins, which a unit test has none of: only the
-        // builtins are applied.
+        // Through the path a run takes. Only the builtins are applied, because
+        // the manifest entry points at a dist's plugin, which a unit test does
+        // not have.
         let builtins: Vec<_> = file
             .plugins
             .iter()

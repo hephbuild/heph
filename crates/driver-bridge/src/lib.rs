@@ -1,9 +1,10 @@
-//! Engine-side managed-driver orchestration: the `ManagedDriverBridge` that
-//! materializes a sandbox (FUSE overlay or OS copy) and dispatches to the inner
-//! `ManagedDriver`, plus the FUSE backend (`ManagedDriverFuse`). This is the
-//! crate that links `fuser`/libfuse; the contract-level `heph-driver-support` —
-//! and therefore every plugin that merely *implements* `ManagedDriver` — stays
-//! fuse-free. The engine wires the bridge via `Engine::new_managed_driver`.
+//! How the engine runs a managed driver. The `ManagedDriverBridge` creates a
+//! sandbox (FUSE overlay or OS copy) and calls the inner `ManagedDriver`. The
+//! FUSE backend is `ManagedDriverFuse`.
+//!
+//! This crate links `fuser`/libfuse. The `driver-support` crate, and so every
+//! plugin that only *implements* `ManagedDriver`, does not. The engine creates
+//! the bridge with `Engine::new_managed_driver`.
 #![cfg_attr(
     test,
     expect(

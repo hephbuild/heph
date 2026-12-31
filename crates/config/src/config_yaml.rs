@@ -9,18 +9,18 @@ use crate::cache_uri::shown_cache_uri;
 use crate::options::Options;
 
 /// Default cap on in-flight requests to one remote cache (object_store
-/// `LimitStore`). Lives here because the YAML layer applies it as the default for
-/// an omitted `concurrency`; the engine re-exports it for its own callers.
+/// `LimitStore`), used when `concurrency` is omitted.
 ///
-/// This is an aggregate ceiling shared across *every* target's pull/push, not a
-/// per-target limit — the engine's own parallelism already bounds how many
-/// targets pull at once. The old value of 10 throttled a wide fan-out of small
-/// blobs to a crawl (and a few stalled reads could pin all 10 permits and starve
-/// the rest). It only exists to stop a runaway from opening unbounded
-/// connections; since a store on HTTP/2 goes through the `NegotiatingConnector` (many
-/// streams over ten connections, each taking 100 requests at a time on the large
-/// stores), a high ceiling is safe. The Go (v0) cache had
-/// no such store-level cap at all.
+/// This is one ceiling shared by the pulls and pushes of *every* target, not a
+/// limit per target. The engine's own parallelism already bounds how many
+/// targets pull at once. The cap only stops a runaway from opening unbounded
+/// connections.
+///
+/// Do not lower it much. At 10, a wide fan-out of small blobs is very slow, and
+/// a few stalled reads can hold all the permits and starve the rest. A high
+/// ceiling is safe, because a store on HTTP/2 goes through the
+/// `NegotiatingConnector`: many streams over ten connections, each taking 100
+/// requests at a time on the large stores.
 pub const DEFAULT_CACHE_CONCURRENCY: usize = 256;
 
 /// The `.hephconfig` file. Its [`JsonSchema`] is what `heph tool config-schema`
@@ -30,22 +30,21 @@ pub const DEFAULT_CACHE_CONCURRENCY: usize = 256;
 #[derive(Debug, Deserialize, Default, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 #[schemars(
-    // What yaml-language-server shows as the hover heading and in type
-    // errors (`object(.hephconfig)`); the Rust name would leak otherwise.
+    // yaml-language-server shows this as the hover heading and in type errors
+    // (`object(.hephconfig)`). Without it, the user sees the Rust name.
     title = ".hephconfig",
     description = "heph workspace configuration: the base `.hephconfig`, or a profile \
                    (`<profile>.hephconfig`) laid over it."
 )]
 pub struct ConfigYaml {
-    /// Pinned heph version (or, in future, a version constraint) this workspace
-    /// expects. When set and it differs from the running binary, the self-upgrade
-    /// check downloads the pinned release and re-execs into it. Omit to disable
-    /// self-upgrade for the workspace.
+    /// The heph version this workspace expects. When it differs from the running
+    /// binary, the self-upgrade check downloads that release and re-execs into
+    /// it. Omit it to disable self-upgrade for the workspace.
     ///
-    /// **Mirrored in [`VersionPin`]**, which is what self-upgrade actually reads —
-    /// change this field's name or type and you must change that one too, or the
-    /// pin silently reads as absent and the workspace stays on the wrong binary.
-    /// It is a frozen wire contract; see [`VersionPin`] before retyping it.
+    /// **Mirrored in [`VersionPin`]**, which is what self-upgrade reads. If the
+    /// two differ in name or type, the pin silently reads as absent and the
+    /// workspace stays on the wrong binary. Both are a frozen wire contract: read
+    /// [`VersionPin`] before you change the type.
     #[schemars(
         description = "The heph version this workspace expects, e.g. `v1.2.3`. When it differs \
                        from the running binary, heph downloads that release and re-execs into \
@@ -58,7 +57,7 @@ pub struct ConfigYaml {
     /// (`heph_<os>_<arch>`); a non-empty flavour downloads `heph_<flavour>_<os>_<arch>`
     /// (e.g. `heph_debug_darwin_arm64`) instead.
     ///
-    /// Mirrored in [`VersionPin`] — see the note on [`version`](Self::version).
+    /// Mirrored in [`VersionPin`]; see the note on [`version`](Self::version).
     #[schemars(
         description = "Release flavour to pin `version` to, e.g. `debug`. Omitted is the default \
                        build (`heph_<os>_<arch>`); a flavour downloads \
@@ -82,10 +81,10 @@ pub struct ConfigYaml {
     )]
     #[serde(default)]
     pub home_dir: Option<PathBuf>,
-    /// Every provider/driver — built-in or external — is declared as a single
-    /// `plugin`. A `builtin:` entry selects a compiled-in plugin by name; a
-    /// `path:`/`url:` entry points at a `plugin-*.json` manifest for a loadable
-    /// cdylib. Each carries an `options:` map passed to plugin construction.
+    /// The plugins, which provide every provider and driver. A `builtin:` entry
+    /// selects a compiled-in plugin by name. A `path:` or `url:` entry points at
+    /// the `plugin-*.json` manifest of an external one. Each entry has an
+    /// `options:` map that is passed to the construction of the plugin.
     #[schemars(
         description = "The plugins this workspace loads: every provider and driver comes from \
                        one. `builtin:` names one compiled into heph; `path:` or `url:` points at \
@@ -149,11 +148,11 @@ pub struct ConfigYaml {
 
 /// `resources:` in `.hephconfig`: pool name to its [`PoolDecl`], as written.
 ///
-/// Names, units and the shape are checked while parsing; a value is checked
-/// against its unit there too when the file itself fixes the unit (a builtin,
-/// or `unit:` written), and always by [`resolve`](Self::resolve) once the
-/// profiles are merged, so a typo fails the config load rather than the first
-/// target that reaches the pool.
+/// Parsing checks the names, the units and the shape. It also checks a value
+/// against its unit when the file itself fixes the unit (a builtin, or `unit:`
+/// written). [`resolve`](Self::resolve) checks every value once the profiles are
+/// merged. So a typo fails the config load, not the first target that needs the
+/// pool.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct ResourcesConfig(pub BTreeMap<String, PoolDecl>);
 
@@ -169,8 +168,8 @@ pub struct PoolDecl {
 impl ResourcesConfig {
     /// Refuse `other` changing the unit of a pool `self` declares. A pool
     /// `self` wrote without a unit has its default one (`slots: 2` is a
-    /// `count` pool), so a later `{unit: bytes}` changes it; a later value
-    /// without a unit keeps whatever `self` has.
+    /// `count` pool), so a later `{unit: bytes}` changes it and is refused. A
+    /// later value without a unit keeps the unit `self` has.
     pub fn check_merge(&self, other: &Self) -> anyhow::Result<()> {
         for (name, decl) in &other.0 {
             let base = self.0.get(name).map(|d| {
@@ -190,8 +189,8 @@ impl ResourcesConfig {
     }
 
     /// Lay `other` over `self` per pool and per field: a profile that sets
-    /// only `value` keeps the base's `unit`. Unit conflicts are
-    /// [`check_merge`](Self::check_merge)'s.
+    /// only `value` keeps the base's `unit`. This does not check for a unit
+    /// conflict; [`check_merge`](Self::check_merge) does.
     pub fn merge(&mut self, other: Self) {
         for (name, decl) in other.0 {
             let base = self.0.entry(name).or_default();
@@ -271,12 +270,12 @@ enum PoolValue {
 const POOL_VALUE_EXPECTING: &str =
     "an amount (2, 0.5, \"24G\", \"50%\") or {unit: <count|cpu|bytes>, value: <amount>}";
 
-// Hand-rolled rather than `untagged`: a mapping is always the `{unit, value}`
+// Handwritten rather than `untagged`: a mapping is always the `{unit, value}`
 // form, so its own error (an unknown field, by name) reaches the user instead
 // of untagged's "matched no variant".
 //
-// What `untagged` accepted still loads: serde derive also reads a struct from a
-// sequence, so `[count, 2]` (and `[]`) is `{unit: count, value: 2}`.
+// A sequence must load too, because older configs may hold one: `[count, 2]` is
+// `{unit: count, value: 2}`, and `[]` sets neither.
 impl<'de> Deserialize<'de> for PoolValue {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::Error as _;
@@ -286,11 +285,12 @@ impl<'de> Deserialize<'de> for PoolValue {
                 .map(Self::Full)
                 .map_err(D::Error::custom);
         }
-        // Which form failed says less than what was expected.
+        // The error says what was expected, which helps more than which form
+        // failed.
         let expecting = |_: serde_yaml::Error| D::Error::custom(POOL_VALUE_EXPECTING);
         match value {
-            // A `Value` reads a struct only from a mapping, so the sequence
-            // is handed to the struct as one, as `untagged` did; a third
+            // A `Value` reads a struct only from a mapping, so a
+            // `SeqDeserializer` gives the sequence to the struct. A third
             // element is refused.
             serde_yaml::Value::Sequence(items) => {
                 let seq = serde::de::value::SeqDeserializer::<_, serde_yaml::Error>::new(
@@ -354,8 +354,9 @@ impl PoolValue {
                 (unit, value.map(Scalar::into_text))
             }
         };
-        // Checked now when this file fixes the unit; a shorthand custom pool's
-        // unit may come from another file, so `resolve` checks it.
+        // Check the value here only when this file fixes the unit. The unit of a
+        // custom pool in shorthand may come from another file, so `resolve`
+        // checks that value.
         if unit.is_some() || hcore::capacity::Unit::of_builtin(name).is_some() {
             hcore::capacity::PoolSpec::from_written(name, unit, value.as_deref())?;
         }
@@ -366,34 +367,35 @@ impl PoolValue {
 /// One resolved named remote cache: `caches: { name: { uri, read, write } }`.
 ///
 /// `uri` selects the backend by scheme. The core serves `http(s)://`, plus
-/// `memory://` and `file://` for tests/local use; every other scheme is served
+/// `memory://` and `file://` for tests/local use. Every other scheme is served
 /// by the plugin backend that declares it, which must be listed under
 /// `plugins:` (`heph tool plugin list` lists the schemes each configured plugin
 /// serves). Parsing never checks that: a scheme no plugin declares fails when
-/// the engine starts. `read`/`write` gate whether the cache is consulted on
-/// lookups and pushed to on writes; both default to `true`.
+/// the engine starts. `read` says whether lookups consult the cache, and `write`
+/// whether writes push to it. Both default to `true`.
 ///
 /// A plugin backend reads its credentials from the environment, in the
-/// plugin, not here. When the ambient environment belongs to something other
-/// than the cache — a real cloud key the build itself needs, while the cache
-/// lives elsewhere — the credentials can come from heph's own namespaces
-/// instead: the backend kind's (the plugin declares it; `HEPH_HTTP_*` for
-/// `http(s)://`) for every cache of that kind, or `HEPH_CACHE_<NAME>_*` for
-/// this one cache alone, where `<NAME>` is its key here uppercased with
-/// everything a shell cannot spell flattened to `_`. Two caches of the same
-/// kind in two different accounts is what the second form is for.
+/// plugin, not here. The ambient environment may belong to something other than
+/// the cache, for example a cloud key that the build itself needs. The
+/// credentials can then come from one of heph's own namespaces:
 ///
-/// The most specific namespace that says anything configures the store, alone:
-/// the sources never merge, so a leftover session token cannot ride along
-/// with a static key pair. `endpoint`/`region` below still win over all of them.
+/// - The namespace of the backend kind, for every cache of that kind. The plugin
+///   declares it; it is `HEPH_HTTP_*` for `http(s)://`.
+/// - `HEPH_CACHE_<NAME>_*`, for this one cache. `<NAME>` is its key here in
+///   uppercase, with `_` for each character a shell name cannot hold. Use it for
+///   two caches of the same kind in two different accounts.
+///
+/// Only the most specific namespace that sets anything configures the store. The
+/// sources never merge, so a leftover session token cannot be combined with a
+/// static key pair. `endpoint`/`region` below still win over all of them.
 ///
 /// `endpoint`/`region` reach the cache's backend plugin as the options of the
-/// same names, read as that plugin documents (e.g. a store-compatible service
-/// on another host: the URI still names the bucket and prefix, the endpoint
-/// names the host to talk to). A backend that takes no such option refuses
+/// same names, read as that plugin documents. For a compatible service on
+/// another host, the URI still names the bucket and prefix, and the endpoint
+/// names the host to talk to. A backend that takes no such option refuses
 /// the cache; core's own schemes take neither.
 ///
-/// Produced from one or more layered [`RemoteCacheConfigPatch`]es — see
+/// Produced from one or more layered [`RemoteCacheConfigPatch`]es, see
 /// [`ConfigYaml::resolved_caches`].
 #[derive(Clone, PartialEq, Eq)]
 pub struct RemoteCacheConfig {
@@ -401,7 +403,8 @@ pub struct RemoteCacheConfig {
     pub read: bool,
     pub write: bool,
     /// Max in-flight requests to this cache (object_store `LimitStore`). Caps how
-    /// many connections a wide build fan-out opens at once. Defaults to 10.
+    /// many connections a wide build fan-out opens at once. Defaults to
+    /// [`DEFAULT_CACHE_CONCURRENCY`].
     pub concurrency: usize,
     /// The backend's `endpoint` option: the base URL of the service to talk
     /// to, e.g. `http://localhost:9000`. Passed to the cache's backend plugin;
@@ -412,13 +415,14 @@ pub struct RemoteCacheConfig {
     pub region: Option<String>,
     /// The address of a credential (`//auth:cache`) whose material signs this
     /// cache's requests. Fetched at the cache's first remote lookup, not at
-    /// startup; a cache whose credential cannot be acquired is skipped for the
-    /// run and the build goes on. A target the credential needs that fails to
-    /// build stops the build. Unset: the environment, as above.
+    /// startup. A cache whose credential cannot be acquired is skipped for the
+    /// run and the build goes on. But if a target that the credential needs
+    /// fails to build, the build stops. When unset, the credentials come from
+    /// the environment, as described on this type.
     pub credential: Option<String>,
 }
 
-/// The URI and the endpoint without what may be a password
+/// Shows the URI and the endpoint without the parts that may be a password
 /// ([`shown_cache_uri`]).
 impl fmt::Debug for RemoteCacheConfig {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -443,7 +447,7 @@ impl fmt::Debug for RemoteCacheConfig {
     }
 }
 
-/// As [`RemoteCacheConfig`]'s.
+/// Hides what may be a password, as for [`RemoteCacheConfig`].
 impl fmt::Debug for RemoteCacheConfigPatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let Self {
@@ -467,9 +471,9 @@ impl fmt::Debug for RemoteCacheConfigPatch {
     }
 }
 
-/// Reads [`ConfigYaml::caches`]. The likely slip, a URI where an entry or the
-/// whole map belongs, is refused here: serde's own error quotes the string,
-/// which may hold a password.
+/// Reads [`ConfigYaml::caches`]. A likely mistake is a URI where an entry or the
+/// whole map belongs. It is refused here, because serde's own error quotes the
+/// string, which may hold a password.
 fn caches_not_quoted<'de, D: serde::Deserializer<'de>>(
     d: D,
 ) -> Result<BTreeMap<String, RemoteCacheConfigPatch>, D::Error> {
@@ -517,10 +521,10 @@ fn caches_not_quoted<'de, D: serde::Deserializer<'de>>(
         .collect())
 }
 
-/// Parse/overlay shape for one named cache. Every field is optional so a profile
-/// can patch a single setting (e.g. flip `write`) without restating `uri`.
-/// Layered patches are deep-merged by [`merge`](Self::merge), then finalized into
-/// a [`RemoteCacheConfig`] by [`resolve`](Self::resolve).
+/// One named cache as one file writes it. Every field is optional so a profile
+/// can change a single setting (e.g. `write`) without repeating `uri`.
+/// [`merge`](Self::merge) merges the layers field by field, then
+/// [`resolve`](Self::resolve) turns the result into a [`RemoteCacheConfig`].
 #[derive(Deserialize, Clone, PartialEq, Eq, Default, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 #[schemars(
@@ -554,19 +558,19 @@ pub struct RemoteCacheConfigPatch {
     #[serde(default)]
     pub region: Option<String>,
     /// A credential target, e.g. `//auth:cache`, whose material signs this
-    /// cache's requests: a material kind the cache's backend accepts (a
-    /// plugin backend declares its own), a bearer token or a username and
-    /// password for `http(s)://`. Fetched at the cache's first remote lookup;
-    /// if it cannot be acquired the cache is skipped for the run. A target it
-    /// needs that fails to build stops the build.
+    /// cache's requests. The cache's backend must accept the kind of material: a
+    /// plugin backend declares its own kinds, and `http(s)://` takes a bearer
+    /// token or a username and password. Fetched at the cache's first remote
+    /// lookup. If it cannot be acquired, the cache is skipped for the run. But if
+    /// a target that it needs fails to build, the build stops.
     #[serde(default)]
     pub credential: Option<String>,
 }
 
 impl RemoteCacheConfigPatch {
-    /// Apply `other` on top of self — each field present in `other` wins, the
-    /// rest are left untouched. This is what lets a profile flip `read`/`write`
-    /// while inheriting the base `uri`.
+    /// Apply `other` on top of self. Each field present in `other` wins, and the
+    /// rest are left untouched. So a profile can change `read`/`write` and
+    /// inherit the base `uri`.
     fn merge(&mut self, other: RemoteCacheConfigPatch) {
         if other.uri.is_some() {
             self.uri = other.uri;
@@ -628,15 +632,14 @@ pub struct CacheConfig {
 
 /// Scratch-cache policy (`scratch:` in `.hephconfig`).
 ///
-/// A scratch cache's *contents* are declared by its target; this is about which
-/// **lineage** a run reads and writes. A lineage is named by a scope, and the
-/// natural scope is the branch: work done on one branch should stay there, and a
-/// branch that has none of its own should start from somewhere warm rather than
-/// from nothing.
+/// A target declares what a scratch cache holds. This policy says which
+/// **lineage** a run reads and writes. A scope names a lineage, and the usual
+/// scope is the branch. Work done on one branch stays there, and a new branch
+/// starts from the lineage of another instead of from nothing.
 ///
-/// Repo/CI policy rather than a property of any target, which is why it lives
-/// here and not in a BUILD file — a per-target override would let one BUILD file
-/// opt out of the isolation the repo just configured.
+/// This is a policy of the repository or of its CI, so it is here and not in a
+/// BUILD file. An override per target would let one BUILD file opt out of the
+/// isolation that the repository configured.
 #[derive(Debug, Deserialize, Clone, PartialEq, Eq, Default, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 #[schemars(
@@ -645,11 +648,11 @@ pub struct CacheConfig {
 )]
 pub struct ScratchConfig {
     /// The lineage this run **writes** to. Supports `${git:branch}`, which heph
-    /// resolves itself so a developer gets branch scoping without wiring
-    /// anything; CI overrides it with whatever names the branch there.
+    /// resolves itself, so a developer gets one scope per branch with no other
+    /// setup. CI overrides it with the name of the branch there.
     ///
-    /// Empty (the default) means one shared lineage — today's behaviour, and the
-    /// right answer for a single long-lived branch.
+    /// Empty (the default) means one shared lineage, which is right for a single
+    /// long-lived branch.
     #[schemars(
         description = "The lineage this run writes to, e.g. `${git:branch}` (heph resolves the \
                        current branch). Omitted is one lineage shared by every run."
@@ -657,11 +660,11 @@ pub struct ScratchConfig {
     #[serde(default)]
     pub scope: Option<String>,
     /// Lineages this run may **read** from when its own scope has nothing, tried
-    /// in order. `["master"]` is the usual answer; a three-level convention
-    /// (`feature` -> `develop` -> `master`) works without special-casing.
+    /// in order. `["master"]` is the usual value. More levels work too, such as
+    /// `feature` -> `develop` -> `master`.
     ///
-    /// Writes never go here — that isolation is what makes the feature safe to
-    /// enable on untrusted PR CI at all.
+    /// A run never writes to them. Without that isolation, scratch caches would
+    /// not be safe in the CI of untrusted PRs.
     #[schemars(
         description = "Lineages this run may read from when its own `scope` has nothing, tried \
                        in order, e.g. `[master]`. A run never writes to them."
@@ -672,12 +675,10 @@ pub struct ScratchConfig {
     /// Copy the fallback lineage's directory into this scope on the first build
     /// after a scope change, instead of starting cold.
     ///
-    /// This is the only copy in the design: once per (slot, scope), amortized
-    /// over every later build on that branch, and measured against a *cold
-    /// rebuild* rather than against nothing. Defaults to on, because without it
-    /// branch scoping just makes every branch switch cold — which is worse than
-    /// not scoping at all. Turn it off if a slot is large and the filesystem has
-    /// no reflink.
+    /// The copy happens once per (slot, scope), and every later build in that
+    /// scope benefits from it. Defaults to on. Without it, the first build on
+    /// each new branch is cold, which is worse than having no scopes. Turn it off
+    /// if a slot is large and the filesystem has no reflink.
     #[schemars(
         description = "On the first build in a new `scope`, start from a copy of the lineage \
                        it restores from instead of cold. Default `true`; turn it off when a \
@@ -703,22 +704,22 @@ impl ConfigYaml {
             .collect()
     }
 
-    /// Apply `other` on top of `self`, mutating in place. Used to layer profile
-    /// configs over the base `.hephconfig` (see [`load_from_root`]).
-    ///
-    /// Optional/scalar fields override only when present in `other` — a profile
-    /// that omits a field leaves the base value untouched. `caches` deep-merge by
-    /// key (each cache's fields are patched individually, so a profile can flip
-    /// `read`/`write` while inheriting the base `uri`), and `plugins` merge by
-    /// identity (matching entry replaced, new ones appended in order).
-    /// [`merge`](Self::merge), refusing an overlay that changes a resource
-    /// pool's unit. What the profile loader uses.
+    /// [`merge`](Self::merge), but refuses an overlay that changes the unit of a
+    /// resource pool. The profile loader uses this one.
     pub fn try_merge(&mut self, other: ConfigYaml) -> anyhow::Result<()> {
         self.resources.check_merge(&other.resources)?;
         self.merge(other);
         Ok(())
     }
 
+    /// Apply `other` on top of `self`, in place: how a profile is laid over the
+    /// base `.hephconfig` (see [`load_from_root`]).
+    ///
+    /// An optional field overrides only when it is present in `other`. `caches`
+    /// merge by key and then by field, so a profile can change `read`/`write` and
+    /// inherit the base `uri`. `resources` merge by pool and then by field.
+    /// `plugins` merge by identifier: a matching entry is replaced, and new ones
+    /// are appended in order.
     pub fn merge(&mut self, other: ConfigYaml) {
         if other.version.is_some() {
             self.version = other.version;
@@ -751,13 +752,10 @@ impl ConfigYaml {
             self.telemetry = other.telemetry;
         }
 
-        // Caches deep-merge by key: a profile patches individual fields (e.g.
-        // flips read/write) while inheriting the rest of the base entry.
         for (name, patch) in other.caches {
             self.caches.entry(name).or_default().merge(patch);
         }
-        // Resources merge per pool and field: a profile that sets `cpu` keeps
-        // the base's other pools. Unit conflicts are refused by `try_merge`.
+        // This does not refuse a unit conflict; `try_merge` does.
         self.resources.merge(other.resources);
 
         merge_plugins(&mut self.plugins, other.plugins);
@@ -777,8 +775,8 @@ fn merge_plugins(base: &mut Vec<PluginSpec>, inc: Vec<PluginSpec>) {
 }
 
 /// Anonymous usage telemetry. `telemetry: { enabled: false }` opts out; omitting
-/// the block (or the field) leaves telemetry on. No data here identifies a user
-/// — only os/arch/version and aggregate run counters are ever reported.
+/// the block (or the field) leaves telemetry on. No data here identifies a user:
+/// only os/arch/version and aggregate run counters are ever reported.
 #[derive(Debug, Deserialize, Clone, Copy, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 pub struct TelemetryConfig {
@@ -800,10 +798,10 @@ impl Default for TelemetryConfig {
 }
 
 /// Filesystem-walk config shared across plugins. `fs: { skip: [dir, ...] }`.
-/// Each `skip` entry is a directory path relative to the repo root (no globs);
-/// the engine resolves them to absolute paths and hands them to every plugin
-/// that walks the tree (the built-in `fs` plugin, the buildfile/go providers),
-/// so every walk prunes the same directories.
+/// Each `skip` entry is a directory path or a glob, relative to the workspace
+/// root. The engine gives them to every plugin that walks the tree (the built-in
+/// `fs` plugin, the buildfile/go providers), so every walk prunes the same
+/// directories.
 #[derive(Debug, Deserialize, Default, Clone, JsonSchema)]
 #[serde(deny_unknown_fields, rename_all = "camelCase")]
 #[schemars(description = "Filesystem-walk settings shared by every plugin that walks the tree.")]
@@ -811,12 +809,11 @@ pub struct FsConfig {
     /// Root-relative directories and globs no tree walk enters: package
     /// discovery, `fs` globs and the Go provider alike.
     ///
-    /// Beyond these, `.git` is always skipped, and so is every directory named
-    /// `.heph*` ([`HEPH_DIR_PREFIX`](crate::HEPH_DIR_PREFIX)): the name is
-    /// reserved for heph's own state (the home, a leftover `.heph3`, tool caches
-    /// such as `.heph-gocache`). A directory named `.heph*` is never source — a
-    /// `BUILD` file inside one is not a package, and an address in one does not
-    /// resolve.
+    /// `.git` is always skipped too, and so is every directory named `.heph*`
+    /// ([`HEPH_DIR_PREFIX`](crate::HEPH_DIR_PREFIX)). That name is reserved for
+    /// heph's own state (the home, a leftover `.heph3`, tool caches such as
+    /// `.heph-gocache`), so such a directory is never source. A `BUILD` file
+    /// inside one is not a package, and an address in one does not resolve.
     #[schemars(
         description = "Root-relative directories and globs no tree walk enters: package \
                        discovery, `fs` globs and the Go provider alike. `.git` and every \
@@ -847,10 +844,9 @@ pub struct MemCacheConfig {
     pub capacity_bytes: u64,
 }
 
-/// The resolved FUSE-overlay decision the managed-driver bridge acts on,
-/// independent of the YAML shape. Owned here (central config) since
-/// [`FuseConfig::mode`] resolves to it; `hdriver_bridge::fuseconfig` re-exports
-/// it for the bridge.
+/// The resolved decision about the FUSE overlay, independent of the YAML shape.
+/// [`FuseConfig::mode`] returns it, and the managed-driver bridge acts on it
+/// through the re-export in `hdriver_bridge::fuseconfig`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FuseMode {
     /// Forced on. Probe must succeed; mount errors propagate.
@@ -918,12 +914,12 @@ impl FuseConfig {
         }
     }
 
-    /// Convenience: FUSE off (explicit `enabled: false` or omitted).
+    /// Whether FUSE is off (explicit `enabled: false` or omitted).
     pub fn is_off(&self) -> bool {
         matches!(self.mode(), FuseMode::Off)
     }
 
-    /// Convenience: is FUSE forced on by config?
+    /// Whether the config forces FUSE on.
     pub fn is_on(&self) -> bool {
         matches!(self.mode(), FuseMode::On)
     }
@@ -967,18 +963,18 @@ pub enum LockBackendConfig {
 /// a YAML key.
 ///
 /// `checksum` pins the *manifest* fetched from a `url:` source (format
-/// `sha256:<hex>`), and a `url:` entry must have one (D19). It is only
-/// meaningful for remote manifests, so it is rejected alongside
-/// `builtin:`/`path:`. The manifest pins each asset's checksum in turn, giving
-/// a full trust chain: config pins the manifest, the manifest pins each asset.
+/// `sha256:<hex>`), and a `url:` entry must have one. It is refused beside
+/// `builtin:` and `path:`, which download no manifest. The manifest pins the
+/// checksum of each asset in turn, so the config pins everything a `url:` plugin
+/// downloads.
 ///
 /// `remote_cache_writes: true` (on a `path:` entry only) keeps remote-cache
-/// writes on although this plugin has a `local` asset; without it, such a plugin
-/// turns them off if it provides drivers or runners, or the host of a plugin
-/// that does (D30).
+/// writes on although this plugin has a `local` asset, which no cache key
+/// covers. Without it, such a plugin turns them off if it provides drivers or
+/// runners, or the host of a plugin that does.
 ///
 /// A `host:` key is refused: the manifest names the host each entry runs on,
-/// never the user (I2).
+/// never the user.
 #[derive(Debug, Clone, PartialEq)]
 pub struct PluginSpec {
     pub identifier: PluginIdentifier,
@@ -986,12 +982,12 @@ pub struct PluginSpec {
     /// Expected checksum of the downloaded manifest (`sha256:<hex>`): required
     /// for `url:` sources, refused for the others.
     pub checksum: Option<String>,
-    /// The D30 opt-in; only a `path:` entry may set it.
+    /// Keep remote-cache writes on although this plugin has a `local` asset. Only
+    /// a `path:` entry may set it.
     pub remote_cache_writes: bool,
 }
 
-/// The message for a `url:` entry with no `checksum:` (D19), naming `url` as
-/// messages may quote it.
+/// The message for a `url:` entry with no `checksum:`. It shows `url` redacted.
 pub fn url_without_checksum_message(url: &str) -> String {
     let shown = hcore::redact::redact_url(url);
     format!(
@@ -1001,9 +997,9 @@ pub fn url_without_checksum_message(url: &str) -> String {
 }
 
 impl PluginSpec {
-    /// The url of an entry that must have a checksum (D19) and has none. No
-    /// load but [`load_lenient`]'s and [`load_from_root_lenient`]'s returns
-    /// such an entry, and no engine loads its plugin.
+    /// The url of a `url:` entry with no checksum, which every such entry must
+    /// have. Only [`load_lenient`] and [`load_from_root_lenient`] return such an
+    /// entry, and no engine loads its plugin.
     pub fn url_without_checksum(&self) -> Option<&str> {
         match (&self.identifier, &self.checksum) {
             (PluginIdentifier::Url(url), None) => Some(url),
@@ -1012,9 +1008,9 @@ impl PluginSpec {
     }
 }
 
-// Hand-rolled so the source kind (builtin/path/url) sits at the top of the entry
-// alongside `options`, exactly-one is enforced at parse time, and unknown keys
-// are rejected.
+// Handwritten so that the source key (builtin/path/url) is at the top of the
+// entry beside `options`, and so that parsing refuses unknown keys and any
+// number of source keys but one.
 impl<'de> Deserialize<'de> for PluginSpec {
     fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         use serde::de::Error as _;
@@ -1079,8 +1075,8 @@ impl<'de> Deserialize<'de> for PluginSpec {
         let identifier = source
             .ok_or_else(|| D::Error::custom("plugin entry must set one of builtin/path/url"))?;
         // `checksum` pins a downloaded manifest, so it only applies to `url:`.
-        // That it is there is `parse_strict`'s to check: `heph tool plugin add`
-        // must read a config without it.
+        // A missing one is not refused here but in `parse_strict`, because
+        // `heph tool plugin add` must read a config without it.
         if checksum.is_some() && !matches!(identifier, PluginIdentifier::Url(_)) {
             return Err(D::Error::custom(
                 "plugin `checksum` is only valid with a `url:` source",
@@ -1103,8 +1099,8 @@ impl<'de> Deserialize<'de> for PluginSpec {
     }
 }
 
-/// What plugin to load — internal representation of an entry's inline
-/// `builtin:`/`path:`/`url:` source (see [`PluginSpec`]).
+/// What plugin to load: the `builtin:`/`path:`/`url:` source of an entry (see
+/// [`PluginSpec`]).
 /// - `builtin`: a compiled-in plugin by name (e.g. `buildfile`, `exec`).
 /// - `path`: a local `plugin-*.json` manifest (relative to the workspace root).
 /// - `url`: a remote `plugin-*.json` manifest.
@@ -1124,11 +1120,10 @@ pub const CONFIG_FILE_NAME: &str = ".hephconfig";
 /// mid-migration runs against the ported config until the legacy file is removed.
 pub const CONFIG_FILE_NAME_LEGACY: &str = ".hephconfig2";
 
-/// Candidate config filenames in priority order. The single source of truth for
-/// these names — [`load_from_root`] and the root discovery in [`get_root`] both
-/// build on it. The migration `.hephconfig2` wins when both exist; the canonical
-/// `.hephconfig` is read only when no `.hephconfig2` is present. The chosen name
-/// also drives the profile filenames (see [`load_with_profiles`]).
+/// Candidate config filenames in priority order. [`load_from_root`] and the root
+/// discovery in [`get_root`] both use this list. The migration `.hephconfig2`
+/// wins when both exist. The chosen name also decides the names of the profile
+/// files (see [`load_with_profiles`]).
 pub const CONFIG_FILE_NAMES: &[&str] = &[CONFIG_FILE_NAME_LEGACY, CONFIG_FILE_NAME];
 
 /// Pick the config filename present at `root`, preferring the migration
@@ -1150,10 +1145,9 @@ pub const PROFILES_ENV: &str = "HEPH_PROFILES";
 /// Profiles requested via `HEPH_PROFILES`, in order. Empty/whitespace entries are
 /// dropped, so `HEPH_PROFILES=a,,b ` yields `["a", "b"]`.
 ///
-/// Public so a caller that must stay testable — the self-upgrade check, which
-/// reads the version pin before anything else — can take the profile list as an
-/// argument and read the environment once, at its edge, rather than deep inside
-/// the loader.
+/// Public so that the self-upgrade check can read the environment once, at its
+/// entry, and pass the profile list as an argument. Its tests then do not touch
+/// the process environment.
 pub fn profiles_from_env() -> Vec<String> {
     std::env::var(PROFILES_ENV)
         .ok()
@@ -1173,8 +1167,8 @@ pub fn profiles_from_env() -> Vec<String> {
 ///
 /// Profiles apply in the order listed: `HEPH_PROFILES=a,b` loads the base config,
 /// then applies `a<suffix>`, then `b<suffix>`, each merged over the accumulated
-/// config via [`ConfigYaml::merge`] (so e.g. a cache entry is overridden by its
-/// key). The profile suffix tracks the base file actually chosen, so a legacy
+/// config via [`ConfigYaml::try_merge`] (so e.g. a cache entry is overridden by
+/// its key). The suffix is the name of the base file that was chosen, so a legacy
 /// `.hephconfig2` workspace gets `a.hephconfig2` profiles. A named profile file
 /// that is missing or invalid is a hard error.
 pub fn load_from_root(root: &Path) -> anyhow::Result<ConfigYaml> {
@@ -1188,8 +1182,9 @@ fn load_with_profiles(root: &Path, profiles: &[impl AsRef<str>]) -> anyhow::Resu
 }
 
 /// [`load_from_root`] that keeps a `url:` entry with no checksum, which older
-/// hephs allowed. For what a user gets out of that with (`heph tool plugin add`
-/// and `list`) and for the telemetry opt-out; a build refuses such a config.
+/// hephs allowed. `heph tool plugin add` and `list` use it, because a user
+/// repairs such a config with them. The telemetry opt-out uses it too. A build
+/// refuses such a config.
 pub fn load_from_root_lenient(root: &Path) -> anyhow::Result<ConfigYaml> {
     load_layered(
         root,
@@ -1199,31 +1194,28 @@ pub fn load_from_root_lenient(root: &Path) -> anyhow::Result<ConfigYaml> {
     )
 }
 
-/// The version pin alone, parsed **leniently**: every other key — known,
-/// unknown, or malformed-for-this-binary — is skipped.
+/// The version pin alone, parsed **leniently**: every other key is skipped, even
+/// one that is unknown to this binary or malformed for it.
 ///
-/// This is what the pre-engine self-upgrade check reads, and the leniency is the
-/// whole point. The full [`ConfigYaml`] is `deny_unknown_fields` (a typo in a
-/// config key should be an error, not a silently ignored setting), which makes it
-/// unusable for deciding *which binary should be running*. The binary that reads
-/// the pin is, by definition, the one that may not understand the config the
-/// pinned version was written for:
+/// The self-upgrade check reads this before the engine starts, to decide *which
+/// binary should be running*. The full [`ConfigYaml`] cannot serve for that. It
+/// is `deny_unknown_fields`, because a typo in a key must be an error, and the
+/// binary that reads the pin may not understand a config written for the pinned
+/// version:
 ///
-/// - **upgrade** — the workspace pins version N and uses a key N introduced. N-1
-///   cannot parse it, and N-1 is exactly the binary that has to read the pin to
-///   hand over to N.
-/// - **downgrade** — the workspace pins N-1 and uses a key N *dropped*. The
-///   running N cannot parse it, and N is the one that has to hand over to N-1.
+/// - **Upgrade**: the workspace pins version N and uses a key that N introduced.
+///   N-1 cannot parse it, but N-1 has to read the pin to hand over to N.
+/// - **Downgrade**: the workspace pins N-1 and uses a key that N *dropped*. The
+///   running N cannot parse it, but N has to hand over to N-1.
 ///
-/// So the pin is read through a struct that knows only `version` /
-/// `versionFlavour` and ignores the rest of the file. Once the right binary is
-/// running, any command that builds the engine loads the config in full and
-/// reports what it doesn't understand — the strictness is deferred, not dropped.
+/// So this struct knows only `version` and `versionFlavour`. Once the right
+/// binary is running, any command that builds the engine loads the config in full
+/// and reports what it does not understand.
 ///
-/// These two fields are a **frozen wire contract**: every heph that will ever run
+/// These two fields are a **frozen wire contract**. Every heph that will ever run
 /// against this workspace has to read them, so they must stay plain YAML strings.
-/// Retyping either one (a mapping, say) leaves older binaries hard-erroring at
-/// startup with no upgrade path out of it.
+/// With another type (a mapping, say), older binaries fail at startup and cannot
+/// upgrade.
 #[derive(Debug, Deserialize, Default, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct VersionPin {
@@ -1236,10 +1228,9 @@ pub struct VersionPin {
 }
 
 impl VersionPin {
-    /// Apply `other` on top of `self` — each field present in `other` wins.
-    /// Mirrors [`ConfigYaml::merge`] for the two fields it carries, so a profile
-    /// re-pins the version for the lenient loader exactly as it does for the full
-    /// one.
+    /// Apply `other` on top of `self`: each field present in `other` wins. It must
+    /// match [`ConfigYaml::merge`] for these two fields, so that a profile pins
+    /// the same version for the lenient loader and the full one.
     pub fn merge(&mut self, other: VersionPin) {
         if other.version.is_some() {
             self.version = other.version;
@@ -1251,12 +1242,11 @@ impl VersionPin {
 }
 
 /// Read just the version pin from the workspace, with the same base-file choice
-/// and profile layering as [`load_from_root`] — see [`VersionPin`] for why this
-/// exists as a separate, lenient path.
+/// and profile layering as [`load_from_root`]. [`VersionPin`] says why this
+/// lenient path exists.
 ///
-/// `profiles` is passed in rather than read from `HEPH_PROFILES` here (callers
-/// use [`profiles_from_env`]) so the self-upgrade path that depends on it stays
-/// testable without touching the process environment.
+/// `profiles` is an argument (callers use [`profiles_from_env`]), so tests of the
+/// self-upgrade do not touch the process environment.
 pub fn load_version_pin(root: &Path, profiles: &[impl AsRef<str>]) -> anyhow::Result<VersionPin> {
     load_layered(
         root,
@@ -1289,9 +1279,9 @@ pub fn layer_files(root: &Path, profiles: &[impl AsRef<str>]) -> Vec<String> {
     files
 }
 
-/// Those of [`layer_files`] with a `plugins:` entry for `url`. Several can
-/// have one, since a profile overrides an entry by repeating its url. A file
-/// that does not load has none.
+/// The files of [`layer_files`] that have a `plugins:` entry for `url`. Several
+/// can have one, since a profile overrides an entry by repeating its url. A file
+/// that does not load is left out.
 pub fn files_with_plugin_url(root: &Path, profiles: &[impl AsRef<str>], url: &str) -> Vec<String> {
     let mut files = layer_files(root, profiles);
     files.retain(|file| {
@@ -1303,10 +1293,10 @@ pub fn files_with_plugin_url(root: &Path, profiles: &[impl AsRef<str>], url: &st
     files
 }
 
-/// The base-file + profile layering shared by the full config loader and the
-/// lenient [`VersionPin`] one, so the two can never disagree about *which* files
-/// make up the config or in what order they apply. `parse` reads one file, and
-/// `merge` is how the shape being loaded applies an overlay.
+/// Layers the profiles over the base file. The full config loader and the lenient
+/// [`VersionPin`] one share it, so they always agree on *which* files make up the
+/// config and in what order they apply. `parse` reads one file, and `merge`
+/// applies an overlay.
 fn load_layered<T: Default>(
     root: &Path,
     profiles: &[impl AsRef<str>],
@@ -1328,7 +1318,8 @@ pub fn load(path: &Path) -> anyhow::Result<ConfigYaml> {
     load_file(path, parse_strict)
 }
 
-/// [`load`], keeping what [`load_from_root_lenient`] keeps.
+/// [`load`], but keeps a `url:` entry with no checksum, as
+/// [`load_from_root_lenient`] does.
 pub fn load_lenient(path: &Path) -> anyhow::Result<ConfigYaml> {
     load_file(path, parse_yaml)
 }
@@ -1342,14 +1333,14 @@ fn load_file<T: Default>(path: &Path, parse: fn(&[u8]) -> anyhow::Result<T>) -> 
     parse(&bytes).with_context(|| format!("parsing YAML config {}", path.display()))
 }
 
-/// serde's unknown-key error lists every expected key, which is what the user
-/// picks the name from (CLI-02). Nothing reads its text (U44).
+/// serde's error for an unknown key lists every expected key, so the user can
+/// pick the right name. No code may read the text of that error.
 fn parse_yaml<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> anyhow::Result<T> {
     Ok(serde_yaml::from_slice(bytes)?)
 }
 
-/// The config of one file, whose `url:` entries all have their checksum (D19).
-/// Whatever else is wrong with the file is said first.
+/// The config of one file. A `url:` entry with no checksum is refused. Any other
+/// error in the file is reported first.
 pub(crate) fn parse_strict(bytes: &[u8]) -> anyhow::Result<ConfigYaml> {
     let config: ConfigYaml = parse_yaml(bytes)?;
     match (config.plugins.iter()).find_map(PluginSpec::url_without_checksum) {
@@ -1518,8 +1509,8 @@ caches:
 
     #[test]
     fn cache_endpoint_and_region_are_configurable() {
-        // A compatible service hosted by someone else: the uri still names
-        // the bucket and prefix, the endpoint names the host.
+        // A compatible service on another host: the uri still names the bucket
+        // and prefix, and the endpoint names the host.
         let yaml = concat!(
             "caches:\n",
             "  remote:\n",
@@ -1588,12 +1579,13 @@ caches:
         assert!(cfg.caches.is_empty());
     }
 
-    /// A cache's URI and endpoint may hold a password: neither a config that
-    /// does not parse nor the debug output of one that does quotes it.
+    /// A cache's URI and endpoint may hold a password. The error of a config
+    /// that does not parse never quotes it, and neither does the debug output of
+    /// one that does.
     #[test]
     fn a_cache_is_never_shown_with_its_uris_secrets() {
         let uri = "https://SECRETu:SECRETp@h/p?k=SECRETq";
-        // The likely slip: the URI where the entry, or the map, belongs.
+        // A likely mistake: the URI where the entry, or the map, belongs.
         for yaml in [
             format!("caches: {{ corp: \"{uri}\" }}\n"),
             format!("caches: \"{uri}\"\n"),
@@ -1779,7 +1771,7 @@ caches:
 
     #[test]
     fn telemetry_defaults_enabled_when_omitted() {
-        // Opt-out: no `telemetry:` block means telemetry stays on.
+        // Telemetry is opt-out: with no `telemetry:` block it stays on.
         let cfg: ConfigYaml = serde_yaml::from_str("plugins: []\n").expect("parse");
         assert!(cfg.telemetry.is_none());
         assert!(cfg.telemetry_enabled());
@@ -1794,7 +1786,6 @@ caches:
 
     #[test]
     fn telemetry_empty_block_defaults_enabled() {
-        // `telemetry: {}` present but `enabled` omitted → still on.
         let cfg: ConfigYaml = serde_yaml::from_str("telemetry: {}\n").expect("parse");
         assert!(cfg.telemetry_enabled());
     }
@@ -1857,7 +1848,7 @@ caches:
 
     #[test]
     fn merge_deep_merges_cache_fields() {
-        // Base defines uri (+ default read/write); profile flips write only.
+        // The base sets only uri, and the profile sets only write.
         let mut base: ConfigYaml =
             serde_yaml::from_str("caches:\n  remote:\n    uri: objstore://base/remote\n")
                 .expect("parse base");
@@ -1881,7 +1872,7 @@ caches:
     fn merge_overrides_scalars_only_when_present() {
         let mut base: ConfigYaml =
             serde_yaml::from_str("homeDir: .base\nlock:\n  backend: fs\n").expect("parse base");
-        // Overlay sets homeDir but omits lock — lock must survive.
+        // The overlay sets homeDir but omits lock, so lock must survive.
         let overlay: ConfigYaml = serde_yaml::from_str("homeDir: .prof\n").expect("parse overlay");
 
         base.merge(overlay);
@@ -1906,7 +1897,7 @@ caches:
 
         base.merge(overlay);
 
-        // buildfile replaced, go kept, rust appended — order preserved.
+        // buildfile is replaced, go is kept, rust is appended, in that order.
         let ids: Vec<PluginIdentifier> =
             base.plugins.iter().map(|p| p.identifier.clone()).collect();
         assert_eq!(
@@ -1954,8 +1945,8 @@ caches:
         );
     }
 
-    /// The files are the ones that were layered, each once; one that does not
-    /// load has no entry.
+    /// Only the files that make up the config are searched, each once. A file that
+    /// does not load is left out.
     #[test]
     fn files_with_plugin_url_follows_the_layers() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2065,16 +2056,16 @@ caches:
         assert_eq!(cfg.home_dir.as_deref(), Some(Path::new(".a")));
     }
 
-    // The lenient version-pin loader. It exists so the running binary can always
-    // find out *which* binary should be running, even when it cannot parse the
-    // config the pinned version was written for — see [`VersionPin`].
+    // The lenient loader of the version pin. With it, the running binary can
+    // always find out *which* binary should be running, even when it cannot parse
+    // the rest of the config (see [`VersionPin`]).
 
     #[test]
     fn version_pin_ignores_fields_this_binary_does_not_know() {
-        // Everything below `version`/`versionFlavour` is a config this binary has
-        // no idea about: an unknown top-level key, an unknown key nested inside a
-        // block it *does* know, and an unknown key in a plugin entry (whose
-        // hand-rolled deserializer rejects extras on its own).
+        // This binary knows no key below `version`/`versionFlavour`: an unknown
+        // top-level key, an unknown key nested inside a block it *does* know, and
+        // an unknown key in a plugin entry (whose handwritten deserializer
+        // refuses unknown keys on its own).
         let yaml = r#"
 version: v2.0.0
 versionFlavour: debug
@@ -2087,7 +2078,7 @@ plugins:
   - builtin: buildfile
     futureKnob: true
 "#;
-        // The strict shape is what would have blocked the upgrade.
+        // Read through the strict shape, this config would block the upgrade.
         assert!(
             serde_yaml::from_str::<ConfigYaml>(yaml).is_err(),
             "fixture must be rejected by the strict shape, else it proves nothing"
@@ -2106,12 +2097,11 @@ plugins:
 
     #[test]
     fn version_pin_reads_the_same_keys_as_the_full_config() {
-        // `VersionPin` restates two of `ConfigYaml`'s fields, and nothing in the
-        // type system ties them together: rename or retype either one on
-        // `ConfigYaml` and the pin loader would quietly start reading `None` —
-        // self-upgrade silently becomes a no-op and the workspace stays on the
-        // wrong binary. Parse one document through both shapes so that drift
-        // fails here instead.
+        // `VersionPin` repeats two of `ConfigYaml`'s fields, and the compiler does
+        // not tie them together. If one is renamed on `ConfigYaml` alone, the pin
+        // loader silently reads `None`, self-upgrade does nothing, and the
+        // workspace stays on the wrong binary. Parsing one document through both
+        // shapes makes that fail here.
         let yaml = "version: v1.2.3\nversionFlavour: debug\n";
         let full: ConfigYaml = serde_yaml::from_str(yaml).expect("full parse");
         let pin: VersionPin = serde_yaml::from_str(yaml).expect("pin parse");
@@ -2124,9 +2114,9 @@ plugins:
 
     #[test]
     fn version_pin_merges_like_the_full_config() {
-        // Same for the overlay rule: an omitted field must not clobber the base,
-        // a present one must win. Drift here would make a profile re-pin the
-        // version for the engine but not for the self-upgrade check.
+        // An omitted field must keep the base value, and a present one must win.
+        // If the two merges differed, a profile would pin the version for the
+        // engine but not for the self-upgrade check.
         let base_yaml = "version: v1.0.0\nversionFlavour: debug\n";
         let overlay_yaml = "version: v2.0.0\n";
 
@@ -2153,9 +2143,8 @@ plugins:
 
         let pin = load_version_pin(root, &[] as &[&str]).expect("load pin");
         assert_eq!(pin.version.as_deref(), Some("v1.2.3"));
-        // …while the strict loader on the same tree still rejects it, naming the
-        // offending key — check the message, so this can't pass on some other
-        // error and quietly stop proving anything.
+        // The strict loader rejects the same tree and names the unknown key.
+        // Checking the message makes sure that no other error passes the test.
         let err = load_with_profiles(root, &[] as &[&str]).expect_err("strict loader must reject");
         assert!(format!("{err:#}").contains("fromTheFuture"), "{err:#}");
     }
@@ -2179,8 +2168,8 @@ plugins:
             "version: v1.0.0\nversionFlavour: debug\nfromTheFuture: 1\n",
         )
         .expect("write base");
-        // Profile re-pins the version and leaves the flavour alone; it also
-        // carries its own unknown key.
+        // The profile changes the version and not the flavour. It also has its
+        // own unknown key.
         std::fs::write(
             root.join("ci.hephconfig"),
             "version: v2.0.0\nalsoFromTheFuture: [1]\n",
@@ -2197,7 +2186,7 @@ plugins:
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         // `.hephconfig2` wins over `.hephconfig`, and profiles follow the chosen
-        // base — the pin loader must not diverge from the full loader here.
+        // base. The pin loader must do the same as the full loader here.
         std::fs::write(root.join(".hephconfig"), "version: v1.0.0\n").expect("write canonical");
         std::fs::write(root.join(".hephconfig2"), "version: v2.0.0\nfuture: 1\n")
             .expect("write legacy");
@@ -2209,9 +2198,9 @@ plugins:
 
     #[test]
     fn version_pin_still_reports_broken_yaml() {
-        // Leniency is about *unknown fields*, not about a file that isn't YAML —
-        // silently pretending there is no pin would strand the workspace on the
-        // wrong binary. The error must name the file.
+        // The loader is lenient about *unknown fields*, not about a file that is
+        // not YAML. If it read such a file as having no pin, the workspace would
+        // stay on the wrong binary. The error must name the file.
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::write(root.join(".hephconfig"), "version: [unterminated\n").expect("write base");
@@ -2223,8 +2212,8 @@ plugins:
 
     #[test]
     fn version_pin_missing_profile_errors() {
-        // Same as the full loader: a named profile that isn't there is a hard
-        // error, since the pin it would have set is unknowable.
+        // As in the full loader, a named profile that is missing is a hard error,
+        // since nothing can tell which pin it would set.
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
         std::fs::write(root.join(".hephconfig"), "version: v1.0.0\n").expect("write base");
@@ -2266,8 +2255,7 @@ plugins:
         assert_eq!(cfg.plugins[0].checksum.as_deref(), Some("sha256:abc123"));
     }
 
-    /// D19: a `url:` entry without `checksum:` is refused; a `path:` entry
-    /// needs none.
+    /// A `url:` entry without `checksum:` is refused; a `path:` entry needs none.
     #[test]
     fn url_manifest_needs_checksum() {
         let err = parse_strict(b"plugins:\n  - url: https://e/x.json\n")
@@ -2277,9 +2265,10 @@ plugins:
         assert!(cfg.plugins[0].checksum.is_none());
     }
 
-    /// The refusal is of each file, whatever another layer says of the entry.
-    /// The lenient loads keep the entry, and refuse what else is wrong, which
-    /// the strict ones say first.
+    /// The strict loads refuse a file with such an entry even if another layer
+    /// gives the checksum. The lenient loads keep the entry. Both refuse any
+    /// other error in the file, and the strict ones report it before the missing
+    /// checksum.
     #[test]
     fn only_the_lenient_load_keeps_a_url_without_checksum() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2318,7 +2307,8 @@ plugins:
     }
 
     /// The message names `heph tool plugin add` and the `.sha256` file, and
-    /// quotes the url redacted. The schema half is `schema::tests::REJECTED`.
+    /// quotes the url redacted. `schema::tests::REJECTED` checks that the schema
+    /// refuses the entry too.
     #[test]
     fn url_entry_without_checksum_message() {
         let err =
@@ -2332,7 +2322,7 @@ plugins:
         );
     }
 
-    /// I2: the user never names a plugin's host.
+    /// The user never names a plugin's host; the manifest does.
     #[test]
     fn hephconfig_refuses_host_key() {
         for entry in [
@@ -2350,7 +2340,8 @@ plugins:
         }
     }
 
-    /// D30's opt-in: a boolean on a `path:` entry, refused on any other.
+    /// `remote_cache_writes` is a boolean on a `path:` entry, refused on any
+    /// other.
     #[test]
     fn remote_cache_writes_only_on_path() {
         let cfg: ConfigYaml = serde_yaml::from_str(
@@ -2395,7 +2386,6 @@ plugins:
 
     #[test]
     fn plugin_rejects_multiple_source_keys() {
-        // Exactly one of builtin/path/url: two sources is a deserialize error.
         let err = serde_yaml::from_str::<ConfigYaml>("plugins:\n  - builtin: go\n    path: /a\n")
             .expect_err("must reject");
         assert!(err.to_string().contains("exactly one"), "{err}");
@@ -2436,7 +2426,7 @@ plugins:
         use hcore::capacity::Unit;
         const CPU: u64 = hcore::capacity::MICROS_PER_CPU;
         let ok: &[(&str, &str, Unit, Option<hcore::capacity::Capacity>)] = &[
-            // 0 is "this pool exists; the run sets it", for any pool.
+            // 0 declares a pool whose capacity the run sets, for any pool.
             ("resources: {cpu: 0}", "cpu", Unit::Cpu, Some(Amount(0))),
             ("resources: {gpu: 0}", "gpu", Unit::Count, Some(Amount(0))),
             (
@@ -2523,7 +2513,7 @@ plugins:
                 Unit::Count,
                 Some(hcore::capacity::Capacity::Percent(10)),
             ),
-            // 0 is "the run sets it", for `sandbox` as for `gpu`.
+            // 0 means that the run sets it, for `sandbox` as for `gpu`.
             (
                 "resources: {sandbox: 0}",
                 "sandbox",
@@ -2536,8 +2526,7 @@ plugins:
                 Unit::Count,
                 Some(Amount(0)),
             ),
-            // `[unit, value]`: serde reads a struct from a sequence, and the
-            // `untagged` parser this replaced accepted it.
+            // `[unit, value]`, which older configs may hold.
             (
                 "resources: {gpu: [count, 2]}",
                 "gpu",
@@ -2573,8 +2562,8 @@ plugins:
             ("resources: {gpu: {unit: count, valu: 1}}", "gpu"),
             ("resources: {cpu: {unit: count, value: 2}}", "builtin"),
             ("resources: {memory: {unit: cpu}}", "builtin"),
-            // `sandbox` is the engine's: a user pool of that name in another
-            // unit is told to rename.
+            // `sandbox` belongs to the engine. For a user pool of that name in
+            // another unit, the error says to rename it.
             (
                 "resources: {sandbox: {unit: bytes, value: 1G}}",
                 "rename it",
@@ -2661,8 +2650,9 @@ plugins:
         }
     }
 
-    /// The config half of `percent_capacity_parse_table` (the CLI half is in
-    /// `src/commands/global.rs`; both go through `hcore::capacity`).
+    /// Percentages in the config. The test of the same name in
+    /// `src/commands/global.rs` covers the CLI; both go through
+    /// `hcore::capacity`.
     #[test]
     fn percent_capacity_parse_table() {
         use hcore::capacity::Capacity::Percent;

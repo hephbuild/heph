@@ -13,9 +13,9 @@ workspace = true
 
 [dependencies]
 bench-corpus = { path = "../bench-corpus" }
-# Links the engine in-process for Tier A (`run inprocess`) — the same
-# not-a-real-process linkage `crates/e2e` uses. Tier B (`run dist`) never
-# calls into this: it only spawns the prebuilt binary located on disk.
+# Links the engine in-process for Tier A (`run inprocess`), as `crates/e2e`
+# does. Tier B (`run dist`) never measures this copy: it only spawns the
+# prebuilt binary located on disk.
 heph = { path = "../.." }
 # `fsutil::remove_dir_all`: wiping a corpus home that holds read-only dirs.
 hcore = { package = "core", path = "../core" }

@@ -1,12 +1,13 @@
 //! Keyed lock primitives with in-memory and filesystem backends.
 //!
-//! Four capabilities — [`Lock`], [`RWLock`], [`TLock`], [`TRWLock`] — each with
-//! an async blocking acquire returning `Result<Guard>` and a non-blocking
-//! `try_*` returning `Result<Option<Guard>>`. Backends: [`mem`] (in-process,
-//! tokio) and [`flock`] (cross-process, `flock(2)`). The [`TBridge`] composes a
-//! plain outer [`Lock`] and inner [`RWLock`] into a transformable lock with
-//! atomic upgrade/downgrade. The keyed wrappers map a key to a lazily-created,
-//! self-cleaning lock instance.
+//! There are four lock traits: [`Lock`], [`RWLock`], [`TLock`] and [`TRWLock`].
+//! Each has an async acquire that waits and returns `Result<Guard>`, and a
+//! `try_*` that does not wait and returns `Result<Option<Guard>>`. The backends
+//! are [`mem`] (in-process, tokio) and [`flock`] (cross-process, `flock(2)`).
+//! [`TBridge`] combines an outer [`Lock`] and an inner [`RWLock`] into a
+//! transformable lock with atomic upgrade and downgrade. The keyed wrappers map
+//! a key to a lock instance, which they create on first use and remove when
+//! nothing holds it.
 
 pub mod bridge;
 mod cancel;

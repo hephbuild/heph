@@ -1,12 +1,13 @@
 //! Starting a child on macOS without a `fork`.
 //!
-//! Marking heph's descriptors in the child takes a `pre_exec`
-//! (`crate::descriptors`), and so does a session of its own (`setsid`). With
-//! one, std `fork`s: that copies the map of heph's whole memory and leaves its
-//! pages copy-on-write, and heph's threads then fault on each page they write
-//! to, again for every child. In a large build that was half of its time.
+//! Two things need a `pre_exec` with std: marking heph's descriptors in the
+//! child (`crate::descriptors`), and giving the child its own session
+//! (`setsid`). With a `pre_exec`, std `fork`s. A `fork` copies the map of
+//! heph's whole memory and leaves its pages copy-on-write. heph's threads then
+//! fault on each page they write to, again for every child. That can take half
+//! of the time of a large build.
 //!
-//! In a `posix_spawn`, which copies nothing, the kernel does both itself
+//! A `posix_spawn` copies nothing, and the kernel does both things itself
 //! (`POSIX_SPAWN_CLOEXEC_DEFAULT`, `POSIX_SPAWN_SETSID`). std uses
 //! `posix_spawn` where it can, but has no way to pass it these flags.
 
@@ -56,11 +57,13 @@ impl From<Child> for Started {
 
 /// The files `spec.program` may be, in the order to try them: itself, or its
 /// name in each directory of the *child's* `PATH`. `None` when [`start`] cannot
-/// do what `spec` asks for, and a `fork` has to:
-/// - a controlling terminal, which only the child itself can take;
-/// - a path relative to the child's directory, the program's or one in `PATH`:
-///   as std notes, a `posix_spawn` that also changes directory can start such a
-///   program and still return `ENOENT`, which leaves a child nobody tracks.
+/// do what `spec` asks for, and a `fork` is needed:
+/// - The child gets a controlling terminal, which only the child itself can
+///   take.
+/// - The program, or a directory in `PATH`, is relative to the child's
+///   directory. As std notes, a `posix_spawn` that also changes directory can
+///   start such a program and still return `ENOENT`. That leaves a child that
+///   nobody tracks.
 pub(super) fn candidates(spec: &Spec) -> Option<Vec<PathBuf>> {
     if spec.ctty {
         return None;
@@ -79,8 +82,8 @@ pub(super) fn candidates(spec: &Spec) -> Option<Vec<PathBuf>> {
         .collect()
 }
 
-/// Start `spec` as the first of its [`candidates`] that can be, or by a `fork`
-/// when the child is to get a descriptor `posix_spawn` refuses.
+/// Start `spec` as the first of its [`candidates`] that can be started. Uses a
+/// `fork` when the child needs a descriptor that `posix_spawn` refuses.
 pub(super) fn start(spec: Spec, candidates: &[PathBuf]) -> io::Result<Started> {
     start_below(OPEN_MAX, spec, candidates)
 }
@@ -109,7 +112,7 @@ fn start_below(max: c_int, mut spec: Spec, candidates: &[PathBuf]) -> io::Result
 }
 
 /// [`start`], once each stdio is an `Fd` above 2 or `Inherit`. As with
-/// `std::process::Command`, `SIGPIPE` is as it is by default.
+/// `std::process::Command`, the child gets the default action for `SIGPIPE`.
 fn posix_spawn(spec: Spec, candidates: &[PathBuf]) -> io::Result<libc::pid_t> {
     let looked_up = !spec.program.is_absolute();
     let argv = std::iter::once(spec.program.as_os_str()).chain(spec.args.iter().map(|a| &**a));
@@ -167,15 +170,16 @@ fn posix_spawn(spec: Spec, candidates: &[PathBuf]) -> io::Result<libc::pid_t> {
     let (argv, envp) = (pointers(&argv), pointers(&env));
     let mut failed = libc::ENOENT;
     for candidate in candidates {
-        // A `posix_spawn` that fails has still made a process, and copied every
-        // descriptor of heph for it.
+        // Check first: a `posix_spawn` that fails has still made a process, and
+        // copied every descriptor of heph for it.
         if looked_up && candidate.metadata().is_err() {
             continue;
         }
         let program = c_string(candidate.as_os_str())?;
         let mut pid = 0;
-        // `p` for what `execvp` does and std relies on: a script without a `#!`
-        // line is run by `sh`. An absolute path is not looked up.
+        // `posix_spawnp`, because like `execvp` it runs a script without a `#!`
+        // line with `sh`, which std relies on. It does not look up an absolute
+        // path.
         // SAFETY: `actions` and `attr` are initialised, `argv` and `envp` end in
         // a null, and the strings they and `program` point to outlive the call.
         let rc = unsafe {
@@ -190,20 +194,20 @@ fn posix_spawn(spec: Spec, candidates: &[PathBuf]) -> io::Result<libc::pid_t> {
         };
         match rc {
             0 => return Ok(pid),
-            // As `execvp`: look on, and remember one that is there but may not
-            // be run.
+            // As `execvp` does: try the next one, and remember that one exists
+            // but may not be run.
             libc::EACCES if looked_up => failed = rc,
             libc::ENOENT | libc::ENOTDIR | libc::ELOOP | libc::ENAMETOOLONG if looked_up => {}
             _ => return Err(io::Error::from_raw_os_error(rc)),
         }
     }
-    // Or was it the child's directory each time?
+    // If the child's directory is the cause, return that error instead.
     spec.cwd.join(".").metadata()?;
     Err(io::Error::from_raw_os_error(failed))
 }
 
-/// Open what the child gets as its descriptor `target`: `stdio` is an `Fd` above
-/// 2 then, or `Inherit` still. Returns heph's end of a pipe.
+/// Open what the child gets as its descriptor `target`. Afterwards `stdio` is an
+/// `Fd` above 2, or still `Inherit`. Returns heph's end of a pipe.
 fn open(stdio: &mut StdioSpec, target: c_int) -> io::Result<Option<OwnedFd>> {
     let (end, ours) = match std::mem::replace(stdio, StdioSpec::Inherit) {
         StdioSpec::Null => {
@@ -234,7 +238,7 @@ fn open(stdio: &mut StdioSpec, target: c_int) -> io::Result<Option<OwnedFd>> {
     Ok(ours)
 }
 
-/// Pass `fd` on under its own number, if it is one a `fork` and `exec` would.
+/// Pass `fd` on under its own number, if a `fork` and `exec` would pass it on.
 fn inherit(actions: &mut SpawnFileActions, fd: c_int) -> io::Result<()> {
     if !descriptors::outlives_exec(fd) {
         return Ok(());
@@ -243,7 +247,7 @@ fn inherit(actions: &mut SpawnFileActions, fd: c_int) -> io::Result<()> {
     check(unsafe { posix_spawn_file_actions_addinherit_np(&mut actions.0, fd) })
 }
 
-/// The `posix_spawn` functions return their error, and leave `errno` alone.
+/// The `posix_spawn` functions return their error and do not set `errno`.
 fn check(rc: c_int) -> io::Result<()> {
     if rc == 0 {
         Ok(())
@@ -256,7 +260,8 @@ fn c_string(s: &OsStr) -> io::Result<CString> {
     Ok(CString::new(s.as_bytes())?)
 }
 
-/// As C takes a list: ended by a null. Valid for as long as `strings` is.
+/// `strings` as a C list, which ends in a null. Valid for as long as `strings`
+/// is.
 fn pointers(strings: &[CString]) -> Vec<*mut c_char> {
     let pointers = strings.iter().map(|s| s.as_ptr().cast_mut());
     pointers.chain([std::ptr::null_mut()]).collect()
@@ -301,8 +306,8 @@ mod tests {
         (text.replace(&child.pid.to_string(), "PID"), status)
     }
 
-    /// Start what `spec` makes both ways, and hold what comes of it to be the
-    /// same. Returns that: what the child wrote and its status, or the errno.
+    /// Start what `spec` makes both ways, and assert that the outcome is the
+    /// same. Returns it: what the child wrote and its status, or the errno.
     #[expect(
         clippy::panic_in_result_fn,
         reason = "the error is an outcome the test compares"
@@ -324,9 +329,9 @@ mod tests {
         std::fs::set_permissions(path, PermissionsExt::from_mode(mode)).expect("chmod");
     }
 
-    /// A child cannot tell which way it was started, and a start that fails says
-    /// the same. A damaged executable alone differs: `posix_spawn` refuses it,
-    /// while a forked child starts and is killed.
+    /// A child cannot tell which way it was started, and a start that fails gives
+    /// the same error. Only a damaged executable differs: `posix_spawn` refuses
+    /// it, while a forked child starts and is killed.
     #[test]
     fn a_child_is_started_as_std_does() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -369,8 +374,8 @@ mod tests {
         let log = std::fs::read_to_string(at("log")).expect("read");
         assert_eq!(log, "log\n".repeat(4));
 
-        // A child takes on what the thread that starts it blocks, and not that
-        // this process ignores `SIGPIPE`.
+        // A child inherits the signals that the thread that starts it blocks. It
+        // does not inherit that this process ignores `SIGPIPE`.
         #[expect(clippy::multiple_unsafe_ops_per_block, reason = "one signal set")]
         // SAFETY: `sigemptyset` initialises the set. The thread is this test's.
         unsafe {
@@ -440,9 +445,9 @@ mod tests {
         assert_eq!(both_ways("a nul byte", nul), Err(None));
     }
 
-    /// The number from which on these tests take a descriptor to be refused:
-    /// [`OPEN_MAX`], or a low one where a process can have none that high (CI's
-    /// macOS machines), so that the choice of the `fork` is tested there too.
+    /// These tests treat a descriptor from this number on as refused. It is
+    /// [`OPEN_MAX`], or a low number where a process cannot have one that high
+    /// (CI's macOS machines), so that the `fork` is tested there too.
     fn high() -> c_int {
         let mut most: c_int = 0;
         let mut size = std::mem::size_of_val(&most);
@@ -473,8 +478,8 @@ mod tests {
     }
 
     /// A clone of `file` with a number from [`high`] on, as in a heph that holds
-    /// very many descriptors. Raises this process's soft limit where that needs
-    /// it, which no other test depends on, and leaves it raised.
+    /// very many descriptors. Raises this process's soft limit if needed and
+    /// leaves it raised. No other test depends on that limit.
     fn numbered_high(file: &std::fs::File, command: c_int) -> OwnedFd {
         let high = high();
         let mut limit = nofile();
@@ -517,8 +522,8 @@ mod tests {
     const CLOSED: &str = "HEPH_PROC_CLOSED_STDIO";
 
     /// With 0 and 2 closed in this process, new pipes take these numbers, and
-    /// an inherited one is closed in the child too. In a process of its own,
-    /// since the numbers are the whole process's.
+    /// an inherited one is closed in the child too. The test runs in a process
+    /// of its own, because all threads of a process share these numbers.
     #[test]
     fn a_child_is_started_with_stdio_closed() {
         if std::env::var_os(CLOSED).is_some() {
@@ -539,7 +544,7 @@ mod tests {
                 unsafe { libc::close(fd) };
             }
             both_ways("0 and 2 inherited", inherit).expect("started");
-            // Not both ways: std loses a pipe whose child's end is 0 already.
+            // Not both ways: std loses a pipe when the child's end is already 0.
             let child = start(piped(), &["/bin/sh".into()]).expect("started");
             assert!(seen(child, "input").0.starts_with("inputout\n"));
 
@@ -561,9 +566,9 @@ mod tests {
         assert!(out.status.success() && text.contains("1 passed"), "{text}");
     }
 
-    /// What another thread has open, without close-on-exec, as a library may
-    /// open it, and what other spawns are in the middle of opening, never shows
-    /// up in a child.
+    /// A child does not get what another thread has open without close-on-exec,
+    /// as a library may open it. It does not get what other spawns are in the
+    /// middle of opening either.
     #[test]
     fn a_child_is_given_no_other_descriptor() {
         let list = || {
@@ -602,12 +607,13 @@ mod tests {
     }
 
     thread_local! {
-        /// Of this thread, on which the handler runs: other tests fork too.
+        /// Counts per thread, because other tests fork too. The handler runs on
+        /// the thread that forks.
         static FORKS: Cell<usize> = const { Cell::new(0) };
     }
 
-    /// The reason for all of this: heph's memory is not copied. Counts what
-    /// `spawn` itself does, so it also fails when a spec takes the other way.
+    /// Starting a child must not copy heph's memory. Counts the forks of `spawn`
+    /// itself, so it also fails when a spec is needlessly left to the `fork`.
     #[test]
     fn a_child_is_started_without_a_fork() {
         extern "C" fn count() {

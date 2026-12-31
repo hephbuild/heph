@@ -1,11 +1,12 @@
 //! Workspace-pinned self-upgrade.
 //!
-//! At startup heph reads the `version` field from the workspace `.hephconfig`
-//! (via the engine-free [`hconfig`] loader, so this runs *before* the engine
-//! boots). When that pin differs from the running binary, [`maybe_self_upgrade`]
-//! downloads the pinned release for the host os/arch — once, under a cross-process
-//! file lock — into `~/.heph/versions/<tag>/` and re-execs into it, replacing the
-//! current process so the rest of the run is served by the pinned version.
+//! At startup heph reads the `version` field from the workspace `.hephconfig`.
+//! The [`hconfig`] loader needs no engine, so this runs *before* the engine
+//! starts. When that pin differs from the running binary, [`maybe_self_upgrade`]
+//! downloads the pinned release for the host os/arch into
+//! `~/.heph/versions/<tag>/`, once, under a cross-process file lock. It then
+//! execs the pinned binary, which replaces the current process and serves the
+//! rest of the run.
 //!
 //! `versionFlavour` (default: empty, the "std" build) selects which published
 //! artifact is downloaded: empty picks `heph_<os>_<arch>`, a named flavour (e.g.
@@ -17,25 +18,24 @@
 //! for it, and the plain asset is fetched instead. See [`fetch_preferring_zstd`].
 //!
 //! The pin is read through the *lenient* [`hconfig::VersionPin`] loader, not the
-//! full config shape: the binary that reads the pin is by definition the one that
-//! may not understand the config the pinned version was written for. See
-//! [`read_pin`].
+//! full config shape. The binary that reads the pin may not understand a config
+//! written for the pinned version. See [`read_pin`].
 //!
-//! Only **exact** version pins are acted on today; a constraint expression (e.g.
-//! `>=1.2, <2`) is recognized and skipped with a warning until resolution against
-//! the release index is implemented.
+//! Only **exact** version pins are supported. A constraint expression (e.g.
+//! `>=1.2, <2`) is recognized and skipped with a warning, because nothing
+//! resolves it against the release index.
 //!
 //! Guards against surprises and loops:
-//! - dev builds (`v0.0.0-dev`) never self-upgrade — local development is in control;
+//! - a dev build (`v0.0.0-dev`) never self-upgrades, so a local build stays in use;
 //! - [`DISABLE_ENV`] (`HEPH_NO_SELF_UPDATE`) opts a process tree out entirely;
-//! - the re-exec sets [`UPGRADED_ENV`] so the upgraded binary never re-upgrades,
-//!   bounding the chain to a single hop even if a download reports a stale version.
+//! - the re-exec sets [`UPGRADED_ENV`] so the upgraded binary never upgrades again.
+//!   There is at most one re-exec, even if a download reports a stale version.
 //!
-//! A version-number match alone isn't "nothing to do": `.hephconfig` can pin a
-//! `versionFlavour` without bumping `version`. `hcore::version::flavour()` —
-//! a post-build patch, not a compile-time constant, since both flavours of a
-//! release share one compile — is what lets the running binary answer "which
-//! flavour am I" directly, so [`decide`] can catch a flavour-only change too.
+//! `.hephconfig` can change `versionFlavour` and keep the same `version`, so
+//! [`decide`] compares the flavour too. The running binary gets its own flavour
+//! from `hcore::version::flavour()`. That value is patched in after the build and
+//! is not a compile-time constant, since both flavours of a release share one
+//! compile.
 
 // Test code uses panicking helpers and fixture asserts; exempt the test cfg from
 // the workspace restriction lints rather than rewriting each test. `allow` (not
@@ -59,7 +59,7 @@ use hcore::version;
 /// still works outside a workspace).
 #[derive(Debug, thiserror::Error)]
 pub enum SelfUpgradeError {
-    /// No `.hephconfig` was found in this or any parent directory — not in a
+    /// No `.hephconfig` was found in this or any parent directory. This is not a
     /// heph workspace, so there is no version pin to act on.
     #[error("no .hephconfig found in this or any parent directory")]
     NoConfig,
@@ -74,26 +74,26 @@ pub enum SelfUpgradeError {
 /// flavour, e.g. `debug`) binaries under `<base>/<tag>/`.
 const ARTIFACTS_BASE: &str = "https://github.com/hephbuild/heph-artifacts-v1/releases/download";
 
-/// The dev-build sentinel an artifact CI never stamped reports. Never
-/// self-upgrades — a local/dev binary stays in charge.
+/// The version of a binary that CI did not stamp. Such a dev build never
+/// self-upgrades.
 ///
-/// Re-exported from `hcore` rather than spelled again here: the same string is
-/// what `version::current()` falls back to for an unpatched version slot, and
-/// two independent copies would drift into a dev binary that self-upgrades.
+/// It comes from `hcore` because `version::current()` returns the same string for
+/// an unpatched version slot. If a second copy here differed from it, a dev
+/// binary would self-upgrade.
 use hcore::version::DEV_VERSION;
 
 /// Set to any non-empty value to disable self-upgrade for the whole process tree.
 pub const DISABLE_ENV: &str = "HEPH_NO_SELF_UPDATE";
 
-/// Set on the re-exec'd child so it does not attempt to upgrade again. Bounds the
-/// exec chain to a single hop even if the downloaded binary reports an unexpected
-/// version.
+/// Set for the binary that heph re-execs into, so it does not try to upgrade
+/// again. There is at most one re-exec, even if the downloaded binary reports an
+/// unexpected version.
 pub const UPGRADED_ENV: &str = "HEPH_SELF_UPDATED";
 
 /// Outcome of comparing the running version against the workspace pin.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Decision {
-    /// Running version already satisfies the pin — nothing to do.
+    /// The running version already satisfies the pin.
     UpToDate,
     /// Pin differs; upgrade to this exact target tag.
     Upgrade { target: String },
@@ -104,13 +104,12 @@ enum Decision {
 
 /// Read the workspace pin and, when it calls for a different exact version or
 /// flavour, download it and re-exec into it. Returns `Ok(())` when nothing needs
-/// to happen (no workspace, no pin, already current, dev build, or opted out).
-/// On a successful upgrade this **does not return** — the process image is
-/// replaced.
+/// to happen (no pin, already current, dev build, or opted out). On a successful
+/// upgrade this **does not return**, because the process image is replaced.
 ///
-/// Errors are returned so the caller can log them, but a failed upgrade should
-/// never be fatal: the caller is expected to warn and continue with the current
-/// binary.
+/// Outside a workspace the error is [`SelfUpgradeError::NoConfig`], which the
+/// caller tolerates for commands that need no workspace. Any other error is
+/// fatal: `main` logs it and exits with a failure.
 #[cfg(unix)]
 pub fn maybe_self_upgrade() -> Result<(), SelfUpgradeError> {
     if env_opts_out() {
@@ -118,8 +117,8 @@ pub fn maybe_self_upgrade() -> Result<(), SelfUpgradeError> {
     }
 
     let current = version::current();
-    // Not inside a heph workspace: no config, nothing to pin against. Surfaced as
-    // a distinct error so the caller can tolerate it for `heph version`.
+    // Outside a heph workspace there is no pin. This is a distinct error so the
+    // caller can tolerate it for `heph version`.
     let root = hconfig::get_root().map_err(|_e| SelfUpgradeError::NoConfig)?;
     let pin = read_pin(&root, &hconfig::profiles_from_env())?;
     let current_flavour = version::flavour();
@@ -144,21 +143,22 @@ pub fn maybe_self_upgrade() -> Result<(), SelfUpgradeError> {
 /// fully parse.
 ///
 /// The pin decides *which binary should be running*, so reading it must not
-/// depend on the running binary understanding the rest of the file — which is
-/// exactly what the full (`deny_unknown_fields`) config shape would require. A
-/// workspace pinning version N while using a key N introduced is unparseable by
-/// N-1, and N-1 is precisely the binary that has to read the pin to hand over to
-/// N; a downgrade pinning N-1 while using a key N *dropped* is the mirror image.
+/// depend on the running binary understanding the rest of the file. The full
+/// (`deny_unknown_fields`) config shape would require exactly that.
+///
+/// Take a workspace that pins version N and uses a key that N introduced. N-1
+/// cannot parse that config, but N-1 has to read the pin to hand over to N. The
+/// same happens on a downgrade that pins N-1 and uses a key that N *dropped*.
 /// `hconfig::load_version_pin` looks at `version`/`versionFlavour` and skips
 /// everything else, so the handover happens either way.
 ///
-/// The strictness is deferred, not dropped: once the right binary is running, any
+/// The strict check still happens later. Once the right binary is running, any
 /// command that builds the engine loads the config in full and reports what it
-/// doesn't understand. Commands that never build one (`heph version`) now run
-/// against an unparseable config instead of failing the whole process on it.
+/// doesn't understand. Commands that never build one (`heph version`) run even
+/// with a config that does not parse.
 ///
-/// `profiles` is threaded in rather than read from the environment here so this
-/// path stays testable — see `hconfig::profiles_from_env`.
+/// `profiles` is a parameter, not read from the environment here, so tests can
+/// set it. See `hconfig::profiles_from_env`.
 #[cfg(any(unix, test))]
 fn read_pin(root: &std::path::Path, profiles: &[String]) -> anyhow::Result<hconfig::VersionPin> {
     hconfig::load_version_pin(root, profiles)
@@ -170,9 +170,9 @@ fn pin_flavour(pin: &hconfig::VersionPin) -> &str {
     pin.version_flavour.as_deref().unwrap_or("")
 }
 
-/// Turn a pin plus the running version/flavour into a [`Decision`]. The glue
-/// [`maybe_self_upgrade`] runs, minus the filesystem and the exec — an unset
-/// `version` means nothing to do, and an unset flavour means the std build.
+/// Turn a pin plus the running version/flavour into a [`Decision`], without
+/// touching the filesystem. An unset `version` means nothing to do, and an unset
+/// flavour means the std build.
 #[cfg(any(unix, test))]
 fn plan(pin: &hconfig::VersionPin, current: &str, current_flavour: &str) -> Decision {
     let Some(desired_version) = pin.version.as_deref() else {
@@ -187,9 +187,8 @@ pub fn maybe_self_upgrade() -> Result<(), SelfUpgradeError> {
     Ok(())
 }
 
-/// Whether the running binary should refuse to self-upgrade based purely on the
-/// environment + its own version: opted out, already upgraded once this chain, or
-/// a dev build.
+/// Whether the environment or the running version rules out a self-upgrade: the
+/// user opted out, this process is already the result of one, or it is a dev build.
 fn env_opts_out() -> bool {
     if std::env::var_os(UPGRADED_ENV).is_some() {
         return true;
@@ -200,10 +199,9 @@ fn env_opts_out() -> bool {
     version::current() == DEV_VERSION
 }
 
-/// Decide what to do given the running version+flavour and the configured
-/// pin. A flavour mismatch forces an upgrade even when the version tag alone
-/// matches — a workspace can pin the same `version` but change
-/// `versionFlavour`.
+/// Decide what to do given the running version and flavour and the configured
+/// pin. A flavour mismatch forces an upgrade even when the version matches,
+/// because a workspace can change `versionFlavour` and keep the same `version`.
 fn decide(
     current: &str,
     current_flavour: &str,
@@ -287,9 +285,9 @@ fn download_url(tag: &str, flavour: &str, os: &str, arch: &str) -> String {
     format!("{ARTIFACTS_BASE}/{tag}/{}", binary_name(flavour, os, arch))
 }
 
-/// The most a compressed release binary may decode to. The debug flavour,
-/// unstripped, is the largest asset by far; this leaves it ample room while
-/// still bounding what a hostile stream can write to disk.
+/// The most a compressed release binary may decode to. It limits what a hostile
+/// stream can write to disk. The unstripped debug flavour is by far the largest
+/// asset, and it fits with ample room.
 const MAX_BINARY_BYTES: u64 = 4 << 30;
 
 /// What one fetch of a URL found.
@@ -303,9 +301,9 @@ enum Fetched {
 
 /// Write the binary at `url` into `out`, preferring its zstd-compressed copy
 /// (`<url>.zst`): the compressed body goes to `scratch`, is decoded into
-/// `out`, and `scratch` is removed. Only a 404 for the compressed copy — a
-/// release from before compressed assets — falls back to the plain URL; any
-/// other failure is the download's failure, not a reason to fetch twice.
+/// `out`, and `scratch` is removed. Only a 404 for the compressed copy falls
+/// back to the plain URL: a release from before compressed assets has none. Any
+/// other failure fails the download, without a second fetch.
 ///
 /// `fetch` performs one download into a writer. It is a parameter so the
 /// fallback can be tested without a server.
@@ -359,8 +357,8 @@ mod imp {
     use std::os::unix::process::CommandExt;
     use std::path::{Path, PathBuf};
 
-    /// `~/.heph/versions/<tag>/` — where downloaded release binaries are cached,
-    /// shared across workspaces (a pinned version is workspace-independent).
+    /// `~/.heph/versions/<tag>/`, where downloaded release binaries are cached.
+    /// All workspaces share it, because a release does not depend on the workspace.
     fn version_cache_dir(tag: &str) -> anyhow::Result<PathBuf> {
         let home = std::env::var_os("HOME")
             .map(PathBuf::from)
@@ -381,7 +379,7 @@ mod imp {
         std::fs::create_dir_all(&dir).with_context(|| format!("create {}", dir.display()))?;
 
         // Serialize concurrent downloads of this version across heph processes,
-        // then re-check — another run may have installed it while we waited.
+        // then check again: another run may have installed it during the wait.
         let _lock = hcore::fsutil::lock_file_exclusive(&dir.join("download.lock"))?;
         if dest.exists() {
             return Ok(dest);
@@ -422,10 +420,10 @@ mod imp {
         write: impl FnOnce(&mut (dyn Write + Send)) -> anyhow::Result<()>,
     ) -> anyhow::Result<()> {
         let tmp = dir.join(".heph.download");
-        // `exec_into` execve's this binary moments later, so it must be written
-        // with the writable-fd barrier: a thread forking during the write leaves
-        // an inherited writable fd in the child until it reaches its own execve,
-        // and an exec of a binary with a live writable fd fails with ETXTBSY.
+        // `exec_into` execs this binary right after, so it must be written with
+        // the writable-fd barrier. A thread that forks during the write leaves an
+        // inherited writable fd in the child until the child's own execve. An
+        // exec of a binary with a live writable fd fails with ETXTBSY.
         //
         // A failed download leaves a partial, non-executable temp file; the
         // next attempt, under the same lock, truncates it.
@@ -442,11 +440,11 @@ mod imp {
         let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
         let mut cmd = std::process::Command::new(binary);
         cmd.args(&args).env(UPGRADED_ENV, "1");
-        // By here `main` has ignored SIGTTOU/SIGTTIN and raised the open-file
-        // limit. Put back what this process inherited, so the pinned binary
-        // records the caller's dispositions and limit, not ours — an
-        // entrypoint it runs gets them (R8). Should the exec fail, heph exits
-        // on the error anyway.
+        // At this point `main` has ignored SIGTTOU/SIGTTIN and raised the
+        // open-file limit. Put back what this process inherited, so the pinned
+        // binary records the caller's dispositions and limit, not ours. An
+        // entrypoint that the pinned binary runs gets those values. If the exec
+        // fails, heph exits on the error anyway.
         // SAFETY: `exec` runs this in this process right before `execve`; it
         // allocates nothing and makes only `signal`/`setrlimit` calls.
         unsafe {
@@ -472,9 +470,9 @@ mod imp {
         /// `install_atomic` is the last step before `exec_into` replaces the
         /// process image, and its errors are fatal (`main` turns them into
         /// `ExitCode::FAILURE`), so every command in a pinned workspace depends
-        /// on it. Pin the contract end to end: the bytes land, the exec bit is
-        /// set, the installed file actually runs, and no partial download is
-        /// left behind for a concurrent run to mistake for a usable binary.
+        /// on it. The installed file must have the bytes and the exec bit, and
+        /// must run. No partial download may stay behind, or a concurrent run
+        /// could take it for a usable binary.
         #[test]
         fn install_atomic_writes_a_runnable_binary_and_leaves_no_partial() {
             let dir = tempfile::tempdir().expect("tempdir");
@@ -496,8 +494,8 @@ mod imp {
             );
         }
 
-        /// A failed install must say which step failed and must not leave a
-        /// half-installed binary at `dest` — the next run would exec it.
+        /// A failed install must say which step failed. It must not leave a
+        /// half-installed binary at `dest`, because the next run would exec it.
         #[test]
         fn install_atomic_reports_the_failing_step_and_installs_nothing() {
             let dir = tempfile::tempdir().expect("tempdir");
@@ -553,12 +551,11 @@ mod tests {
     }
 
     /// A workspace whose config this binary cannot fully parse must still hand
-    /// over to the version it pins — otherwise the upgrade that would *fix* the
-    /// parse error can never run. This is the seam that regressed: reading the pin
-    /// through the strict loader made the whole run fatal. Covers an unknown
-    /// top-level key (from a newer heph), an unknown *nested* key, and an unknown
-    /// plugin field — the last two are rejected by their own deserializers rather
-    /// than by the top-level struct.
+    /// over to the version it pins. If the strict loader read the pin, the run
+    /// would fail, and the upgrade that would *fix* the parse error could never
+    /// happen. Covers an unknown top-level key (from a newer heph), an unknown
+    /// *nested* key, and an unknown plugin field. Their own deserializers reject
+    /// the last two, not the top-level struct.
     #[test]
     fn reads_the_pin_through_a_config_this_binary_cannot_parse() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -573,8 +570,8 @@ mod tests {
         )
         .expect("write config");
 
-        // Sanity: the strict loader is exactly what would have blocked the
-        // upgrade — if this ever stops erroring, the lenient path lost its point.
+        // The strict loader must reject this fixture. If it accepts it, this test
+        // does not prove that the lenient loader is needed.
         assert!(
             hconfig::load_from_root(root).is_err(),
             "fixture must be unparseable under the full config shape"
@@ -585,8 +582,6 @@ mod tests {
         assert_eq!(pin.version_flavour.as_deref(), Some("debug"));
     }
 
-    /// The pin read from such a config drives the decision the same as any other —
-    /// the point of reading it is to act on it.
     #[test]
     fn plan_upgrades_from_a_pin() {
         assert_eq!(
@@ -597,13 +592,12 @@ mod tests {
         );
     }
 
-    /// No pin is still no pin: a config without `version` must not invent one —
-    /// the run continues on the current binary.
+    /// With a config that has no `version`, the run continues on the current binary.
     #[test]
     fn plan_without_a_pin_is_a_noop() {
         assert_eq!(plan(&pin(None, None), "v1.0.0", ""), Decision::UpToDate);
-        // …even when a flavour is pinned on its own: with no version there is no
-        // release to fetch it from.
+        // The same holds for a flavour pinned on its own: with no version there
+        // is no release to fetch it from.
         assert_eq!(
             plan(&pin(None, Some("debug")), "v1.0.0", ""),
             Decision::UpToDate
@@ -611,7 +605,7 @@ mod tests {
     }
 
     /// An omitted `versionFlavour` means the std build, so a std binary on a
-    /// matching version has nothing to do — and a `debug` one does.
+    /// matching version has nothing to do, and a `debug` one upgrades.
     #[test]
     fn plan_treats_an_omitted_flavour_as_std() {
         assert_eq!(
@@ -626,9 +620,7 @@ mod tests {
         );
     }
 
-    /// `decide` with flavour held constant (both empty) — for tests that only
-    /// care about version-number comparison; flavour comparison is covered
-    /// separately below.
+    /// `decide` with both flavours empty, for tests that only compare versions.
     fn decide_version_only(current: &str, desired_version: &str) -> Decision {
         decide(current, "", desired_version, "")
     }
@@ -644,14 +636,10 @@ mod tests {
         );
     }
 
-    // A flavour-only edit (`.hephconfig` gains/changes `versionFlavour` without
-    // bumping `version`) must still trigger a re-fetch — a version match alone
-    // isn't "nothing to do".
-
     #[test]
     fn upgrades_on_flavour_mismatch_even_when_version_matches() {
-        // Running the std ("") flavour; `.hephconfig` now asks for `debug` with
-        // the *same* version pin — must not be a no-op.
+        // The std ("") flavour runs, and `.hephconfig` asks for `debug` with the
+        // *same* version pin.
         assert_eq!(
             decide("v1.2.3", "", "v1.2.3", "debug"),
             Decision::Upgrade {
@@ -821,8 +809,8 @@ mod tests {
         assert_eq!(asked, [zst(PLAIN), PLAIN.to_string()]);
     }
 
-    /// Any other failure of the compressed fetch is the download's failure: a
-    /// network error must not double the work by retrying another asset.
+    /// Any other failure of the compressed fetch fails the download. A network
+    /// error must not cause a second download, of the plain asset.
     #[test]
     fn a_failed_compressed_fetch_does_not_fall_back() {
         let (res, asked) = fetch_with(&[(PLAIN, b"plain".to_vec())], Some(&zst(PLAIN)));

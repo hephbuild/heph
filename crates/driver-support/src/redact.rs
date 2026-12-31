@@ -1,40 +1,37 @@
 //! Scrubbing credential material out of a captured target's output, at the tee.
 //!
-//! One scrubber, shared: the engine's run log and a driver's own log file (a
+//! The engine's run log and a driver's own log file both go through this one
+//! scrubber, so redaction does not depend on which side wrote the bytes. (A
 //! driver may return its log as an artifact at the end of the run instead of
-//! streaming it) both go through it, so redaction does not depend on which
-//! side wrote the bytes.
+//! streaming it.)
 //!
-//! An interactive run has no tee, so none of this applies to it: every entrypoint
-//! run and a build target's `--shell` go unscrubbed and unlogged, and `env` in such
-//! a shell prints the tokens it holds. See `docs/CREDENTIALS.md`, "Redaction".
+//! An interactive run has no tee, so none of this applies to it. Every entrypoint
+//! run and a build target's `--shell` are unscrubbed and unlogged, and `env` in
+//! such a shell prints the tokens it holds. See `docs/CREDENTIALS.md`,
+//! "Redaction".
 //!
 //! # Why here and not at render
 //!
-//! Redacting where output is *displayed* misses everything that matters. The
-//! captured log is packed into the cache as an artifact, lifted into the failure
-//! event, and printed in the JSON output and the CI report — so by the time a
-//! renderer sees it, the token is already on disk and on its way to a shared
-//! remote. The tee is the one point every one of those paths passes through, and
-//! it is upstream of all of them.
+//! Redacting where output is *displayed* is too late. The captured log is packed
+//! into the cache as an artifact, copied into the failure event, and printed in
+//! the JSON output and the CI report. When a renderer sees it, the token is
+//! already on disk and may be on its way to a shared remote. All of those paths
+//! start at the tee.
 //!
 //! # Why it holds bytes back
 //!
-//! A read boundary lands wherever the kernel put it, so a token can arrive split
-//! across two chunks with nothing wrong with either half. Scanning per chunk would
-//! let exactly that one through, and it would do so *intermittently*, which is
-//! the worst possible failure shape for a secret. So the last `len(longest
-//! secret) - 1` bytes of every chunk are held back and rescanned with the next
-//! one.
+//! A read can end at any byte, so a token can arrive split across two chunks. A
+//! scan of each chunk alone would miss that token, and only on some runs. So the
+//! end of a chunk that could be the start of a secret is held back and scanned
+//! again with the next chunk. That is at most `len(longest secret) - 1` bytes.
 //!
 //! # What it does not do
 //!
-//! Redaction is **best-effort by construction**, and that is documented rather
-//! than hidden. It is a substring replacement over a byte stream, so a short
-//! secret cannot be scrubbed without corrupting output that merely happens to
-//! contain those bytes — see [`REDACT_MIN_LEN`]. It also cannot see a secret the
-//! target transformed: base64, a URL-encoding, or a token split across two lines
-//! by the tool that printed it all pass through.
+//! Redaction is **best-effort**. It replaces substrings in a byte stream, so a
+//! short secret cannot be scrubbed without corrupting output that happens to
+//! contain the same bytes (see [`REDACT_MIN_LEN`]). It also cannot see a secret
+//! that the target transformed. Base64, a URL-encoding, or a token that a tool
+//! printed across two lines all pass through.
 
 use hplugin::driver::REDACT_MIN_LEN;
 use std::collections::{HashMap, VecDeque};
@@ -42,23 +39,22 @@ use std::sync::Arc;
 
 /// What a redacted run of bytes is replaced with.
 ///
-/// Fixed-width and obviously not a value, so a log that has been scrubbed reads
-/// as scrubbed rather than as a build that printed something odd.
+/// It has a fixed width and is clearly not a value, so a reader can see that the
+/// log was scrubbed.
 const MARKER: &[u8] = b"[redacted]";
 
 /// The secrets to scrub, shared by every stream of one run.
 ///
-/// Built once per target and `None` when there is nothing to scrub — which is
-/// every target that declares no credentials, so the hot path pays a null check.
+/// Built once per target, and `None` when there is nothing to scrub. That is the
+/// case for every target that declares no credentials, so the hot path costs
+/// only a null check.
 pub struct Needles {
-    /// Longest first, so a secret that contains another is replaced whole rather
-    /// than leaving a scrubbed fragment inside a longer one.
+    /// Longest first, so that a secret which contains another is replaced whole.
     ///
-    /// Each carries a prebuilt substring searcher. The naive
-    /// `windows(n).position(…)` this replaced is `O(hay × needle)`, and a needle
-    /// here is a whole session token — around a kilobyte — so a target printing a
-    /// few megabytes of ordinary build output paid on the order of a thousand
-    /// byte-comparisons per output byte, on the tee, in the middle of the run.
+    /// Each has a prebuilt substring searcher. A plain
+    /// `windows(n).position(…)` is `O(hay × needle)`, and a needle can be a
+    /// whole session token of about a kilobyte. That would cost about a thousand
+    /// byte comparisons per output byte, on the tee, during the run.
     needles: Vec<(Vec<u8>, memchr::memmem::Finder<'static>)>,
 }
 
@@ -107,15 +103,15 @@ impl Needles {
         self.needles.len()
     }
 
-    /// Never: a set with nothing to scrub is `None` instead.
+    /// Always false: a set with nothing to scrub is `None` instead.
     pub fn is_empty(&self) -> bool {
         self.needles.is_empty()
     }
 
     fn from_raw(mut raw: Vec<Vec<u8>>) -> Option<Arc<Self>> {
-        // The floor, applied here as well as at the host so a driver that is
-        // handed a short value by an older host still refuses to corrupt
-        // ordinary output with it.
+        // The host applies this minimum length too. It is applied again here
+        // because an older host may hand a driver a short value, which would
+        // corrupt ordinary output.
         raw.retain(|v| v.len() >= REDACT_MIN_LEN);
         if raw.is_empty() {
             return None;
@@ -134,34 +130,34 @@ impl Needles {
 }
 
 /// How many of one credential's materials a redaction set keeps: the current
-/// one and the 4 it replaced. The value of a material older than that leaves
-/// the set, so a run refreshing a token every few minutes for a day does not
-/// grow its scrubber without bound; if the target prints that value later, it
-/// is not scrubbed (R-E7 in `docs/CREDENTIALS.md`, "Redaction").
+/// one and the 4 before it. The value of an older material leaves the set.
+/// Otherwise a run that refreshes a token every few minutes for a day would
+/// grow its scrubber without bound. If the target prints such an old value
+/// later, it is not scrubbed. See `docs/CREDENTIALS.md`, "Redaction".
 pub const KEPT_MATERIALS: usize = 5;
 
-/// Which values of a redaction set are which credential's, one entry per
-/// material, oldest first: what a refresh needs to add its material's values
-/// and drop the values of the material [`KEPT_MATERIALS`] refreshes old.
+/// Which values of a redaction set belong to which credential, one entry per
+/// material, oldest first. A refresh uses it to add the values of its material
+/// and to drop the values of the material that is [`KEPT_MATERIALS`] refreshes
+/// old.
 ///
-/// The set itself (a run log's [`Needles`], a failure scrub, the plugin log
-/// set) is the caller's; this only says what to add and what to remove. Its
+/// The caller owns the set itself (a run log's [`Needles`], a failure scrub,
+/// the plugin log set). This type only says what to add and what to remove. Its
 /// `Debug` shows counts, never a value.
 ///
-/// A value leaves only once nothing holds it: no kept material of any
-/// credential, and no value [`pin`](Self::pin)ned. The caller
-/// [`seed`](Self::seed)s each credential its run was handed at spawn, so a
-/// credential that never refreshes still holds its value when another one,
-/// handed the same value, refreshes past it.
+/// A value leaves only when no kept material of any credential has it and it is
+/// not [`pin`](Self::pin)ned. The caller [`seed`](Self::seed)s each credential
+/// that its run was handed at spawn. Two credentials may be handed the same
+/// value, and only one of them may refresh. The other one then still holds the
+/// value.
 #[derive(Default)]
 pub struct MaterialHistory {
     /// Keyed by the credential's resolution key; each material is its values
     /// at or over [`REDACT_MIN_LEN`], sorted and deduplicated.
     by_key: HashMap<Box<str>, VecDeque<Material>>,
-    /// How many kept materials, of every credential, have each value: a
-    /// value is in here exactly when some kept material has it, so whether
-    /// anything still holds a value is one lookup, not a scan of every
-    /// credential's history.
+    /// How many kept materials, over all credentials, have each value. A value
+    /// is in here exactly when some kept material has it. So one lookup says
+    /// whether a material still holds it, without a scan of every history.
     holders: HashMap<Arc<str>, usize>,
     /// Values held by no credential named here, for the history's life.
     pinned: std::collections::HashSet<Arc<str>>,
@@ -175,8 +171,8 @@ type Material = Box<[Arc<str>]>;
 pub struct Rotated {
     /// The new material's values: empty when it is not new.
     pub added: Vec<Arc<str>>,
-    /// The values of the material that left that no kept material, of any
-    /// credential, still holds.
+    /// The values of the dropped material that nothing else holds: no kept
+    /// material of any credential, and no pin.
     pub removed: Vec<Arc<str>>,
 }
 
@@ -192,10 +188,10 @@ impl MaterialHistory {
     /// `key`, and say what the set must add and remove.
     ///
     /// `held` is the material `new` replaces. It is recorded first when `key`
-    /// has no history here yet, so the material the set was seeded with
-    /// before the first refresh counts as one of the kept ones and leaves in
-    /// its turn. A material already kept (another run of the same credential
-    /// adopted it first) changes nothing, and does not move.
+    /// has no history here yet. So the material that the set held before the
+    /// first refresh counts as one of the kept ones, and leaves in its turn. A
+    /// material already kept (another run of the same credential adopted it
+    /// first) changes nothing, and keeps its place.
     pub fn rotate<'a>(
         &mut self,
         key: &str,
@@ -229,8 +225,8 @@ impl MaterialHistory {
                 break;
             };
             for v in old.into_vec() {
-                // Removed once the last kept material having it left, and
-                // only if nothing pinned it.
+                // A value is removed when the last kept material that has it
+                // leaves, and only if it is not pinned.
                 if let std::collections::hash_map::Entry::Occupied(mut n) = self.holders.entry(v) {
                     *n.get_mut() -= 1;
                     if *n.get() == 0 {
@@ -250,9 +246,9 @@ impl MaterialHistory {
     }
 
     /// Whether a kept material of the credential resolved under `key` has
-    /// exactly the values of `values` that can be scrubbed: what
-    /// [`rotate`](Self::rotate) with them would change nothing for. True when
-    /// none of them can be.
+    /// exactly the values of `values` that can be scrubbed. If so,
+    /// [`rotate`](Self::rotate) with them would change nothing. Also true when
+    /// none of them can be scrubbed.
     pub fn keeps<'a>(&self, key: &str, values: impl IntoIterator<Item = &'a str>) -> bool {
         let mut values: Vec<&str> = values
             .into_iter()
@@ -269,11 +265,11 @@ impl MaterialHistory {
         })
     }
 
-    /// Record `values` as the material the credential resolved under `key`
-    /// holds, when it has no history here yet: what a run was handed at
-    /// spawn. A credential that never refreshes keeps it for the history's
-    /// life; one that does lets it go in its turn, as [`rotate`](Self::rotate)'s
-    /// `held`.
+    /// Record `values`, which a run was handed at spawn, as the material of the
+    /// credential resolved under `key`. Does nothing when `key` already has a
+    /// history here. A credential that never refreshes keeps the material for
+    /// the history's life. One that refreshes drops it in its turn, like the
+    /// `held` of [`rotate`](Self::rotate).
     pub fn seed<'a>(&mut self, key: &str, values: impl IntoIterator<Item = &'a str>) {
         if self.by_key.contains_key(key) {
             return;
@@ -285,8 +281,8 @@ impl MaterialHistory {
         }
     }
 
-    /// Hold `values` for the history's life, whichever credential's they
-    /// are: spawn-time values no [`seed`](Self::seed)ed credential names.
+    /// Hold `values` for the history's life. It is for values handed at spawn
+    /// that no [`seed`](Self::seed)ed credential names.
     pub fn pin<'a>(&mut self, values: impl IntoIterator<Item = &'a str>) {
         self.pinned.extend(material(values).into_vec());
     }
@@ -340,9 +336,8 @@ fn material<'a>(values: impl IntoIterator<Item = &'a str>) -> Material {
 
 /// Per-stream redaction state.
 ///
-/// One per stream, never shared: the held-back tail is a property of *this*
-/// byte sequence, and interleaving two streams through one buffer would splice
-/// them together.
+/// There is one per stream, never shared. The held-back tail belongs to one byte
+/// sequence, and two streams through one buffer would be mixed together.
 pub struct Redactor {
     needles: Arc<Needles>,
     /// Bytes seen but not yet emitted.
@@ -359,9 +354,9 @@ impl Redactor {
 
     /// Feed a chunk; returns the bytes that are now safe to emit.
     ///
-    /// Every returned byte is past every possible secret boundary: replacement
-    /// happens *before* the emit split, and the split leaves behind exactly the
-    /// tail that could still be the beginning of a secret.
+    /// No returned byte can be part of a secret that is still incomplete.
+    /// Secrets are replaced *before* the buffer is split, and the split holds
+    /// back exactly the tail that could still be the start of a secret.
     pub fn push(&mut self, chunk: &[u8]) -> Vec<u8> {
         self.buf.extend_from_slice(chunk);
         self.scrub();
@@ -371,10 +366,11 @@ impl Redactor {
         std::mem::replace(&mut self.buf, rest)
     }
 
-    /// Scrub with `needles` from now on: a credential refreshed mid-run. The
-    /// bytes held back as a possible start of a secret stay held, and the
-    /// next [`Self::push`] or [`Self::finish`] scans them with the new set, so
-    /// a secret the target was printing across the swap is still caught.
+    /// Scrub with `needles` from this point, because a credential refreshed
+    /// during the run. The bytes held back as a possible start of a secret stay
+    /// held, and the next [`Self::push`] or [`Self::finish`] scans them with the
+    /// new set. So a secret printed across the swap is still caught when the
+    /// new set has it.
     pub fn set_needles(&mut self, needles: Arc<Needles>) {
         self.needles = needles;
     }
@@ -387,18 +383,16 @@ impl Redactor {
 
     /// How many trailing bytes could still turn out to be the start of a secret.
     ///
-    /// **This is what keeps an interactive session alive.** Holding back a flat
-    /// `len(longest secret) - 1` bytes — the obvious implementation — blanks a
-    /// `--shell` prompt and makes a streaming `terraform apply` look stalled,
-    /// because a session token is around a kilobyte and a prompt is twenty bytes.
-    /// Holding back only a genuine partial match means ordinary output keeps
-    /// nothing back at all: the answer is `0` unless the chunk really did end
-    /// mid-token.
+    /// Do not hold back a fixed `len(longest secret) - 1` bytes. A session token
+    /// is about a kilobyte, so a short line would stay hidden and a streaming
+    /// `terraform apply` would look stalled. Only a real partial match is held
+    /// back, so the answer is `0` unless the buffer ends with the start of a
+    /// secret.
     ///
-    /// Cost is bounded by the longest needle and paid only on the tail: for each
-    /// needle, the candidate split points are the positions of its first byte in
-    /// the last `len(needle) - 1` bytes, which `memchr` finds without scanning
-    /// byte by byte.
+    /// The cost is bounded by the longest needle and applies only to the tail.
+    /// For each needle, the possible split points are the positions of its first
+    /// byte in the last `len(needle) - 1` bytes. `memchr` finds them without a
+    /// scan byte by byte.
     fn partial_tail(&self) -> usize {
         let mut keep = 0usize;
         for (needle, _) in &self.needles.needles {
@@ -430,9 +424,9 @@ impl Redactor {
 
     /// Replace every occurrence of every needle in the pending buffer.
     ///
-    /// Longest-first, so a secret that is a substring of another does not leave a
-    /// `[redacted]` embedded in the longer one — which would both look wrong and
-    /// reveal the longer secret's shape.
+    /// Longest first, so a secret that is a substring of another does not leave a
+    /// `[redacted]` inside the longer one. That would show the rest of the
+    /// longer secret.
     fn scrub(&mut self) {
         for (needle, finder) in &self.needles.needles {
             if needle.is_empty() {
@@ -449,15 +443,15 @@ impl Redactor {
     }
 }
 
-/// `s` with every needle replaced: one whole text, through the same scrubber
-/// the tee uses, for a caller that holds a complete string rather than a
-/// stream (a failure's text, a plugin's log line).
+/// `s` with every needle replaced, by the same scrubber the tee uses. It is for
+/// a caller that holds a complete string, not a stream (a failure's text, a
+/// plugin's log line).
 pub fn redact_str(needles: &Arc<Needles>, s: &str) -> String {
     let mut r = Redactor::new(Arc::clone(needles));
     let mut out = r.push(s.as_bytes());
     out.extend(r.finish());
     // A needle is a whole `str` and the marker is ASCII, so the bytes stay
-    // UTF-8; lossy only as a guard.
+    // UTF-8. The lossy conversion is only a guard.
     match String::from_utf8(out) {
         Ok(s) => s,
         Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
@@ -488,9 +482,8 @@ mod tests {
         assert_eq!(out, b"token=[redacted] done\n");
     }
 
-    /// The failure this exists to prevent: a read boundary lands wherever the
-    /// kernel put it, so per-chunk scanning lets a split secret through — and
-    /// does it intermittently.
+    /// A read can end at any byte. If each chunk were scanned alone, a split
+    /// secret would pass through, and only on some runs.
     #[test]
     fn a_secret_split_across_a_read_boundary_is_still_caught() {
         let mut r = Redactor::new(needles(&["s3cr3t-value"]));
@@ -522,16 +515,16 @@ mod tests {
         assert_eq!(run(&mut r, &[text]), text);
     }
 
-    /// A secret that contains another must not end up with a `[redacted]`
-    /// embedded in it — that both looks wrong and reveals the longer one's shape.
+    /// A secret that contains another must not end up with a `[redacted]` inside
+    /// it, because that would show the rest of the longer secret.
     #[test]
     fn the_longest_secret_wins() {
         let mut r = Redactor::new(needles(&["abcdefgh", "abcdefghijkl"]));
         assert_eq!(run(&mut r, &[b"x abcdefghijkl y"]), b"x [redacted] y");
     }
 
-    /// The stated limit. A short secret cannot be scrubbed without corrupting
-    /// output that merely happens to contain those bytes.
+    /// A short secret cannot be scrubbed without corrupting output that happens
+    /// to contain the same bytes.
     #[test]
     fn a_secret_shorter_than_the_floor_is_not_scrubbed_and_that_is_documented() {
         assert!(Needles::new(["abc"]).is_none());
@@ -543,19 +536,19 @@ mod tests {
         assert!(Needles::new(Vec::<String>::new()).is_none());
     }
 
-    /// The property that keeps `--shell` usable and a streaming build legible:
-    /// ordinary output is emitted immediately, not held back by the length of the
-    /// longest secret.
+    /// Ordinary output is emitted immediately, not held back by the length of the
+    /// longest secret. Otherwise a streaming build would look stalled.
     #[test]
     fn ordinary_output_is_not_held_back_at_all() {
         let mut r = Redactor::new(needles(&["a-very-long-session-token-value"]));
-        // A shell prompt. A flat `len(longest) - 1` hold-back would show nothing
-        // until ~30 more bytes arrived.
+        // A shell prompt. If a fixed `len(longest) - 1` bytes were held back,
+        // nothing would show until about 30 more bytes arrived.
         assert_eq!(r.push(b"$ "), b"$ ");
         assert_eq!(r.push(b"echo hi\n"), b"echo hi\n");
     }
 
-    /// …and a chunk that really does end mid-secret holds back exactly that much.
+    /// A chunk that ends in the middle of a secret holds back exactly the part
+    /// of the secret it has.
     #[test]
     fn only_a_genuine_partial_match_is_held_back() {
         let mut r = Redactor::new(needles(&["s3cr3t-value"]));
@@ -572,9 +565,9 @@ mod tests {
         assert_eq!(r.push(b"tok=s3cx"), b"tok=s3cx");
     }
 
-    /// The carry between writes never exceeds `len(longest secret) - 1` bytes,
-    /// whatever the chunking: that bound is what makes a live log trail the
-    /// process by at most one secret's worth of bytes.
+    /// The bytes carried between writes never exceed `len(longest secret) - 1`,
+    /// whatever the chunks are. So a live log is behind the process by less than
+    /// the length of one secret.
     #[test]
     fn the_carry_is_at_most_the_longest_secret_minus_one() {
         let long = "a-very-long-session-token-value";
@@ -603,10 +596,9 @@ mod tests {
         assert!(r.buf.len() < long.len());
     }
 
-    /// stdout and stderr each carry their own tail: a half secret on one stream
-    /// and its other half on the other is two unrelated streams, not a secret,
-    /// and a secret split within either stream is still caught while the other
-    /// stream's writes interleave with it.
+    /// stdout and stderr each carry their own tail. One half of a secret on each
+    /// stream is not a secret. A secret split within one stream is still caught
+    /// when writes to the other stream come between its halves.
     #[test]
     fn each_stream_carries_independently() {
         let n = needles(&["s3cr3t-value"]);
@@ -679,8 +671,8 @@ mod tests {
     }
 
     /// The material held before the first refresh counts as one of the kept
-    /// ones; past [`KEPT_MATERIALS`] the oldest leaves, and a material
-    /// already kept changes nothing.
+    /// ones. Past [`KEPT_MATERIALS`] the oldest leaves. A material already kept
+    /// changes nothing.
     #[test]
     fn a_history_keeps_the_current_material_and_the_four_before_it() {
         let mut h = MaterialHistory::default();
@@ -720,7 +712,7 @@ mod tests {
         assert_eq!(strs(&removed), ["a-value-0001-xx"]);
         assert!(h.holds("shared-value-0123"));
         assert!(format!("{h:?}").find("value").is_none());
-        // The last holder letting it go removes it, once.
+        // It is removed once, when its last holder drops it.
         let mut removed = Vec::new();
         for i in 1..=5 {
             let r = h.rotate("b", [], [format!("b-value-{i:04}-xx").as_str()]);
@@ -730,8 +722,8 @@ mod tests {
         assert!(!h.holds("shared-value-0123"));
     }
 
-    /// A value two materials of one credential have is held until both
-    /// leave; `keeps` names exactly a kept material.
+    /// A value that two materials of one credential have is held until both
+    /// leave. `keeps` is true only for exactly the values of a kept material.
     #[test]
     fn a_value_is_held_until_every_material_having_it_leaves() {
         let mut h = MaterialHistory::default();
@@ -756,9 +748,9 @@ mod tests {
         assert!(!h.holds(shared));
     }
 
-    /// HE2: two credentials handed the same value at spawn, one refreshing
-    /// six times: the value outlives the refreshing one's history, because
-    /// the other still holds it. A pinned value is never removed.
+    /// Two credentials are handed the same value at spawn, and one refreshes six
+    /// times. The value outlives the history of that one, because the other
+    /// still holds it. A pinned value is never removed.
     #[test]
     fn a_spawn_value_another_holder_holds_outlives_six_rotations() {
         let t0 = "shared-spawn-token-0000";
@@ -783,7 +775,7 @@ mod tests {
         h.seed("env", ["another-value-0123"]);
         assert!(!h.holds("another-value-0123"));
 
-        // Alone, the refreshing credential lets it go at the fifth.
+        // Alone, the refreshing credential drops it at the fifth refresh.
         let mut h = MaterialHistory::default();
         h.seed("file", [t0]);
         assert_eq!(strs(&rotate_six(&mut h)), [t0, tok(1).as_str()]);

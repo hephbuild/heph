@@ -1,8 +1,8 @@
 //! The cross-process lock a sqlite store's schema migration runs under.
 //!
-//! Shared by the two lazily-migrated stores, the engine's `cache.db` and the
-//! walker's `fswalk.db`: each serializes its migration on an exclusive `flock`
-//! of `<db>-migrate.lock` and re-reads the schema version under it.
+//! Three stores share it: the engine's `cache.db`, the walker's `fswalk.db` and
+//! the codegen index's `index.db`. Each serializes its migration on an exclusive
+//! `flock` of `<db>-migrate.lock` and re-reads the schema version under it.
 
 use anyhow::Context as _;
 use std::fs::{File, TryLockError};
@@ -11,17 +11,16 @@ use std::time::{Duration, Instant};
 
 /// How long a migrator waits for another process's migration before failing.
 ///
-/// Matches the stores' `busy_timeout`. A schema migration is a handful of
-/// statements, so a migration holding the lock for longer than the busy
-/// handler would wait is stuck (or stopped), not about to finish — and an
+/// Matches the stores' `busy_timeout`. A schema migration is a few statements,
+/// so one that holds the lock for longer than that is stuck or stopped. An
 /// untimed `flock` would hang this process behind it with no diagnostic.
 ///
-/// One holder is not brief: `heph tool gc` converting a `cache.db` to
+/// One holder takes longer: `heph tool gc` converting a `cache.db` to
 /// incremental auto-vacuum holds the lock for the whole `VACUUM`, minutes on a
 /// large file. A process that has to migrate that database meanwhile times out
-/// here and fails its cache open naming the lock file; one whose schema is
-/// already current never takes the lock, and only its writes wait, on
-/// sqlite's write lock.
+/// here, and its cache open fails with an error that names the lock file. A
+/// process whose schema is already current never takes the lock. Only its
+/// writes wait, on sqlite's write lock.
 pub const MIGRATE_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// The migration lock file of the database at `db_path`.
@@ -71,8 +70,8 @@ pub fn lock_migration(db_path: &Path, timeout: Duration) -> anyhow::Result<File>
 mod tests {
     use super::*;
 
-    /// A held lock is waited for, bounded: the error names the lock file and
-    /// arrives at the timeout, not never. Released, it is taken.
+    /// The wait for a held lock ends at the timeout, with an error that names
+    /// the lock file. Once released, the lock can be taken.
     #[test]
     fn a_held_lock_times_out_naming_the_file_then_is_taken_once_released() {
         let dir = tempfile::tempdir().expect("tempdir");

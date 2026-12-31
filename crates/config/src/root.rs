@@ -5,9 +5,9 @@ use std::env;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
-/// Current working directory heph operates from. Honors `HEPH_CWD` (used by tests
-/// and tooling to point heph at another tree) before falling back to the real
-/// process cwd. Resolved once per process.
+/// The working directory heph operates from: `HEPH_CWD` when it is set (tests and
+/// tools use it to point heph at another tree), else the real process cwd.
+/// Resolved once per process.
 pub fn get_cwd() -> anyhow::Result<PathBuf> {
     static CWD: LazyLock<Result<PathBuf, String>> =
         LazyLock::new(|| cwd_from(env::var_os("HEPH_CWD").as_deref()));
@@ -15,9 +15,9 @@ pub fn get_cwd() -> anyhow::Result<PathBuf> {
 }
 
 /// The cwd for a `HEPH_CWD` value, made absolute and normalized the same way the
-/// home is ([`normalize`]). A relative `HEPH_CWD=.` used to make the workspace
-/// root relative — and a `/w/x/../ws` spelled it differently from the home —
-/// so the home never matched a walked path and was not pruned.
+/// home is ([`normalize`]). Walks prune the home by exact path. Without this, a
+/// `HEPH_CWD` of `.` or `/w/x/../ws` would spell the workspace root differently
+/// from the home, so no walked path would match the home.
 fn cwd_from(heph_cwd: Option<&std::ffi::OsStr>) -> Result<PathBuf, String> {
     match heph_cwd {
         Some(v) => normalize(Path::new(v))
@@ -73,9 +73,9 @@ mod tests {
         );
     }
 
-    /// `HEPH_CWD=/w/x/../ws` with `homeDir: state`: the root and the home are
-    /// spelled the same way, so the home is still an exact path under the root —
-    /// what the walks' exact-path prune compares.
+    /// With `HEPH_CWD=/w/x/../ws` and `homeDir: state`, the root and the home are
+    /// spelled the same way. The home is then an exact path under the root, which
+    /// is what the walks compare to prune it.
     #[test]
     fn a_dotdot_heph_cwd_normalizes_like_the_home() {
         let cwd = cwd_from(Some(std::ffi::OsStr::new("/w/x/../ws"))).expect("cwd");

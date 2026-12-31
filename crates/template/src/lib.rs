@@ -1,34 +1,34 @@
 //! The template renderer, shared by the `template` driver and the `tmpl` applet.
 //!
-//! Small enough to be tempting to copy, and exactly the wrong thing to copy:
-//! the two safety properties below are *configuration*, and configuration that
-//! exists in two places drifts. A loader enabled on one side and not the other
-//! would be a sandbox hole nobody notices.
+//! Do not copy it, although it is small. The two safety properties below are
+//! *configuration*, and two copies of a configuration drift apart. A loader
+//! enabled in only one copy would be a hole in the sandbox that nobody notices.
 //!
 //! * **A template cannot read an undeclared file.** The environment is built
 //!   with no loader, so `{% include %}` and `{% import %}` have nothing to
-//!   resolve against and fail rather than reaching into the filesystem.
-//! * **An undefined variable is an error that names itself.** Undefined
-//!   behaviour is strict, and the referenced variables are checked against what
-//!   was supplied *before* rendering, because minijinja's own message is
-//!   `undefined value (in template:1)` — it says something is missing without
-//!   saying what, which is the least useful thing an error about a typo can do.
+//!   resolve against. They fail and never read the filesystem.
+//! * **The error for an undefined variable names the variable.** Undefined
+//!   behaviour is strict, and the referenced variables are checked against the
+//!   supplied ones *before* rendering. minijinja's own message is
+//!   `undefined value (in template:1)`, which does not say what is missing.
 
 use anyhow::Context as _;
 use std::collections::BTreeMap;
 
-/// Bumped when rendering changes — a minijinja upgrade that alters output, or a
-/// change to the environment configured here.
+/// Bump this when rendering changes: a minijinja upgrade that alters output, or
+/// a change to the environment configured here.
 ///
-/// Consumers fold this into their cache key: the rendered bytes are a function
-/// of the renderer as well as of the template, so a renderer that moved without
-/// moving the key would keep serving the old rendering forever. Two of them:
-/// the `template` driver's def hash, and, because the `tmpl` applet renders
-/// through here and sits on every exec target's `PATH`, every exec target's def
-/// hash while the builtin toolbox is on (`crates/plugin-exec`).
+/// Consumers fold this into their cache key, because the rendered bytes depend
+/// on the renderer as well as on the template. If the renderer changed and the
+/// key did not, the cache would serve the old rendering forever. Two hashes
+/// hold it:
+/// * the def hash of the `template` driver;
+/// * the def hash of every exec target while the builtin toolbox is on
+///   (`crates/plugin-exec`), because the `tmpl` applet renders through here and
+///   is on the `PATH` of every exec target.
 ///
-/// `derived_values_render_as_pinned` below goes red when the renderer moves,
-/// so the bump cannot be forgotten.
+/// `derived_values_render_as_pinned` below fails when the renderer's output
+/// changes, as a reminder to bump this.
 pub const TEMPLATE_FORMAT_VERSION: u32 = 3;
 
 /// Render `template` with `vars`.
@@ -39,9 +39,9 @@ pub const TEMPLATE_FORMAT_VERSION: u32 = 3;
 pub fn render(template: &str, vars: &BTreeMap<String, String>) -> anyhow::Result<String> {
     let mut env = minijinja::Environment::new();
     env.set_undefined_behavior(minijinja::UndefinedBehavior::Strict);
-    // minijinja drops a template's final newline by default. These render
-    // *files*, and a config file that has lost its trailing newline is wrong —
-    // POSIX text files end with one, and diffs against them get noisy.
+    // minijinja drops a template's final newline by default. These templates
+    // render *files*, and a POSIX text file ends with a newline. Without it,
+    // every diff against the file shows a change on the last line.
     let syntax = minijinja::syntax::SyntaxConfig::builder()
         .keep_trailing_newline(true)
         .build()
@@ -109,16 +109,16 @@ mod tests {
 
     #[test]
     fn the_trailing_newline_survives() {
-        // These render files. A config file that lost its final newline is
-        // wrong, and every diff against it is noisy.
+        // Templates render files, and a text file without its final newline is
+        // wrong.
         assert_eq!(render("a\n", &vars(&[])).expect("render"), "a\n");
     }
 
-    /// What the renderer prints for values a template derives itself, pinned.
+    /// Pins what the renderer prints for values that a template derives itself.
     /// Every var is a string, but an expression can produce a bool, `none`, a
-    /// sequence or a number, and minijinja has changed the spelling of each of
-    /// those across releases. If one of these moves, the renderer moved: bump
-    /// `TEMPLATE_FORMAT_VERSION` in the same change.
+    /// sequence or a number, and minijinja releases differ in how they print
+    /// each of those. If one of these changes, bump `TEMPLATE_FORMAT_VERSION`
+    /// in the same change.
     #[test]
     fn derived_values_render_as_pinned() {
         let v = vars(&[("x", "a"), ("csv", "a,b")]);
@@ -132,7 +132,8 @@ mod tests {
             r("{{ 7 // 2 }} {{ 7 % 2 }} {{ 2.5 | round }} {{ -2 ** 2 }}"),
             "3 1 2.0 4"
         );
-        // Case-insensitive since 3.0.1; a byte comparison would say `B`.
+        // minijinja compares without case since 3.0.1. A byte comparison would
+        // give `B`.
         assert_eq!(r("{{ ['B', 'a'] | min }}"), "a");
     }
 

@@ -1,11 +1,11 @@
-//! Lookups: what one path is, given a [`Snapshot`] (spec: Mechanism, Lookup).
+//! Lookups: what one path is, given a [`Snapshot`].
 //!
-//! A lookup only reads (J6): no defs, no engine call, no index write, no wait
+//! A lookup only reads: no defs, no engine call, no index write, no wait
 //! on the index. It answers `Generated`, `Released`, `Modified` or `Source`,
 //! with a reason and the section line that decided, for `why`.
 //!
 //! 0. Probe the path. On a miss, and only when the fold map is not empty,
-//!    probe the fold multimap; a candidate is used only when the walked file
+//!    probe the fold multimap. A candidate is used only when the walked file
 //!    and the row's recorded path lstat to the same `(dev, ino)`. After a fold
 //!    hit the section is tested on the row's recorded path, as a point lookup.
 //! 1. A pending row is `Generated` (`pending`), whatever the bytes.
@@ -27,16 +27,16 @@ use anyhow::{Context as _, Result};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::Path;
 
-/// How far before the wall clock a record's `written_at` is put when the
-/// filesystem's own clock cannot be read for it (the file sits on another
-/// device than the `<home>/codegen/.clock` probe): far enough back that the
-/// record stays racy, so it is always checked by hash.
+/// How far before the wall clock a record's `written_at` is put when the file
+/// is on another device than the `<home>/codegen/.clock` probe. The clock of
+/// that filesystem cannot be read. This is far enough back that the record
+/// stays racy, so it is always checked by hash.
 ///
-/// A record's racy rule is git's, on the filesystem's clock: `written_at` is
-/// the mtime of the probe settle writes after the bytes land, and a record
+/// A record's racy rule is git's, on the filesystem's clock. `written_at` is
+/// the mtime of the probe that settle writes after the bytes land. A record
 /// whose mtime is not strictly older than it (`mtime_ns >= written_at_ns`)
-/// is checked by hash, never by stat. A file written in the same mtime tick
-/// as the probe therefore stays hashed; one written in an earlier tick is
+/// is checked by hash, never by stat. So a file written in the same mtime
+/// tick as the probe is always hashed, and one written in an earlier tick is
 /// trusted by stat.
 pub const RECORD_RACY_SLACK_NS: i64 = SECTION_RACY_SLACK.as_nanos() as i64;
 
@@ -45,7 +45,8 @@ pub const RECORD_RACY_SLACK_NS: i64 = SECTION_RACY_SLACK.as_nanos() as i64;
 pub enum StatusKind {
     /// Excluded from sources: heph wrote it, is writing it, or a line says so.
     Generated,
-    /// Recorded, verified, no longer under any line: read as source.
+    /// Recorded, verified, seen under a line before and under none today:
+    /// read as source.
     Released,
     /// Recorded, bytes differ, under a line: excluded, with a warning.
     Modified,
@@ -112,11 +113,11 @@ pub struct LookupMeta {
     /// The path's `lstat`, when the caller has one (spares the lookup's).
     pub stat: Option<FileStat>,
     /// Whether the caller needs only exclusion, as a glob does
-    /// ([`Self::exclusion_only`]): a row whose line or `seen_in_section`
-    /// settles that is not verified, so its edits go unseen. An excluded
-    /// answer is then `Generated` (`recorded`) where a verifying lookup may
-    /// say `Modified` (`edited`), and a kept one `Released` where it may say
-    /// `Source`.
+    /// ([`Self::exclusion_only`]). A row is not verified when its line or its
+    /// `seen_in_section` already settles exclusion, so its edits go unseen.
+    /// An excluded path is then `Generated` (`recorded`) where a verifying
+    /// lookup may say `Modified` (`edited`). A kept path is `Released` where
+    /// a verifying lookup may say `Source`.
     pub exclusion_only: bool,
 }
 
@@ -201,8 +202,9 @@ impl Snapshot {
         };
         let released = !territory && self.section().is_present() && row.seen_in_section;
         if meta.exclusion_only && (territory || released) {
-            // Under a line the row is excluded verified or edited; released,
-            // it is kept either way. Only the reason needs the lstat.
+            // Under a line the row is excluded, and a released row is kept,
+            // whether its bytes are edited or not. The lstat would only
+            // refine the kind and the reason.
             return Ok(if territory {
                 status(StatusKind::Generated, StatusReason::Recorded)
             } else {
@@ -259,9 +261,9 @@ impl Snapshot {
             },
         };
         for row in candidates {
-            // The walked file against the record's `(dev, ino)` first, so a
-            // fold-key collision costs no second lstat. A new path's first
-            // row has no record: its recorded path is the only witness.
+            // Compare the walked file with the record's `(dev, ino)` first, so
+            // a fold-key collision costs no second lstat. A new path's first
+            // row has no record, so only the check below can decide.
             let maybe = row.path != rel
                 && row
                     .record
@@ -382,7 +384,7 @@ mod tests {
         let w = ws();
         w.write("gen/a.go", b"old");
         let mut row = w.recorded("gen/a.go", ADDR);
-        // Same size, mtime and inode; different bytes: the stat is trusted (E1).
+        // Same size, mtime and inode; different bytes: the stat is trusted.
         if let Some(r) = row.record.as_mut() {
             r.hash = hash(b"new");
         }
@@ -501,8 +503,8 @@ mod tests {
     }
 
     /// A glob's lookup skips the lstat where a line or `seen_in_section`
-    /// settles exclusion, and its answer keeps or drops what a verifying
-    /// lookup would; a recorded row neither settles is still verified.
+    /// settles exclusion, and it keeps or drops the same paths as a verifying
+    /// lookup. It still verifies a recorded row that neither settles.
     #[test]
     fn exclusion_only_lstats_only_where_the_bytes_decide() {
         let w = ws();
@@ -851,7 +853,8 @@ mod tests {
         w.write("gen/a.go", b"v1 written by N");
         let row = w.recorded("gen/a.go", ADDR);
         w.put(&[row]);
-        // N-1 rewrites the file without touching the index.
+        // The previous heph release (N-1) rewrites the file without touching
+        // the index.
         std::fs::remove_file(w.abs("gen/a.go")).unwrap();
         w.write("gen/a.go", b"v2 written by N-1");
         assert_eq!(kind(&w, "gen/a.go"), StatusKind::Source);

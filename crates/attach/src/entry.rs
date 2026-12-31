@@ -22,7 +22,7 @@ pub struct AttachDecl {
 }
 
 impl AttachDecl {
-    /// The plain string form: a file or a glob, never `path:line` (D19).
+    /// The plain string form: a file or a glob, never `path:line`.
     pub fn file(path: impl Into<String>) -> Self {
         Self {
             files: vec![path.into()],
@@ -245,8 +245,6 @@ mod tests {
 
     const GO_TEST: &str = r"^func ((?:Test|Fuzz)(?:[A-Z0-9_]\w*)?)\(";
 
-    /// `attach_forms`: each form yields its row kind; `line` on a glob is
-    /// refused; a string is never `path:line`.
     #[test]
     fn attach_forms() {
         // A string: a file or glob, one file row.

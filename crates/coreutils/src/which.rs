@@ -1,14 +1,16 @@
-//! `which` — where a command on `PATH` comes from.
+//! `which`: where a command on `PATH` comes from.
 //!
-//! Not part of coreutils, so uutils has no applet for it. This follows BSD
-//! `which`, the one macOS ships: `-a`, `-s`, options only before the first
-//! name, a name containing `/` checked as given and printed verbatim, and exit
-//! 1 for anything short of every name found (usage errors included).
+//! It is not part of coreutils, so uutils has no applet for it. This follows
+//! BSD `which`, the one macOS ships:
 //!
-//! Lookup on `PATH` is the `which` crate's, against the `PATH` this process
-//! was given, so inside a target it answers for the target's `PATH` —
-//! builtins included — not the host's. One departure from BSD comes with it:
-//! a match through a *relative* `PATH` entry is printed absolute.
+//! * the options are `-a` and `-s`, only before the first name;
+//! * a name containing `/` is checked as given and printed verbatim;
+//! * the exit code is 1 unless every name was found (usage errors included).
+//!
+//! The `which` crate does the lookup, in the `PATH` of this process. Inside a
+//! target that is the target's `PATH`, builtins included, not the host's. One
+//! difference from BSD: a match through a *relative* `PATH` entry is printed
+//! absolute.
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write;
@@ -111,7 +113,7 @@ fn lookup(
     silent: bool,
     out: &mut impl Write,
 ) -> bool {
-    // An empty name is "not found" rather than whatever the finder makes of it.
+    // An empty name is "not found", whatever the `which` crate says about it.
     if name.is_empty() {
         return false;
     }

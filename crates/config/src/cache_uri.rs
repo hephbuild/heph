@@ -1,13 +1,13 @@
-//! What may be told of a remote cache's URI, in an error, a log, a debug
-//! output or a command's.
+//! What may be shown of a remote cache's URI, in an error, a log, a debug
+//! output or the output of a command.
 
 use hcore::redact::redact_url;
 use std::borrow::Cow;
 use url::Url;
 
-/// A cache's `uri` as a message may quote it: [`redact_url`], so its scheme,
-/// host, port and path, and never its user part, query or fragment. One with
-/// nothing to hide is told as it was written.
+/// A cache's `uri` as a message may quote it. As with [`redact_url`], that is its
+/// scheme, host, port and path, and never its user part, query or fragment. A
+/// `uri` with nothing to hide is shown as it was written.
 ///
 /// The path stays: it tells two caches on one host apart, and the errors of
 /// each request name the object by its whole path anyway. Two cases differ
@@ -15,7 +15,7 @@ use url::Url;
 /// - `file:///p` and `memory:///p` have no host, so an `@` in one is part of
 ///   the path and not the end of a login;
 /// - elsewhere a path with an `@` is left out, since a password that starts
-///   with a slash (`https://user:/word@host`) is read as one.
+///   with a slash (`https://user:/word@host`) is read as a path.
 pub fn shown_cache_uri(uri: &str) -> Cow<'_, str> {
     let Ok(mut url) = Url::parse(uri) else {
         return redact_url(uri);

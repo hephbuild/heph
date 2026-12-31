@@ -1,19 +1,16 @@
-//! Lock trait surface for the `hklock` module.
-//!
-//! Four capabilities, each backed by an in-memory and a filesystem
+//! The lock traits of the `hlock` module. Each has an in-memory and a filesystem
 //! implementation:
 //!
-//! - [`Lock`] — exclusive lock.
-//! - [`RWLock`] — reader/writer lock (shared reads, exclusive write).
-//! - [`TLock`] — transformable lock: an *upgradable* read guard can be
-//!   atomically upgraded read→write, and a write guard downgraded back to an
+//! - [`Lock`]: exclusive lock.
+//! - [`RWLock`]: reader/writer lock (shared reads, exclusive write).
+//! - [`TLock`]: transformable lock. An *upgradable* read guard can be atomically
+//!   upgraded to a write guard, and a write guard can be downgraded to an
 //!   upgradable read guard.
-//! - [`TRWLock`] — transformable reader/writer lock (marker super-trait of
-//!   [`TLock`]; the inner lock permits concurrent readers).
+//! - [`TRWLock`]: transformable reader/writer lock. A marker subtrait of
+//!   [`TLock`] whose inner lock permits concurrent readers.
 //!
-//! Acquire methods are `async` and take a [`Cancellable`] token so a blocking
-//! wait can be interrupted. Non-blocking `try_*` methods take no token. All
-//! fallible operations return [`anyhow::Result`].
+//! The acquire methods are `async` and take a [`Cancellable`] token, so that a
+//! wait can be cancelled. The `try_*` methods do not wait and take no token.
 
 use anyhow::Result;
 use async_trait::async_trait;
@@ -55,17 +52,21 @@ pub trait RWLock: Send + Sync {
     fn try_write(&self) -> Result<Option<Self::WriteGuard>>;
 }
 
-/// A transformable lock whose guards can switch between an upgradable "read"
-/// mode and an exclusive "write" mode via the consuming transforms on
-/// [`TUpgradableReadGuard`] / [`TWriteGuard`].
+/// A transformable lock. Its guards can switch between an upgradable "read" mode
+/// and an exclusive "write" mode, through [`TUpgradableReadGuard`] and
+/// [`TWriteGuard`], which consume the guard.
 ///
-/// Three guard flavours: a *plain* read guard ([`Self::ReadGuard`], shared, no
-/// transform), an *upgradable* read guard ([`Self::UpgradableGuard`], at most
-/// one outstanding, transformable to write), and a write guard
-/// ([`Self::WriteGuard`], exclusive, downgradable back to upgradable). Only the
-/// upgradable guard can become a writer; this is what makes upgrade/downgrade
-/// deadlock-free — the gateway to the write lock is held continuously across
-/// every transition, never acquired while another inner guard is in hand.
+/// There are three kinds of guard:
+///
+/// - a *plain* read guard ([`Self::ReadGuard`]): shared, cannot be transformed;
+/// - an *upgradable* read guard ([`Self::UpgradableGuard`]): at most one exists at
+///   a time, and it can become a write guard;
+/// - a write guard ([`Self::WriteGuard`]): exclusive, and it can become an
+///   upgradable guard.
+///
+/// Only the upgradable guard can become a writer, so upgrades and downgrades
+/// cannot deadlock. The gateway to the write lock is held through every
+/// transition, and never acquired while another inner guard is held.
 #[async_trait]
 pub trait TLock: Send + Sync {
     /// Plain shared read guard. Cannot be upgraded; acquire an
@@ -92,12 +93,12 @@ pub trait TLock: Send + Sync {
     fn try_write(&self) -> Result<Option<Self::WriteGuard>>;
 }
 
-/// A transformable reader/writer lock. Identical surface to [`TLock`]; the
-/// distinction is that read guards are *shared* (many concurrent readers).
+/// A transformable reader/writer lock. It has the methods of [`TLock`], and says
+/// that read guards are *shared* (many concurrent readers).
 pub trait TRWLock: TLock {}
 
-/// A plain shared read guard. Marker only — it carries no transform; to upgrade,
-/// acquire a [`TUpgradableReadGuard`] up front.
+/// A plain shared read guard. This is only a marker, because the guard cannot be
+/// upgraded. To upgrade, acquire a [`TUpgradableReadGuard`] from the start.
 pub trait TReadGuard: Sized + Send {}
 
 /// An upgradable read guard that can be atomically upgraded to a write guard.
@@ -108,10 +109,10 @@ pub trait TUpgradableReadGuard: Sized + Send {
 
     /// Atomically upgrade read→write, consuming the upgradable guard.
     ///
-    /// Waits until all other readers drain — but never blocks on the upgrade
-    /// gateway, which this guard already holds, so it cannot deadlock against a
-    /// concurrent upgrade/downgrade. On error (including cancellation) the lock
-    /// is released — the caller must re-acquire.
+    /// Waits until all other readers are gone. It never waits for the upgrade
+    /// gateway, which this guard already holds, so it cannot deadlock with a
+    /// concurrent upgrade or downgrade. On an error or a cancellation the lock is
+    /// released, and the caller must acquire it again.
     async fn upgrade(self, ctoken: Ctoken<'_>) -> Result<Self::WriteGuard>;
 }
 

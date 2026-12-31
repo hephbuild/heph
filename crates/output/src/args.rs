@@ -211,15 +211,15 @@ impl<R: Record + 'static> JsonArgs<R> {
     }
 
     /// Whether the document goes to stdout: the command prints it and
-    /// nothing else there, and keeps the TUI off (I1). False when it goes to
-    /// a file, where stdout and the display are as without the flags.
+    /// nothing else there, and keeps the TUI off. False when it goes to a
+    /// file: then stdout and the display are as without the flags.
     pub fn on_stdout(&self) -> bool {
         self.enabled() && self.file.is_none()
     }
 
-    /// Send the document to `path` instead of stdout: created, or truncated,
-    /// now. `--fields` and `--jq` still shape it; stdout, stderr and the
-    /// display are then the command's as without the flags. A path that
+    /// Send the document to `path` instead of stdout. This call creates or
+    /// truncates the file. `--fields` and `--jq` still shape the document;
+    /// stdout, stderr and the display are as without the flags. A path that
     /// cannot be opened is refused, exit 2, before the command does
     /// anything (`flag` names the flag in the message).
     pub fn write_to(&mut self, flag: &str, path: &Path) -> Result<(), crate::OutputError> {
@@ -255,7 +255,7 @@ impl<R: Record + 'static> JsonArgs<R> {
     }
 
     /// Whether the command must compute `field`: compute a non-default
-    /// field only when this says so (I4).
+    /// field only when this says so.
     pub fn wants(&self, field: FieldId<R>) -> bool {
         self.selection().contains(field.index())
     }
@@ -265,9 +265,9 @@ impl<R: Record + 'static> JsonArgs<R> {
         self.jq.as_ref()
     }
 
-    /// A printer on the document's sink: stdout, laid out for whatever
-    /// stdout is (D5), or the file [`JsonArgs::write_to`] opened, laid out
-    /// as for a pipe.
+    /// A printer on the document's sink: stdout, laid out for a terminal or
+    /// a pipe, whichever it is, or the file [`JsonArgs::write_to`] opened,
+    /// laid out as for a pipe.
     pub fn printer(&self) -> Printer<'_, R, Sink> {
         let (sink, style) = self.sink();
         self.printer_to(sink, style)
@@ -301,10 +301,9 @@ impl<R: Record + 'static> JsonArgs<R> {
     }
 
     /// Print `value`, a record of another type than `R`, on the document's
-    /// sink with every one of its fields, through `--jq`: the document of a
-    /// mode of the command that does not print `R` (`run --prepare`).
-    /// `--fields` indexes `R`'s table, so the command refuses it in that
-    /// mode.
+    /// sink with every one of its fields, through `--jq`. It is for a mode of
+    /// the command that does not print `R` (`run --prepare`). `--fields`
+    /// indexes `R`'s table, so the command refuses it in that mode.
     pub fn record_of<P>(&self, value: &P, cancelled: Cancelled<'_>) -> anyhow::Result<()>
     where
         P: Record + Serialize,

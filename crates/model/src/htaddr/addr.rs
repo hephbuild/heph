@@ -17,11 +17,12 @@ pub struct AddrInner {
     pub args: BTreeMap<String, String>,
 }
 
-/// The parts back to back, undelimited, so two addresses can write the same
-/// bytes: enough for a map, which compares the addresses too. No driver of heph
-/// hashes an `Addr` or a dep's whole `Input`, so these bytes are in none of
-/// their def hashes; a plugin's driver may hash one. Anything that must tell
-/// two addresses apart by a digest uses [`Addr::hash_str`].
+/// Writes the parts without a delimiter, so two addresses can write the same
+/// bytes. That is enough for a map, which also compares the addresses. To tell
+/// two addresses apart by a digest, use [`Addr::hash_str`].
+///
+/// No driver of heph hashes an `Addr` or a dep's whole `Input`, so these bytes
+/// are in none of their def hashes. A plugin's driver may hash one.
 impl Hash for AddrInner {
     fn hash<H: Hasher>(&self, h: &mut H) {
         Hasher::write(h, self.package.as_bytes());
@@ -36,18 +37,17 @@ impl Hash for AddrInner {
 #[derive(Clone)]
 pub struct Addr(Arc<AddrInner>);
 
-// Sharded intern table. Hash the inner once, route to one of `SHARDS`
-// `RwLock<HashTable>` shards by that hash, and hand the same hash to the
-// table. Reads take the shard's read lock; insertions take its write lock with
-// a double-check. Eliminates the global-mutex contention that dominated
-// `Addr::new` under many workers.
+// The intern table is sharded because one global mutex is a point of contention
+// in `Addr::new` when there are many workers. The inner is hashed once: the hash
+// chooses the shard, and the shard's table uses the same hash. A read takes the
+// shard's read lock. An insert takes its write lock and looks again first.
 //
-// The in-memory table only: nothing here reaches `Addr`'s `Hash`, which is
-// what def hashes see.
+// This hash is only for the table in memory. `Addr`'s `Hash`, which a def hash
+// can see, does not depend on it.
 const SHARDS: usize = 64;
 /// `SHARDS.trailing_zeros()`.
 const SHARD_BITS: u32 = 6;
-/// The top bits hashbrown keeps as each slot's control byte (its "h2").
+/// How many top bits hashbrown keeps as the control byte of a slot (its "h2").
 const H2_BITS: u32 = 7;
 
 type InternShard = RwLock<HashTable<Arc<AddrInner>>>;
@@ -62,14 +62,15 @@ fn intern_hash(inner: &AddrInner) -> u64 {
     FxBuildHasher.hash_one(inner)
 }
 
-/// The shard owning a key of hash `hash`.
+/// The shard that owns a key of hash `hash`.
 ///
-/// Taken from the bits just below the top `H2_BITS`, which no shard table
-/// reads: the table picks a key's home bucket from the low bits, so sharding
-/// on those would start every key of a shard in the same 1/`SHARDS` of its
-/// buckets; and it keeps the top bits as the control byte that filters a probe,
-/// so sharding on those would leave every key of a shard with nearly the same
-/// control byte.
+/// It comes from the bits just below the top `H2_BITS`, because a shard's table
+/// uses the others:
+///
+/// - The low bits choose a key's home bucket. With a shard from those, every key
+///   of a shard would start in the same 1/`SHARDS` of its buckets.
+/// - The top bits are the control byte that filters a probe. With a shard from
+///   those, every key of a shard would have nearly the same control byte.
 fn shard_index(hash: u64) -> usize {
     (hash >> (u64::BITS - H2_BITS - SHARD_BITS)) as usize & (SHARDS - 1)
 }
@@ -108,18 +109,19 @@ impl Addr {
         format!("{}", self)
     }
 
-    /// A hex digest of the address, injective up to a collision of the digest:
-    /// what names the address's state on disk and its locks (its sandboxes, its
-    /// spilled cache blobs, its `<home>/lock` files, a runner's gcroots).
+    /// A hex digest of the address. It names the address's locks and its state on
+    /// disk: its sandboxes, its spilled cache blobs, its `<home>/lock` files and
+    /// a runner's gcroots.
     ///
-    /// Every part is length-prefixed, and the arguments are counted, so no two
-    /// addresses write the same bytes: `//p:t@a=1b,b=2` and `//p:t@a=1,b=b2`, or
-    /// `//ab:c` and `//a:bc`, fed back to back, would. Argument values are
-    /// user-chosen (a param's value), so such a pair is reachable.
+    /// Two addresses never write the same bytes to the digest, because each part
+    /// has its length before it and the arguments are counted. Without that,
+    /// `//p:t@a=1b,b=2` and `//p:t@a=1,b=b2` would, and so would `//ab:c` and
+    /// `//a:bc`. Users choose argument values, so such a pair can occur. [`Hash`]
+    /// does not have this property.
     ///
-    /// It is also in the sandbox id of a merged transitive and in a query
+    /// The digest is also in the sandbox id of a merged transitive and in a query
     /// input's `_origin` argument. None of these is in a def hash or a cache
-    /// key. Not [`Hash`]: that one writes its parts back to back.
+    /// key.
     pub fn hash_str(&self) -> String {
         fn part(h: &mut Xxh3Default, s: &str) {
             h.update(&(s.len() as u64).to_le_bytes());
@@ -155,7 +157,7 @@ impl Debug for Addr {
 impl PartialEq for Addr {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        // Interning guarantees content-equal Addrs share the same Arc.
+        // Interning gives all `Addr`s of equal content the same `Arc`.
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
@@ -189,12 +191,12 @@ impl Display for Addr {
                 if i > 0 {
                     write!(f, ",")?;
                 }
-                // Quote a value a bare value cannot hold, and escape the quote
-                // and the backslash inside, so every value parses back to
-                // itself (`quoted_value` in parse.rs). `[`, `]`, `{` and `}`
-                // are quoted too: a bare one would read as a dep's filter list
-                // (`TargetAddr::parse`) or close a `${src://…}` early. So is a
-                // trailing `\`, which would escape a filter list's `[` after it.
+                // Every value must parse back to itself (`quoted_value` in
+                // parse.rs). So a value that cannot be bare is quoted, with `"`
+                // and `\` escaped inside. A bare `[`, `]`, `{` or `}` would read
+                // as a dep's filter list (`TargetAddr::parse`) or close a
+                // `${src://…}` early. A bare trailing `\` would escape the `[` of
+                // a filter list after it.
                 if v.is_empty()
                     || v.ends_with('\\')
                     || v.contains([' ', ',', '|', '"', '[', ']', '{', '}'])
@@ -260,9 +262,9 @@ mod tests {
         }
     }
 
-    /// Many threads interning an overlapping set of distinct addrs, so the
-    /// shards' tables grow (and rehash) while other threads read them: every
-    /// equal addr must still come back as the one instance.
+    /// The threads intern the same set of distinct addrs, so the shards' tables
+    /// grow and rehash while other threads read them. Equal addrs must still
+    /// come back as one instance.
     #[test]
     fn intern_concurrent_distinct_inserts_share_arcs() {
         let threads: Vec<_> = (0..8)
@@ -288,10 +290,10 @@ mod tests {
         }
     }
 
-    /// The shard index shares no bit with what each shard's table reads of
-    /// the same hash: the low bits (home bucket) and the top `H2_BITS`
-    /// (control byte). Sharing either would confine every key of a shard to a
-    /// slice of its buckets or of its control-byte values.
+    /// A shard's table uses the low bits of the same hash (home bucket) and the
+    /// top `H2_BITS` (control byte). If the shard index used any of them, the
+    /// keys of a shard would reach only a part of its buckets or of its control
+    /// bytes.
     #[test]
     fn shard_index_is_disjoint_from_the_tables_bits() {
         let low = (1u64 << (u64::BITS - H2_BITS - SHARD_BITS)) - 1;
@@ -304,8 +306,7 @@ mod tests {
     }
 
     /// Real addrs spread across the shards, and the keys of one shard spread
-    /// across that shard's home buckets: the property the shard index exists
-    /// to keep.
+    /// across that shard's home buckets.
     #[test]
     fn intern_hashes_spread_across_shards_and_within_one() {
         let mut shards = std::collections::HashSet::new();
@@ -323,8 +324,8 @@ mod tests {
             }
         }
         assert_eq!(shards.len(), SHARDS, "addrs reached only {shards:?}");
-        // ~128 keys land in shard 0; with the shard taken from the low bits,
-        // they would all share one value here.
+        // About 128 keys are in shard 0. If the shard came from the low bits,
+        // they would all have the same value here.
         assert!(
             homes_in_shard0.len() > SHARDS / 2,
             "shard 0's keys start in only {} of {SHARDS} bucket positions",
@@ -342,12 +343,12 @@ mod tests {
         )
     }
 
-    /// Pairs that differ only in where one part ends and the next begins: fed
-    /// to the hasher back to back, each pair writes the same bytes.
+    /// The addresses of a pair differ only in where one part ends and the next
+    /// begins. Without the length of each part, both would write the same bytes.
     #[test]
     fn hash_str_tells_part_boundaries_apart() {
         let pairs = [
-            // A value's tail moved into the next value.
+            // The end of one value moved into the next value.
             (
                 addr("p", "t", &[("a", "1b"), ("b", "2")]),
                 addr("p", "t", &[("a", "1"), ("b", "b2")]),
@@ -364,12 +365,12 @@ mod tests {
                 addr("p", "ta", &[("b", "c")]),
                 addr("p", "t", &[("ab", "c")]),
             ),
-            // One arg against two whose parts concatenate to it.
+            // One arg against two with the same bytes in a row.
             (
                 addr("p", "t", &[("a", "bcd")]),
                 addr("p", "t", &[("a", "b"), ("c", "d")]),
             ),
-            // No args against an empty-valued arg spelled into the name.
+            // No args against an arg with an empty value, its key in the name.
             (addr("p", "tk", &[]), addr("p", "t", &[("k", "")])),
         ];
         for (a, b) in &pairs {
@@ -381,7 +382,7 @@ mod tests {
     #[test]
     fn hash_str_is_a_function_of_the_address() {
         let a = addr("p/q", "t", &[("x", "1"), ("y", "2")]);
-        // Same address, args given in the other order: a sorted map either way.
+        // The same address, with its args given in the other order.
         let b = addr("p/q", "t", &[("y", "2"), ("x", "1")]);
         assert_eq!(a, b);
         assert_eq!(a.hash_str(), b.hash_str());

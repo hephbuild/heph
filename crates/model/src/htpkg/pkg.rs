@@ -30,14 +30,13 @@ impl PkgBuf {
     /// what makes it a *package* prefix rather than a string one: `a/b` is under
     /// `a`, `ab` is not.
     ///
-    /// Allocation-free on purpose — this is the predicate every package-scope
-    /// prune runs, once per package per walk (`Matcher::matches_pkg`) and once
-    /// per candidate (`matches_addr`), so the `format!("{p}/")` it used to build
-    /// was a heap allocation per call on the hottest filter in discovery.
+    /// It must not allocate, so do not build `format!("{p}/")` here. Discovery
+    /// calls it once per package per walk (`Matcher::matches_pkg`) and once per
+    /// candidate (`matches_addr`).
     pub fn has_prefix(&self, prefix: &PkgBuf) -> bool {
         let p = prefix.as_str();
-        // The root package is everyone's prefix, and it is the one case with no
-        // separator to check for: `""` + `/` is not how `a` spells its path.
+        // The root package is a prefix of every package. It is the one case
+        // with no separator to check for, because no path starts with `/`.
         if p.is_empty() {
             return true;
         }
@@ -72,11 +71,11 @@ impl PkgBuf {
 /// Join a package-relative `rel` onto package `pkg`, returning a single
 /// workspace-root-relative path. The result is lexically normalized: empty and
 /// `.` segments are dropped and `..` segments are resolved against earlier
-/// components, so callers never emit smells like `pkg/./sub` or `pkg/a/../b`.
+/// components, so callers never emit paths like `pkg/./sub` or `pkg/a/../b`.
 /// Glob metacharacters in segments are preserved verbatim, and a single
 /// trailing slash is kept when `rel` had one (so directory paths stay
 /// distinguishable from file paths). Returns an error when a `..` segment would
-/// escape the workspace root — declaring a path outside the workspace is always
+/// escape the workspace root: declaring a path outside the workspace is always
 /// a configuration mistake.
 pub fn join_rel_checked(pkg: &str, rel: &str) -> anyhow::Result<String> {
     let joined = join_raw(pkg, rel);
@@ -126,7 +125,7 @@ pub fn join_rel_checked_pkg(pkg: &str, rel: &str) -> anyhow::Result<String> {
 
 /// Whether the normalization in [`join_rel_checked`] would return `joined`
 /// unchanged: no leading slash, no empty segment but a single trailing one,
-/// and no `.` or `..` segment. The common case — an ordinary package or path —
+/// and no `.` or `..` segment. An ordinary package or path, the common case,
 /// then costs no more than the join itself.
 fn is_normal(joined: &str) -> bool {
     !joined.starts_with('/')
@@ -226,9 +225,8 @@ mod tests {
     #[test]
     fn no_partial_component_match() {
         assert!(!pkg("foo/bar/baz").has_prefix(&pkg("foo/ba")));
-        // The sibling case a plain `starts_with` gets wrong, and the one a
-        // package-scope prune is asked about constantly: `//foo/...` must not
-        // pull in `foobar`.
+        // A plain `starts_with` gets this sibling case wrong: `//foo/...` must
+        // not select `foobar`.
         assert!(!pkg("foobar").has_prefix(&pkg("foo")));
         assert!(!pkg("foobar/deep").has_prefix(&pkg("foo")));
     }
@@ -270,8 +268,8 @@ mod tests {
 
     #[test]
     fn join_rel_collapses_dot_and_empty_segments() {
-        // The bug that motivated this: a `./`-prefixed output declared in a BUILD
-        // file used to land in the path verbatim as `pkg/./sub/file`.
+        // Without this, an output declared with a `./` prefix keeps it in its
+        // path, as `pkg/./sub/file`.
         assert_eq!(
             join("a/b/c", "./openapi/schemas/X.yaml"),
             "a/b/c/openapi/schemas/X.yaml"
@@ -294,7 +292,7 @@ mod tests {
     #[test]
     fn join_rel_preserves_trailing_slash() {
         assert_eq!(join("a/b", "gen/"), "a/b/gen/");
-        // `./` is a directory reference to the package itself — slash kept.
+        // `./` is a directory reference to the package itself: slash kept.
         assert_eq!(join("a", "./"), "a/");
         // A fully empty rel has no trailing slash to preserve.
         assert_eq!(join("a", ""), "a");

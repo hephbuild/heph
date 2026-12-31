@@ -1,6 +1,6 @@
-//! Where the `plugins:` entries are in a config file's text: the YAML parser
-//! keeps no position, and an entry is added to a file, or an error shown in
-//! it, line by line.
+//! Where the `plugins:` entries are in a config file's text. Adding an entry to
+//! a file, or showing an error in it, needs the line, and the YAML parser keeps
+//! no position.
 
 use crate::{PluginIdentifier, PluginSpec};
 
@@ -22,8 +22,8 @@ pub fn plugins_block<'t>(lines: &[&'t str]) -> Option<PluginsBlock<'t>> {
         l.strip_prefix("plugins:")
             .is_some_and(|rest| rest.trim().is_empty() || rest.trim_start().starts_with('#'))
     })?;
-    // Every following line that is blank, indented, a comment or a `-` item;
-    // it ends after its last item or indented line.
+    // The block goes on over every line that is blank, indented, a comment or a
+    // `-` item. It ends after its last item or indented line.
     let mut last = header;
     let mut indent: Option<&str> = None;
     for (i, l) in lines.iter().enumerate().skip(header + 1) {
@@ -48,8 +48,8 @@ pub fn plugins_block<'t>(lines: &[&'t str]) -> Option<PluginsBlock<'t>> {
     })
 }
 
-/// A piece of one line, 0-based, the columns in characters, the end behind the
-/// last one.
+/// A piece of one line. The line and the columns are 0-based, the columns count
+/// characters, and the end is one past the last character.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LinePart {
     pub line: usize,
@@ -58,9 +58,9 @@ pub struct LinePart {
 }
 
 /// Where `text`'s `plugins:` list names `entry`: the `path:`, `url:` or
-/// `builtin:` of the first item that is it. Each item is parsed as the config
-/// parses it, so quotes and comments are no matter. `None` when no block item
-/// is it.
+/// `builtin:` of the first item that matches. Each item is parsed as the config
+/// parses it, so quotes and comments make no difference. `None` when no block
+/// item matches.
 pub fn plugin_entry_at(text: &str, entry: &PluginIdentifier) -> Option<LinePart> {
     let lines: Vec<&str> = text.lines().collect();
     let block = plugins_block(&lines)?;
@@ -77,7 +77,7 @@ pub fn plugin_entry_at(text: &str, entry: &PluginIdentifier) -> Option<LinePart>
     for (n, start) in items.iter().enumerate() {
         let end = items.get(n + 1).copied().unwrap_or(block.last + 1);
         let item = lines.get(*start..end)?;
-        // An item the config refuses is no entry of it.
+        // An item that the config refuses is not an entry.
         let Ok(specs) = serde_yaml::from_str::<Vec<PluginSpec>>(&item.join("\n")) else {
             continue;
         };
@@ -110,8 +110,8 @@ mod tests {
         Some((at.line, line.get(at.begin..at.end)?.iter().collect()))
     }
 
-    /// Each entry is found at its own key: not in a comment, not in another
-    /// entry's options, quoted or not, whatever key comes first.
+    /// Each entry is found at its own key, quoted or not, whatever key comes
+    /// first. A comment or another entry's options never match.
     #[test]
     fn entries_are_found_at_their_key() {
         let path = |p: &str| part(&PluginIdentifier::Path(p.to_owned()));

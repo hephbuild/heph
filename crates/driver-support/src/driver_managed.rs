@@ -32,9 +32,9 @@ use xxhash_rust::xxh3::Xxh3;
 #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct ManagedRunInput {
     pub input: RunInput,
-    /// `None` for Support inputs — they are materialized into the sandbox
-    /// but intentionally produce no list file so they stay out of SRC/list
-    /// env routing in downstream drivers.
+    /// `None` for Support inputs. They are materialized into the sandbox, but
+    /// have no list file, so that drivers do not put them in `SRC` or in the
+    /// list variables.
     pub list_path: Option<InputList>,
     pub unpack_root: PathBuf,
     /// heph's stage of the artifact, which it linked the input from: the
@@ -79,7 +79,7 @@ impl InputList {
     /// is there twice. Blocking IO.
     ///
     /// The error never names the list, which is internal to the sandbox and
-    /// says nothing about the dep (O1). A caller names the producer.
+    /// says nothing about the dep. A caller names the producer.
     pub fn texts(&self) -> anyhow::Result<Vec<String>> {
         match self {
             Self::File(list) => {
@@ -185,8 +185,8 @@ impl ManagedRunInput {
         }
     }
 
-    /// The list of a Dep input. Errors when called on a Support input —
-    /// a driver iterating its own Dep inputs by `origin_id` should never see one.
+    /// The list of a Dep input. Errors when called on a Support input. A driver
+    /// that goes through its own Dep inputs by `origin_id` never sees one.
     pub fn require_list_path(&self) -> anyhow::Result<&InputList> {
         self.list_path.as_ref().ok_or_else(|| {
             anyhow::anyhow!(
@@ -197,13 +197,16 @@ impl ManagedRunInput {
     }
 
     /// The absolute materialized paths that this Dep input's list names. Every
-    /// input of one origin shares that list. A path is not always a file: in
-    /// a list file, an unfiltered read-only input that is not `stage_per_file`
-    /// is there by its subtree roots, each a symlink to a directory (or, once
-    /// a later input split it, a real directory; see
-    /// [`crate::stage::STAGE_PER_FILE_ANNOTATION`]). A plugin over the
-    /// numbered protocol gets each file. Blocking IO: a driver calls it inside
-    /// its run's blocking job, or reads the list there through [`DepList`].
+    /// input of one origin shares that list.
+    ///
+    /// A path is not always a file. A list file names an unfiltered read-only
+    /// input that is not `stage_per_file` by its subtree roots. Each root is a
+    /// symlink to a directory, or a real directory once a later input split it
+    /// (see [`crate::stage::STAGE_PER_FILE_ANNOTATION`]). A plugin over the
+    /// numbered protocol gets each file.
+    ///
+    /// Blocking IO: a driver calls it inside its run's blocking job, or reads
+    /// the list there through [`DepList`].
     pub fn listed_paths(&self) -> anyhow::Result<Vec<PathBuf>> {
         self.require_list_path()?
             .paths()
@@ -252,9 +255,9 @@ impl DepList {
             .with_context(|| format!("dep {}", self.producer))
     }
 
-    /// The one file the list names. None, or several, have no defensible
-    /// answer (which one is meant would depend on walk order), so both are
-    /// refused with the producer and the count.
+    /// The one file the list names. No file, or several, is an error that names
+    /// the producer and the count: a pick from several would depend on the
+    /// order of the walk.
     pub fn single_file(&self) -> anyhow::Result<PathBuf> {
         let mut files = self.paths()?.into_iter();
         let producer = &self.producer;
@@ -328,9 +331,9 @@ impl ManagedRunResponse {
 /// when the run failed with a `Log` artifact on the error
 /// ([`hplugin::error::failure_log`]), copy that log to the run's live stderr.
 ///
-/// An interactive run (a target named at a terminal) has its live sinks set,
-/// and the engine leaves the log tail out of the failure box there because it
-/// assumes the output was already printed as it ran. A captured tool printed
+/// An interactive run (a target named at a terminal) has its live sinks set.
+/// There the engine leaves the log tail out of the failure box, because it
+/// assumes that the output was printed during the run. A captured tool printed
 /// nothing, so without this the user sees the failure and none of its output.
 /// Outside an interactive run there is no sink and this does nothing.
 pub async fn echo_failure_log(req: &mut RunRequest<'_, '_>, e: &anyhow::Error) {
@@ -352,7 +355,7 @@ pub async fn echo_failure_log(req: &mut RunRequest<'_, '_>, e: &anyhow::Error) {
     let Ok(bytes) = read else {
         return;
     };
-    // Best-effort: a sink that went away must not mask the failure itself.
+    // Write errors are ignored: a closed sink must not hide the failure itself.
     drop(stderr.write_all(&bytes).await);
     drop(stderr.flush().await);
 }
@@ -452,25 +455,23 @@ pub async fn invoke_inner<'a, 'io>(
     inputs: Vec<ManagedRunInput>,
     shell_fallback: &ShellFallback,
 ) -> anyhow::Result<ManagedRunResponse> {
-    // Some inner drivers (e.g. pluginexec writing `init.sh`) read
-    // `req.request.sandbox_dir` for filesystem ops. Keep both consistent
-    // with the (maybe-redirected) sandbox_dir we just built.
+    // Some inner drivers use `req.request.sandbox_dir` for file operations (e.g.
+    // pluginexec writes `init.sh` there). FUSE can redirect the sandbox, so both
+    // fields must name the directory that this run really uses.
     req.sandbox_dir = sandbox_dir.clone();
     // Scratch mounts go in after every input is materialized and before the
-    // driver runs. Here rather than in the engine because *this* layer owns
-    // sandbox creation — the FUSE path may redirect `sandbox_pkg_dir` into a
-    // mount, so there is no earlier moment at which the directory reliably
-    // exists — and because putting it here covers both sandbox modes at once.
+    // driver runs. The engine cannot do it: this layer creates the sandbox, and
+    // FUSE may redirect `sandbox_pkg_dir` into a mount, so the directory is not
+    // sure to exist earlier. Here it also covers both sandbox modes.
     mount_scratch(&sandbox_pkg_dir, &req.scratch)?;
-    // `${src://…}` values, finished here because this is the first moment the
-    // answer exists: the artifact has just been staged, and `sandbox_dir` above
-    // is the *redirected* one under FUSE. Host-side and shared, so no driver
-    // participates and no plugin ships its own copy of the rule.
+    // `${src://…}` values cannot be finished earlier: the artifact has just been
+    // staged, and under FUSE `sandbox_dir` above is the redirected one. The host
+    // does it for every driver, so no plugin has its own copy of the rule.
     complete_deferred(&mut req, &inputs)
         .with_context(|| format!("deferred `${{src://…}}` for {}", req.target.addr.format()))?;
-    // Everything heph does before the program exists is done: a run in the
-    // caller's terminal is handed over from here (the binary stops reading
-    // Ctrl-C as "cancel"). Host-side, so it covers a cdylib driver too.
+    // heph has done everything that comes before the program starts. From here a
+    // run in the caller's terminal owns it: the binary stops reading Ctrl-C as
+    // "cancel". The host does this, so it covers a cdylib driver too.
     req.options
         .fire_handover()
         .context("handing over the terminal")?;
@@ -503,29 +504,28 @@ pub async fn invoke_inner<'a, 'io>(
 
 /// Symlink each resolved scratch cache into the sandbox at its declared path.
 ///
-/// One `symlink(2)` per mount, pointing *out* of the sandbox at the canonical
-/// slot directory. That is the whole mechanism, and it is why a scratch costs an
-/// inode per target rather than a copy: teardown removes the link, not the tree
-/// (`remove_dir_all` does not follow symlinks), exactly as read-only input
-/// staging already does for the Go SDK.
+/// Each mount is one `symlink(2)` that points out of the sandbox at the
+/// canonical slot directory, so a scratch costs one inode per target and no
+/// copy. Teardown removes the link and not the tree, because `remove_dir_all`
+/// does not follow symlinks.
 ///
-/// The link target is the canonical path rather than something sandbox-local
-/// deliberately — tools bake absolute paths into their cache entries, so if every
-/// consumer saw its own path the cache would be present and inert.
+/// The link target is the canonical path, not one inside the sandbox. Tools
+/// write absolute paths into their cache entries, so with a different path per
+/// consumer no entry would ever be used again.
 fn mount_scratch(pkg_dir: &Path, mounts: &[hplugin::driver::ScratchMount]) -> anyhow::Result<()> {
     for m in mounts {
-        // Env-var-only: the directory is announced through the environment and
-        // never placed in the tree. Nothing to link, and by construction nothing
-        // an output glob can collect or a dependency can be shadowed by.
+        // Without a path, only an environment variable names the directory. It
+        // is not in the tree, so no output glob can collect it and it cannot
+        // hide a dependency.
         if m.path.is_empty() {
             continue;
         }
         let at = pkg_dir.join(&m.path);
 
-        // A scratch must not land where an input already did. Silently replacing
-        // it would mean the target reads cache bytes where it believes it reads a
-        // declared dependency — bytes no `hashin` describes, which is the one way
-        // a scratch can cause a *wrong build* rather than a slow one. Refuse.
+        // A scratch must not replace an input. The target would read cache bytes
+        // in place of a declared dependency, and no `hashin` describes those
+        // bytes. That is the one way a scratch can cause a wrong build and not
+        // only a slow one.
         if let Ok(md) = fs::symlink_metadata(&at) {
             anyhow::bail!(
                 "scratch {} cannot mount at {:?}: something is already there ({}). A scratch \
@@ -601,9 +601,9 @@ async fn run_shell_fallback<'a, 'io>(
 /// Finish the deferred fields that needed the sandbox.
 ///
 /// One substitution pass over the author's own text, with `read` values the host
-/// already resolved and `src` paths read off the staged inputs. Single-pass
-/// deliberately: substituting the `read` values first and re-scanning would let
-/// a producer's *output* be read as a reference.
+/// already resolved and `src` paths taken from the staged inputs. It must stay a
+/// single pass: a second scan, after the `read` values are in, could take a
+/// producer's output for a reference.
 fn complete_deferred(
     req: &mut RunRequest<'_, '_>,
     inputs: &[ManagedRunInput],
@@ -619,16 +619,16 @@ fn complete_deferred(
             raw,
             hcore::template::DEFERRED_KINDS,
             |r| -> anyhow::Result<String> {
-                // Not an address: this run's allotment or endpoint binding,
-                // through the one resolver the host substitutes a field that
-                // needs no sandbox with (ED15).
+                // Not an address: this run's allotment or endpoint binding. The
+                // host uses the same resolver for the fields that need no
+                // sandbox.
                 if let Some(v) = runtime.resolve(r, addr)? {
                     return Ok(v);
                 }
                 // The host keyed both maps by the address exactly as the author
-                // wrote it, so no re-parse and no normalization happens here.
-                // The word says which map: one field may read a target and
-                // name its file.
+                // wrote it, so nothing is parsed or normalized here. The kind of
+                // the reference selects the map: one field may both read a
+                // target and name its file.
                 if r.kind.is_some_and(hcore::template::is_value_kind)
                     && let Some(v) = reads.get(r.arg)
                 {
@@ -652,9 +652,9 @@ fn complete_deferred(
 
 /// The single staged path of the input `origin_id` names.
 ///
-/// The count is checked here rather than assumed: a reference pointed at a
-/// producer that emits a binary *and* a man page has no single path, and saying
-/// so with the file list beats substituting the first one in sort order.
+/// A producer that emits several files, such as a binary and a man page, has no
+/// single path. That is an error with the list of files, never the first file in
+/// sort order.
 fn staged_path(inputs: &[ManagedRunInput], origin_id: &str, arg: &str) -> anyhow::Result<String> {
     let input = inputs
         .iter()
@@ -683,15 +683,14 @@ fn staged_path(inputs: &[ManagedRunInput], origin_id: &str, arg: &str) -> anyhow
 /// Tar, hash and stage every collectable output of a finished run, through
 /// `hcore::blocking::run`.
 ///
-/// This reads, tars and xxh3-hashes **every output byte** the target produced.
-/// Run inline in an `async fn` it holds a tokio worker for that whole time, and
-/// with `2 * ncpu` execute permits against `ncpu` workers, enough targets landing
-/// at once park every one of them — the reactor, the timer wheel and every
-/// in-flight transfer stop with them. A worker-second lost here is lost to the
-/// entire runtime, not just to this target.
+/// This reads, tars and xxh3-hashes every output byte the target produced. Run
+/// inline in an `async fn`, it would hold a tokio worker for that whole time. As
+/// many targets can run at once as there are workers, or more. If enough of them
+/// finish together, every worker is held, and the reactor, the timers and every
+/// transfer in flight stop.
 ///
-/// The clones are of the output *declarations* (a handful of small structs), not
-/// of anything they name, and they buy the `'static` the pool needs.
+/// The clones are of the output declarations (a few small structs), not of
+/// anything they name. The pool needs them because its job must be `'static`.
 ///
 /// Stops early, with a cancellation error, once `ctoken` is cancelled or this
 /// future is dropped (see [`crate::stop`]): between output paths, between the
@@ -838,22 +837,22 @@ pub const WRITE_BACK_TAR_PREFIX: &str = "writeback-";
 /// packed into.
 pub const COLLECT_ARTIFACTS_DIR: &str = "heph-collect-artifacts";
 
-/// Pack the `in_place` paths a failed run writes back (D16, D18): every
-/// collected path whose mode is `InPlace { write_on_failure: true }`, one tar
-/// per group, named under [`WRITE_BACK_TAR_PREFIX`].
+/// Pack the `in_place` paths a failed run writes back: every collected path
+/// whose mode is `InPlace { write_on_failure: true }`, one tar per group, named
+/// under [`WRITE_BACK_TAR_PREFIX`].
 ///
-/// **Lenient**, unlike [`collect_outputs`]: a declared file or directory the
-/// run never wrote is skipped, so a fixer that died before one file keeps
-/// every other fix. A path that exists with the wrong kind is still an error.
+/// Unlike [`collect_outputs`], this skips a declared file or directory that the
+/// run never wrote, so a fixer that died before one file keeps every other fix.
+/// A path that exists with the wrong kind is still an error.
 ///
-/// A group that adds no file — none of its paths exist, or every file is
-/// `excluded` — packs no tar and returns no artifact for it. Nothing is
-/// written under the sandbox for that group, so [`pack_to_artifact_tar`]'s
-/// guard against a removed sandbox (its `create_dir`) never runs for it.
+/// A group that adds no file (none of its paths exist, or every file is
+/// `excluded`) gets no tar and no artifact. Nothing is written under the
+/// sandbox for that group, so [`pack_to_artifact_tar`]'s guard against a
+/// removed sandbox (its `create_dir`) never runs for it.
 ///
-/// A file `excluded` matches (the target's `failure_out`) is never packed: a
-/// diagnostic is kept in the failure slot, and must not land in the tree as
-/// an input other targets key on. `stop` is polled per file, as
+/// A file that `excluded` matches (the target's `failure_out`) is never packed.
+/// A diagnostic is kept in the failure slot. In the tree it could become an
+/// input of other targets and change their keys. `stop` is polled per file, as
 /// [`collect_outputs`] polls it.
 pub(crate) fn collect_write_back_inner(
     target_outputs: &[hplugin::driver::targetdef::Output],
@@ -935,13 +934,11 @@ pub fn source_map<'a>(
         let source_addr = &managed_input.input.source_addr;
         // Compiled once per input, outside the per-path loop below.
         let filters = hartifactcontent::PathFilter::new(&managed_input.input.filters);
-        // Enumerate the artifact's own paths directly instead of reading
-        // list_path: after group expansion, multiple inputs share parent
-        // origin_id → `ListPaths` gives them one shared file (opened append).
-        // Reading that shared list per-input would let the last-iterated input's
-        // source_addr overwrite earlier ones for paths only the earlier inputs
-        // produced. `entry_paths` is header-only for tar-backed content, so this
-        // maps paths without reading the file bytes.
+        // The paths come from the artifact and not from `list_path`. The inputs
+        // that one group expands to share an `origin_id`, and so one list file.
+        // Read per input, that list would give an input the paths that only
+        // another input produced. For tar-backed content `entry_paths` reads
+        // the headers only, not the file bytes.
         let content = managed_input.input.artifact.content.as_ref();
         for rel in content.entry_paths().with_context(|| {
             format!(
@@ -969,7 +966,7 @@ fn hold_first<'a, P: Ord>(map: &mut BTreeMap<P, &'a Addr>, path: P, addr: &'a Ad
 }
 
 /// Build the source_map.json contents from the opted-in inputs. Returns an empty
-/// map when no input opts in — callers skip writing the file in that case.
+/// map when no input opts in, and callers then skip writing the file.
 ///
 /// Paths that are the same text once what isn't UTF-8 is replaced are one here.
 pub(crate) fn build_source_map(
@@ -984,20 +981,16 @@ pub(crate) fn build_source_map(
     Ok(texts.map(|(path, addr)| (path, addr.format())).collect())
 }
 
-/// Write `source_map.json` into the sandbox package dir, but only when at
-/// least one input opted in. With no opted-in inputs the map is empty and the
-/// file is skipped entirely — consumers (e.g. golist) treat a missing file as
-/// an empty map.
-/// [`write_source_map`] through `hcore::blocking::run`, taking and returning the inputs so
-/// the job can own them.
+/// [`write_source_map`] through `hcore::blocking::run`, taking and returning the
+/// inputs so the job can own them.
 ///
-/// Cheap when nothing opts in — but an input that does costs an `entry_paths()`
-/// per artifact, which for tar-backed cache content is a header scan over a
-/// sqlite blob. That is real I/O and it does not belong on a tokio worker.
+/// It must not run on a tokio worker: each input that opts in costs an
+/// `entry_paths()`, which for tar-backed cache content is a header scan over a
+/// sqlite blob.
 ///
 /// A job stopped by `ctoken` or by this future being dropped (see
-/// [`crate::stop`]) writes no file: it would land in a sandbox the next run of
-/// the target may already own.
+/// [`crate::stop`]) writes no file: the next run of the target may already own
+/// the sandbox.
 pub async fn write_source_map_blocking(
     inputs: Vec<ManagedRunInput>,
     ws_dir: &Path,
@@ -1012,6 +1005,9 @@ pub async fn write_source_map_blocking(
     .await
 }
 
+/// Write `source_map.json` into the sandbox package dir, but only when at
+/// least one input opted in. Consumers (e.g. golist) treat a missing file as an
+/// empty map.
 pub fn write_source_map(
     inputs: &[ManagedRunInput],
     ws_dir: &Path,
@@ -1048,17 +1044,18 @@ pub fn resolve_unpack_root(input: &RunInput, sandbox_dir: &Path, ws_dir: &Path) 
 }
 
 /// The workspace dir of the sandbox at `sandbox_dir`: where an input without
-/// an `unpack_root` lands, at its workspace-relative path. The one place the
-/// layout is spelled: both sandbox runners create it ([`group_inputs`]), and
+/// an `unpack_root` lands, at its workspace-relative path. Only this function
+/// defines the layout: both sandbox runners create it ([`group_inputs`]), and
 /// `heph run --prepare` predicts an invocation's paths from it.
 pub fn ws_dir(sandbox_dir: &Path) -> PathBuf {
     sandbox_dir.join("ws")
 }
 
 /// Where each Dep input's list file goes: `list/input_<n>.list`, one per
-/// `origin_id`, numbered in the order of the ids: the run can list the
-/// directory, and no cache key holds the order the inputs arrive in. The
-/// `origin_id` itself stays out of the name, since it is the driver's own.
+/// `origin_id`. The files are numbered in the order of the ids, not of the
+/// inputs: the run can list the directory, and no cache key holds the order the
+/// inputs arrive in. The `origin_id` itself stays out of the name, since it is
+/// the driver's own.
 ///
 /// The order of the lines inside a list is not part of any contract: the
 /// inputs of one origin append to it as they are staged, which the key does
@@ -1116,8 +1113,8 @@ pub struct GroupedInputs {
 }
 
 /// Creates `<sandbox_dir>/ws` and `<sandbox_dir>/list` and groups `inputs` by
-/// where each materializes. Shared by the OS and FUSE runners, so the grouping
-/// both the collision check and the unpack rely on has one definition.
+/// where each materializes. The OS and FUSE runners share it, because the
+/// collision check and the unpack must use the same grouping.
 pub fn group_inputs(inputs: Vec<RunInput>, sandbox_dir: &Path) -> anyhow::Result<GroupedInputs> {
     let ws_dir = ws_dir(sandbox_dir);
     fs::create_dir_all(&ws_dir).with_context(|| format!("create ws dir {:?}", ws_dir))?;
@@ -1282,36 +1279,32 @@ fn list_len(path: &Path) -> anyhow::Result<u64> {
     }
 }
 
-/// Reject two *different* producer targets writing the same file into one
-/// sandbox. Keyed on producer identity (`source_addr`), per the sandbox
-/// isolation model: a materialized path has exactly one owning target. A path
-/// claimed by the *same* `source_addr` more than once — a diamond dependency, or
-/// a target depended on twice — resolves to a single owner and is allowed, as
-/// long as its outputs agree on what is there (see [`check_shared`]).
+/// Reject two different producer targets that write the same file into one
+/// sandbox: a materialized path has exactly one owner, named by `source_addr`.
+/// One `source_addr` may claim a path more than once (a diamond dependency, or a
+/// target depended on twice), as long as its outputs agree on what is there (see
+/// [`check_shared`]).
 ///
-/// Only file and symlink paths are claimed — directory entries are excluded,
-/// so shared parent directories never trip the check (two targets may populate
-/// disjoint files under a common dir). A path below another input's file or
-/// symlink is refused (see [`check_nested`]). `filters` are honored so a
-/// partially-consumed input only claims the paths it exposes.
+/// Only file and symlink paths are claimed, not directories: two targets may
+/// each put their own files under a common directory. A path below another
+/// input's file or symlink is refused (see [`check_nested`]). An input claims
+/// only the paths that its `filters` let through.
 ///
-/// Path enumeration goes through [`Content::entry_paths`], which the tar-backed
-/// cache artifact implements as a header-only scan (seeking past file data), so
-/// the check stays cheap and does not read the input bytes the FUSE path is
-/// designed never to touch — the format detail stays behind the trait. For a
-/// zstd-compressed blob the scan decodes the frames that hold tar headers and
-/// skips those holding only file data.
+/// The paths come from [`Content::entry_paths`]. For a tar-backed cache artifact
+/// that reads the headers and seeks past the file data, which the FUSE runner
+/// must never read here. For a zstd-compressed blob it decodes the frames that
+/// hold tar headers and skips those that hold only file data.
 ///
 /// On a Mac two paths that differ and are one file there are rejected as well
 /// ([`OutputClaims::refuse_case_clashes`]), directories included.
 ///
-/// Runs on the execution (cache-miss) path before any input is materialized, so
-/// a collision fails fast with both producers named rather than silently
-/// last-write-wins in the sandbox (regular deps `File::create`-truncate; FUSE
-/// layers shadow by registration order — neither surfaces the conflict).
+/// It runs on a cache miss, before any input is materialized, and its error
+/// names both producers. Without it the last write would win in silence:
+/// `File::create` truncates a regular dep's file, and a FUSE layer hides another
+/// by registration order.
 ///
-/// Synchronous and I/O-bound: call it from
-/// [`detect_output_collisions_blocking`] rather than directly from an `async fn`.
+/// Synchronous and I/O-bound: from an `async fn`, call
+/// [`detect_output_collisions_blocking`] instead.
 pub fn detect_output_collisions(groups: &BTreeMap<PathBuf, Vec<RunInput>>) -> anyhow::Result<()> {
     detect_output_collisions_with_stop(groups, &|| false).map(drop)
 }
@@ -1378,8 +1371,8 @@ impl DeclaredOutputs {
     }
 }
 
-/// The directory that all matches of `glob` are in, as far as `glob` spells it
-/// out.
+/// The directory that all matches of `glob` are in, up to the first wildcard of
+/// `glob`.
 fn literal_dir(glob: &str) -> &str {
     let literal = glob.split(['*', '?', '[']).next().unwrap_or_default();
     if literal.len() == glob.len() {
@@ -1388,8 +1381,9 @@ fn literal_dir(glob: &str) -> &str {
     literal.rsplit_once('/').map_or("", |(dir, _)| dir)
 }
 
-/// Whose each path is that a run's inputs have in its workspace directory, on a
-/// Mac. No two of them clash ([`OutputClaims::refuse_case_clashes`]).
+/// The paths that a run's inputs have in its workspace directory, each with the
+/// target that owns it, on a Mac. No two of them clash
+/// ([`OutputClaims::refuse_case_clashes`]).
 #[derive(Debug)]
 pub struct StagedNames {
     ws_dir: PathBuf,
@@ -1404,10 +1398,10 @@ impl StagedNames {
             .filter_map(|(path, addr)| Some((name_below(&self.ws_dir, path)?, addr)))
     }
 
-    /// Refuse one of `outputs` that is one file on a Mac with an input, or
-    /// whose directory is, unless it is spelled the same: there the run writes
-    /// over the input, on Linux beside it. Each has its path and what it is
-    /// declared as.
+    /// Refuse an output that is the same file as an input on a Mac but has a
+    /// different spelling, or whose directory is. On a Mac the run would write
+    /// over the input, on Linux beside it. Each of `outputs` is its path and
+    /// what it is declared as.
     fn refuse_outputs<'p>(
         &self,
         outputs: impl Iterator<Item = (&'p str, &'p str)> + Clone,
@@ -1436,14 +1430,14 @@ impl StagedNames {
     }
 }
 
-/// `path`, which `root` was joined with, without it.
+/// The part of `path` below `root`. `path` was made by joining onto `root`.
 fn name_below<'p>(root: &Path, path: &'p Path) -> Option<&'p [u8]> {
     let path = path.as_os_str().as_encoded_bytes();
     let below = path.strip_prefix(root.as_os_str().as_encoded_bytes())?;
     Some(below.strip_prefix(b"/").unwrap_or(below))
 }
 
-/// Whose `name` is, with the file below it when it is a directory.
+/// The target that owns `name`, with the file below it when it is a directory.
 fn owner_of<'p>(owners: impl Iterator<Item = (&'p [u8], &'p Addr)>, name: &str) -> Option<String> {
     let claimed = owners.filter_map(|(path, addr)| {
         let path = String::from_utf8_lossy(path);
@@ -1465,7 +1459,7 @@ fn owner_of<'p>(owners: impl Iterator<Item = (&'p [u8], &'p Addr)>, name: &str) 
 /// claimed so far, and the input that brought it first. A runner that already
 /// holds an input's index (the FUSE runner's layers) claims it with
 /// [`OutputClaims::claim_indexed`] rather than enumerating the content again.
-/// Once all are claimed, [`OutputClaims::refuse_case_clashes`] has the last word.
+/// Once all are claimed, call [`OutputClaims::refuse_case_clashes`].
 #[derive(Debug, Default)]
 pub struct OutputClaims<'a> {
     owners: HashMap<PathBuf, Rc<Claimant<'a>>>,
@@ -1476,13 +1470,14 @@ pub struct OutputClaims<'a> {
     /// file or a link at any of them, so nothing above one needs a look again.
     dirs: HashSet<PathBuf>,
     /// One artifact holds both a file or a link and a path below it, which only
-    /// a tar a plugin made can. It is not in its own way, but another input may
-    /// be, so every directory above a path is looked at from then on.
+    /// a tar that a plugin made can. An artifact does not conflict with itself,
+    /// but another input may conflict with it, so from then on every directory
+    /// above a path is checked.
     nested: bool,
 }
 
-/// An input that claims paths. What it takes a read to know is read once, and
-/// only when one of its paths meets another input's.
+/// An input that claims paths. Its content is read at most once, and only when
+/// one of its paths meets another input's.
 #[derive(Debug)]
 struct Claimant<'a> {
     unpack_root: &'a Path,
@@ -1557,8 +1552,8 @@ impl<'a> Claimant<'a> {
     }
 
     /// Whether both hold one artifact of one target: a diamond, or a target
-    /// depended on twice. It cannot be in its own way. Two contents without a
-    /// hash are not known to be one, unless they are one object.
+    /// depended on twice. An artifact cannot conflict with itself. Two contents
+    /// without a hash count as different, unless they are one object.
     fn same_artifact(&self, other: &Self) -> anyhow::Result<bool> {
         let (a, b) = (&self.input.artifact.content, &other.input.artifact.content);
         Ok(self.addr() == other.addr()
@@ -1631,7 +1626,7 @@ impl<'a> Claimant<'a> {
     }
 }
 
-/// `./x` is `x`; inside a path `Path` itself sees to it.
+/// `./x` is `x`. A `.` further inside is already ignored by `Path`.
 fn undotted(rel: &Path) -> &Path {
     rel.strip_prefix(".").unwrap_or(rel)
 }
@@ -1685,7 +1680,7 @@ impl<'a> OutputClaims<'a> {
     }
 
     /// Claim `rel_paths`, the file and symlink paths `claimant` exposes. Errors
-    /// on the first that is in the way of another input's.
+    /// on the first that conflicts with another input's.
     fn claim<'p>(
         &mut self,
         claimant: &Rc<Claimant<'a>>,
@@ -1708,7 +1703,7 @@ impl<'a> OutputClaims<'a> {
                 self.dirs.insert(dir.to_path_buf());
             }
             if self.dirs.contains(&abs) {
-                // Someone brings a path below this one: name the first.
+                // Another input brings a path below this one: name the first.
                 let mut below: Vec<_> = self
                     .owners
                     .iter()
@@ -1727,10 +1722,10 @@ impl<'a> OutputClaims<'a> {
 
     /// On a Mac, refuse two claimed paths under one unpack root that are one
     /// file there ([`hcore::case_clash`]), or whose directories are: the second
-    /// input would replace, or join, what the first brought. Two artifacts of
-    /// one target too, which a remote cache can have from Linux. Asked once,
-    /// after the last claim. On Linux they are two files, and nothing is looked
-    /// at.
+    /// input would replace, or join, what the first brought. This includes two
+    /// artifacts of one target, which a remote cache can have from Linux. Call
+    /// it once, after the last claim. On Linux they are two files, and nothing
+    /// is checked.
     pub fn refuse_case_clashes(&self) -> anyhow::Result<()> {
         if !hcore::case_clash::refused_here() {
             return Ok(());
@@ -1739,7 +1734,7 @@ impl<'a> OutputClaims<'a> {
     }
 
     /// [`refuse_case_clashes`](Self::refuse_case_clashes) where it applies.
-    /// Which pair is named does not depend on the order of the inputs.
+    /// The pair that the error names does not depend on the order of the inputs.
     fn refuse_case_clashes_on_a_mac(&self) -> anyhow::Result<()> {
         let mut roots: BTreeMap<&OsStr, Vec<(&[u8], &Addr)>> = BTreeMap::new();
         for (path, claimant) in &self.owners {
@@ -1749,8 +1744,8 @@ impl<'a> OutputClaims<'a> {
             }
         }
         for mut names in roots.into_values() {
-            // Sorted, one directory's paths are next to each other, which is
-            // what makes `find` cheap.
+            // Sorting puts one directory's paths next to each other, which
+            // makes `find` cheap.
             names.sort_unstable_by_key(|(name, _)| *name);
             let Some(clash) = hcore::case_clash::find(names.iter().map(|(name, _)| *name)) else {
                 continue;
@@ -1770,9 +1765,9 @@ impl<'a> OutputClaims<'a> {
     }
 
     /// Refuse a declared output that is one file on a Mac with a claimed path,
-    /// but is spelled differently, before the target runs. The names that only
-    /// the run makes are for [`collect_outputs`] to check, against what this
-    /// returns. Called after [`refuse_case_clashes`](Self::refuse_case_clashes).
+    /// but is spelled differently, before the target runs. [`collect_outputs`]
+    /// checks the names that only the run makes, against what this returns.
+    /// Called after [`refuse_case_clashes`](Self::refuse_case_clashes).
     /// Without `outputs`, as on Linux, there is nothing to check.
     pub fn check_outputs(
         self,
@@ -1800,11 +1795,10 @@ impl<'a> OutputClaims<'a> {
 
 /// Whether two inputs may both bring `abs`.
 fn check_shared(abs: &Path, first: &Claimant, second: &Claimant) -> anyhow::Result<()> {
-    // Two fs-provider inputs (e.g. a `glob` and a specific `file`) expose the
-    // *same* workspace source — the fs provider only surfaces existing files,
-    // it never materializes — so their overlap is benign. Mirrors the
-    // `validate` codegen-overlap exemption. Any other two targets collide,
-    // whatever they bring.
+    // Two fs-provider inputs (e.g. a `glob` and a specific `file`) may overlap:
+    // the fs provider only exposes files that exist in the workspace, so both
+    // bring the same source. The codegen-overlap check of `validate` has the
+    // same exemption. Any other two targets collide, whatever they bring.
     if first.addr() != second.addr() && !(is_fs_source(first.addr()) && is_fs_source(second.addr()))
     {
         anyhow::bail!(
@@ -1856,22 +1850,20 @@ fn check_nested(
 /// [`hartifactcontent::unpack::unpack`] through `hcore::blocking::run`.
 ///
 /// Unpacking reads every byte of the artifact out of the cache and writes the
-/// whole tree to disk. Inline in an `async fn` it holds a runtime worker for the
-/// entire materialization — and the cache read underneath it additionally parks
-/// that thread on any queued sqlite write to the same key
-/// (`LocalCacheSQLite::reader`). With `2 * ncpu` execute permits against `ncpu`
-/// workers, enough targets in this window park every one of them and the
-/// reactor, the timer wheel and the TUI stop with them.
+/// whole tree to disk. Inline in an `async fn`, it would hold a runtime worker
+/// all that time. The cache read also blocks its thread on any queued sqlite
+/// write to the same key (`LocalCacheSQLite::reader`). As many targets can run
+/// at once as there are workers, or more. If enough of them unpack together,
+/// every worker is held, and the reactor, the timers and the TUI stop.
 ///
-/// The captures are an `Arc` bump, two paths and the (usually empty) filter
-/// list. Shared by both sandbox runners and by [`crate::stage`] so the discipline
-/// has one definition — and one test — rather than three copies, only some of
-/// which run on a host with a FUSE mount.
+/// Both sandbox runners and [`crate::stage`] call it, so one test covers all
+/// three, also on a host without a FUSE mount.
 ///
 /// Stops with a cancellation error, between entries or mid-copy within one
 /// chunk, once `ctoken` is cancelled or this future is dropped (see
-/// [`crate::stop`]). Without that, a dropped run's unpack kept writing its
-/// inputs into the per-addr sandbox the next run of the target reuses.
+/// [`crate::stop`]). Without that, a dropped run's unpack would go on writing
+/// into the sandbox, which has one path per address and so is also the one of
+/// the target's next run.
 pub async fn unpack_blocking(
     content: Arc<dyn hartifactcontent::Content>,
     dst: PathBuf,
@@ -1902,14 +1894,12 @@ pub async fn unpack_blocking(
 /// groups so the job can own them. The declared outputs are checked against the
 /// inputs in the same job ([`OutputClaims::check_outputs`]).
 ///
-/// The check is not the cheap map walk it looks like: `entry_paths()` on a
-/// cache-backed input is a header scan over a sqlite blob (decoding the frames
-/// that hold headers, when the blob is compressed), and it goes through
-/// `LocalCacheSQLite::seekable_reader`, which parks the calling thread until any
-/// queued write to that key has been committed by the single writer thread.
-/// Inline in an `async fn` that is exactly the runtime-worker stall
-/// `hcore::blocking` exists to remove; inside a blocking job the park is the
-/// backend's documented contract.
+/// The check does real I/O. On a cache-backed input `entry_paths()` is a header
+/// scan over a sqlite blob, which decodes the frames that hold headers when the
+/// blob is compressed. It goes through `LocalCacheSQLite::seekable_reader`, which
+/// blocks the calling thread until the single writer thread has committed any
+/// queued write to that key. That wait is allowed in a blocking job, but in an
+/// `async fn` it would hold a runtime worker.
 ///
 /// Stops between inputs once `ctoken` is cancelled or this future is dropped.
 pub async fn detect_output_collisions_blocking(
@@ -1925,11 +1915,11 @@ pub async fn detect_output_collisions_blocking(
     .await
 }
 
-/// The fs provider's package. Its `file`/`glob` targets only expose existing
-/// workspace source (never materialize), so two of them claiming the same
-/// sandbox path provide identical bytes — a benign overlap. Kept as a literal to
-/// avoid a `driver-support` → `builtins` dependency (would cycle); mirrors
-/// `hbuiltins::pluginfs::is_fs_addr`.
+/// The fs provider's package. Its `file`/`glob` targets only expose files that
+/// exist in the workspace, so two of them that claim one sandbox path provide
+/// the same bytes. It is a literal because a dependency of `driver-support` on
+/// `builtins` would be a cycle. Keep it equal to what
+/// `hbuiltins::pluginfs::is_fs_addr` checks.
 const FS_PROVIDER_PKG: &str = "@heph/fs";
 
 fn is_fs_source(addr: &Addr) -> bool {
@@ -2027,10 +2017,10 @@ fn check_stop(stop: &dyn Fn() -> bool) -> anyhow::Result<()> {
 
 /// The files of one collected artifact: each one's name in it, and its source.
 ///
-/// They are packed by name and each once, however the paths that name them
-/// were declared: the archive's bytes are the artifact's hashout, which every
-/// consumer's key holds, and a target's own key sorts its paths. In the order
-/// of the declaration, one key would have two hashouts.
+/// They are packed in the order of their names, and each once, however the paths
+/// that name them were declared. The archive's bytes are the artifact's hashout,
+/// which every consumer's key holds, but a target's own key sorts its paths. In
+/// the order of the declaration, one key could have two hashouts.
 #[derive(Default)]
 struct Members(Vec<(String, String)>);
 
@@ -2074,8 +2064,8 @@ fn add_path(
 /// Hand `add` every file `content` names under `ws_dir`, read as `reading`
 /// says: its source path, and its member name (workspace-relative).
 ///
-/// The one walker behind every collected group — outputs, the write-back on
-/// failure, `failure_out`. `stop` is polled before each file; once it reads
+/// Every collected group goes through this one walker: outputs, the write-back
+/// on failure, `failure_out`. `stop` is polled before each file; once it reads
 /// true the walk returns [`crate::stop::cancelled`].
 pub(crate) fn add_content(
     add: &mut dyn FnMut(String, String),
@@ -2093,7 +2083,7 @@ pub(crate) fn add_content(
                 return Ok(());
             }
             let src = ws_dir.join(rel);
-            // A link in a parent would carry the lstat below out of the sandbox.
+            // Through a link in a parent, the lstat below would leave the sandbox.
             if !src.parent().is_some_and(|p| inside(p, roots)) {
                 tracing::debug!(path = %rel.display(), "failure_out path is not under the sandbox; skipped");
                 return Ok(());
@@ -2111,15 +2101,16 @@ pub(crate) fn add_content(
             if skip(Path::new(fp)) {
                 return Ok(());
             }
-            // Not read through a linked ancestor (hephbuild/heph#563), as a
-            // glob would not be; see `output_glob`.
+            // Like a glob, a declared path is not read through a linked
+            // ancestor; see `output_glob` and
+            // https://github.com/hephbuild/heph/issues/563.
             crate::output_glob::check_declared_path(ws_dir, fp, stage_dir)
                 .with_context(|| format!("group={group_for_err}"))?;
             let source = ws_dir.join(fp);
-            // A single-file output must resolve to a file/symlink. Without this
-            // check a path that materialized as a directory is registered blindly
-            // and only fails deep in `tar.pack` with a cryptic `Is a directory`
-            // (EISDIR). lstat here so the consumer gets a path-and-group message.
+            // A single-file output must be a file or a symlink. Without this
+            // check, a path that is a directory fails only in `tar.pack`, with a
+            // bare `Is a directory` (EISDIR). The error here names the path and
+            // the group.
             let Some(md) = lstat_declared(&source, missing_ok).with_context(|| {
                 format!("lstat declared file output {fp:?} (group={group_for_err})")
             })?
@@ -2147,9 +2138,8 @@ pub(crate) fn add_content(
             crate::output_glob::check_declared_path(ws_dir, dir, stage_dir)
                 .with_context(|| format!("group={group_for_err}"))?;
             let dir_full = ws_dir.join(dir);
-            // Symmetric to the FilePath guard: a directory output declared on a
-            // path that materialized as a file would otherwise be single-walked
-            // and packed silently. lstat so the consumer gets a clear message.
+            // As for a declared file: without this check, a declared directory
+            // that is a file would be packed as that one file, with no error.
             let Some(md) = lstat_declared(&dir_full, missing_ok).with_context(|| {
                 format!("lstat declared directory output {dir:?} (group={group_for_err})")
             })?
@@ -2170,8 +2160,9 @@ pub(crate) fn add_content(
                 skip, stage_dir, ..
             },
         ) => {
-            // Not `glob::glob`: it follows directory symlinks (hephbuild/heph#563).
-            // `OutputGlob` is the same walk, refusing a link it would descend.
+            // Not `glob::glob`, which follows directory symlinks. `OutputGlob`
+            // is the same walk, but refuses a link it would descend.
+            // https://github.com/hephbuild/heph/issues/563
             for matched in crate::output_glob::OutputGlob::new(ws_dir, pattern, stage_dir)
                 .with_context(|| {
                     format!("compile output glob {pattern:?} (group={group_for_err})")
@@ -2230,20 +2221,17 @@ fn lstat_declared(path: &Path, missing_ok: bool) -> io::Result<Option<fs::Metada
 /// Every entry under `dir`, `dir` itself first, never following a link but
 /// `dir`'s own, each directory's entries in name order.
 fn sorted_walk(dir: &Path) -> walkdir::IntoIter {
-    // `sort_by_file_name`, not the bare walk: `read_dir` returns entries
-    // in whatever order the filesystem keeps them (hash order on ext4,
-    // insertion order on APFS, something else again on tmpfs), and that
-    // order is the tar member order, which is the artifact's hashout.
-    // Unsorted, the *same* directory tree packs to two different hashouts
-    // on two machines — so every downstream target folding it computes a
-    // different hashin and the remote cache misses for identical content.
-    // It shows up as "heph is slow", never as an error.
+    // The walk must be sorted. `read_dir` returns entries in the order of the
+    // filesystem, which differs between ext4, APFS and tmpfs. That order is
+    // the order of the tar members, and so changes the artifact's hashout.
+    // Unsorted, one directory tree would have two hashouts on two machines:
+    // every consumer would get another hashin, and the remote cache would miss
+    // for identical content, without any error.
     //
-    // Sorted per directory rather than by full path: walkdir already
-    // buffers each directory's entries, so this reuses that buffer
-    // instead of collecting the whole tree to sort it.
+    // The sort is per directory and not by full path: walkdir already buffers
+    // each directory's entries, so the whole tree is never collected.
     //
-    // Never following a link (walkdir's default) but the root's.
+    // walkdir follows no link by default, except the root's.
     walkdir::WalkDir::new(dir).sort_by_file_name().into_iter()
 }
 
@@ -2279,8 +2267,8 @@ fn add_build_dir(
 }
 
 /// [`Reading::Diagnostics`]: hand `add` every file under the directory
-/// `dir_full`, as `rel` joined with its path below `dir_full` — under the
-/// declared path, never under where a linked directory resolves to. An entry
+/// `dir_full`, as `rel` joined with its path below `dir_full`. The name is under
+/// the declared path, never under what a linked directory resolves to. An entry
 /// the walk cannot read is skipped.
 fn add_diagnostic_dir(
     add: &mut dyn FnMut(String, String),
@@ -2310,11 +2298,11 @@ fn add_diagnostic_dir(
     Ok(())
 }
 
-/// [`Reading::Diagnostics`]: hand `add` `src` as the member `rel` — a file, a
-/// directory whole when `top` (the declared path or a glob match itself), or
-/// a symlink as what it resolves to inside `roots`. Anything else — a socket,
-/// a fifo, a dangling link, a loop, a link leaving `roots`, a missing path —
-/// adds nothing.
+/// [`Reading::Diagnostics`]: hand `add` `src` as the member `rel`. `src` is a
+/// file, a whole directory when `top` (the declared path or a glob match
+/// itself), or a symlink, taken as what it resolves to inside `roots`. Anything
+/// else adds nothing: a socket, a fifo, a dangling link, a loop, a link leaving
+/// `roots`, a missing path.
 fn add_diagnostic(
     add: &mut dyn FnMut(String, String),
     src: &Path,
@@ -2360,7 +2348,7 @@ fn add_diagnostic(
 }
 
 /// Hand `add` the file `src` as `rel`, when it can be opened and both names
-/// are UTF-8; otherwise skip it, so one file never costs the rest.
+/// are UTF-8. Otherwise skip it, so that the other files are still collected.
 fn add_readable(add: &mut dyn FnMut(String, String), src: &Path, rel: &Path) -> anyhow::Result<()> {
     if let Err(e) = fs::File::open(src) {
         tracing::warn!(path = %rel.display(), error = %e, "failure_out file cannot be read; skipped");
@@ -2398,10 +2386,10 @@ enum GlobStep {
 /// Visit every path under `ws_dir` that `pattern` matches, with its
 /// workspace-relative path, in walk order (each directory sorted by name).
 ///
-/// Walks from the pattern's literal prefix without following a link, rather
-/// than through `glob::glob`, which follows a linked directory on `**`: a link
-/// to `/` would walk the host, and a link to an ancestor would recurse until
-/// the path is too long. A name that is not UTF-8 never matches.
+/// Walks from the pattern's literal prefix and follows no link. `glob::glob`
+/// follows a linked directory on `**`: a link to `/` would walk the host, and a
+/// link to an ancestor would recurse until the path is too long. A name that is
+/// not UTF-8 never matches.
 ///
 /// The walk reads only the depth the pattern names: with no `**` after the
 /// prefix it stops at as many levels as the pattern has components, and it
@@ -2472,9 +2460,10 @@ fn glob_walk(
 }
 
 /// Whether a directory at `below` (relative to the pattern's literal prefix)
-/// can hold a match of `rest`, the pattern's components after that prefix:
-/// each of its components matches its own component of the pattern up to a
-/// `**`, which matches whatever follows, and the pattern goes deeper than it.
+/// can hold a match of `rest`, the pattern's components after that prefix. Each
+/// component of `below` must match the pattern's component at the same place, up
+/// to a `**`, which matches whatever follows. The pattern must also go deeper
+/// than `below`.
 fn may_hold_match(rest: &[Option<glob::Pattern>], below: &Path) -> bool {
     let mut rest = rest.iter();
     for component in below.components() {
@@ -2498,15 +2487,14 @@ fn may_hold_match(rest: &[Option<glob::Pattern>], below: &Path) -> bool {
 /// Pack `tar` into a new file under `<sandbox>/heph-collect-artifacts/` and
 /// return its path and hashout.
 ///
-/// The file is **created fresh, under a name no other run can hold**
-/// (`<hashin>-<group>-<random>.tar`, `O_EXCL`), and kept only once the pack
-/// completes; a failed or stopped pack deletes it. The sandbox path is per
-/// addr, so with a fixed name (it used to be `<hashin>-<group>.tar`, opened
-/// with a truncating create) a dropped run's straggling pack could truncate
-/// and rewrite the very file a later run of the same target had just packed
-/// and hashed — and that later run would cache bytes that are not its
-/// recorded hashout. A unique name makes that impossible whatever the
-/// straggler does, rather than only unlikely once it observes its stop.
+/// The file is new, under a name no other run can have
+/// (`<hashin>-<group>-<random>.tar`, `O_EXCL`). It is kept only once the pack
+/// completes; a failed or stopped pack deletes it.
+///
+/// The name must be unique because the sandbox has one path per address. With a
+/// fixed name, a dropped run whose pack still runs could overwrite the file that
+/// a later run of the target has just packed and hashed. The later run would
+/// then cache bytes that do not match its recorded hashout.
 ///
 /// `sandbox_dir` must exist: the artifacts directory is created under it with
 /// `create_dir`, never `create_dir_all`, so a job left running after its run
@@ -2528,9 +2516,9 @@ pub(crate) fn pack_to_artifact_tar(
     let prefix = format!("{hashin}-{name_suffix}-");
     let mut builder = tempfile::Builder::new();
     builder.prefix(&prefix).suffix(".tar");
-    // The mode `File::create` used (0o666 less the umask), not tempfile's
-    // owner-only default: the engine adopts this file as the cache blob by
-    // rename, mode and all.
+    // The mode of `File::create` (0o666 less the umask), not tempfile's
+    // owner-only default: the engine renames this file into the cache as the
+    // blob, and the mode stays.
     #[cfg(unix)]
     builder.permissions(<fs::Permissions as std::os::unix::fs::PermissionsExt>::from_mode(0o666));
     let tmp = builder
@@ -2557,8 +2545,8 @@ pub(crate) fn pack_to_artifact_tar(
 /// makes. It covers the path, the executable bit and the bytes.
 ///
 /// An empty hashout is stored as it is, and is then all that a dependent's key
-/// holds of the artifact, whatever its content. So whoever takes an artifact
-/// from a driver that may leave it out has to fill it in with this first.
+/// holds of the artifact, whatever its content. Code that takes an artifact from
+/// a driver that may leave the hashout out must first fill it in with this.
 pub fn content_hashout(content: &outputartifact::Content) -> anyhow::Result<String> {
     use outputartifact::Content;
     let mut hw = HashingWriter {
@@ -2588,8 +2576,8 @@ pub fn content_hashout(content: &outputartifact::Content) -> anyhow::Result<Stri
     Ok(format!("{:x}", hw.hasher.digest()))
 }
 
-/// [`content_hashout`] of the archive at `path`, which `check` reads as far as
-/// it wants to: the file is read once for both.
+/// [`content_hashout`] of the archive at `path`. `check` reads as much of the
+/// archive as it needs, and the file is read once for both.
 pub fn checked_archive_hashout(
     path: &str,
     check: impl FnOnce(&mut dyn io::Read) -> anyhow::Result<()>,
@@ -2643,8 +2631,8 @@ mod content_hashout_tests {
         assert_ne!(base, raw("a", "p/f", true));
     }
 
-    /// The archive counts, however the driver handed over what is in it: a
-    /// file on disk (by its own mode, not by the driver's `x`), its bytes, or
+    /// The hashout is that of the archive, whatever form the driver handed over:
+    /// a file on disk (by its own mode, not by the driver's `x`), its bytes, or
     /// the archive.
     #[test]
     fn one_content_has_one_hashout_in_every_form() {
@@ -2831,14 +2819,10 @@ mod source_map_tests {
         assert!(!err.to_string().contains("dep|other|0"), "{err}");
     }
 
-    // Regression: when group expansion (engine/expand.rs) inlines multiple
-    // child inputs under one parent origin_id, `ListPaths` assigns them all
-    // the same list file (opened with append=true at unpack). The old
-    // build_source_map read that shared file per-input and let the
-    // last-iterated input's source_addr overwrite the correct mapping for
-    // paths only the earlier input actually produced. Now we walk each
-    // artifact directly, so each file is mapped to the input that really
-    // contributed it.
+    // The inputs that one group expands to (engine/expand.rs) share an
+    // `origin_id`, and so one list file. If `build_source_map` read that file
+    // per input, the last input would own the paths that only an earlier one
+    // produced. It must walk each artifact instead.
     #[test]
     fn build_source_map_distinguishes_inputs_sharing_origin_id() {
         let ws_dir = PathBuf::from("/ws");
@@ -2902,7 +2886,7 @@ mod source_map_tests {
     fn build_source_map_skips_inputs_without_opt_in() {
         let ws_dir = PathBuf::from("/ws");
         let mut input = make_input("dep|t|0", "//pkg:_t", &[("pkg/a.txt", "a")]);
-        // Default: no opt-in annotation → excluded entirely.
+        // Without the annotation the input is left out.
         input.input.annotations.remove(SOURCE_MAP_ANNOTATION);
         let m = build_source_map(&[input], &ws_dir).expect("build_source_map");
         assert!(
@@ -2933,9 +2917,9 @@ mod source_map_tests {
         }
     }
 
-    // A single-file output declared on a path that materialized as a directory
-    // must fail with a legible message naming the path and group — not the raw
-    // `Is a directory` (EISDIR) buried in `tar.pack`.
+    // A single-file output declared on a path that is a directory must fail with
+    // a message that names the path and the group. Without the check, the error
+    // is a bare `Is a directory` (EISDIR) from `tar.pack`.
     #[test]
     fn file_output_pointing_at_dir_errors_clearly() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2951,8 +2935,8 @@ mod source_map_tests {
         );
     }
 
-    // Symmetric: a directory output declared on a file must fail clearly rather
-    // than silently single-walking the file.
+    // A directory output declared on a file must fail. Without the check, the
+    // file is packed as if it were the directory.
     #[test]
     fn dir_output_pointing_at_file_errors_clearly() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -2968,15 +2952,13 @@ mod source_map_tests {
         );
     }
 
-    // A directory output's tar member order is its hashout, so it must not
-    // depend on `read_dir` order — that differs between ext4, APFS and tmpfs,
-    // and an unsorted walk makes the *same* tree hash differently on two
-    // machines. Every downstream target folding it then computes a different
-    // hashin and the remote cache misses for identical content, silently.
+    // The order of the tar members changes the hashout, so it must not depend on
+    // the order of `read_dir`, which differs between ext4, APFS and tmpfs. With
+    // an unsorted walk, one tree hashes differently on two machines, and the
+    // remote cache misses for identical content.
     //
-    // The files are created in reverse order on purpose: on a filesystem that
-    // returns entries in insertion order (APFS), an unsorted walk reproduces
-    // exactly that, so this fails without the sort rather than passing by luck.
+    // The files are not created in name order, so that this fails without the
+    // sort on a filesystem that returns entries in insertion order (APFS).
     //
     // It reads what the walk alone gives, which `failure_out` packs unsorted.
     #[test]
@@ -3040,8 +3022,8 @@ mod source_map_tests {
         m
     }
 
-    // Two *different* targets writing the same sandbox path must fail, naming
-    // both producers — not silently last-write-wins.
+    // Two different targets that write the same sandbox path must fail with both
+    // producers named. Otherwise the last write wins in silence.
     #[test]
     fn collision_between_two_targets_errors() {
         let groups = group(vec![
@@ -3077,8 +3059,8 @@ mod source_map_tests {
         detect_output_collisions(&groups).expect("two fs deps overlapping must be allowed");
     }
 
-    // The exemption is fs-only: an fs input colliding with a real (non-fs)
-    // producer is still a hard error.
+    // Only two fs inputs may overlap: an fs input that collides with another
+    // producer is an error.
     #[test]
     fn fs_vs_non_fs_collision_still_errors() {
         let groups = group(vec![
@@ -3096,8 +3078,8 @@ mod source_map_tests {
         );
     }
 
-    // The same target contributing a path twice (diamond dep / depended twice)
-    // is one owner — allowed.
+    // A target that brings a path twice (a diamond, or a dep taken twice) is one
+    // owner, so it is allowed.
     #[test]
     fn same_target_twice_is_allowed() {
         let groups = group(vec![
@@ -3126,8 +3108,8 @@ mod source_map_tests {
         ])
     }
 
-    /// A Mac's answer, on either system. What this system stages is checked too:
-    /// a Mac says the same, and Linux takes all.
+    /// The answer of a Mac, on either system. It also checks the answer of this
+    /// system: a Mac gives the same one, and Linux accepts everything.
     fn case_check_of(inputs: Vec<ManagedRunInput>) -> anyhow::Result<()> {
         let groups = group(inputs);
         let mut claims = OutputClaims::default();
@@ -3201,7 +3183,7 @@ mod source_map_tests {
         ] {
             let err = format!("{:#}", case_check(one, two).expect_err("a clash"));
             assert!(err.contains(want), "{one:?} {two:?}: {err}");
-            // Whichever comes first, it says the same.
+            // The message does not depend on which comes first.
             let back = case_check(two, one).expect_err("a clash");
             let swapped = format!("{back:#}")
                 .replace("//one:h", "//1")
@@ -3311,8 +3293,8 @@ mod source_map_tests {
         }
     }
 
-    /// The names that only the run makes are checked when they are collected,
-    /// and spelled as an input they pass.
+    /// The names that only the run makes are checked when they are collected. A
+    /// name with the same spelling as an input passes.
     #[tokio::test]
     async fn a_collected_file_that_is_an_input_on_a_mac_is_refused() {
         for (made, clash) in [("new.md", false), ("README.md", false), ("readme.md", true)] {
@@ -3348,8 +3330,8 @@ mod source_map_tests {
         assert!(files.is_none(), "every name was checked before the run");
     }
 
-    /// What the case check costs over the check that was there before it: run
-    /// by hand, with `--release -- --ignored --nocapture`.
+    /// What the case check costs beside the claims it checks. Run it by hand,
+    /// with `--release -- --ignored --nocapture`.
     #[test]
     #[ignore = "a measurement"]
     fn case_check_cost() {
@@ -3379,8 +3361,8 @@ mod source_map_tests {
         }
     }
 
-    // The same relative path in two *different* unpack roots is two distinct
-    // sandbox paths — not a collision.
+    // The same relative path in two unpack roots is two sandbox paths, so it is
+    // not a collision.
     #[test]
     fn same_rel_path_different_unpack_root_ok() {
         let mut a = make_input("dep|a|0", "//pkg:_a", &[("pkg/x.txt", "1")]);
@@ -3411,9 +3393,9 @@ mod source_map_tests {
     /// Records whether its bytes were read inside a `blocking::run` job, then
     /// behaves like `TarBytes`.
     ///
-    /// The witness for every "runs off the runtime workers" test in this module:
-    /// `entry_paths` (the default) and `unpack` both go through `walk`, so one
-    /// recorder covers path enumeration and full materialization alike.
+    /// Every "runs off the runtime workers" test in this module uses it. Both
+    /// `entry_paths` (the default) and `unpack` go through `walk`, so it covers
+    /// listing the paths and unpacking.
     struct ThreadRecordingTar {
         inner: TarBytes,
         in_job: Arc<std::sync::Mutex<Option<bool>>>,
@@ -3434,10 +3416,10 @@ mod source_map_tests {
 
     /// Record whether this runs inside a `blocking::run` job into `slot`.
     ///
-    /// A free function returning `()` rather than a lock inside `walk`: `walk`
-    /// returns a `Result`, and `clippy::unwrap_in_result` (denied in this crate)
-    /// rejects an `expect` there. Poisoning is ignored — the `Option` is still
-    /// consistent, and a poisoned slot would only hide the assertion.
+    /// It is a separate function that returns `()` because `walk` returns a
+    /// `Result`, and `clippy::unwrap_in_result` (denied in this crate) rejects an
+    /// `expect` there. Poisoning is ignored: the `Option` is still consistent,
+    /// and a poisoned slot would only hide the assertion.
     fn record_in_blocking_job(slot: &std::sync::Mutex<Option<bool>>) {
         let mut g = slot.lock().unwrap_or_else(|e| e.into_inner());
         *g = Some(hcore::blocking::in_blocking_job());
@@ -3455,15 +3437,13 @@ mod source_map_tests {
         (content, in_job)
     }
 
-    /// The witness itself: `hcore::blocking::in_blocking_job` is true only
-    /// while a `blocking::run` job runs on the calling thread — a runtime
-    /// worker, the test thread, and even a bare `spawn_blocking` all read
-    /// false. (The old pool's `heph-blocking-*` thread names used to be the
-    /// witness; tokio's blocking threads carry no distinguishing name.)
+    /// `hcore::blocking::in_blocking_job` is true only while a `blocking::run`
+    /// job runs on the calling thread. On a runtime worker, on the test thread
+    /// and in a bare `spawn_blocking` it is false.
     ///
-    /// Positive rather than negative on purpose — asserting "not on a worker"
-    /// passes vacuously under `#[tokio::test]`, whose current-thread flavor
-    /// runs the body on the test thread.
+    /// The assertion must not be "not on a worker". That always passes under
+    /// `#[tokio::test]`, whose current-thread flavor runs the body on the test
+    /// thread.
     fn assert_ran_on_blocking_pool(in_job: &Arc<std::sync::Mutex<Option<bool>>>, what: &str) {
         let recorded = *in_job.lock().unwrap_or_else(|e| e.into_inner());
         assert_eq!(
@@ -3473,16 +3453,15 @@ mod source_map_tests {
         );
     }
 
-    /// Sandbox materialization must not run on a tokio worker.
+    /// The source map must not be built on a tokio worker.
     ///
     /// `build_source_map` calls `entry_paths()` per opted-in input, which for
     /// tar-backed cache content is a header scan over a sqlite blob. Inline in an
-    /// `async fn` that holds a worker; with `2 * ncpu` execute permits against
-    /// `ncpu` workers, enough targets in this window park the whole runtime.
+    /// `async fn` that holds a worker, and enough targets at this point at once
+    /// would hold them all and stop the runtime.
     ///
-    /// Asserted where the work is actually observable: the content itself
-    /// records whether it was enumerated inside a `blocking::run` job
-    /// (`hcore::blocking::in_blocking_job` is the witness).
+    /// The content itself records whether its paths were listed inside a
+    /// `blocking::run` job.
     #[tokio::test]
     async fn source_map_generation_runs_off_the_runtime_workers() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3510,11 +3489,11 @@ mod source_map_tests {
 
     /// The output-collision check must not run on a tokio worker either.
     ///
-    /// It looks like a map walk, but `entry_paths()` per input is a header scan
-    /// over the artifact's bytes — for a cache-backed input, over a sqlite blob,
-    /// through `seekable_reader`, which additionally parks the calling thread
-    /// until any queued write to that key has been committed. Both sandbox
-    /// runners call it before materializing anything, on every cache miss.
+    /// `entry_paths()` per input is a header scan over the artifact's bytes. For a
+    /// cache-backed input it reads a sqlite blob through `seekable_reader`, which
+    /// also blocks the calling thread until any queued write to that key has been
+    /// committed. Both sandbox runners call the check on every cache miss, before
+    /// they materialize anything.
     #[tokio::test]
     async fn output_collision_check_runs_off_the_runtime_workers() {
         let (content, thread) = recording_content(&[("pkg/x.txt", "1")]);
@@ -3532,10 +3511,9 @@ mod source_map_tests {
 
     /// Unpacking an input must not run on a tokio worker.
     ///
-    /// This is the heaviest of the three: every byte of the artifact is read out
-    /// of the cache and written to disk. Both sandbox runners and
-    /// [`crate::stage`] route through this one helper so the discipline has a
-    /// single definition — and this single test.
+    /// It reads every byte of the artifact out of the cache and writes it to disk.
+    /// Both sandbox runners and [`crate::stage`] use this one helper, so this test
+    /// covers all three.
     #[tokio::test]
     async fn unpacking_an_input_runs_off_the_runtime_workers() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3591,9 +3569,9 @@ mod source_map_tests {
         assert!(err.contains("support inputs have no list file"), "{err}");
     }
 
-    /// A list made of contents says what a file would: every member's paths,
-    /// each below where that member was unpacked. A path that a line of text
-    /// cannot hold is refused, and not changed on the way.
+    /// A list made of contents has the same paths as a list file: every member's
+    /// paths, each below where that member was unpacked. A path that a line of
+    /// text cannot hold is refused, never changed.
     #[test]
     fn a_list_of_contents_has_every_members_paths() {
         use std::os::unix::ffi::OsStrExt as _;
@@ -3620,10 +3598,10 @@ mod source_map_tests {
         assert!(err.contains("is not UTF-8"), "{err}");
     }
 
-    /// D10, the completing pass: a field the host handed on because it names a
-    /// `${src:}` is finished in one pass over the author's text — the staged
-    /// path, the `read` and `runtime_read` values the host resolved, and the
-    /// allotment — with nothing left as literal text.
+    /// The host leaves a field that names a `${src:}` unfinished. One pass over
+    /// the author's text then fills in the staged path, the `read` and
+    /// `runtime_read` values the host resolved, and the allotment. No reference
+    /// is left as literal text.
     #[test]
     fn one_field_mixing_runtime_read_with_read_src_resource() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3635,7 +3613,7 @@ mod source_map_tests {
             "cpu".to_string(),
             "4".to_string(),
         )]));
-        // `//t:tool` is there by its path and by its contents.
+        // `//t:tool` is named for its path and for its contents.
         let raw = "${src://t:tool} ${read://t:tool} ${runtime_read://v:ver} ${read://c:cfg} \
                    -j${resource:cpu}";
         req.deferred.insert(
@@ -3659,10 +3637,10 @@ mod source_map_tests {
         }
     }
 
-    /// ED15, the driver side of `endpoint_mixed_with_src_completes`: a field
-    /// naming both a `${src:}` and a `${endpoint:}` is finished here, from the
-    /// binding on the run's own request; with no port bound, it fails naming
-    /// the endpoint rather than leaving the reference as text.
+    /// A field that names both a `${src:}` and a `${endpoint:}` is finished here,
+    /// from the binding on the run's own request. With no port bound, it fails
+    /// with the name of the endpoint and does not leave the reference as text.
+    /// The test of the same name in `crates/e2e` covers the engine's side.
     #[test]
     fn endpoint_mixed_with_src_completes() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3705,9 +3683,9 @@ mod source_map_tests {
         );
     }
 
-    /// `single_dep_file` finds the Dep input of its origin only, and the one
-    /// file is all it accepts: none or several are refused naming the
-    /// producer and the count.
+    /// `single_dep_file` finds the Dep input of its origin only, and accepts
+    /// exactly one file. For none or several, the error names the producer and
+    /// the count.
     #[test]
     fn single_dep_file_accepts_exactly_one_file() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3756,8 +3734,9 @@ mod source_map_tests {
         );
     }
 
-    /// `${src:}` keeps its own words over the shared list reading: none or
-    /// several files say how to name one, the several sorted.
+    /// `${src:}` has its own messages, although it reads the shared list: for no
+    /// file or several, the error says how to name one, and lists several in
+    /// sorted order.
     #[test]
     fn staged_path_needs_exactly_one_file() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -3793,8 +3772,8 @@ mod source_map_tests {
         }
     }
 
-    /// O1: an input's origin id is internal correlation, never said by an
-    /// error a user reads. The ones that name an input name its producer.
+    /// An input's origin id is internal, so no error that a user reads contains
+    /// it. An error about an input names its producer.
     #[tokio::test]
     async fn no_input_error_says_an_origin_id() {
         const PLANTED: &str = "planted|o1-origin|0";
@@ -3832,9 +3811,6 @@ mod source_map_tests {
     }
 }
 
-/// A managed run's staging and collection stop when the run is cancelled or
-/// dropped (see [`crate::stop`]): a job that ran on would keep writing into the
-/// per-addr sandbox the next run of the target reuses.
 /// Inputs of the kinds [`check_shared`] and [`check_nested`] tell apart.
 #[cfg(test)]
 mod input_clash_tests {
@@ -3950,7 +3926,7 @@ mod input_clash_tests {
         );
     }
 
-    /// Whatever brings the two, and in either order, the message is one.
+    /// The message is the same for every kind of entry and in either order.
     #[test]
     fn a_path_below_what_another_input_brings_is_refused() {
         for (entry, is) in [
@@ -3993,8 +3969,8 @@ mod input_clash_tests {
         let y = input("//p:y", &[("p/to/y", FILE), ("p/to2", FILE), ("p/t", FILE)]);
         assert_eq!(check(&[&x, &y]), Ok(()));
 
-        // One artifact taken twice, each time for a part of it, is in nobody's
-        // way, itself included.
+        // One artifact taken twice, each time for a part of it, conflicts with
+        // nothing, itself included.
         let whole = input("//p:a", &[("p/to", link("real")), ("p/to/x", FILE)]);
         let part = |filter: &str| {
             let mut part = whole.clone();
@@ -4006,7 +3982,7 @@ mod input_clash_tests {
     }
 
     /// One artifact may hold a link and a path below it (a tar a plugin made),
-    /// and is not in its own way. Another input below that link still is.
+    /// and does not conflict with itself. Another input below that link does.
     #[test]
     fn an_artifact_in_its_own_way_hides_no_other_clash() {
         let link = ("p/to", link("real"));
@@ -4028,7 +4004,7 @@ mod input_clash_tests {
         }
     }
 
-    /// A path its filter leaves out is not brought.
+    /// An input does not claim a path that its filter leaves out.
     #[test]
     fn a_link_a_filter_leaves_out_is_in_nobodys_way() {
         let mut above = input("//p:a", &[("p/real/y", FILE), ("p/to", link("real"))]);
@@ -4038,6 +4014,9 @@ mod input_clash_tests {
     }
 }
 
+/// A managed run's staging and collection stop when the run is cancelled or
+/// dropped (see [`crate::stop`]). Otherwise the job would go on writing into the
+/// sandbox, which the next run of the same target uses too.
 #[cfg(test)]
 mod cancel_tests {
     use super::*;
@@ -4078,8 +4057,8 @@ mod cancel_tests {
         fs::read_dir(dir).map_or(0, Iterator::count)
     }
 
-    /// The run's token cancelled mid-unpack: the unpack returns a
-    /// cancellation, and writes nothing past the entry it was cancelled at.
+    /// When the run's token is cancelled mid-unpack, the unpack returns a
+    /// cancellation and writes nothing past the entry it was cancelled at.
     #[tokio::test]
     async fn a_cancelled_unpack_stops_with_a_cancellation() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -4122,8 +4101,7 @@ mod cancel_tests {
 
     impl Drop for Done {
         fn drop(&mut self) {
-            // The receiver may be gone if the test already failed; nothing
-            // is left to tell then.
+            // The receiver may be gone if the test already failed.
             if self.0.send(()).is_err() {}
         }
     }
@@ -4146,13 +4124,14 @@ mod cancel_tests {
         }
     }
 
-    /// The caller's future dropped mid-unpack — the engine abandoning a run
-    /// that outlived its grace, `--fail-fast`, Ctrl-C — with the token never
-    /// cancelled: the detached job stops at its next entry instead of writing
-    /// on into a sandbox the next run may own.
+    /// The caller's future can be dropped mid-unpack without a cancelled token:
+    /// the engine abandons a run that outlived its grace, or on `--fail-fast` or
+    /// Ctrl-C. The detached job must then stop at its next entry, because the
+    /// next run may already own the sandbox.
     ///
-    /// Deterministic: the walk parks at entry 10 until the test has dropped
-    /// the future, and the content reports when the job has let go of it.
+    /// The test does not depend on timing: the walk waits at entry 10 until the
+    /// test has dropped the future, and the content reports when the job drops
+    /// it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_abandoned_unpack_stops_writing() {
         use std::sync::Barrier;
@@ -4314,9 +4293,8 @@ mod cancel_tests {
         assert_eq!(files_in(&artifacts_dir(dir.path())), 0, "no tar");
     }
 
-    /// Stopped part-way through packing a large output, collection fails and
-    /// leaves no tar behind: a partial tar is never kept, so it can never be
-    /// mistaken for an output.
+    /// Collection that is stopped while it packs a large output fails and leaves
+    /// no tar. A partial tar could be taken for an output.
     #[test]
     fn a_collect_stopped_mid_pack_leaves_no_tar() {
         const SIZE: u64 = 32 << 20;
@@ -4325,8 +4303,8 @@ mod cancel_tests {
             .and_then(|f| f.set_len(SIZE))
             .expect("sparse output");
         let arts = artifacts_dir(dir.path());
-        // Stops once the tar being written passes 1 MiB: the observable,
-        // deterministic middle of the pack.
+        // Stops once the tar being written passes 1 MiB, so always in the middle
+        // of the pack.
         let stop = || {
             fs::read_dir(&arts).is_ok_and(|rd| {
                 rd.flatten()
@@ -4380,9 +4358,9 @@ mod cancel_tests {
         assert_eq!(paths.len(), 2, "one tar took the place of the other");
     }
 
-    /// Each collection packs into a file of its own. The sandbox path is per
-    /// addr, so with one fixed name per hashin a dropped run's straggling pack
-    /// could truncate the tar a later run of the same target recorded.
+    /// Each collection packs into a file of its own. The sandbox has one path per
+    /// address, so with one fixed name per hashin a dropped run whose pack still
+    /// runs could truncate the tar that a later run of the target recorded.
     #[tokio::test]
     async fn collected_tars_never_share_a_path() {
         let (dir, target) = sandbox_with_outputs(&[("a", b"first")]);

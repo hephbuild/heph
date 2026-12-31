@@ -1,27 +1,28 @@
 //! Blocking jobs that stop when their run is cancelled or abandoned.
 //!
 //! A managed run stages its inputs and collects its outputs in
-//! `hcore::blocking::run` jobs, and such a job runs to completion even when
-//! the future awaiting it is dropped ("drop-detaches"). The engine drops a run
-//! that outlives its timeout's grace, and drops executes on `--fail-fast` and
-//! Ctrl-C; the sandbox path is per addr, so the next run of the same target
-//! reuses it while a detached job could still be unpacking old inputs into it
-//! or packing its outputs. [`run_blocking`] gives each job a stop it polls
-//! between entries (and per chunk inside one), set by either signal:
+//! `hcore::blocking::run` jobs. Such a job runs to completion even when the
+//! future awaiting it is dropped. The engine drops a run that outlives its
+//! timeout's grace, and drops executes on `--fail-fast` and Ctrl-C.
 //!
-//! - the run's cancellation token — the engine cancels it at the timeout, and
-//!   the job returns within one chunk, so the driver's run returns well inside
-//!   the engine's grace;
-//! - the job's caller being dropped — whatever dropped the run, the job stops
-//!   instead of writing on.
+//! The sandbox path is per addr, so the next run of the same target reuses it.
+//! Without a stop, a detached job could still unpack old inputs into that
+//! sandbox, or pack its outputs. [`run_blocking`] gives each job a stop that it
+//! polls between entries, and per chunk inside one. Either signal sets it:
+//!
+//! - The run's cancellation token. The engine cancels it at the timeout, and
+//!   the job returns within one chunk. The driver's run then returns well
+//!   inside the engine's grace.
+//! - The drop of the job's caller. Whatever dropped the run, the job stops
+//!   writing.
 
 use hcore::hasync::Cancellable;
 use hplugin::error::CancelledError;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Sets its flag when the future that owns it is dropped — on completion too,
-/// by which time the job has already returned and nobody reads it.
+/// Sets its flag when the future that owns it is dropped. It does so on
+/// completion too, but then the job has returned and nobody reads the flag.
 struct AbandonOnDrop(Arc<AtomicBool>);
 
 impl Drop for AbandonOnDrop {
@@ -31,20 +32,22 @@ impl Drop for AbandonOnDrop {
 }
 
 /// The error a job returns when it observes its stop: [`CancelledError`], so
-/// the engine reads it as the cancellation it is.
+/// the engine reads it as a cancellation.
 pub fn cancelled() -> anyhow::Error {
     CancelledError.into()
 }
 
 /// Run `f` as an `hcore::blocking::run` job that can stop early.
 ///
-/// `f` receives a `stop` to poll between units of work (an atomic load or two,
-/// no allocation); it reads true once `ctoken` is cancelled or this future is
-/// dropped. It is `Sync`, so a job that fans out (rayon) can poll it from
-/// every worker. On reading true, `f` should return [`cancelled`]. An error `f`
-/// returns *after* the stop is set — an hcore loop's own "stopped" error, or
-/// an I/O error the cancellation caused — is wrapped in [`CancelledError`] so
-/// callers classify it as a cancellation either way.
+/// `f` receives a `stop` to poll between units of work. A poll is an atomic
+/// load or two, without allocation. It reads true once `ctoken` is cancelled or
+/// this future is dropped. It is `Sync`, so a job that fans out (rayon) can
+/// poll it from every worker. On reading true, `f` should return [`cancelled`].
+///
+/// An error that `f` returns *after* the stop is set is wrapped in
+/// [`CancelledError`], so callers always classify it as a cancellation. It can
+/// be an hcore loop's own "stopped" error, or an I/O error that the
+/// cancellation caused.
 ///
 /// A token already cancelled returns at once, without queueing a job.
 pub async fn run_blocking<R, F>(ctoken: &(dyn Cancellable + Send + Sync), f: F) -> anyhow::Result<R>
@@ -61,10 +64,10 @@ where
 /// [`run_blocking`] for a job that must outlive its run's cancellation: its
 /// `stop` reads true only once this future is dropped.
 ///
-/// For the work a run does *because* it was cancelled at its `timeout`
-/// (keeping its `failure_out`): the token is already cancelled, and the engine
-/// waits out its grace for exactly this. Dropped — the grace ran out, or the
-/// request went away — the job stops between units as any other does.
+/// It is for the work a run does *because* it was cancelled at its `timeout`:
+/// keeping its `failure_out`. The token is already cancelled, and the engine's
+/// grace exists for this work. The future is dropped when the grace ends or the
+/// request goes away. The job then stops between units, as any other does.
 pub async fn run_blocking_until_dropped<R, F>(f: F) -> anyhow::Result<R>
 where
     R: Send + 'static,
@@ -136,8 +139,8 @@ mod tests {
         assert!(!ran.load(Ordering::Acquire), "the job never started");
     }
 
-    /// An error the job raises once it has been stopped — the hcore loops'
-    /// own message, or the I/O error a stop caused — reads as a cancellation.
+    /// An error the job raises after its stop reads as a cancellation. It can be
+    /// the hcore loops' own message, or an I/O error that the stop caused.
     #[tokio::test]
     async fn an_error_after_the_stop_is_a_cancellation() {
         let ct = StdCancellationToken::new();

@@ -1,15 +1,13 @@
-//! Linux FUSE implementation of the sandbox overlay (fuser 0.17 API).
+//! FUSE implementation of the sandbox overlay, for Linux and macOS.
 //!
-//! Read layers are served straight from seekable tar bytes via a pre-built
-//! `TarIndex`. Writes land in an upper directory (`PathBuf` on real disk)
-//! via passthrough syscalls. Unlinks insert into an in-memory whiteout set.
-//! Renames and copy-up read the source bytes from a layer before writing
-//! them to the upper layer.
+//! Reads of a layer come directly from seekable tar bytes, through a pre-built
+//! `TarIndex`. Writes pass through to an upper directory on disk. Unlinks
+//! insert into an in-memory whiteout set. Renames and copy-up read the source
+//! bytes from a layer before they write them to the upper layer.
 //!
-//! fuser 0.17 invokes `Filesystem` methods on `&self`, so mutable state
-//! lives in a `parking_lot::Mutex<State>` guarded by short critical
-//! sections. Read paths (layer bytes via tar index, upper passthrough)
-//! never touch the mutex.
+//! fuser calls the `Filesystem` methods on `&self`, so mutable state lives in
+//! a `parking_lot::Mutex<State>` with short critical sections. The mutex is
+//! never held while file bytes are read or written.
 
 use crate::chunk_cache::{self, ChunkCache};
 use anyhow::Context;
@@ -32,12 +30,10 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-/// Deferred inval_entry notification. The fuse kernel takes the parent
-/// inode lock for both in-flight ops AND notification handling, so
-/// firing `inval_entry` synchronously from inside an op handler whose
-/// reply hasn't been sent deadlocks against ourselves. We post msgs to
-/// a dedicated bg thread that drains them after the originating op
-/// returns.
+/// Deferred `inval_entry` notification. The kernel takes the lock of the
+/// parent inode both for an op in flight and to handle a notification. So an
+/// op handler that calls `inval_entry` before it sends its reply deadlocks.
+/// Handlers send these messages to a dedicated background thread instead.
 struct InvalEntry {
     parent: INodeNo,
     name: OsString,
@@ -45,27 +41,26 @@ struct InvalEntry {
 
 const TTL: Duration = Duration::from_secs(1);
 const BLOCK_SIZE: u32 = 4096;
-/// Physical mode for files in the upper layer. Always FUSE-process-writable
-/// so subsequent FUSE write ops can reopen the file with `O_WRONLY`
-/// regardless of the logical mode requested by clients. The logical mode
-/// (e.g. 0o444 from a `cp -R` of a Go module cache) is tracked separately
-/// in `State.mode_overrides` and reported via `getattr`.
+/// Physical mode for files in the upper layer. The FUSE process can always
+/// write to them, so a later FUSE write can reopen the file with `O_WRONLY`
+/// whatever logical mode the client requested. The logical mode (e.g. 0o444
+/// from a `cp -R` of a Go module cache) is kept in `State.mode_overrides` and
+/// reported by `getattr`.
 const UPPER_FILE_MODE: u32 = 0o600;
-/// Physical mode for directories in the upper layer. Always
-/// FUSE-process-traversable/writable for the same reason as `UPPER_FILE_MODE`.
+/// Physical mode for directories in the upper layer. The FUSE process can
+/// always enter and write to them, for the same reason as `UPPER_FILE_MODE`.
 const UPPER_DIR_MODE: u32 = 0o700;
 
-/// Lazy opener for a layer's seekable byte source. Called per FUSE read
-/// (per chunk load, for a layer built [`Layer::with_read_chunk`]) so that
-/// we don't pin a sqlite connection (or other backing resource) for the
-/// lifetime of the mount — large dep sets would otherwise exhaust the
-/// connection pool.
+/// Opens a layer's seekable byte source. It is called for each FUSE read (for
+/// each chunk load, for a layer built [`Layer::with_read_chunk`]), so that a
+/// mount does not hold a sqlite connection or another backing resource for
+/// its whole life. Otherwise a large set of deps would exhaust the connection
+/// pool.
 pub type LayerOpener = Box<dyn Fn() -> anyhow::Result<Box<dyn ReadSeek + Send>> + Send + Sync>;
 
-/// One read-only layer. The `TarIndex` is built once; bytes are fetched
-/// on demand via `open`. No backing handle is held across FUSE ops, so
-/// concurrent reads are bounded by the connection pool rather than the
-/// layer count.
+/// One read-only layer. The `TarIndex` is built once, and `open` fetches the
+/// bytes on demand. No backing handle is held across FUSE ops, so the
+/// connection pool limits the concurrent reads, not the number of layers.
 ///
 /// By default a FUSE read opens the source and reads exactly the requested
 /// range. A layer built [`Layer::with_read_chunk`] reads aligned chunks
@@ -104,8 +99,8 @@ impl Layer {
     }
 
     /// Serve FUSE reads in `chunk`-byte reads aligned on the source's start,
-    /// through the process-wide chunk cache. For a source whose every read
-    /// costs a whole block regardless of its length (a compressed blob, at
+    /// through the process-wide chunk cache. This is for a source where every
+    /// read costs a whole block, whatever its length (a compressed blob, at
     /// [`crate::COMPRESSED_READ_CHUNK`]). A `chunk` of 0 leaves reads exact.
     pub fn with_read_chunk(self, chunk: usize) -> Self {
         self.with_read_chunk_in(chunk, ChunkCache::global())
@@ -176,15 +171,15 @@ fn build_layer_dirs(index: &TarIndex) -> HashMap<PathBuf, LayerDirChildren> {
         .collect()
 }
 
-/// One registered overlay region on a multi-tenant LayeredFs. The `prefix`
-/// is FUSE-mount-relative (e.g. `<pkg>/__target_<hash>/ws`); paths under
-/// it consult the slot's layers first, falling back to the upper dir.
+/// The layers registered at one prefix of a [`LayeredFs`]. The prefix is
+/// relative to the FUSE mount (e.g. `<pkg>/__target_<hash>/ws`). A path under
+/// it comes from the upper dir if it exists there, and else from the first of
+/// these layers that has it.
 pub struct Slot {
     pub layers: Vec<std::sync::Arc<Layer>>,
 }
 
-/// Mutable state guarded by a single Mutex. Inode allocation and the
-/// whiteout set are the only fields that the FS mutates after construction.
+/// The state that FUSE ops change, guarded by a single mutex.
 struct State {
     /// Inode → FUSE-relative path. Root inode (1) maps to the empty path.
     inode_to_path: HashMap<u64, PathBuf>,
@@ -193,38 +188,38 @@ struct State {
     next_ino: u64,
     /// Paths hidden from layer view after `unlink`/`rmdir`.
     deleted: std::collections::HashSet<PathBuf>,
-    /// Logical mode bits reported via `getattr`, decoupled from the
-    /// upper-layer file's physical mode. Upper files are stored 0o600
-    /// (dirs 0o700) so the FUSE process can always reopen them for
-    /// writes — when a client creates `LICENSE` with mode 0o444 via
-    /// `cp -R`, the physical file is still writable but `stat` reports
-    /// 0o444. Entries are inserted on create/mkdir/copy_up/setattr and
-    /// removed on unlink/rmdir/rename.
+    /// Logical mode bits that `getattr` reports, separate from the physical
+    /// mode of the upper file. Upper files are stored 0o600 (dirs 0o700) so
+    /// the FUSE process can always reopen them for writes. When a client
+    /// creates `LICENSE` with mode 0o444 through `cp -R`, the physical file is
+    /// still writable but `stat` reports 0o444. Entries are inserted on
+    /// create/mkdir/copy_up/setattr, removed on unlink/rmdir, and moved on
+    /// rename.
     mode_overrides: HashMap<PathBuf, u16>,
 }
 
 /// FUSE filesystem presenting the union of registered overlay slots
 /// (read-only tar-backed layers) and the writable `upper_root` directory.
-/// Inodes are assigned lazily on `lookup`. Slots may be registered and
-/// unregistered while the mount is live; resolution picks the longest
-/// matching prefix for any given path.
+/// Inodes are assigned when a path is first seen. Slots may be registered and
+/// unregistered while the mount is live. A path belongs to the slot with the
+/// longest matching prefix.
 pub struct LayeredFs {
     upper_root: PathBuf,
     slots: parking_lot::RwLock<std::collections::BTreeMap<PathBuf, Slot>>,
     state: Mutex<State>,
     uid: u32,
     gid: u32,
-    /// Sender into the bg notifier thread. Set after `Mount::mount`.
-    /// Fire-and-forget: dropped sender shuts the thread down when the
-    /// mount tears down. macFUSE 5.x caches negative lookups past our
-    /// writes, so we must invalidate, but doing it synchronously inside
-    /// the op handler deadlocks against the kernel's parent inode lock.
+    /// Sender to the background notifier thread, set by `Mount::mount`.
+    /// Dropping it ends the thread when the mount is torn down. macFUSE 5.x
+    /// keeps a cached negative lookup after a write creates the entry, so the
+    /// entry must be invalidated. An op handler cannot do that itself: it
+    /// would deadlock on the kernel's lock of the parent inode.
     notifier_tx: parking_lot::Mutex<Option<Sender<InvalEntry>>>,
 }
 
-/// RAII handle returned by `LayeredFs::register_slot`. Dropping it
-/// removes the slot from the registry. Upper-dir bytes written during
-/// the slot's lifetime stay until the sandbox cleaner removes them.
+/// Handle returned by `LayeredFs::register_slot`. Dropping it removes the
+/// slot from the registry. Bytes written to the upper dir while the slot was
+/// registered stay until the sandbox cleaner removes them.
 pub struct SlotGuard {
     fs: std::sync::Arc<LayeredFs>,
     prefix: PathBuf,
@@ -237,10 +232,8 @@ impl Drop for SlotGuard {
 }
 
 impl LayeredFs {
-    /// Construct an empty multi-tenant FS. No slots registered initially;
-    /// callers must call `register_slot` before the FUSE mount is useful
-    /// for layered reads. Pure passthrough to `upper_root` works without
-    /// any slots.
+    /// An FS with no slots. It only passes through to `upper_root` until a
+    /// caller adds layers with `register_slot`.
     pub fn new_empty(upper_root: PathBuf) -> Self {
         // SAFETY: getuid takes no args and never fails on POSIX.
         let uid = unsafe { libc::getuid() };
@@ -266,18 +259,17 @@ impl LayeredFs {
         }
     }
 
-    /// Backward-compat constructor: build a single-slot FS at the empty
-    /// prefix. Used by v1 callers that mount one FUSE per unpack_root.
+    /// An FS with a single slot at the empty prefix, so `layers` cover the
+    /// whole mount.
     pub fn new(layers: Vec<std::sync::Arc<Layer>>, upper_root: PathBuf) -> Self {
         let fs = Self::new_empty(upper_root);
         fs.slots.write().insert(PathBuf::new(), Slot { layers });
         fs
     }
 
-    /// Register a new slot at `prefix`. Returns a guard that drops the
-    /// slot when out of scope. The caller must hold an `Arc<LayeredFs>`
-    /// so the guard can deregister even after the mount thread takes
-    /// ownership of the FS.
+    /// Register a new slot at `prefix`. The returned guard removes the slot
+    /// when it is dropped. It holds an `Arc<LayeredFs>`, so it can do that
+    /// even after the mount thread takes ownership of the FS.
     pub fn register_slot(
         self: &std::sync::Arc<Self>,
         prefix: PathBuf,
@@ -294,25 +286,24 @@ impl LayeredFs {
         self.slots.write().remove(prefix);
     }
 
-    /// Install the fuser `Notifier` and spawn a dedicated bg thread
-    /// that drains queued `inval_entry` requests. Returns the thread
-    /// `JoinHandle` so the caller (`Mount`) can join it during teardown
-    /// — the thread must finish (and drop its `Notifier`, which holds a
-    /// cloned FUSE channel FD) BEFORE `BackgroundSession::drop` issues
-    /// umount, otherwise macFUSE blocks umount on the lingering FD.
+    /// Install the fuser `Notifier` and spawn a dedicated background thread
+    /// that sends the queued `inval_entry` requests. The caller (`Mount`)
+    /// joins the returned handle during teardown. The thread must finish
+    /// before `BackgroundSession::drop` unmounts, because its `Notifier` holds
+    /// a cloned fd of the FUSE channel, and macFUSE blocks the unmount while
+    /// that fd is open.
     ///
-    /// Doing the notify on a separate thread is required: fuser
-    /// dispatches ops on the session thread, and calling `inval_entry`
-    /// from inside an op handler before sending its reply deadlocks
-    /// against the kernel's parent inode lock.
+    /// The separate thread is required. fuser runs the op handlers on its
+    /// session threads, and a handler that calls `inval_entry` before it sends
+    /// its reply deadlocks on the kernel's lock of the parent inode.
     pub fn set_notifier(&self, n: Notifier) -> anyhow::Result<std::thread::JoinHandle<()>> {
         let (tx, rx) = unbounded::<InvalEntry>();
         let handle = std::thread::Builder::new()
             .name("heph-fuse-notify".into())
             .spawn(move || {
                 while let Ok(msg) = rx.recv() {
-                    // Best-effort: ignore errors. A failed writev means
-                    // the mount is torn down; the next op will error too.
+                    // Ignore errors. A failed writev means that the mount is
+                    // torn down, and the next op fails too.
                     drop(n.inval_entry(msg.parent, &msg.name));
                 }
             })
@@ -321,18 +312,16 @@ impl LayeredFs {
         Ok(handle)
     }
 
-    /// Drop the notifier sender so the bg thread observes channel
-    /// closure and exits. Called by `Mount::drop` before joining the
-    /// notifier thread.
+    /// Drop the notifier sender, which closes the channel and ends the
+    /// notifier thread. `Mount::drop` calls this before it joins the thread.
     fn close_notifier(&self) {
         self.notifier_tx.lock().take();
     }
 
-    /// Queue a `(parent, name)` invalidation for the bg notifier thread.
-    /// Fire-and-forget; the reply for the current op MUST be sent before
-    /// this is called (the notifier thread will fire as soon as the
-    /// channel drains, and the kernel cannot service the inval_entry
-    /// until the originating op's reply is acked).
+    /// Queue a `(parent, name)` invalidation for the notifier thread, without
+    /// waiting for it. The caller must send the reply of the current op first:
+    /// the notifier thread sends the `inval_entry` at once, and the kernel
+    /// cannot handle it until it has that reply.
     fn invalidate_entry(&self, parent: INodeNo, name: &OsStr) {
         if let Some(tx) = self.notifier_tx.lock().as_ref() {
             drop(tx.send(InvalEntry {
@@ -414,9 +403,9 @@ impl LayeredFs {
         self.upper_root.join(rel)
     }
 
-    /// Look up the kind + size of a path. Upper wins; if not in upper,
-    /// find the longest matching slot prefix and consult that slot's
-    /// layers. Returns `None` if path is whited-out or absent.
+    /// The attributes of a path. The upper layer wins. A path that is not there
+    /// is looked up in the layers of the slot with the longest matching
+    /// prefix. Returns `None` if the path is deleted or absent.
     fn stat_path(&self, rel: &Path) -> Option<NodeAttr> {
         if self.is_deleted(rel) {
             return None;
@@ -446,7 +435,6 @@ impl LayeredFs {
                 origin: NodeOrigin::Upper,
             });
         }
-        // No upper entry; consult the longest matching slot.
         self.find_slot(rel, |_prefix, slot, sub_rel| {
             for (idx, layer) in slot.layers.iter().enumerate() {
                 if let Some(entry) = layer.index.entries.get(sub_rel) {
@@ -510,10 +498,10 @@ impl LayeredFs {
         Ok(())
     }
 
-    /// Copy a file from a read-only layer into the upper layer. Used on
-    /// the first write to a layer-only path so subsequent operations are
-    /// pure passthrough. The layer's logical mode is recorded as a mode
-    /// override so the upper layer's physical mode stays writable but
+    /// Copy a path from a read-only layer into the upper layer. This happens
+    /// on the first change to a path that only a layer has, so that later
+    /// operations pass through to the upper layer. The layer's mode is
+    /// recorded as a mode override: the upper file stays writable, and
     /// `getattr` still reports the source mode.
     fn copy_up(&self, rel: &Path) -> std::io::Result<()> {
         self.ensure_upper_parents(rel)?;
@@ -524,17 +512,13 @@ impl LayeredFs {
         match attr.origin {
             NodeOrigin::Upper => Ok(()),
             NodeOrigin::Layer(idx) => {
-                // Re-locate the slot and layer by index that stat_path
-                // returned. We re-find the slot (cheap, in-mem) rather
-                // than threading the slot through the call. The closure
-                // only clones the `Arc<Layer>` and the (small) index
-                // entry — it must NOT run `copy_up_layer_entry` here,
-                // since that's the actual layer-read + upper-write IO
-                // and `find_slot` holds the `slots` read lock for the
-                // closure's duration. Cloning is O(1) (Arc bump +
-                // IndexEntry copy), so the lock is held only for the
-                // lookup; the IO itself runs after `find_slot` returns
-                // and the lock is dropped.
+                // Find the slot again, which is a cheap lookup in memory, and
+                // take the layer at the index that `stat_path` returned.
+                // `find_slot` holds the read lock of `slots` while the closure
+                // runs. So the closure only clones the `Arc<Layer>` and the
+                // small index entry. It must not call `copy_up_layer_entry`,
+                // which reads the layer and writes the upper file. That IO
+                // runs after the lock is released.
                 let found = self.find_slot(rel, |_prefix, slot, sub_rel| {
                     let layer = slot
                         .layers
@@ -562,11 +546,10 @@ impl LayeredFs {
         }
     }
 
-    /// Core of the FUSE `create` op without the reply plumbing. Creates
-    /// `rel` in the upper layer with a physically-writable mode, records
-    /// the client-requested logical mode as an override, and clears any
-    /// whiteout. Exposed so unit tests can exercise the create/write
-    /// path without mounting FUSE.
+    /// The FUSE `create` op without its reply, so that unit tests can run it
+    /// without a mount. Creates `rel` in the upper layer with a writable
+    /// physical mode, records the mode the client requested as an override,
+    /// and clears any whiteout.
     fn create_upper(&self, rel: &Path, logical_mode: u16) -> std::io::Result<()> {
         self.ensure_upper_parents(rel)?;
         let upper = self.upper_abs(rel);
@@ -582,11 +565,10 @@ impl LayeredFs {
         Ok(())
     }
 
-    /// Core of the FUSE `write` op. Copies up from a layer on first
-    /// write, then opens the upper file `O_WRONLY` and writes at the
-    /// given offset. Safe to call repeatedly because the upper file's
-    /// physical mode (`UPPER_FILE_MODE`) always permits the FUSE
-    /// process to reopen for writes.
+    /// The FUSE `write` op without its reply. The first write copies the file
+    /// up from its layer. Each write opens the upper file `O_WRONLY`, which
+    /// its physical mode (`UPPER_FILE_MODE`) always permits, and writes at
+    /// `offset`.
     fn write_upper(&self, rel: &Path, offset: u64, data: &[u8]) -> std::io::Result<u32> {
         let upper = self.upper_abs(rel);
         if !upper.exists() {
@@ -599,10 +581,9 @@ impl LayeredFs {
     }
 }
 
-/// Helper: copy a layer's entry (file/symlink/dir) into `dst` on the
-/// upper layer. Called from `copy_up` after the `find_slot` lookup has
-/// returned (and its `slots` read lock dropped) — this is the actual
-/// layer-read + upper-write IO and must not run while the lock is held.
+/// Copy a layer's entry (file, symlink or dir) to `dst` in the upper layer.
+/// This does blocking IO, so it must not run while the `slots` lock is held:
+/// `copy_up` calls it after `find_slot` has returned.
 fn copy_up_layer_entry(
     layer: &Layer,
     entry: &hcore::hartifactcontent::tar_index::IndexEntry,
@@ -755,17 +736,15 @@ impl LayeredFs {
             }
             return;
         }
-        // Collect the layer's seek+size + opener under the slot lock, then
-        // release before doing IO (the opener may block on sqlite).
         enum ReadHit {
             Bytes(Vec<u8>),
             IsDir,
             NotFile,
         }
-        // Only the entry lookup runs inside `find_slot` (holds the `slots`
-        // read lock); the plan carries a cloned `Arc<Layer>` (cheap) out
-        // so the actual `open`/seek/read happens after the lock is
-        // dropped, per the comment above.
+        // What to read, decided inside `find_slot`, which holds the read lock
+        // of `slots`. The plan carries an `Arc<Layer>` out, so that the open,
+        // seek and read run after the lock is released: the opener may block
+        // on sqlite.
         enum ReadPlan {
             NotFile,
             Empty,
@@ -845,14 +824,12 @@ impl LayeredFs {
                 seen.insert(name, kind);
             }
         }
-        // If `rel` falls inside a registered slot, union the slot's
-        // layer children at the sub-path. If `rel` itself sits on a
-        // path that contains slot prefixes as descendants (e.g.
+        // If `rel` is inside a registered slot, add the children that the
+        // slot's layers have there. If slots are below `rel` instead (e.g.
         // `rel = <pkg>/__target_<hash>` with slots at `.../ws` and
-        // `.../exec_tools`), we still need to expose `ws` and
-        // `exec_tools` as visible children — that case is covered by
-        // the upper-dir read above when the bridge has created those
-        // subdirs on disk before registering the slots.
+        // `.../exec_tools`), `ws` and `exec_tools` must be listed too. The
+        // read of the upper dir above lists them, provided that the bridge
+        // created those dirs on disk before it registered the slots.
         let _ = self.find_slot(&rel, |_prefix, slot, sub_rel| {
             for layer in &slot.layers {
                 let Some(children) = layer.dirs.get(sub_rel) else {
@@ -1047,11 +1024,10 @@ impl LayeredFs {
             return;
         }
         if let Some(m) = mode {
-            // Record the requested mode for `getattr` but leave the
-            // upper file's physical mode at `UPPER_FILE_MODE`/
-            // `UPPER_DIR_MODE`, so the FUSE process can still reopen
-            // it for subsequent writes even if the client requested a
-            // read-only mode.
+            // Record the requested mode for `getattr`, but leave the physical
+            // mode at `UPPER_FILE_MODE`/`UPPER_DIR_MODE`. The FUSE process can
+            // then reopen the file for later writes, even if the client
+            // requested a read-only mode.
             self.set_mode_override(rel.clone(), (m & 0o7777) as u16);
         }
         let Some(attr) = self.stat_path(&rel) else {
@@ -1207,11 +1183,10 @@ impl LayeredFs {
         reply.ok();
     }
 
-    /// Silently accept setxattr. macOS `cp` propagates xattrs by default
+    /// Accept the xattr and discard it. macOS `cp` copies xattrs by default
     /// (`com.apple.quarantine`, `com.apple.macl`, etc.) and aborts with
-    /// EPERM/EIO when the target rejects them. Sandbox files don't need
-    /// xattrs to survive, so the simplest cure is to ack the write and
-    /// drop the data on the floor.
+    /// EPERM/EIO when the target rejects them. Sandbox files do not need
+    /// their xattrs.
     fn setxattr(
         &self,
         _req: &Request,
@@ -1225,8 +1200,8 @@ impl LayeredFs {
         reply.ok();
     }
 
-    /// Report "no such attribute" instead of ENOSYS so `cp` and friends
-    /// stop chasing xattrs we never stored anyway.
+    /// Report "no such attribute" instead of ENOSYS, so that tools such as
+    /// `cp` stop asking for xattrs, which are never stored.
     fn getxattr(
         &self,
         _req: &Request,
@@ -1238,7 +1213,7 @@ impl LayeredFs {
         reply.error(Errno::from_i32(ENOATTR));
     }
 
-    /// Report empty xattr list — keeps `cp`'s listxattr probe happy.
+    /// Report an empty list, so that the listxattr probe of `cp` succeeds.
     fn listxattr(&self, _req: &Request, _ino: INodeNo, size: u32, reply: ReplyXattr) {
         if size == 0 {
             reply.size(0);
@@ -1252,9 +1227,8 @@ impl LayeredFs {
     }
 }
 
-/// macOS-style "no such attribute" errno. Linux exposes the same value as
-/// `ENODATA` (the names alias the constant); we centralise on the macOS
-/// spelling because the workaround is macFUSE-driven.
+/// The "no such attribute" errno. On Linux it is `ENODATA`. The constant has
+/// the macOS name because the xattr workaround is for macOS.
 #[cfg(target_os = "macos")]
 const ENOATTR: i32 = libc::ENOATTR;
 #[cfg(not(target_os = "macos"))]
@@ -1348,9 +1322,9 @@ fn read_upper(path: &Path, offset: u64, size: u32) -> std::io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Thin wrapper that lets us share a `LayeredFs` between the FUSE
-/// session thread (which moves the filesystem in) and external callers
-/// that need to register/unregister slots while the mount is live.
+/// Shares a `LayeredFs` between the FUSE session, which takes ownership of
+/// its filesystem, and callers that register and unregister slots while the
+/// mount is live.
 pub struct MountFs(pub std::sync::Arc<LayeredFs>);
 
 impl Filesystem for MountFs {
@@ -1539,16 +1513,14 @@ impl Filesystem for MountFs {
     }
 }
 
-/// RAII handle for a mounted FUSE session. `Drop` triggers unmount via
-/// `BackgroundSession`'s teardown.
+/// Handle for a mounted FUSE session. Dropping it unmounts, through the
+/// teardown of `BackgroundSession`.
 ///
-/// Field order matters: `notifier_thread` and `fs` are declared BEFORE
-/// `_session` so the custom `Drop` impl can close the notifier sender
-/// and join the notifier thread (releasing its cloned FUSE channel FD)
-/// before `_session` runs its own `Drop` and issues `unmount(2)`.
-/// macFUSE blocks umount if any FD into the device is still open, so
-/// the explicit ordering avoids the deadlock that wedged the process
-/// in `?E+` (exit-in-progress) state.
+/// `Drop` first closes the notifier sender and joins the notifier thread,
+/// which releases that thread's cloned fd of the FUSE channel. Only then is
+/// `_session` dropped, which calls `unmount(2)`. macFUSE blocks the unmount
+/// while any fd into the device is open, and in another order the process
+/// hangs in the `?E+` (exit in progress) state.
 pub struct Mount {
     notifier_thread: Option<std::thread::JoinHandle<()>>,
     fs: std::sync::Arc<LayeredFs>,
@@ -1557,32 +1529,30 @@ pub struct Mount {
 
 impl Drop for Mount {
     fn drop(&mut self) {
-        // 1. Drop the only retained `Sender` (the one stashed in
-        //    `LayeredFs.notifier_tx`). The notifier thread now sees
-        //    `rx.recv()` return `Err` and exits.
+        // 1. Drop the only `Sender`, in `LayeredFs.notifier_tx`. In the
+        //    notifier thread `rx.recv()` then returns `Err`, and it exits.
         self.fs.close_notifier();
-        // 2. Join the notifier thread so its captured `Notifier`
-        //    (which holds a cloned channel FD via fuser internals) is
-        //    fully dropped before `_session` umounts. Without this,
-        //    macFUSE's umount blocks indefinitely.
+        // 2. Join the notifier thread, so that its `Notifier`, which holds a
+        //    cloned fd of the channel, is dropped before `_session` unmounts.
+        //    Without this, macFUSE's unmount blocks forever.
         if let Some(handle) = self.notifier_thread.take() {
             _ = handle.join();
         }
-        // 3. `_session` drops via field order — `BackgroundSession::drop`
-        //    now sees no extra FDs and umount can complete.
+        // 3. `_session` is dropped after this body returns. No other fd is
+        //    open then, so the unmount can complete.
     }
 }
 
-// SAFETY: `_session` is never accessed after construction — the only
-// `BackgroundSession` method we call (`.notifier()`) runs before the
+// SAFETY: `_session` is never accessed after construction. The only
+// `BackgroundSession` method called here (`.notifier()`) runs before the
 // value is stored, and `Drop` runs with exclusive `&mut self`. On Linux
 // `fuser::mnt::fuse3::MountImpl` holds a `*mut c_void` owned by libfuse
-// that our code never touches, so cross-thread sharing of the inert
-// wrapper is safe. macOS already auto-derives both traits.
+// that this code never touches, so sharing the wrapper across threads is
+// safe. On macOS both traits are derived automatically.
 #[cfg(target_os = "linux")]
 unsafe impl Send for Mount {}
-// SAFETY: same reasoning as the `Send` impl above — the inert libfuse handle
-// is never accessed after construction, so cross-thread sharing is safe.
+// SAFETY: as for the `Send` impl above: the libfuse handle is never accessed
+// after construction, so sharing it across threads is safe.
 #[cfg(target_os = "linux")]
 unsafe impl Sync for Mount {}
 
@@ -1591,34 +1561,25 @@ unsafe impl Sync for Mount {}
     reason = "verb matches the operation: mounting yields a Mount handle"
 )]
 impl Mount {
-    /// Mount the given `LayeredFs` (shared via Arc so the caller keeps a
-    /// handle for slot registration while the session thread owns its
-    /// own ref). The mount unmounts when this `Mount` is dropped.
+    /// Mount the given `LayeredFs`. It is an `Arc` so that the caller keeps a
+    /// handle to register slots with, while the session thread owns its own.
+    /// Dropping the returned `Mount` unmounts.
     pub fn mount(mountpoint: &Path, fs: std::sync::Arc<LayeredFs>) -> anyhow::Result<Self> {
-        // AutoUnmount = kernel safety net: kext tears the mount down
-        // when our process dies (crash, kill -9, panic). fuser 0.17
-        // moved the allow_root/allow_other selector to Config.acl;
-        // RootAndOwner is the narrower choice for sandbox use (only
-        // root + mount owner, no other users).
+        // With AutoUnmount, the kext or fusermount removes the mount if this
+        // process dies without a drop (SIGKILL, OOM, a panic without unwind).
+        // Otherwise the mount stays until a manual `umount` or the sweep of
+        // the next startup, and child sandbox processes see a broken view.
         //
-        // Linux note: this path still requires `user_allow_other` in
-        // /etc/fuse.conf when running as non-root.
-        // AutoUnmount = kernel safety net: kext/fusermount tears the
-        // mount down if our process dies (SIGKILL, panic without
-        // unwind, OOM). Required: a crash without AutoUnmount strands
-        // the mount until manual `umount` or next startup sweep, and
-        // child sandbox processes inherit a broken view.
+        // fuser refuses AutoUnmount when the acl is `Owner`, because
+        // fusermount needs allow_other or allow_root for it. RootAndOwner
+        // (allow_root) is the narrower of the two: only root and the owner of
+        // the mount have access. On Linux an unprivileged mount then also
+        // needs `user_allow_other` in /etc/fuse.conf.
         //
-        // AutoUnmount needs acl != Owner — fuser hard-errors otherwise
-        // because fusermount-side supervision is keyed on allow_other
-        // /allow_root. We pick RootAndOwner (allow_root): owner + root
-        // only, no other UIDs. On Linux this also needs
-        // `user_allow_other` in /etc/fuse.conf for unprivileged mounts.
-        //
-        // Multi-threaded session (Linux only): each FUSE op served on a
-        // worker, so a slow read in one layer doesn't block other ops.
-        // fuser hard-errors `n_threads != 1` on macOS, and `clone_fd`
-        // uses Linux-specific `FUSE_DEV_IOC_CLONE`.
+        // On Linux the session has several threads, so a slow read in one
+        // layer does not block other ops. macOS keeps one thread: there fuser
+        // refuses `n_threads != 1`, and `clone_fd` needs the Linux-only
+        // `FUSE_DEV_IOC_CLONE`.
         let mut config = Config::default();
         config.acl = SessionACL::RootAndOwner;
         config.mount_options.push(fuser::MountOption::AutoUnmount);
@@ -1632,14 +1593,11 @@ impl Mount {
             config.clone_fd = true;
         }
         let fs_clone = fs.clone();
-        // fuser 0.18 dropped the legacy `&[MountOption]` `spawn_mount` and
-        // renamed the `&Config` one (`spawn_mount2`) to take its place; same
-        // signature, same semantics.
         let session = fuser::spawn_mount(MountFs(fs), mountpoint, &config)
             .with_context(|| format!("mount FUSE at {:?}", mountpoint))?;
-        // Plumb a Notifier so the FS can invalidate kernel caches after
-        // creating new entries — macFUSE 5.x otherwise caches negative
-        // lookups past our writes and returns stale ENOENT.
+        // The notifier lets the FS invalidate the kernel's cache after it
+        // creates an entry. Without it, macFUSE 5.x keeps a cached negative
+        // lookup and returns a stale ENOENT.
         let notifier_thread = fs_clone.set_notifier(session.notifier())?;
         Ok(Self {
             notifier_thread: Some(notifier_thread),
@@ -1702,8 +1660,8 @@ mod tests {
         std::sync::Arc::new(Layer::new(index, opener))
     }
 
-    /// Content no two offsets of which repeat within a short window, so a
-    /// misplaced or zero-filled byte shows.
+    /// Content that repeats only every 251 bytes, so a misplaced or
+    /// zero-filled byte shows.
     fn patterned(len: usize) -> Vec<u8> {
         (0..len).map(|i| (i % 251) as u8).collect()
     }
@@ -2067,17 +2025,14 @@ mod tests {
         assert_eq!(lookup("p/q/r/s"), pair("p/q", "r/s"));
     }
 
-    /// Regression test for a lock-scope bug: `copy_up` used to run the
-    /// layer's blocking `open()` + read while still holding `slots`'
-    /// read lock (acquired inside `find_slot`), contradicting this
-    /// module's own documented intent of releasing the lock before IO.
-    /// A concurrent `register_slot` (which needs the write lock) would
-    /// then stall for the full duration of the layer IO instead of
-    /// completing immediately.
+    /// `copy_up` must release the read lock of `slots`, which `find_slot`
+    /// takes, before it opens and reads the layer. Otherwise a concurrent
+    /// `register_slot`, which needs the write lock, waits for all of the
+    /// layer's IO.
     ///
-    /// The layer's `open()` here blocks until explicitly released, so a
-    /// `register_slot` that completes while `open()` is still blocked
-    /// proves the read lock was already dropped before the IO ran.
+    /// The layer's `open()` here blocks until the test releases it. So a
+    /// `register_slot` that completes while `open()` is still blocked proves
+    /// that the read lock was released before the IO.
     #[test]
     fn copy_up_releases_slots_lock_before_layer_io() {
         let bytes = pack(&[("slow.txt", b"hi")]);
@@ -2098,17 +2053,15 @@ mod tests {
             fs_copy.copy_up(Path::new("slow.txt")).expect("copy_up");
         });
 
-        // Wait until copy_up is blocked inside the layer opener — by
-        // this point `find_slot`'s read guard has already gone out of
-        // scope (it lives only for the lookup, not the IO).
+        // Wait until `copy_up` is blocked inside the layer opener. The read
+        // guard of `find_slot` must be gone by then.
         started_rx
             .recv_timeout(Duration::from_secs(2))
             .expect("copy_up did not reach the layer opener");
 
-        // A write-lock acquisition must succeed promptly here. If
-        // `copy_up` still held the read lock across the opener call,
-        // this would block until `proceed_tx` is sent below, and the
-        // recv_timeout would fire instead.
+        // The write lock must be free here. If `copy_up` held the read lock
+        // during the opener call, this would block until the send on
+        // `proceed_tx` below, and the `recv_timeout` would fail.
         let (done_tx, done_rx) = std::sync::mpsc::channel::<()>();
         let fs_register = std::sync::Arc::clone(&fs);
         let register_thread = std::thread::spawn(move || {
@@ -2131,12 +2084,11 @@ mod tests {
 
     #[test]
     fn write_after_create_with_readonly_mode_succeeds() {
-        // Regression: `cp -R` of a Go module cache creates files with
-        // mode 0o444 (preserved from source). The FUSE write op
-        // reopens the upper file with O_WRONLY; if upper physical
-        // mode is 0o444, the reopen fails EACCES. Fix decouples
-        // logical mode (reported via getattr) from upper physical
-        // mode (always FUSE-process-writable).
+        // `cp -R` of a Go module cache creates files with mode 0o444, as in
+        // the source. The FUSE write op reopens the upper file with O_WRONLY,
+        // which fails with EACCES if its physical mode is 0o444. So the
+        // logical mode, which `getattr` reports, is separate from the physical
+        // mode, which the FUSE process can always write to.
         let upper = tempfile::tempdir().expect("upper");
         let fs = LayeredFs::new(vec![], upper.path().to_path_buf());
         let rel = PathBuf::from("LICENSE");
@@ -2161,10 +2113,9 @@ mod tests {
 
     #[test]
     fn write_after_copy_up_of_readonly_layer_file_succeeds() {
-        // Same regression on the copy-up path: a layer file whose
-        // tar entry has mode 0o444 must be copy-up'd into a writable
-        // upper file so the subsequent write op succeeds. The
-        // reported mode must still match the layer entry.
+        // A layer file whose tar entry has mode 0o444 must be copied up into a
+        // writable upper file, or the write that follows fails with EACCES.
+        // The reported mode must still match the layer entry.
         let mut p = TarPacker::new();
         p.create_raw(b"layered".to_vec(), "ro.txt".to_string(), false);
         let mut tar_bytes = Vec::new();

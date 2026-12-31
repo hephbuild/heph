@@ -1,9 +1,9 @@
-//! "Did you mean" for a builtin plugin name nothing knows (error-reporting
-//! D4). The nearest known name comes from [`hcore::suggest`]; with none near
-//! enough the error says only what it said before.
+//! "Did you mean" for an unknown builtin plugin name. The nearest known name
+//! comes from [`hcore::suggest`]. When no name is near enough, the error has no
+//! suggestion.
 //!
-//! An unknown `.hephconfig` key gets none: the only list of keys there is
-//! serde's error text, and nothing may read another type's text (U44). The
+//! An unknown `.hephconfig` key gets no suggestion. The only list of keys is
+//! in serde's error text, and code must not parse the text of an error. The
 //! user picks the name from serde's "expected one of …" list.
 
 use hcore::suggest::{did_you_mean_text, listed, suggest};
@@ -38,8 +38,8 @@ pub fn unknown_builtin<'a>(name: &str, known: impl IntoIterator<Item = &'a str>)
 mod tests {
     use super::*;
 
-    /// CLI-04: an unknown builtin plugin names the nearest builtin and
-    /// lists them; nothing near, the list alone.
+    /// The error for an unknown builtin plugin names the nearest builtin and
+    /// lists the builtins. With no near name, it has the list alone.
     #[test]
     fn unknown_builtin_plugin_suggests() {
         let known = ["exec", "buildfile", "fs", "group", "http"];
@@ -63,9 +63,8 @@ mod tests {
         );
     }
 
-    /// CLI-02: a typo'd `.hephconfig` key, top-level or nested, is refused
-    /// with serde's own error: the key, every expected key to pick from, and
-    /// the position.
+    /// A misspelled `.hephconfig` key, top-level or nested, is refused with
+    /// serde's own error: the key, every expected key, and the position.
     #[test]
     fn unknown_config_key_lists_the_expected_keys() {
         let dir = tempfile::tempdir().expect("tempdir");

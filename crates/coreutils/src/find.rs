@@ -1,9 +1,8 @@
 //! `find` and `xargs`, from [uutils/findutils].
 //!
-//! Both are pure adapters. The one thing they have to decide is what to do
-//! about encoding: findutils' entry points take `&[&str]`, while an applet is
-//! handed `OsString`s because a filename is not required to be UTF-8. Rather
-//! than lose the bytes silently, a non-UTF-8 argument is refused by name.
+//! Both only adapt the arguments. The entry points of findutils take `&[&str]`,
+//! but an applet gets `OsString`s, because a filename does not have to be
+//! UTF-8. A non-UTF-8 argument is refused with an error that names it.
 //!
 //! [uutils/findutils]: https://github.com/uutils/findutils
 
@@ -14,9 +13,9 @@ const USAGE_ERROR: i32 = 1;
 
 /// Borrow `argv` as UTF-8, or explain which argument could not be.
 ///
-/// GNU `find` accepts arbitrary bytes in a path; this cannot, because the
-/// upstream entry point does not. Saying so with the offending argument beats
-/// a lossy conversion that would search the wrong path.
+/// GNU `find` accepts arbitrary bytes in a path. This one cannot, because the
+/// upstream entry point does not. A lossy conversion would search the wrong
+/// path.
 fn as_strs(argv: &[OsString]) -> Result<Vec<&str>, i32> {
     let mut out = Vec::with_capacity(argv.len());
     for arg in argv {
@@ -65,8 +64,8 @@ mod tests {
 
     #[test]
     fn a_non_utf8_argument_is_refused_rather_than_mangled() {
-        // Losing the bytes here would search a *different* path than the one
-        // asked for, which is worse than refusing.
+        // With the bytes lost, `find` would search a different path than the one
+        // asked for.
         #[cfg(unix)]
         {
             use std::os::unix::ffi::OsStringExt as _;

@@ -1,5 +1,5 @@
 //! The output flags of a command that always prints JSON, with no field
-//! table: `--json` and `--jq`, no `--fields` (D11).
+//! table: `--json` and `--jq`, no `--fields`.
 
 use crate::Cancelled;
 use crate::jq::Jq;
@@ -10,7 +10,7 @@ use std::io::Write;
 /// `--json` and `--jq` for a command whose output is a JSON document either
 /// way, and whose shape is not a contract: `inspect spec`, `inspect def`,
 /// `tool config-schema`. It has no field table, so there is no `--fields`
-/// and nothing for the I3 snapshot to pin.
+/// and no recorded snapshot of its fields.
 ///
 /// The flags form the same clap group as [`crate::JsonArgs`], `output`.
 #[derive(clap::Args, Clone, Debug, Default)]
@@ -73,8 +73,8 @@ impl DocArgs {
 }
 
 /// What a command runner needs to know of a command's output flags: whether
-/// one was given, so the TUI stays off (I1). Implemented by
-/// [`crate::JsonArgs`] and [`DocArgs`].
+/// one was given, so the TUI stays off. Implemented by [`crate::JsonArgs`]
+/// and [`DocArgs`].
 pub trait OutputFlags {
     /// Whether any output flag was given.
     fn enabled(&self) -> bool;

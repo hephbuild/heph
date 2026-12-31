@@ -116,13 +116,13 @@ fn slave_name(master: RawFd) -> io::Result<[libc::c_char; 128]> {
 
 /// Copy the calling terminal's line-discipline settings onto a PTY slave fd.
 /// A fresh PTY's termios is unspecified on macOS, so without this the child
-/// inherits whatever bits happen to be set — most notably ONLCR is often off,
+/// inherits whatever bits happen to be set. ONLCR in particular is often off,
 /// which breaks `\r\n` translation and leaves the caret below the prompt.
 pub fn inherit_termios(slave: &OwnedFd) -> io::Result<()> {
     // SAFETY: termios is a POD struct; we hand the kernel a writable pointer
     // and read the bits it set.
     let mut tio: libc::termios = unsafe { std::mem::zeroed() };
-    // Try stdin, then stderr, then stdout — whichever is a tty.
+    // The first of stdin, stderr and stdout that is a tty.
     [libc::STDIN_FILENO, libc::STDERR_FILENO, libc::STDOUT_FILENO]
         .into_iter()
         // SAFETY: tcgetattr on a valid fd only writes into tio.
@@ -183,10 +183,10 @@ pub fn terminal_alive(fd: RawFd) -> bool {
     unsafe { libc::tcgetpgrp(fd) >= 0 }
 }
 
-/// The caller's terminal, and what it looked like before heph touched it. The
-/// one owner of its raw mode: restored on drop, so every exit that unwinds in
-/// the foreground puts it back, and always from the termios captured here, so a
-/// second stop can never restore the raw one.
+/// The caller's terminal, and its termios before heph changed it. This is the
+/// one owner of the terminal's raw mode. Drop restores the terminal, so every
+/// exit that unwinds in the foreground puts it back. A restore always uses the
+/// termios captured here, so a second stop can never restore the raw one.
 #[derive(Debug)]
 pub struct RawTerminal {
     fd: RawFd,
@@ -226,16 +226,16 @@ impl RawTerminal {
     }
 
     /// Put the original termios back, if heph is the terminal's foreground job.
-    /// In the background the terminal is the shell's: SIGTTOU is ignored, so a
-    /// `tcsetattr` would succeed and overwrite the shell's settings. A no-op
-    /// there, which also covers a terminal that has gone; harmless to repeat in
-    /// the foreground.
+    /// In the background this does nothing, because the terminal is the shell's:
+    /// SIGTTOU is ignored, so a `tcsetattr` would succeed and overwrite the
+    /// shell's settings. It also does nothing when the terminal has gone. It is
+    /// harmless to repeat in the foreground.
     pub fn restore(&self) {
         restore_in_foreground(self.fd, &self.original);
     }
 
-    /// [`restore`](Self::restore), as a closure with a life of its own: for a
-    /// path that runs no destructor. It needs nothing but the terminal.
+    /// [`restore`](Self::restore), as a closure that does not borrow `self`. It
+    /// is for a path that runs no destructor.
     pub fn restorer(&self) -> impl Fn() + Send + Sync + 'static {
         let (fd, original) = (self.fd, self.original);
         move || restore_in_foreground(fd, &original)
@@ -306,10 +306,11 @@ impl AsyncPty {
         let mut fd = libc::pollfd {
             fd: self.as_raw_fd(),
             // POSIX reports POLLHUP whatever is asked for, but macOS answers
-            // nothing at all to a `poll` that asks for nothing. POLLOUT, which
-            // an open master nearly always is, is there so that `poll` has an
-            // answer: on macOS one that finds nothing gives up the CPU even with
-            // a zero timeout, and the caller's answer is stale when it resumes.
+            // nothing at all to a `poll` that asks for nothing. POLLOUT is there
+            // so that `poll` has an answer, because an open master is nearly
+            // always writable. On macOS a `poll` that finds nothing gives up the
+            // CPU even with a zero timeout, and the caller's answer is stale
+            // when it resumes.
             events: libc::POLLHUP | libc::POLLOUT,
             revents: 0,
         };
@@ -533,10 +534,10 @@ mod tests {
         }
     }
 
-    /// The foreground job gets back what it captured, and a background one
-    /// leaves the terminal alone, as it is the shell's by then. `is_foreground`
-    /// asks about the controlling terminal, so these run in a session of their
-    /// own.
+    /// The foreground job gets back what it captured. A background job does not
+    /// change the terminal, because the terminal is then the shell's.
+    /// `is_foreground` asks about the controlling terminal, so the scenarios run
+    /// in a session of their own.
     #[test]
     fn raw_terminal_restores_only_in_the_foreground() {
         let (_master, slave) = open_pty().expect("open_pty");
@@ -556,8 +557,9 @@ mod tests {
         assert_eq!(libc::WEXITSTATUS(status), 0, "the step that failed");
     }
 
-    /// What a stop's "read until EAGAIN" rests on: nothing there is `WouldBlock`
-    /// rather than a wait, and a closed slave is 0 on both OSes (EIO on Linux).
+    /// A stop reads until EAGAIN, so an empty master must be `WouldBlock` and
+    /// not a wait. A closed slave must read as 0 on both OSes, although Linux
+    /// reports EIO.
     #[tokio::test]
     async fn read_now_tells_empty_from_closed() {
         let (master, slave) = open_pty().expect("open_pty");

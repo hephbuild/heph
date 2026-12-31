@@ -6,10 +6,11 @@
 //! missing import, a typo in the fixture). The refusals' messages are
 //! asserted by `output-derive`'s unit tests.
 //!
-//! These were trybuild cases. trybuild copies the workspace's `[profile]`
-//! into the manifest it generates through `serde_json`, and `starlark`
-//! enables `serde_json/arbitrary_precision` workspace-wide, which turns every
-//! integer in it into a table cargo rejects.
+//! They are not trybuild cases, because trybuild cannot run in this workspace.
+//! It copies the workspace's `[profile]` through `serde_json` into the manifest
+//! it generates. `starlark` enables `serde_json/arbitrary_precision` for the
+//! whole workspace, which turns every integer there into a table that cargo
+//! rejects.
 //!
 //! # `#[serde(flatten)]`
 //!

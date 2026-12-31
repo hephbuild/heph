@@ -1,6 +1,7 @@
-//! A test [`IndexFs`]: the real filesystem, with injectable `lstat` answers
-//! (case-folded names, shared or reused inodes cannot be staged on every
-//! host) and counters for the calls a lookup must not make.
+//! A test [`IndexFs`]: the real filesystem, with injectable `lstat` answers and
+//! counters for the calls a lookup must not make. The answers are injectable
+//! because not every host can stage case-folded names or shared and reused
+//! inodes.
 
 use super::fs::{FileStat, IndexFs, StatKind, lstat};
 use super::snapshot::Snapshot;

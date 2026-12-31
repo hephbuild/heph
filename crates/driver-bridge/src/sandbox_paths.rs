@@ -1,20 +1,20 @@
-//! Where a sandbox is on disk (ED17): one mapping from the plain sandbox path
-//! the engine leases to the paths a run actually uses, shared by the FUSE
-//! bridge (which redirects the run) and the engine (which locks, tears down
-//! and reports the run's paths). A third copy is how the two drift apart.
+//! Where a sandbox is on disk: the one mapping from the plain sandbox path that
+//! the engine leases to the paths a run uses. The FUSE bridge redirects the run
+//! with it. The engine locks, tears down and reports the run's paths with it.
+//! Do not compute these paths anywhere else, or the two can disagree.
 //!
 //! * **plain**: `<home>/sandbox/<rel>`, the path the engine leases. Its lock
-//!   files always live here, never on the FUSE mount.
-//!
-//! A build's sandbox only: an entrypoint invocation never goes through FUSE
-//! (the bridge picks the OS runner for every entrypoint), so every path of an
-//! invocation is its plain one and never passes through this mapping.
-//! * **lower**: where the run reads and writes. The FUSE mount's
-//!   `<lower>/<rel>` when the bridge redirects the run, else the plain path.
-//!   A path printed for a client is this one.
-//! * **upper**: the real directory backing the mount's writes,
-//!   `<upper>/<rel>`, which a teardown removes so a reused path starts empty;
+//!   files are always here, never on the FUSE mount.
+//! * **lower**: where the run reads and writes. This is `<lower>/<rel>` on the
+//!   FUSE mount when the bridge redirects the run, else the plain path. A path
+//!   printed for a client is this one.
+//! * **upper**: the real directory that holds the mount's writes,
+//!   `<upper>/<rel>`. A teardown removes it, so that a reused path starts empty.
 //!   `None` when the run is not redirected.
+//!
+//! This is for the sandbox of a build only. An entrypoint invocation never goes
+//! through FUSE, because the bridge picks the OS runner for it. Its paths are
+//! all plain ones and never pass through this mapping.
 
 use std::path::{Path, PathBuf};
 

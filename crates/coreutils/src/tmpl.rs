@@ -1,14 +1,14 @@
-//! `tmpl` — the template renderer as a command.
+//! `tmpl`: the template renderer as a command.
 //!
-//! The `template` rule is the surface to reach for: its inputs and outputs are
-//! declared, and it needs no subprocess. This exists for the case the rule
-//! cannot express — filling in a file *during* a recipe, from values the recipe
-//! computed — which is otherwise done with `sed -i` or `envsubst`, neither of
-//! which behaves the same on both hosts.
+//! Prefer the `template` rule: its inputs and outputs are declared, and it
+//! needs no subprocess. This applet is for what the rule cannot express:
+//! filling in a file *during* a recipe, from values the recipe computed. The
+//! usual tools for that, `sed -i` and `envsubst`, do not behave the same on
+//! Linux and macOS.
 //!
 //! Rendering and its safety properties come from `crates/template`, the same
-//! code the rule uses, so the two cannot disagree about whether a template may
-//! read `/etc/passwd`.
+//! code the rule uses. So both refuse the same templates, for example one that
+//! reads `/etc/passwd`.
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -72,8 +72,7 @@ fn parse(argv: &[OsString]) -> Result<Options, String> {
 
 /// Collect the variables, with `--set` winning over `--env`.
 ///
-/// That order is the useful one: `--env` is the broad default and each `--set`
-/// is a deliberate override of it.
+/// `--env` gives the defaults, and each `--set` overrides one of them.
 fn collect_vars(o: &Options) -> BTreeMap<String, String> {
     let mut vars = BTreeMap::new();
     if o.env {
@@ -160,7 +159,6 @@ mod tests {
 
     #[test]
     fn set_overrides_env() {
-        // `--env` is the broad default; each `--set` is a deliberate override.
         let o = Options {
             env: true,
             vars: BTreeMap::from([("PATH".to_string(), "overridden".to_string())]),
@@ -174,8 +172,8 @@ mod tests {
 
     #[test]
     fn rendering_goes_through_the_shared_renderer() {
-        // The point of the shared crate: the applet and the rule cannot
-        // disagree about undefined variables.
+        // The applet and the rule use the same renderer, so both must refuse an
+        // undefined variable.
         let vars = BTreeMap::from([("a".to_string(), "1".to_string())]);
         assert_eq!(htemplate::render("{{ a }}", &vars).expect("render"), "1");
         htemplate::render("{{ b }}", &vars).expect_err("undefined must fail");

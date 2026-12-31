@@ -1,20 +1,20 @@
 //! Whether a process inside a target can reach an endpoint heph serves on this
-//! host — the *client*, the heph process the user ran.
+//! host. The *client* is the heph process the user ran.
 //!
 //! Some credential presentations need a live connection from inside the
 //! target back to heph: a metadata server on this host's loopback, or the
-//! credential helper's Unix socket. Where the target runs is known only to
-//! whatever executes it, and only once it runs: a container's network is its
-//! daemon's, and a daemon in a VM (Docker Desktop) gives a `--network=host`
-//! container the VM's loopback, not this host's. So the question is asked of
-//! the runner at run time ([`HostRoute::route_to_client`]), never read off a
-//! def, and its answer reaches no hash.
+//! credential helper's Unix socket. Only what executes the target knows where
+//! it runs, and only once it runs. A container's network is its daemon's: a
+//! daemon in a VM (Docker Desktop) gives a `--network=host` container the VM's
+//! loopback, not this host's. So heph asks the runner at run time
+//! ([`HostRoute::route_to_client`]). The answer is never read from a def and
+//! reaches no hash.
 //!
-//! Today a runner answers [`ClientRoute::Direct`] (the endpoint as it is) or
-//! [`ClientRoute::Unreachable`]. Forwarding — a runner that proxies the
-//! endpoint into its environment — would be another answer carrying the
-//! address the target should use there; no runner forwards yet, and the enum
-//! is non-exhaustive so that one can be added without breaking a runner.
+//! A runner answers [`ClientRoute::Direct`] (the endpoint as it is) or
+//! [`ClientRoute::Unreachable`]. No runner forwards the endpoint into its
+//! environment. That would be another answer, with the address the target
+//! should use there. The enum is non-exhaustive so that such an answer can be
+//! added without breaking a runner.
 //!
 //! [`HostRoute::route_to_client`]: crate::registry::HostRoute::route_to_client
 
@@ -30,8 +30,8 @@ pub enum ClientEndpoint {
     /// metadata server a credential is presented through.
     Loopback(SocketAddr),
     /// The credential helper's Unix socket at `path` on this host, which the
-    /// target reaches by running `command` — heph's own binary, at its path
-    /// on this host — with the socket's path as an argument.
+    /// target reaches by running `command` with the socket's path as an
+    /// argument. `command` is heph's own binary, at its path on this host.
     #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     HelperSocket { path: PathBuf, command: PathBuf },
 }
@@ -67,7 +67,7 @@ pub enum ClientRoute {
     /// At the endpoint as it is: the target shares this host's loopback (and,
     /// for a socket, its filesystem and binaries).
     Direct,
-    /// It cannot: `reason` says why, for the refusal the engine reports.
+    /// The target cannot reach it. The engine reports `reason` in its refusal.
     #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     Unreachable { reason: String },
 }

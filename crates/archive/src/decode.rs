@@ -2,16 +2,16 @@
 //! single file (`identity`, `zstd`, `gzip`) or an archive (`tar`,
 //! `tar+zstd`, `tar+gzip`, `zip`).
 //!
-//! The encoding is the publisher's word and is never second-guessed: nothing
-//! is sniffed, so an `identity` file that happens to start with zstd's magic
-//! is stored byte for byte, and a `zstd` asset whose bytes are plain fails.
+//! The publisher states the encoding, and nothing here sniffs the bytes to
+//! check it. An `identity` file that starts with zstd's magic is stored byte for
+//! byte, and a `zstd` asset whose bytes are plain fails.
 //!
 //! An archive unpacks through [`crate::unpack`] with all its rules, plus the
 //! tree rules ([`crate::portable`]): portable names and no links of any kind.
 //! Each file is hashed as it is written, so the caller gets the tree's file
-//! list, sorted by path bytes, without reading anything back, and no
-//! directory is created but as a file's parent. [`Limits`] are counted while
-//! decoding: a bomb is cut off, not decoded to its end.
+//! list, sorted by path bytes, and reads nothing back. A directory is created
+//! only as the parent of a file. [`Limits`] are counted while decoding, so a
+//! decompression bomb stops at the limit.
 
 use crate::unpack::unpack_recorded;
 use crate::{Format, LimitExceeded, Limits, UnpackOptions};
@@ -160,11 +160,11 @@ const ZSTD_WINDOW_LOG_MAX: u32 = 27;
 
 /// Decode the file at `src` as `encoding` into `dest`, which must not exist:
 /// the file `dest` for a file encoding, the directory `dest` for an archive.
-/// `cancelled` is polled on every read. On an error, what was written stays
-/// for the caller to remove: it decodes into a directory it owns.
+/// `cancelled` is polled on every read. On an error, what was written stays:
+/// the caller owns the directory it decodes into and removes it.
 ///
-/// A file encoding is read to the end of its stream, so a truncated or
-/// trailing-garbage `zstd` or `gzip` fails; an archive is held to
+/// A file encoding is read to the end of its stream, so a `zstd` or `gzip` that
+/// is truncated or has trailing garbage fails. An archive is held to
 /// [`crate::unpack`]'s rules with `portable_names` and `no_links` set.
 pub fn decode(
     src: &Path,
@@ -234,9 +234,9 @@ fn decode_archive(
     unpack_recorded(src, format, unpack, dest, cancelled).map(Decoded::Tree)
 }
 
-/// Copy `src` to `out` to its end, hashing what lands, failing once more than
-/// `limits.max_bytes` would be written: one byte past the cap is read to tell
-/// "at it" from "over it", never the rest.
+/// Copy `src` to `out` to its end and hash what is written. A source longer than
+/// `limits.max_bytes` fails: the copy reads one byte past the cap, to tell "at it"
+/// from "over it", and never the rest.
 fn copy_capped(
     src: impl Read,
     out: &mut impl Write,
@@ -253,7 +253,7 @@ fn copy_capped(
     Ok((hashing.finish(), n))
 }
 
-/// Writes through to `inner`, hashing every byte that lands.
+/// Writes through to `inner` and hashes every byte that `inner` accepts.
 pub(crate) struct Hashing<W> {
     inner: W,
     hasher: sha2::Sha256,
@@ -458,9 +458,9 @@ mod tests {
         err.chain().find_map(|c| c.downcast_ref::<TreeViolation>())
     }
 
-    /// `tree_collisions_refused`'s table inside one archive, refused before
-    /// anything collides on disk, so the error is the same on Linux and on
-    /// macOS's case-insensitive APFS.
+    /// The table of `tree_collisions_refused` (`crates/plugin-store`), inside one
+    /// archive. The unpacker refuses the names before they collide on disk, so
+    /// the error is the same on Linux and on macOS's case-insensitive APFS.
     #[test]
     fn archive_collisions_are_refused_on_every_platform() {
         for (a, b) in [

@@ -119,9 +119,9 @@ impl std::fmt::Display for TreeViolation {
 impl std::error::Error for TreeViolation {}
 
 /// Check `path` (no component empty, `.` or `..`) against the name rules, and
-/// against the paths in `names`, which it joins. The same path again is no
-/// collision: an archive lists a directory again after its children made it,
-/// and a duplicate file is the unpacker's to refuse.
+/// against the paths in `names`, to which it is added. The same path again is no
+/// collision: an archive can list a directory after its children created it, and
+/// the unpacker itself refuses a duplicate file.
 pub(crate) fn check_name<'a>(
     names: &mut CaseNames<'a>,
     path: Cow<'a, str>,
@@ -182,8 +182,8 @@ mod tests {
 
     use NodeKind::{Dir, File};
 
-    /// `tree_collisions_refused`'s table, through the listing checker; the
-    /// unpacker's half lives in `decode`'s tests.
+    /// The table of `tree_collisions_refused` (`crates/plugin-store`), through
+    /// [`check_tree`]. `decode`'s tests run it through the unpacker.
     #[test]
     fn collisions_are_refused() {
         let nfc = "\u{e9}";
@@ -250,7 +250,7 @@ mod tests {
             tree(&[(&over, File)]),
             Err(TreeViolation::ComponentTooLong { .. })
         ));
-        // 4 * 255 + 3 slashes = 1023, then one more byte.
+        // 4 * 255 + 3 slashes = 1023, then `/z`: one byte over `MAX_PATH`.
         let comp = "y".repeat(255);
         let at_cap = format!("{comp}/{comp}/{comp}/{comp}/z");
         assert_eq!(at_cap.len(), 1025);

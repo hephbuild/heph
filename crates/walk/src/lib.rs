@@ -1,18 +1,21 @@
 //! Filesystem-walk ignore rules shared by every tree-walking plugin (the `fs`
 //! driver/provider, and the buildfile/go providers).
 //!
-//! The core idea: distinguish *pruning* a directory subtree (stop descending —
-//! cheap, the whole point of an ignore) from merely *excluding* individual
-//! files. A glob prunes a directory when it names directories — its final
-//! component is a literal (`foo/**/bar` prunes every `bar` under `foo`), or it
-//! ends in a recursive `/**` / `/**/*` whose prefix names the dir
-//! (`**/node_modules/**` → `**/node_modules`). A glob whose final component is a
-//! wildcard (`some/*.go`) only filters files. No probing or sentinel paths.
+//! *Pruning* a directory means that the walk does not descend into it, which is
+//! cheap. *Excluding* a file only filters that file. A glob prunes a directory
+//! when it names directories, in one of two ways:
+//!  - its final component is a literal (`foo/**/bar` prunes every `bar` under
+//!    `foo`);
+//!  - it ends in a recursive `/**` or `/**/*`, and its prefix names the
+//!    directory (`**/node_modules/**` → `**/node_modules`).
+//!
+//! A glob whose final component is a wildcard (`some/*.go`) only filters files.
 //!
 //! Every ignore set also prunes a directory named with
 //! [`HEPH_DIR_PREFIX`](hconfig::HEPH_DIR_PREFIX) (`.heph`, `.heph3`,
-//! `.heph-gocache`, …): heph-owned, never source. A plugin's walk has the
-//! prefixes that heph sent it instead ([`Ignore::with_dir_prefixes`]).
+//! `.heph-gocache`, …), because heph owns it and it is never source. A plugin's
+//! walk has the prefixes that heph sent it instead
+//! ([`Ignore::with_dir_prefixes`]).
 //!
 //! Two ignore sources, both workspace-root-relative:
 //!  - `dirs`: absolute directories pruned by exact path (heph home + literal
@@ -44,11 +47,11 @@ pub use cached_walker::{
 /// Directory + glob ignore rules for a filesystem walk. See the module docs.
 ///
 /// The glob matchers are compiled on first use, not at construction. Compiling
-/// is regex construction — several hundred microseconds per ignore set, on the
-/// startup path of every command, which built three of them — and a command
-/// that never walks a tree (a cached `run`, `version`) never needs one.
+/// builds regexes, which takes several hundred microseconds per ignore set.
+/// Every command constructs several sets at startup, and a command that never
+/// walks a tree (a cached `run`, `version`) needs none of them compiled.
 /// Construction still *validates* every glob (parse and rule check, no regex),
-/// so a bad `fs.skip` entry fails where it always did.
+/// so a bad `fs.skip` entry fails at startup.
 ///
 /// What validation cannot catch is a set that parses but whose regex exceeds
 /// the regex crate's compiled-size limit. That surfaces from
@@ -65,18 +68,18 @@ pub struct Ignore {
     /// excludes when compiling a per-target matcher.
     globs: Vec<String>,
     /// The compiled matchers, built from `globs` on first use. A failure is
-    /// latched (as its rendered chain) so every later caller gets the same
-    /// error without recompiling.
+    /// kept (as its rendered chain), so every later caller gets the same error
+    /// without recompiling.
     compiled: std::sync::OnceLock<Result<Compiled, String>>,
 }
 
 /// The compiled form of an [`Ignore`]'s globs.
 #[derive(Debug, Clone)]
 struct Compiled {
-    /// Compiled `globs` — matches a workspace-relative file path that is excluded.
+    /// Compiled `globs`: matches a workspace-relative file path that is excluded.
     file_any: Arc<Any<'static>>,
-    /// Compiled directory matchers derived from the recursive (`…/**`, `…/**/*`)
-    /// `globs` — matches a workspace-relative directory whose subtree is pruned.
+    /// Compiled directory matchers derived from `globs` (see [`dir_globs`]):
+    /// matches a workspace-relative directory whose subtree is pruned.
     dir_any: Arc<Any<'static>>,
 }
 
@@ -87,10 +90,9 @@ impl Default for Ignore {
 }
 
 /// The `.git` exclusion the engine always prepends to `fs.skip`. A `.git` dir is
-/// never a build input, and it is the one directory that reliably contains names
-/// no build tool chose — a ref file is whatever bytes the branch name was, so
-/// `git checkout -b $'\xe9'` puts a non-UTF-8 name in the tree that
-/// [`CachedWalker::read_dir`] refuses to walk past.
+/// never a build input. It can also hold a name that breaks the walk: a ref file
+/// is named with the bytes of its branch, so `git checkout -b $'\xe9'` creates a
+/// non-UTF-8 name, and [`CachedWalker::read_dir`] fails on one.
 pub const GIT_SKIP_GLOB: &str = "**/.git/**";
 
 pub use hconfig::HEPH_DIR_PREFIX;
@@ -99,9 +101,9 @@ impl Ignore {
     /// An ignore set for a walker with no user skip configuration: prunes
     /// [`GIT_SKIP_GLOB`] (and, like every set, `.heph*` dirs).
     ///
-    /// `Ignore::default()` prunes only `.heph*` dirs, which is wrong for any real
-    /// tree — it descends into `.git`. Callers that genuinely have no config (the LSP)
-    /// want this instead.
+    /// `Ignore::default()` prunes only `.heph*` dirs, which is wrong for a real
+    /// tree: it descends into `.git`. A caller that has no config (the LSP) uses
+    /// this instead.
     pub fn git_only() -> Self {
         Self::new(&[], &[GIT_SKIP_GLOB.to_string()]).expect("the .git ignore set is valid")
     }
@@ -109,8 +111,8 @@ impl Ignore {
     /// Builds an ignore set from absolute `dirs` (exact-path prune) and
     /// workspace-relative `globs`.
     ///
-    /// Every glob — and every directory prefix derived from one — is validated
-    /// here; the matchers themselves are compiled on first use (see the type
+    /// Every glob, and every directory prefix derived from one, is validated
+    /// here. The matchers themselves are compiled on first use (see the type
     /// docs).
     pub fn new(dirs: &[PathBuf], globs: &[String]) -> anyhow::Result<Self> {
         Self::with_dir_prefixes(dirs, &[HEPH_DIR_PREFIX.to_owned()], globs)
@@ -181,20 +183,20 @@ impl Ignore {
     }
 
     /// True if the directory at absolute `abs` (workspace-relative `rel`) must be
-    /// pruned — never descended into. Either an exact `dirs` entry, a directory
-    /// named with [`HEPH_DIR_PREFIX`], or a directory whose path matches a glob /
-    /// a recursive glob's prefix.
+    /// pruned, which means never descended into. That is an exact `dirs` entry, a
+    /// directory named with [`HEPH_DIR_PREFIX`], or a directory whose path
+    /// matches a glob or a recursive glob's prefix.
     ///
-    /// The `.heph*` rule holds for every ignore set of heph's own, `Ignore::default()` too
-    /// ([`Self::with_dir_prefixes`] has what its caller passes instead): a
-    /// heph-owned directory is never source. The exact-path rule only catches the
-    /// *current* home; this one also catches a leftover home from an older
-    /// default (`.heph3`), whose staged `BUILD` files and failed sandboxes would
-    /// otherwise surface as packages — and, through `heph.core.packages()`, reach
-    /// a def hash.
+    /// The `.heph*` rule holds for every ignore set of heph's own,
+    /// `Ignore::default()` too, because a heph-owned directory is never source.
+    /// ([`Self::with_dir_prefixes`] has what its caller passes instead.) The
+    /// exact-path rule only catches the *current* home. The `.heph*` rule also
+    /// catches a home left by an older default (`.heph3`). Otherwise the staged
+    /// `BUILD` files and failed sandboxes in it would become packages and,
+    /// through `heph.core.packages()`, reach a def hash.
     ///
-    /// The walk root itself (`rel == ""`) is never name- or glob-pruned — you are
-    /// explicitly walking it — only exact-`dirs` pruning applies.
+    /// The walk root itself (`rel == ""`) is never pruned by name or glob, because
+    /// the caller asked to walk it. Only exact-`dirs` pruning applies to it.
     ///
     /// Infallible by signature, so a caller must have checked
     /// [`Self::ensure_compiled`]: if the matchers did not compile, nothing is
@@ -214,17 +216,17 @@ impl Ignore {
     /// True if the file at workspace-relative `rel` is excluded by an ignore glob.
     ///
     /// Like [`Self::prune_dir`], it matches nothing by glob if the matchers did
-    /// not compile — a state a walk that called [`Self::ensure_compiled`] first
-    /// never reaches.
+    /// not compile. A walk that called [`Self::ensure_compiled`] first never
+    /// reaches that state.
     pub fn exclude_file(&self, rel: &Path) -> bool {
         self.compiled().is_ok_and(|c| c.file_any.is_match(rel))
     }
 
     /// True if the package at workspace-relative `pkg` lies inside a pruned
-    /// subtree — `pkg` itself or any ancestor directory is pruned. Used by
-    /// `get`/`list` so a directly-addressed target under a skipped dir resolves
-    /// to nothing, matching what the package walk would have surfaced. `root`
-    /// resolves absolute paths for exact-dir matching.
+    /// subtree: `pkg` itself or any ancestor directory is pruned. `get` and `list`
+    /// use it so that a target addressed directly under a skipped dir resolves to
+    /// nothing, as in the package walk. `root` resolves absolute paths for
+    /// exact-dir matching.
     pub fn prunes_package(&self, root: &Path, pkg: &Path) -> bool {
         let mut cur = Some(pkg);
         while let Some(c) = cur {
@@ -287,12 +289,15 @@ fn prune_prefix(pattern: &str) -> Option<&str> {
 
 /// The directory-pruning patterns derived from `globs`.
 ///
-/// A directory is pruned when a glob names directories of that path — i.e. its
-/// final component is a literal (`foo/**/bar` prunes every `bar` dir under
-/// `foo`) — OR when it matches the prefix of a recursive glob
-/// (`**/node_modules/**`, which only matches *files* under node_modules, still
-/// prunes the dir via its `**/node_modules` prefix). A glob whose last component
-/// is a wildcard (`some/*.go`) is file-only and never prunes.
+/// A directory is pruned in two cases:
+///  - A glob names directories of that path: its final component is a literal
+///    (`foo/**/bar` prunes every `bar` dir under `foo`).
+///  - It matches the prefix of a recursive glob. `**/node_modules/**` only
+///    matches *files* under `node_modules`, but its `**/node_modules` prefix
+///    prunes the dir.
+///
+/// A glob whose last component is a wildcard (`some/*.go`) is file-only and never
+/// prunes.
 fn dir_globs(globs: &[String]) -> impl Iterator<Item = &str> {
     globs
         .iter()
@@ -301,11 +306,10 @@ fn dir_globs(globs: &[String]) -> impl Iterator<Item = &str> {
         .chain(globs.iter().filter_map(|g| prune_prefix(g)))
 }
 
-/// Parse and rule-check one glob without compiling it to a regex — the part of
-/// [`Glob::new`] that rejects a malformed pattern, at a fraction of the cost.
-/// Generic so the conversion `wax::any` uses internally can be reached through
-/// the public [`wax::Pattern`] bound without naming wax's private checked-tree
-/// type.
+/// Parse and rule-check one glob without compiling it to a regex. This is the
+/// part of [`Glob::new`] that rejects a malformed pattern, at a fraction of the
+/// cost. It is generic because the conversion that `wax::any` uses goes through
+/// a private type of wax, which only the public [`wax::Pattern`] bound reaches.
 fn check_pattern<'t, P: wax::Pattern<'t>>(pattern: P) -> Result<(), wax::BuildError> {
     pattern.try_into().map(drop).map_err(Into::into)
 }
@@ -366,8 +370,8 @@ mod tests {
 
     #[test]
     fn bare_name_glob_prunes_matching_dir() {
-        // A non-recursive pattern that names a directory still prunes it (the
-        // long-standing buildfile/go `skip` semantics).
+        // A non-recursive pattern that names a directory still prunes it: the
+        // `skip` options of the buildfile and go providers rely on it.
         let ig = Ignore::new(&[], &["internal".to_string()]).unwrap();
         assert!(ig.prune_dir(p("/ws/internal"), p("internal")));
         assert!(!ig.prune_dir(p("/ws/src"), p("src")));
@@ -378,7 +382,7 @@ mod tests {
         let ig = Ignore::new(&[], &["**/*.tmp".to_string()]).unwrap();
         assert!(ig.exclude_file(p("a/b/c.tmp")));
         assert!(!ig.exclude_file(p("a/b/c.rs")));
-        // `*.tmp` is not a subtree — directories are still walked.
+        // `*.tmp` is not a subtree: directories are still walked.
         assert!(!ig.prune_dir(p("/ws/a"), p("a")));
     }
 
@@ -500,8 +504,8 @@ mod tests {
         assert!(ig.clone().is_compiled());
     }
 
-    /// Validation stays at construction, so a bad `fs.skip` glob still fails
-    /// where it always did — naming the pattern — rather than at first use.
+    /// Validation runs at construction, so a bad `fs.skip` glob fails there with
+    /// an error that names the pattern, and not at first use.
     #[test]
     fn a_malformed_glob_is_rejected_at_construction() {
         for bad in ["a/**b", "{unclosed", "x/{a,**}/y"] {
@@ -512,9 +516,9 @@ mod tests {
         }
     }
 
-    /// A set that parses but whose regex is over the size limit is not a set
-    /// that silently ignores nothing: `ensure_compiled` (and `file_matcher`)
-    /// return the error, naming the pattern and the limit, and keep returning it.
+    /// A set that parses but whose regex is over the size limit must not silently
+    /// ignore nothing. `ensure_compiled` and `file_matcher` return an error that
+    /// names the pattern and the limit, and keep returning it.
     #[test]
     fn an_oversized_glob_set_is_an_error_not_an_empty_set() {
         let huge = "*a".repeat(20_000);
@@ -523,7 +527,7 @@ mod tests {
         assert!(msg.contains("2 fs.skip ignore glob(s)"), "{msg}");
         assert!(msg.contains("ignore pattern '*a*a*a"), "{msg}");
         assert!(msg.contains("regex size limit"), "{msg}");
-        // Latched: the same error again, and through `file_matcher` too.
+        // The error is kept: the same one again, and through `file_matcher` too.
         let again = format!("{:#}", ig.ensure_compiled().expect_err("latched"));
         assert_eq!(again, msg);
         ig.file_matcher().expect_err("latched for file_matcher too");

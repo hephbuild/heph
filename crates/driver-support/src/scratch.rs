@@ -1,32 +1,33 @@
-//! The producer→host channel for scratch references.
+//! How a driver tells the host about scratch references.
 //!
-//! A target referencing a scratch cache records it as an ordinary [`Input`] with
-//! `hashed: false, runtime: false` — a graph edge that materializes nothing and
-//! contributes nothing to the parent's key — marked with the annotation below.
+//! A target that references a scratch cache records it as an ordinary [`Input`]
+//! with `hashed: false, runtime: false`, marked with the annotation below. That
+//! is a graph edge that materializes nothing and adds nothing to the parent's
+//! key.
 //!
-//! Annotations are the existing way a driver tells the *host* something about a
-//! dependency edge; [`stage::READ_ONLY_ANNOTATION`](crate::stage::READ_ONLY_ANNOTATION)
-//! and [`stage::STAGE_PER_FILE_ANNOTATION`](crate::stage::STAGE_PER_FILE_ANNOTATION)
-//! are the precedent. Between heph and a loaded plugin it is the input's `role`,
-//! `SCRATCH`, which both sides make of this annotation and turn back into it.
+//! A driver uses annotations to tell the *host* something about a dependency
+//! edge. [`stage::READ_ONLY_ANNOTATION`](crate::stage::READ_ONLY_ANNOTATION) and
+//! [`stage::STAGE_PER_FILE_ANNOTATION`](crate::stage::STAGE_PER_FILE_ANNOTATION)
+//! are two others. Between heph and a loaded plugin the annotation travels as the
+//! input's `role`, `SCRATCH`, and each side converts one to the other.
 //!
-//! The *settings* never travel this way. They live on the referenced `scratch`
-//! target's spec config, which the host reads directly — so there is exactly one
-//! copy of them and two consumers cannot disagree.
+//! The *settings* never travel this way. They are in the spec config of the
+//! referenced `scratch` target, which the host reads directly. There is one copy
+//! of them, so two consumers cannot disagree.
 
 /// Input annotation marking a dep edge as a scratch reference. Value must be the
 /// string `"true"`.
 ///
-/// Set by a driver whose target declared the reference (pluginexec's `scratch`
-/// attribute); read by the engine, which resolves the referenced declaration and
-/// mounts its directory. An input without it is an ordinary dependency.
+/// A driver sets it when the target declares the reference (pluginexec's
+/// `scratch` attribute). The engine reads it, resolves the referenced declaration
+/// and mounts its directory. An input without it is an ordinary dependency.
 pub use hplugin::driver::input_facts::SCRATCH_ANNOTATION;
 
 /// `origin_id` prefix for scratch inputs, followed by `|` and the reference's
 /// position. A scratch is unhashed, so its position reaches no cache key.
 ///
-/// Distinct from the dep prefixes so a scratch can never collide with a dep group
-/// literally named `scratch`, and so the id reads as what it is in `heph inspect`.
+/// It differs from the dep prefixes, so a scratch can never collide with a dep
+/// group named `scratch`, and `heph inspect` shows what the id is.
 pub const SCRATCH_ORIGIN_PREFIX: &str = "scratch";
 
 /// True when `annotations` marks an input as a scratch reference.
@@ -36,15 +37,16 @@ pub fn is_scratch(annotations: &std::collections::BTreeMap<String, String>) -> b
 
 /// The dep edge for the `i`th scratch reference of a target.
 ///
-/// `hashed: false, runtime: false` is the contract: a scratch materializes no
-/// artifacts (its declaration has none) and must not touch the target's cache
-/// key, because a target's outputs are required to be identical whether its
-/// scratch is warm, cold, or absent. The edge exists so the graph knows about it
-/// — `heph query revdeps` answers "who shares this cache?", and a bad addr is an
-/// ordinary `TargetNotFoundError`.
+/// `hashed: false, runtime: false` is the contract. A scratch materializes no
+/// artifacts, because its declaration has none. It must not change the target's
+/// cache key, because a target's outputs must be identical whether its scratch is
+/// warm, cold, or absent.
 ///
-/// One function for every driver that references a scratch, so the origin id,
-/// the annotation and the flags cannot drift between them.
+/// The edge puts the scratch in the graph: `heph query revdeps` answers "who
+/// shares this cache?", and a bad addr is an ordinary `TargetNotFoundError`.
+///
+/// Every driver that references a scratch uses this function, so the origin id,
+/// the annotation and the flags are the same for all of them.
 pub fn input(r#ref: hplugin::driver::TargetAddr, i: usize) -> hplugin::driver::targetdef::Input {
     use hplugin::driver::targetdef::{Input, InputMode, InputOrigin};
     let annotations =
@@ -63,9 +65,9 @@ pub fn input(r#ref: hplugin::driver::TargetAddr, i: usize) -> hplugin::driver::t
 /// The dep edges for a target's `scratch` attribute, resolved against
 /// `package`, each built by [`input`].
 ///
-/// Order is the declared order. A repeated reference is refused: it would mount
-/// one directory twice and set one env var twice, which is a mistake in the
-/// target's definition worth naming rather than quietly collapsing.
+/// Order is the declared order. A repeated reference is refused, not silently
+/// merged: it would mount one directory twice and set one env var twice, which is
+/// a mistake in the target's definition.
 pub fn inputs(
     refs: &[String],
     package: &hmodel::htpkg::PkgBuf,
@@ -104,8 +106,8 @@ mod tests {
         assert!(is_scratch(&ann(&[("scratch", "true")])));
         assert!(!is_scratch(&ann(&[])));
         assert!(!is_scratch(&ann(&[("scratch", "false")])));
-        // Not truthy-parsed: an annotation is a string channel, and accepting
-        // near-misses would make a typo silently mean "yes".
+        // Only the exact string counts. If near-misses counted, a typo would
+        // silently mean "yes".
         assert!(!is_scratch(&ann(&[("scratch", "1")])));
         assert!(!is_scratch(&ann(&[("scratch", "True")])));
     }

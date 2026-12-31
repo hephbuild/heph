@@ -1,9 +1,9 @@
 //! The runner registry: named implementations, and how one gets picked.
 //!
 //! Two identifiers do two different jobs. A consumer names an **address**
-//! (`runner = "//tools/devenv:runner"`), which is what reaches the cache key —
-//! only a target has a hashout. The `runner.json` at that address names an
-//! **implementation** (`"runner": "devenv"`), which is what selects code.
+//! (`runner = "//tools/devenv:runner"`), which is what reaches the cache key,
+//! because only a target has a hashout. The `runner.json` at that address names
+//! an **implementation** (`"runner": "devenv"`), which is what selects code.
 //!
 //! ```text
 //! target        runner = "//tools/devenv:runner"   ← an ADDRESS
@@ -13,9 +13,9 @@
 //! plugin        whichever component registered "devenv"
 //! ```
 //!
-//! The builtin `local` and `wrap` runners are registered here like any other,
-//! so there is no mode discriminant beside the name and a third-party runner is
-//! a peer of the builtins rather than a special case.
+//! The builtin `local` and `wrap` runners are registered here like any other.
+//! The name alone selects a runner, and a third-party runner is not a special
+//! case.
 
 use crate::SpecRewrite;
 use crate::client::{ClientEndpoint, ClientRoute};
@@ -39,9 +39,8 @@ pub struct RunnerCtx<'a> {
     /// Directories that the target has to see under the same paths, and write
     /// to: its sandbox is in one of them. A runner whose environment has files
     /// of its own (a container) hands them on, and keeps one environment for
-    /// each set. Sorted, each once; they are paths of this machine, so they
-    /// reach no key. Empty where heph does not say: a plugin over today's
-    /// interface is not told.
+    /// each set. Sorted, each once. They are paths of this machine, so they
+    /// reach no key. Empty where heph does not say.
     pub visible_dirs: &'a [PathBuf],
     /// The engine's request that the command runs for, to name in a log line.
     /// `None` where there is none, and for a question about a route.
@@ -53,11 +52,11 @@ pub struct RunnerCtx<'a> {
     /// entrypoint whose inherited stdin, stdout and stderr are all terminals.
     /// One redirected stream makes it false.
     ///
-    /// Read-only. The terminal is the caller's contract with the process it
-    /// spawns (`setsid`/`ctty`, see `SpecRewrite`), not the runner's to change
-    /// — but a runner that moves the target behind another transport has to
-    /// hand a terminal through itself (`docker exec -t`), or the tool on the
-    /// far side sees a pipe and no resize ever reaches it.
+    /// Read-only. The caller sets up the terminal of the process it spawns
+    /// (`setsid`/`ctty`, see `SpecRewrite`), and the runner cannot change it.
+    /// But a runner that moves the target behind another transport has to hand
+    /// a terminal through itself (`docker exec -t`). Otherwise the tool on the
+    /// far side sees a pipe, and no resize ever reaches it.
     pub tty: bool,
 }
 
@@ -96,12 +95,13 @@ pub trait ExecRunner: Send + Sync {
 
     /// Whether this runner puts the target into an environment of its own.
     ///
-    /// Decides one thing: whether the driver's fallback `PATH` may be reinstated
-    /// when neither the target nor the runner produced one here (see
-    /// [`crate::PathPolicy`]). An agent runner answers yes — its environment is
-    /// the agent's `environ`, which this process cannot see, so reinstating a
-    /// fallback would put the driver's `/usr/bin` ahead of the environment the
-    /// target asked to run in and let a host-installed tool shadow it.
+    /// Decides one thing: whether the driver's fallback `PATH` may be used when
+    /// neither the target nor the runner produced one here (see
+    /// [`crate::PathPolicy`]). An agent runner answers yes: its environment is
+    /// the agent's `environ`, which this process cannot see. A fallback would
+    /// put the driver's `/usr/bin` ahead of the environment the target asked to
+    /// run in, and a host-installed tool would shadow the one of that
+    /// environment.
     fn supplies_environment(&self) -> bool {
         false
     }
@@ -111,12 +111,12 @@ pub trait ExecRunner: Send + Sync {
     ///
     /// heph refreshes a presented credential file ahead of its expiry by
     /// renaming a new file over it (`docs/CREDENTIALS.md`, "Refresh ahead"). A
-    /// runner that reaches the sandbox as a directory at the same path — the
-    /// host itself, or a container bind-mounting a parent directory — sees the
-    /// rename and answers `false`. One that copies the files somewhere else, or
-    /// bind-mounts a single file, keeps the old one, and answers `true`: the
-    /// refresh is then reported as `snapshot_only{runner_pinned}` rather than
-    /// `refreshed`, because the target never sees it.
+    /// runner that reaches the sandbox as a directory at the same path sees the
+    /// rename and answers `false`: the host itself, or a container that
+    /// bind-mounts a parent directory. One that copies the files somewhere
+    /// else, or bind-mounts a single file, keeps the old one and answers
+    /// `true`. The refresh is then reported as `snapshot_only{runner_pinned}`
+    /// rather than `refreshed`, because the target never sees it.
     ///
     /// Defaults to `true`: a runner that has not said what it does is assumed
     /// to pin, so an event never claims a refresh the target may not see.
@@ -138,7 +138,7 @@ pub trait ExecRunner: Send + Sync {
         None
     }
 
-    /// Release anything held open — a session, a container.
+    /// Release anything held open, such as a session or a container.
     ///
     /// Called once, when the engine ends, on a thread of its own beside every
     /// other runner's. The engine waits 10 seconds for all of them together,
@@ -147,9 +147,9 @@ pub trait ExecRunner: Send + Sync {
     /// Synchronous, because `Engine`'s `Drop` calls it too. It cannot be
     /// left to the runner's own `Drop`: the registry is reachable from a
     /// process-global (the installed host), and Rust never runs destructors for
-    /// statics. A runner relying on `Drop` therefore leaks its processes on
-    /// every exit — and a leaked agent that inherited a descriptor can hang
-    /// whatever is reading it.
+    /// statics. A runner that relies on `Drop` therefore leaks its processes on
+    /// every exit. A leaked agent that inherited a descriptor can hang whatever
+    /// reads it.
     ///
     /// Best-effort and idempotent: it runs during teardown, where there is
     /// nowhere to report an error to.
@@ -176,9 +176,9 @@ pub trait HostRoute: Send + Sync {
     /// that needs none asks nothing. The engine refuses the run on
     /// [`ClientRoute::Unreachable`], naming the credential, the runner and
     /// the reason. A runner answers from what it knows of where the target
-    /// actually runs — the container runner asks its daemon — so the answer
-    /// may cost a query; it is never cached by the engine and never reaches
-    /// `runner.json`, a fingerprint or any key.
+    /// actually runs, so the answer may cost a query: the container runner
+    /// asks its daemon. The engine never caches the answer, and it never
+    /// reaches `runner.json`, a fingerprint or any key.
     async fn route_to_client(&self, ctx: &RunnerCtx<'_>, endpoint: &ClientEndpoint) -> ClientRoute;
 }
 
@@ -213,9 +213,9 @@ impl HostRoute for OnThisHost {
 /// Every runner this host knows, by name.
 ///
 /// Name collisions are a hard error at registration, matching how the engine
-/// treats drivers (`insert_driver`) and providers (`try_register_provider`) —
-/// all three are looked up by name, unlike hooks, which are only ever fanned
-/// out to and so need no uniqueness guard.
+/// treats drivers (`insert_driver`) and providers (`try_register_provider`).
+/// All three are looked up by name. Hooks are not: every hook is called, so
+/// their names need not be unique.
 #[derive(Default, Clone)]
 pub struct RunnerRegistry {
     by_name: BTreeMap<String, Arc<dyn ExecRunner>>,
@@ -284,9 +284,9 @@ impl RunnerRegistry {
 
     /// Validate a parsed config against this registry.
     ///
-    /// Called at *resolution* time — as soon as the runner target's output is
-    /// available, which is before `hashin` exists and therefore before any
-    /// consumer executes. Validating at spawn instead would surface a typo as a
+    /// Called at *resolution* time, as soon as the runner target's output is
+    /// available. That is before `hashin` exists, and so before any consumer
+    /// executes. Validating at spawn instead would surface a typo as a
     /// mid-build failure on an arbitrary target.
     pub fn validate(&self, addr: &str, cfg: &RunnerConfig) -> anyhow::Result<()> {
         if self.get(&cfg.runner).is_none() {
@@ -373,7 +373,7 @@ impl RunnerRegistry {
 ///
 /// Reachable by name for a runner target that deliberately opts out (a
 /// per-package override of a workspace-wide default). The common local path
-/// never gets here — it short-circuits in `prepare` before any resolution.
+/// never gets here: it returns early in `prepare`, before any resolution.
 struct LocalRunner;
 
 #[async_trait::async_trait]
@@ -441,8 +441,8 @@ impl ExecRunner for WrapRunner {
 
         if !cfg.prefix.is_empty() {
             // The prefix's head becomes the program; the original program
-            // becomes its first argument. `program` is not merely argv[0] —
-            // it is the path `execve` resolves — so it has to move.
+            // becomes its first argument. `program` has to move, because it is
+            // the path `execve` resolves and not merely argv[0].
             let mut argv: Vec<OsString> = Vec::with_capacity(cfg.prefix.len() + rewrite.args.len());
             for p in cfg.prefix.iter().skip(1) {
                 argv.push(OsString::from(p));
@@ -458,12 +458,12 @@ impl ExecRunner for WrapRunner {
         }
 
         // The config's environment is the *base*, and the target's own values
-        // go on top — the rule every runner follows: `session` puts the
+        // go on top. Every runner follows this rule: `session` puts the
         // request over the agent's environ, `oci` puts `docker exec -e` over
         // the image's env. A target that declares a variable gets what it
-        // declared even when the environment has an opinion, and a runner
-        // cannot silently replace a credential or scratch variable that
-        // would otherwise be a refused collision.
+        // declared, even when the environment sets it too. And a runner cannot
+        // silently replace a credential or scratch variable, which would
+        // otherwise be a refused collision.
         //
         // `PATH` is the exception, as everywhere: it is a list both sides
         // contribute to, so the runner's is handed back and `hexecrunner`
@@ -478,8 +478,8 @@ impl ExecRunner for WrapRunner {
             }
         }
 
-        // Unhashed pull-through, only when the host actually has the variable.
-        // Never overwrites something the config set, nor the target's own.
+        // Unhashed variables of the host, passed through only when the host has
+        // them. Never overwrites something the config set, nor the target's own.
         for name in &cfg.runtime_pass_env {
             if cfg.env.contains_key(name) {
                 continue;
@@ -514,13 +514,13 @@ mod tests {
 
     /// Set or clear a process env var for a test.
     ///
-    /// Behind a helper so the `unsafe` sits in one place with one safety
-    /// comment, rather than as bare statements the safety-comment lints
-    /// disagree about at the tail of a function.
+    /// A helper, so that the `unsafe` sits in one place with one safety
+    /// comment. The safety-comment lints disagree about a bare `unsafe`
+    /// statement at the end of a function.
     fn set_test_env(key: &str, value: Option<&str>) {
         match value {
             // SAFETY: the test process is single-threaded with respect to the
-            // environment — no other test in this crate reads or writes it.
+            // environment: no other test in this crate reads or writes it.
             Some(v) => unsafe { std::env::set_var(key, v) },
             // SAFETY: as above.
             None => unsafe { std::env::remove_var(key) },
@@ -562,7 +562,7 @@ mod tests {
         assert_eq!(out.args, vec![OsString::from("hi")]);
     }
 
-    /// The prefix's head must become `program`, not just argv[0] — `program` is
+    /// The prefix's head must become `program`, not just argv[0]. `program` is
     /// the path `execve` resolves, so leaving it pointing at the target's
     /// command would run the command and ignore the wrapper entirely.
     #[tokio::test]
@@ -589,11 +589,9 @@ mod tests {
     }
 
     /// The rule every runner follows: the environment is the base and the
-    /// target's own values go on top. `session` gets it from the agent, `oci`
-    /// from `docker exec -e` over the image's env; `wrap` used to be the one
-    /// runner where the config won — which let it silently replace a
-    /// credential or scratch variable that would otherwise be a refused
-    /// collision.
+    /// target's own values go on top. If the config won, `wrap` could silently
+    /// replace a credential or scratch variable, which would otherwise be a
+    /// refused collision.
     #[tokio::test]
     async fn the_targets_own_env_wins_over_wraps() {
         let out = run(
@@ -629,8 +627,8 @@ mod tests {
         assert_eq!(path, Some(&OsString::from("/runner/bin")));
     }
 
-    /// The pull-through is part of the environment's half too: a target that
-    /// sets the variable keeps its value.
+    /// A variable passed through from the host is part of the environment too:
+    /// a target that sets the variable keeps its value.
     #[tokio::test]
     async fn runtime_pass_env_does_not_outrank_the_targets_own() {
         set_test_env("XR_TEST_TARGET_WINS", Some("from-host"));
@@ -657,8 +655,9 @@ mod tests {
         set_test_env("XR_TEST_TARGET_WINS", None);
     }
 
-    /// The unhashed pull-through must never overwrite the hashed value, or the
-    /// cache key would describe an environment the target did not get.
+    /// A variable passed through from the host is unhashed. It must never
+    /// overwrite the hashed value, or the cache key would describe an
+    /// environment the target did not get.
     #[tokio::test]
     async fn runtime_pass_env_never_outranks_the_hashed_env() {
         set_test_env("XR_TEST_COLLIDE", Some("from-host"));
@@ -823,9 +822,9 @@ mod tests {
         assert!(format!("{err:#}").contains("registered twice"), "{err:#}");
     }
 
-    /// R-E3: the builtins run targets on the host's own paths, so a rename
-    /// over a presented file reaches the target; a runner that says nothing
-    /// is taken to pin it.
+    /// The builtins run targets on the host's own paths, so a rename over a
+    /// presented file reaches the target. A runner that says nothing is taken
+    /// to pin it.
     #[test]
     fn which_runners_pin_presented_files() {
         struct Silent;

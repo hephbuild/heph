@@ -10,14 +10,14 @@ use anyhow::Context as _;
 use object_store::path::Path as ObjPath;
 use url::Url;
 
-/// A cache's URI, parsed. Of one that does not parse, no part is known to be
+/// A cache's URI, parsed. When it does not parse, no part of it is known to be
 /// the bucket, so the error says only why.
 pub fn parse_uri(uri: &str) -> anyhow::Result<Url> {
     Url::parse(uri).context("parse the remote cache's uri (not shown: it may hold a password)")
 }
 
-/// `<scheme>://<bucket>` of `url`. Without a bucket, not even the scheme: in
-/// `user:password@bucket` that is the user.
+/// `<scheme>://<bucket>` of `url`. Without a bucket, not even the scheme is
+/// shown: in `user:password@bucket`, the user is parsed as the scheme.
 pub fn bucket_uri(url: &Url) -> String {
     match url.host_str() {
         Some(bucket) => format!("{}://{bucket}", url.scheme()),

@@ -10,41 +10,39 @@
 //! ```
 //!
 //! The runner appends `heph __runner-agent --socket S` to that, so the agent
-//! ends up living inside whatever `launch` sets up. Everything after is the
-//! protocol in [`crate::agent`].
+//! runs inside whatever `launch` sets up. Everything after is the protocol in
+//! [`crate::agent`].
 //!
 //! # The launch starts from nothing
 //!
 //! The launch command runs under `env_clear` plus the config's `launch_env`,
 //! in the config's `cwd` (or `/`; a relative one is taken from the workspace
-//! root), never with heph's own environment or working directory. A launch like `devenv shell --` passes what it
-//! was started with through to the agent, and the agent's environment is every
-//! target's base — so an inherited launch handed each target whatever the user
-//! had exported in the shell that ran heph, and none of it was in any key: two
-//! machines differing only in an exported `GOFLAGS` shared one artifact.
+//! root), never with heph's own environment or working directory. A launch like
+//! `devenv shell --` passes what it was started with through to the agent, and
+//! the agent's environment is every target's base. If the launch inherited
+//! heph's environment, each target would get whatever the user exported in the
+//! shell that ran heph, and none of it would be in any key. Two machines that
+//! differ only in an exported `GOFLAGS` would then share one artifact.
 //! `launch_env` lives in `runner.json`, so the runner target's hashout covers it.
 //!
 //! # The environment is the agent's, not a declaration
 //!
-//! Nothing here says what the environment *contains*, and that is the point of
-//! agent mode: the agent is a process the launch put inside the environment, so
-//! its own `environ` **is** the environment. Targets are built from it (see
-//! [`crate::agent`]) rather than from a map somebody had to transcribe into
-//! `runner.json`.
+//! Nothing here says what the environment *contains*. The agent is a process
+//! that the launch put inside the environment, so its own `environ` **is** the
+//! environment. Targets are built from it (see [`crate::agent`]) rather than
+//! from a map that somebody has to copy into `runner.json`.
 //!
 //! That is sound for the cache because a consumer names the runner *target*,
-//! whose hashout is one of its hashed inputs — so whatever the runner provides
-//! is already in the consumer's cache key by construction. A declared copy
-//! would add a second thing to keep in sync with the first, and re-deriving the
-//! environment somewhere it is not is exactly the drift the fingerprint exists
-//! to catch.
+//! whose hashout is one of its hashed inputs. So whatever the runner provides
+//! is already in the consumer's cache key. A declared copy would be a second
+//! thing to keep in sync with the first, and the two could drift apart.
 //!
-//! The consequence is worth stating: **a plugin that only wants agent mode
-//! needs no runner code at all.** It writes a `runner.json` naming `session`
-//! with the right `launch` prefix, and the mechanics — descriptor passing,
-//! cancellation, signal fidelity, session pooling — are shared. A plugin only
-//! writes its own runner when it has a lifecycle of its own to manage, which is
-//! why the OCI runner exists and the devenv one does not.
+//! So **a plugin that only wants agent mode needs no runner code at all.** It
+//! writes a `runner.json` naming `session` with the right `launch` prefix. The
+//! descriptor passing, the cancellation, the signal handling and the session
+//! pooling are shared. A plugin only writes its own runner when it has a
+//! lifecycle of its own to manage: the OCI plugin does, the devenv one does
+//! not.
 
 use crate::SpecRewrite;
 use crate::agent::{AGENT_SUBCOMMAND, CLIENT_SUBCOMMAND, SOCK_ENV};
@@ -59,10 +57,10 @@ use std::time::{Duration, Instant};
 
 /// How long to wait for a freshly-launched agent to answer.
 ///
-/// A cold `devenv shell` evaluates nix, which is minutes on an empty store —
-/// hence generous. It is a backstop against a launch command that will never
-/// answer, not a latency budget; the cancellation token is what a user's Ctrl-C
-/// travels through.
+/// It is long because a cold `devenv shell` evaluates nix, which takes minutes
+/// on an empty store. It only stops a launch command that will never answer. A
+/// user's Ctrl-C does not wait for it: that arrives through the cancellation
+/// token.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// How much of the launch command's output to keep for a failure message.
@@ -75,7 +73,7 @@ pub struct SessionConfig {
     /// argv that runs a command inside the environment. The agent invocation is
     /// appended to it.
     pub launch: Vec<String>,
-    /// Working directory for the *launch* command — not for targets, which get
+    /// Working directory for the *launch* command, not for targets, which get
     /// their own sandbox cwd from the request. `devenv shell` resolves its
     /// environment relative to where it runs, so a runner target that is not in
     /// the devenv root has to say where the root is.
@@ -83,15 +81,15 @@ pub struct SessionConfig {
     /// Absolute, or relative to the workspace root, which it may not leave: a
     /// `runner.json` with a relative one names no machine's path.
     ///
-    /// Unset means `/`, never the directory heph was invoked from: that would
-    /// make the environment the launch enters depend on where the user stood,
-    /// in no key.
+    /// Unset means `/`, never the directory heph was invoked from. Otherwise
+    /// the environment the launch enters would depend on the user's working
+    /// directory, which is in no key.
     #[serde(default)]
     pub cwd: Option<String>,
     /// The *launch* command's whole environment, over `env_clear`.
     ///
     /// Not the targets' environment, which is whatever the launch then puts the
-    /// agent inside; this is what the launch needs to get there (`PATH` to find
+    /// agent inside. This is what the launch needs to get there (`PATH` to find
     /// `devenv`, `HOME` for nix's settings). **Hashed**: it lives in
     /// `runner.json`, so the runner target's hashout, and through it every
     /// consumer's key, covers it. Nothing of heph's own environment reaches the
@@ -105,11 +103,11 @@ struct Session {
     socket: PathBuf,
     /// The write end of the agent's stdin, held open for the session's life.
     ///
-    /// This is the parent-death channel, and it is the only teardown that works
-    /// unconditionally: the OS closes descriptors at process exit whether or
-    /// not destructors run, so the agent sees EOF and exits even when heph
-    /// panics, calls `process::exit`, or is `SIGKILL`ed. `shutdown` is the
-    /// tidy path; this is the one that cannot be skipped.
+    /// It tells the agent that heph is gone, and it is the only teardown that
+    /// always works. The OS closes descriptors at process exit whether or not
+    /// destructors run, so the agent sees EOF and exits even when heph panics,
+    /// calls `process::exit`, or is `SIGKILL`ed. `shutdown` is the normal
+    /// teardown, but it can be skipped.
     _keepalive: Option<std::process::ChildStdin>,
     pgid: i32,
 }
@@ -127,10 +125,9 @@ impl Drop for Session {
 /// Sessions, keyed by `(runner address, fingerprint)`.
 ///
 /// Not the fingerprint alone. It is author-supplied in a hand-written runner,
-/// so two unrelated runners declaring the same string would otherwise share one
-/// environment — and the second one's targets would run somewhere the build
-/// never described. Keying on the address too costs nothing and removes the
-/// class.
+/// so two unrelated runners that declare the same string would share one
+/// environment. The second one's targets would then run somewhere the build
+/// never described.
 type SessionKey = (String, String);
 
 /// One lazily-started session, behind a per-key async lock.
@@ -155,13 +152,13 @@ pub struct SessionRunner {
     /// The directory under which this user's private socket directory is
     /// made: [`SOCKET_ROOT`] outside tests. See [`socket_path`].
     socket_root: PathBuf,
-    /// One slot per key, so two targets racing to first-use the same session
-    /// start one agent rather than two — while two *different* sessions still
+    /// One slot per key. Two targets that need the same new session at once
+    /// start one agent rather than two, while two *different* sessions still
     /// start concurrently.
     ///
-    /// The slot holds `None` after a failed start rather than a cached error: a
-    /// transient failure (a network blip during nix evaluation) must not
-    /// poison every remaining target in the process.
+    /// The slot holds `None` after a failed start rather than a cached error. A
+    /// transient failure (a network error during nix evaluation) must not fail
+    /// every remaining target in the process.
     slots: Mutex<HashMap<SessionKey, SessionSlot>>,
     /// Every agent this runner has started, for [`ExecRunner::shutdown`].
     live: Mutex<Vec<Live>>,
@@ -235,32 +232,31 @@ impl SessionRunner {
         let (program, args) = build_launch_argv(cfg, &exe, &socket)
             .with_context(|| format!("runner {}", ctx.addr))?;
 
-        // `std::process::Command`, not `proc_exec`, and the reason is the whole
-        // shape of this function.
+        // `std::process::Command`, not `proc_exec`, which would deadlock on
+        // exit.
         //
         // `proc_exec`'s only public wait is `spawn_wait`, which parks a blocking
         // task for the child's whole life. A session agent outlives every
-        // request, so that task never completes — and tokio's runtime shutdown
+        // request, so that task never completes. tokio's runtime shutdown
         // *joins* blocking threads, so the runtime would wait for the agent
-        // while the agent waits to be killed by teardown. That is a deadlock on
-        // exit, and it is not fixable by ordering: by the time the runtime is
-        // shutting down, `Engine::drop` has already run.
+        // while the agent waits to be killed by teardown. Another order does
+        // not fix it: by the time the runtime is shutting down, `Engine::drop`
+        // has already run.
         //
-        // `has_exited` is non-blocking and needs no thread at all, which
-        // removes the dependency entirely.
+        // `has_exited` is non-blocking and needs no thread at all.
         let mut cmd = launch_command(cfg, &cwd, &program, &args, &socket);
         cmd
-            // Piped, emphatically not inherited. An inherited descriptor makes
-            // the agent a co-owner of heph's own stdout and stderr, and the
-            // agent outlives the request that started it — so anything reading
-            // heph's output to EOF waits on the *agent*, forever. That is a
-            // hang with no error; it cost a 30-minute CI timeout to find.
+            // Piped, and never inherited. An inherited descriptor makes the
+            // agent a co-owner of heph's own stdout and stderr, and the agent
+            // outlives the request that started it. Anything that reads heph's
+            // output to EOF would then wait on the *agent*, forever and with
+            // no error.
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            // The parent-death channel. heph holds the write end; the agent
-            // reads it and exits on EOF. The OS closes descriptors at process
-            // exit whether or not destructors run, so this survives a panic, a
-            // `process::exit`, and a `SIGKILL` — none of which any teardown
+            // Tells the agent that heph is gone. heph holds the write end; the
+            // agent reads it and exits on EOF. The OS closes descriptors at
+            // process exit whether or not destructors run. So this works after
+            // a panic, a `process::exit` and a `SIGKILL`, which no teardown
             // hook would see.
             .stdin(std::process::Stdio::piped());
         hproc::descriptors::pass_only_stdio(&mut cmd);
@@ -278,7 +274,7 @@ impl SessionRunner {
             Ok(())
         };
         // SAFETY: `pre_exec`'s contract is that the closure be
-        // async-signal-safe. This one is a single `setsid` — no allocation, no
+        // async-signal-safe. This one is a single `setsid`: no allocation, no
         // locks, nothing that can deadlock against a lock held across the fork.
         unsafe { cmd.pre_exec(new_session) };
 
@@ -296,10 +292,10 @@ impl SessionRunner {
         let pgid = child.id() as i32;
         let keepalive = child.stdin.take();
 
-        // Drained continuously, not just on failure: a piped agent that fills
-        // the pipe blocks in `write(2)`, so reading only on failure would
-        // deadlock exactly the environments that are chatty at startup. The
-        // tail is bounded — this is a diagnostic, not a log.
+        // Drained continuously, not just on failure. An agent that fills the
+        // pipe blocks in `write(2)`, so reading only on failure would deadlock
+        // an environment that prints a lot at startup. The tail is bounded,
+        // because this is a diagnostic and not a log.
         let tail = Arc::new(Mutex::new(String::new()));
         for stream in [
             child.stdout.take().map(TailSource::Out),
@@ -402,8 +398,9 @@ fn build_launch_argv(
         .next()
         .ok_or_else(|| anyhow::anyhow!("empty `launch` argv"))?;
     // Refused here rather than left to `execvp`, which would search libc's
-    // default path and report a bare `No such file or directory` for a program
-    // that is on the user's `PATH` — pointing at the tool, not at the cause.
+    // default path. It would report a bare `No such file or directory` for a
+    // program that is on the user's `PATH`, and so blame the tool instead of
+    // the missing `PATH`.
     if !head.contains('/') && !cfg.launch_env.contains_key("PATH") {
         anyhow::bail!(
             "the `launch` program {head:?} is a bare name, but `launch_env` declares no PATH to \
@@ -449,8 +446,8 @@ fn launch_dir(workspace_root: &Path, cwd: Option<&str>) -> anyhow::Result<PathBu
 
 /// The launch `Command`'s argv, cwd and environment.
 ///
-/// `env_clear`, then the config's `launch_env`, then [`SOCK_ENV`] last so a
-/// config cannot point the agent at another socket; `cwd` is [`launch_dir`]'s.
+/// `env_clear`, then the config's `launch_env`, then [`SOCK_ENV`] last, so a
+/// config cannot point the agent at another socket. `cwd` is [`launch_dir`]'s.
 /// Nothing of heph's own environment or working directory gets through: see the
 /// module docs for why that would be a cache leak.
 fn launch_command(
@@ -487,8 +484,8 @@ fn launch_output(tail: &Arc<Mutex<String>>) -> String {
     }
 }
 
-/// The launch argv, for a diagnostic — re-read from the config rather than
-/// threaded through, since this is a cold error path.
+/// The launch argv, for a diagnostic. It is read from the config again rather
+/// than passed down, since this path only runs on an error.
 fn cfg_launch_hint(ctx: &RunnerCtx<'_>) -> Vec<String> {
     SessionConfig::deserialize(ctx.config)
         .map(|c| c.launch)
@@ -497,10 +494,10 @@ fn cfg_launch_hint(ctx: &RunnerCtx<'_>) -> Vec<String> {
 
 /// Where agent sockets go.
 ///
-/// Not heph's home: its depth is wherever the user keeps the repository, and
-/// `sun_path` is 104 bytes on macOS (108 on Linux) — a nested worktree is
+/// Not heph's home: its depth depends on where the user keeps the repository.
+/// `sun_path` is 104 bytes on macOS (108 on Linux), and a nested worktree is
 /// enough to overflow it. Not `$TMPDIR` either: a macOS one is
-/// `/var/folders/xy/<~30 chars>/T/`, most of the budget on its own, and it is
+/// `/var/folders/xy/<~30 chars>/T/`, which uses most of those bytes, and it is
 /// absent in a plugin's environment. A literal `/tmp` is short, present, and
 /// the same on every supported platform.
 ///
@@ -512,14 +509,14 @@ fn cfg_launch_hint(ctx: &RunnerCtx<'_>) -> Vec<String> {
 /// [`private_socket_path`], for the same reasons.
 pub const SOCKET_ROOT: &str = "/tmp";
 
-/// macOS `sun_path` is 104 bytes, Linux 108; the smaller is the budget, so the
-/// behavior is the same on both.
+/// macOS `sun_path` is 104 bytes, Linux 108. The smaller is the limit
+/// everywhere, so the behavior is the same on both.
 pub const SUN_PATH_MIN: usize = 104;
 
 /// The socket named `name`, in this user's private (`0700`) directory under
-/// `root` — [`SOCKET_ROOT`] outside tests — created if missing and vetted if
-/// not. Refused, naming the limit, when the path would not fit `sun_path` on
-/// every supported platform: never truncated.
+/// `root`, which is [`SOCKET_ROOT`] outside tests. The directory is created if
+/// missing and vetted if not. A path that would not fit `sun_path` on every
+/// supported platform is refused, naming the limit, and never truncated.
 pub fn private_socket_path(root: &Path, name: &str) -> anyhow::Result<PathBuf> {
     socket_path(root, name)
 }
@@ -540,8 +537,8 @@ fn socket_path(root: &Path, name: &str) -> anyhow::Result<PathBuf> {
     Ok(socket)
 }
 
-/// Checked rather than discovered as an `ENAMETOOLONG` from `bind`, or — worse
-/// on some libcs — a silent truncation that makes two sessions share a socket.
+/// Checked rather than left to `bind`, which fails with `ENAMETOOLONG` or, on
+/// some libcs, silently truncates the path so that two sessions share a socket.
 fn fits_sun_path(socket: &Path) -> bool {
     socket.as_os_str().as_encoded_bytes().len() < SUN_PATH_MIN
 }
@@ -593,11 +590,10 @@ fn has_exited(pid: i32) -> rustix::io::Result<bool> {
 
 /// Wait for the agent to start answering.
 ///
-/// Polls rather than watching the directory, because the interesting failure is
-/// the launch command dying, not the file appearing late. Cancellation is
-/// checked every tick: a cold environment start is the single most likely
-/// moment for a user to press Ctrl-C, and a timeout alone would ignore it for
-/// minutes.
+/// Polls rather than watching the directory, because it must also notice that
+/// the launch command died. Cancellation is checked every tick: a user is most
+/// likely to press Ctrl-C during a cold environment start, and a timeout alone
+/// would ignore it for minutes.
 async fn await_socket(
     socket: &Path,
     agent: i32,
@@ -618,11 +614,9 @@ async fn await_socket(
         // Checked *after* the connect, so an agent that started and exited in
         // the same tick is still noticed as started.
         //
-        // This is the difference between "the container image cannot run the
-        // agent" reported in a second and a build that looks hung for the whole
-        // handshake window. The launch command's own output is already on
-        // heph's stderr — it inherits it — so the message points there rather
-        // than trying to recover it.
+        // Without this check, an agent that cannot run in its container image
+        // looks like a hung build until `HANDSHAKE_TIMEOUT`. The message
+        // carries the end of the launch command's own output, from `tail`.
         //
         // Seen without reaping it: its number is on `live` for a `shutdown` to
         // signal, and `end_failed_launch` has yet to kill its group.
@@ -663,8 +657,8 @@ impl ExecRunner for SessionRunner {
     }
 
     /// The environment is the agent's `environ`, which this process cannot see.
-    /// The agent composes the final `PATH` from what the client forwards; a
-    /// fallback reinstated here would arrive ahead of it.
+    /// The agent composes the final `PATH` from what the client forwards. A
+    /// fallback added here would come ahead of the environment's own `PATH`.
     fn supplies_environment(&self) -> bool {
         true
     }
@@ -684,8 +678,8 @@ impl ExecRunner for SessionRunner {
     /// Kill every agent this runner started.
     ///
     /// The sessions are also behind `slots`, but teardown runs from `Drop` and
-    /// cannot await the per-key async lock those sit behind — hence the flat
-    /// `live` list, which a synchronous caller can take.
+    /// cannot await the per-key async lock of a slot. A synchronous caller can
+    /// take the flat `live` list.
     fn shutdown(&self) {
         let Ok(mut live) = self.live.lock() else {
             return;
@@ -722,8 +716,8 @@ impl ExecRunner for SessionRunner {
         rewrite.args = args;
         rewrite.program = exe;
 
-        // The one control value that rides the environment; the agent strips
-        // this exact key before `execve`.
+        // The one control value that is passed in the environment. The agent
+        // strips this exact key before `execve`.
         rewrite.env.retain(|(k, _)| k != SOCK_ENV);
         rewrite.env.push((
             OsString::from(SOCK_ENV),
@@ -783,8 +777,8 @@ mod tests {
         socket_path(root.path(), "ab12cd34-1000.sock").expect("reused");
     }
 
-    /// Caught here rather than as an `ENAMETOOLONG` from `bind` — or, on some
-    /// libcs, a silent truncation that makes two sessions share a socket.
+    /// Without this check, `bind` fails with `ENAMETOOLONG` or, on some libcs,
+    /// silently truncates the path so that two sessions share a socket.
     #[test]
     fn an_overlong_socket_path_is_refused_with_the_limit() {
         let deep = PathBuf::from(format!("/nonexistent/{}", "x".repeat(120)));
@@ -824,11 +818,13 @@ mod tests {
             .expect_err("an empty launch argv has no command to run");
     }
 
-    /// The launch sees the config's `launch_env` and the socket, and nothing of this
-    /// process's environment (issue #580). Run for real through `/usr/bin/env`
-    /// rather than read back from the `Command`, which cannot say whether it
-    /// was cleared. The test process always has `PATH` and `HOME`, so their
-    /// absence is the proof.
+    /// The launch sees the config's `launch_env` and the socket, and nothing of
+    /// this process's environment. Otherwise targets would get variables of the
+    /// host that are in no key: https://github.com/hephbuild/heph/issues/580
+    ///
+    /// Run for real through `/usr/bin/env` rather than read back from the
+    /// `Command`, which cannot say whether it was cleared. The test process
+    /// always has `PATH` and `HOME`, so their absence is the proof.
     #[test]
     fn the_launch_gets_its_declared_env_and_nothing_inherited() {
         assert!(
@@ -862,7 +858,7 @@ mod tests {
         );
     }
 
-    /// `launch_env` is optional, so a `runner.json` written before it still
+    /// `launch_env` is optional, so an older `runner.json` without it still
     /// parses.
     #[test]
     fn a_config_without_launch_env_parses() {
@@ -873,8 +869,8 @@ mod tests {
 
     /// A bare launch program with no declared `PATH` would be searched for on
     /// libc's default path and fail as a bare ENOENT. It is refused up front,
-    /// naming the cause — the case a `runner.json` written before `launch_env`
-    /// hits first.
+    /// naming the cause. An older `runner.json` without `launch_env` hits this
+    /// first.
     #[test]
     fn a_bare_launch_program_without_a_declared_path_is_refused_with_the_cause() {
         let cfg = SessionConfig {
@@ -918,8 +914,8 @@ mod tests {
         }
     }
 
-    /// A launch that failed was waited for, so its number may be a stranger's
-    /// by the time heph shuts down: `shutdown` no longer has it to signal.
+    /// A launch that failed was waited for, so its number may belong to another
+    /// process by the time heph shuts down. `shutdown` must not signal it.
     #[tokio::test]
     async fn a_failed_launch_leaves_no_number_to_signal() {
         for (how, then) in [("exits", "exit 3"), ("is cancelled", "exec /bin/cat")] {

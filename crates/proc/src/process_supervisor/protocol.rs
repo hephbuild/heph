@@ -7,10 +7,10 @@ use std::path::PathBuf;
 ///   * `TRACK <pgid>\n`     — register child pgid for SIGKILL on EOF
 ///   * `UNTRACK <pgid>\n`   — release a pgid
 ///   * `FUSEROOT <path>\n`  — register a sandboxfuse root dir; on EOF
-///     the supervisor force-umounts `<path>/lower` so wedged FUSE mounts
-///     don't survive a crash.
+///     the supervisor force-umounts `<path>/lower`, so that a stuck FUSE
+///     mount does not survive a crash.
 ///
-/// Keep it small and parse-free at runtime so the supervisor can stay tiny.
+/// Keep it small and simple to parse, so that the supervisor stays small.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Msg {
     Track(i32),
@@ -23,10 +23,9 @@ impl Msg {
         match self {
             Msg::Track(p) => format!("TRACK {p}\n"),
             Msg::Untrack(p) => format!("UNTRACK {p}\n"),
-            // Paths with newlines would break the line protocol. We
-            // never produce such paths (sandboxfuse root is derived
-            // from `home_dir`, which the engine controls), so reject
-            // them defensively at encode time via a debug assert.
+            // A path with a newline would break the line protocol. The
+            // engine derives the sandboxfuse root from `home_dir`, which
+            // it controls, so a debug assert is enough.
             Msg::FuseRoot(path) => {
                 debug_assert!(!path.to_string_lossy().contains('\n'));
                 format!("FUSEROOT {}\n", path.display())
