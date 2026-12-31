@@ -21,6 +21,14 @@ use std::path::{Path, PathBuf};
 /// same number refuse a correct environment, or share a result between two
 /// different ones. A change to what is dropped, stripped, replaced or hashed
 /// takes a new number.
+///
+/// A plugin has its own copy of this module, and a plugin that was built once
+/// loads forever. So:
+///
+/// - heph keeps every version that it shipped, and applies the one of the
+///   recorded hashes.
+/// - A plugin records with a new version only if heph has the protocol feature
+///   that came with it. An older heph refuses a version that it does not know.
 pub const RULE_VERSION: u32 = 1;
 
 /// Variables that differ per user or machine by nature.
@@ -63,6 +71,9 @@ pub struct Config {
     /// Names that stay with their exact value, whatever the rest of the rule
     /// says. No hash covers them, so the caller must record the names itself.
     pub keep: BTreeSet<OsString>,
+    /// Names that stay with their exact value too, but the hashes cover that
+    /// value. `keep` wins for a name in both.
+    pub exact: BTreeSet<OsString>,
     /// A variable that names one of these is dropped. Empty and relative paths
     /// are ignored, and so are `/`, `/nix` and `/tmp`.
     pub folders: Vec<Folder>,
@@ -189,6 +200,7 @@ struct Form {
 pub struct Normalizer {
     drop: BTreeSet<OsString>,
     keep: BTreeSet<OsString>,
+    exact: BTreeSet<OsString>,
     /// Longest first, so that a folder inside another one wins.
     forms: Vec<Form>,
 }
@@ -216,6 +228,7 @@ impl Normalizer {
         Self {
             drop,
             keep: config.keep,
+            exact: config.exact,
             forms,
         }
     }
@@ -231,7 +244,7 @@ impl Normalizer {
         let mut dropped = BTreeMap::new();
         let mut dropped_path_entries = Vec::new();
         for (name, value) in given {
-            if self.keep.contains(&name) {
+            if self.keep.contains(&name) || self.exact.contains(&name) {
                 env.insert(name, value);
                 continue;
             }
@@ -676,6 +689,7 @@ mod tests {
                 label: "home",
                 path: "/home/al".into(),
             }],
+            ..Config::default()
         });
         let vars = env(&[
             ("LISTED", "x"),
@@ -694,6 +708,41 @@ mod tests {
             out.hashes.compare(&other.hashes).expect("same version"),
             Difference::default()
         );
+    }
+
+    #[test]
+    fn an_exact_name_stays_unchanged_and_its_whole_value_is_hashed() {
+        let names = ["LISTED", "SHELL", "GOPATH", "PATH", "FLAGS"];
+        let rule = Normalizer::new(Config {
+            drop: [os("LISTED")].into(),
+            exact: names.map(os).into(),
+            folders: vec![Folder {
+                label: "home",
+                path: "/home/al".into(),
+            }],
+            ..Config::default()
+        });
+        let before = [
+            ("LISTED", "x"),
+            ("SHELL", "/bin/zsh"),
+            ("GOPATH", "/home/al/go"),
+            ("PATH", "/home/al/bin:/bin"),
+            ("FLAGS", "-frandom-seed=a -g"),
+        ];
+        let out = rule.normalize(env(&before));
+        assert_eq!(out.env, env(&before).into_iter().collect());
+
+        let after = rule.normalize(env(&[
+            ("LISTED", "y"),
+            ("SHELL", "/bin/sh"),
+            ("GOPATH", "/home/al/other"),
+            ("PATH", "/home/al/other:/bin"),
+            ("FLAGS", "-frandom-seed=b -g"),
+        ]));
+        let difference = out.hashes.compare(&after.hashes).expect("same version");
+        let mut sorted = names.map(os);
+        sorted.sort();
+        assert_eq!(difference.changed, sorted);
     }
 
     #[test]

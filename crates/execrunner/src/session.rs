@@ -109,6 +109,12 @@ pub struct SessionConfig {
     /// such a change.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub launch_pass_env: BTreeSet<String>,
+    /// Variables that targets get with their exact value, also if it names one of
+    /// [`drop_folders`](Self::drop_folders). Needs
+    /// [`recorded_env`](Self::recorded_env), which has the hash of that value, so
+    /// the value is in the key and is compared.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub declared_pass_env: BTreeSet<String>,
     /// Variables that targets get from the host if the environment does not set
     /// them. Only the names are in a key, also if the environment sets a value.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -498,10 +504,16 @@ impl SessionRunner {
         launch_only: Vec<(OsString, OsString)>,
         handoff: Option<&Handoff>,
     ) -> anyhow::Result<Option<Plan>> {
-        anyhow::ensure!(
-            cfg.recorded_env.is_some() || (cfg.drop_env.is_empty() && cfg.drop_folders.is_empty()),
-            "the session's `drop_env` and `drop_folders` have an effect only with `recorded_env`"
-        );
+        for (field, empty) in [
+            ("declared_pass_env", cfg.declared_pass_env.is_empty()),
+            ("drop_env", cfg.drop_env.is_empty()),
+            ("drop_folders", cfg.drop_folders.is_empty()),
+        ] {
+            anyhow::ensure!(
+                empty || cfg.recorded_env.is_some(),
+                "the session's `{field}` has an effect only with `recorded_env`"
+            );
+        }
         let asks = cfg.recorded_env.is_some()
             || !(cfg.launch_pass_env.is_empty() && cfg.runtime_pass_env.is_empty());
         if !asks {
@@ -536,6 +548,7 @@ impl SessionRunner {
             Check {
                 recorded,
                 drop: cfg.drop_env.clone(),
+                exact: cfg.declared_pass_env.clone(),
                 ca_vars: machine
                     .map(|machine| machine.vars().clone())
                     .unwrap_or_default()
@@ -1178,8 +1191,8 @@ mod tests {
         let old = r#"{"launch":["/usr/bin/env"],"cwd":null,"launch_env":{"A":"1"}}"#;
         let new = concat!(
             r#"{"launch":["/usr/bin/env"],"cwd":null,"launch_env":{"A":"1"},"#,
-            r#""launch_pass_env":["HOME","PATH"],"runtime_pass_env":["PGHOST"],"#,
-            r#""drop_env":["SHLVL"],"#,
+            r#""launch_pass_env":["HOME","PATH"],"declared_pass_env":["GOPATH"],"#,
+            r#""runtime_pass_env":["PGHOST"],"drop_env":["SHLVL"],"#,
             r#""drop_folders":["project","heph","home","temp","$STATE"],"#,
             r#""recorded_env":{"version":1,"vars":{"CFLAGS":"ab12"}}}"#,
         );

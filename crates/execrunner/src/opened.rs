@@ -113,6 +113,8 @@ impl RecordedEnv {
 pub(crate) struct Check {
     pub(crate) recorded: RecordedEnv,
     pub(crate) drop: BTreeSet<String>,
+    /// Names whose exact value is compared, and given to targets.
+    pub(crate) exact: BTreeSet<String>,
     /// Names of CA variables. They are not compared, because a CA of this machine
     /// must not decide whether a session opens. A value that the environment sets
     /// stays.
@@ -210,6 +212,7 @@ impl Check {
         let rule = Normalizer::new(Config {
             drop,
             keep,
+            exact: self.exact.iter().map(OsString::from).collect(),
             folders: folders.collect(),
         });
         let now = rule.normalize(opened);
@@ -384,6 +387,7 @@ mod tests {
         Check {
             recorded: RecordedEnv::new(&hashes).expect("utf-8"),
             drop: BTreeSet::new(),
+            exact: BTreeSet::new(),
             ca_vars: BTreeSet::new(),
             folders: Vec::new(),
             folders_of: Vec::new(),
@@ -470,6 +474,25 @@ mod tests {
         };
         let got = plan.apply(opened).expect("no check");
         assert_eq!(got, env(&[("PATH", "/env/bin")]), "without recorded names");
+    }
+
+    /// Its value is in the key. Without the comparison, a file that the runner
+    /// target does not declare changes it under the same key.
+    #[test]
+    fn a_declared_variable_that_names_a_folder_reaches_targets_and_is_compared() {
+        let plan = || {
+            let mut plan = checked(&[("A", "1"), ("GOPATH", "/home/al/go")]);
+            let check = plan.check.as_mut().expect("check");
+            check.exact = names(&["GOPATH"]);
+            check.folders = vec!["/home/al".into()];
+            plan
+        };
+        let opened = env(&[("A", "1"), ("GOPATH", "/home/al/go")]);
+        assert_eq!(plan().apply(opened.clone()).expect("accepted"), opened);
+
+        let changed = env(&[("A", "1"), ("GOPATH", "/home/al/other")]);
+        let err = plan().apply(changed).expect_err("refused").to_string();
+        assert!(err.contains("\n  changed: GOPATH\n"), "{err}");
     }
 
     #[test]
