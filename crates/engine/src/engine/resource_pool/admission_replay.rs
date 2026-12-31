@@ -1,10 +1,10 @@
 //! `admission_replay`: what the admission rule buys over strict FIFO, and what
 //! an admission event costs under the lane mutex, measured on the real pool.
 //!
-//! `#[ignore]`d: this is an instrument, not a test. It asserts only enough to
-//! know it measured the right thing (nothing is granted past a capacity, every
-//! queue drains, each timed event was the event it is named after) and its
-//! output is tables a human reads. Run it deliberately:
+//! `#[ignore]`d: this is an instrument, not a test. Its output is tables a
+//! human reads. It asserts only enough to know it measured the right thing:
+//! nothing is granted past a capacity, every queue drains, and each timed
+//! event was the event it is named after. Run it by hand:
 //!
 //! ```text
 //! cargo test --release -p engine --lib admission_replay -- --ignored --nocapture
@@ -17,32 +17,31 @@
 //!
 //! # Why it exists
 //!
-//! The rule's gains (hand-off, first fit, a head overtaken by at most
-//! `PATIENCE` times its need and `PATIENCE_POOLS` times the pool) were
-//! predicted by a Python discrete-event model, which is not the pool. This
-//! replays that model's workloads through [`ResourcePool`] itself, so the
-//! numbers are the rule as it is written.
+//! The rule is hand-off, first fit, and a head overtaken by at most
+//! `PATIENCE` times its need and `PATIENCE_POOLS` times the pool. A Python
+//! discrete-event model predicts its gains, but that model is not the pool.
+//! This replays the model's workloads through [`ResourcePool`] itself, so the
+//! numbers are those of the rule as it is written.
 //!
 //! # The replay
 //!
-//! Under tokio's paused clock, on one thread. A run is a task: its arrival is
-//! the `acquire` call, it sleeps its duration once granted, drops the grant,
-//! and **only then** makes its dependents arrive, as the engine does (the
-//! release is handed off and walked before a dependent exists). Each arrival
+//! Under tokio's paused clock, on one thread. A run is a task. Its arrival is
+//! the `acquire` call. Once granted, it sleeps its duration and drops the
+//! grant. **Only then** do its dependents arrive, as in the engine: the
+//! release is handed off and walked before a dependent exists. Each arrival
 //! is judged alone, in the order the workload lists it.
 //!
-//! The baseline is strict FIFO, ported here from the pool as it was before
-//! the rule ([`Fifo`]); the production pool has no switch. Both sides replay
-//! the same runs: a workload is a function of its seed.
+//! The baseline is strict FIFO, implemented here ([`Fifo`]) because the
+//! production pool has no switch for it. Both sides replay the same runs: a
+//! workload is a function of its seed.
 //!
 //! Workloads: the model's six, its three whole-pool situations, and two
-//! families the model could not express because it never had more than six
-//! shapes:
+//! families the model cannot express because it has at most six shapes:
 //!
 //! - **mixed widths, N shapes**: the first workload's runs, unchanged, where
 //!   each run also takes a distinct amount of a pool that never fills. What
 //!   competes for cpu is identical, so the difference from the first row is
-//!   what distinct shapes cost: a hand-off needs a waiter of the same shape,
+//!   what distinct shapes cost. A hand-off needs a waiter of the same shape,
 //!   and a walk tests 64 classes per event.
 //! - **needle, N shapes**: half the runs are one narrow shape, the rest are
 //!   wide runs spread over the other shapes, so the class that fits a gap is 1
@@ -54,10 +53,9 @@
 //!   brackets. `per seed` is the best and worst paired change; `slower` counts
 //!   the seeds where the pool lost to FIFO. A mean change inside the per-seed
 //!   range of a row that should be 0 is noise.
-//! - Utilization is cpu-seconds held by grants a run task actually had, from
-//!   the instant it observed the grant to the instant it dropped it, over
-//!   capacity times wall. A head being waited for holds nothing and counts
-//!   for nothing.
+//! - Utilization is the cpu-seconds held by run tasks, over capacity times
+//!   wall. A task holds a grant from the instant it observes the grant to the
+//!   instant it drops it. A waiting head holds nothing and counts for nothing.
 //! - The grant shares are [`Reservation::admitted`]. A slot handed to the
 //!   oldest waiter reads `head`, not `hand-off`, so `hand-off` undercounts
 //!   releases that needed no walk.
@@ -425,10 +423,9 @@ impl From<Admitted> for Kind {
     }
 }
 
-/// Strict FIFO, as the pool admitted before the rule (`enqueue`,
-/// `grant_chain`, `release` and `cancel` of 60529218): the head waits until
-/// everything it needs fits, and nothing behind it is admitted meanwhile. An
-/// arrival is granted at once only when nobody waits.
+/// Strict FIFO, the baseline: the head waits until everything it needs fits,
+/// and nothing behind it is admitted meanwhile. An arrival is granted at once
+/// only when nobody waits.
 #[derive(Debug)]
 struct Fifo {
     capacity: [u64; 2],
@@ -811,19 +808,18 @@ async fn replay(rule: Rule, cpus: u64, w: Workload, label: String) -> Outcome {
     out
 }
 
-/// A workload and what the spec's model predicted for it: the output of
-/// `admission-backfill-sim.py` and `admission-backfill-mem-sim.py` for the
-/// rule as built (sized patience 16, capped at 4 pools), mean of 10 seeds.
+/// A workload and what the Python model predicts for it, as the mean of 10
+/// seeds. The model runs the pool's rule: a patience of 16 times the need,
+/// capped at 4 pools.
 struct Case {
     name: &'static str,
     build: fn(&mut Rng) -> Workload,
     /// Wall-time change from strict FIFO on 8 and on 16 cpus, in percent.
     model: Option<(f64, f64)>,
     /// How long the marked run waits in the model, in seconds: under FIFO
-    /// and under the rule over the spec's 10 seeds, then the same over 200
-    /// seeds. The 10-seed means the spec quotes are 25 s above the 200-seed
-    /// ones under FIFO, where the wait has a closed form that agrees with the
-    /// 200.
+    /// and under the rule over 10 seeds, then the same over 200 seeds. Under
+    /// FIFO the 10-seed means are 25 s above the 200-seed ones. The wait has
+    /// a closed form there, and it agrees with the 200-seed means.
     model_wait: Option<[f64; 4]>,
 }
 

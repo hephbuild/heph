@@ -3,31 +3,30 @@
 //! Two tiers, both keyed on a *resolution key* rather than on the address alone:
 //!
 //! - **Per process**, so two hundred consumers of one credential cause one
-//!   acquisition. This matters: an `exec` source shelling out to a vendor CLI
-//!   costs the better part of a second.
+//!   acquisition. An `exec` source that runs a vendor CLI can take most of a
+//!   second.
 //! - **Across processes**, under `<home>/auth/` at mode `0700` with entries at
-//!   `0600`, so signing in once a day means signing in once a day. This is what
-//!   a cloud CLI's own session cache already is — heph is not inventing a mechanism, only
-//!   owning one.
+//!   `0600`, so a user who signs in once a day is not asked again by each
+//!   process. A cloud CLI's own session cache works the same way.
 //!
-//! No daemon. Same reasoning as the local build cache: a disk store plus the
-//! vendor CLIs' own caches already deliver the property people want.
+//! There is no daemon: a disk store and the vendor CLIs' own caches are enough,
+//! as for the local build cache.
 //!
-//! A credential declaring `persist = False` never reaches the disk tier, in
-//! either direction: its material, and what is derived from it
-//! (`Acquired::memory_only`), is neither written here nor read from here, so
-//! each process acquires it again. The caller decides that; this store only
-//! sees the `put`s it is handed. The root carries a `CACHEDIR.TAG` for the
-//! backup tools that honour one, and on macOS is excluded from Time Machine
-//! ([`exclude_from_backup`]). See "What is on disk" in `docs/CREDENTIALS.md`.
+//! The material of a credential that declares `persist = False` is neither
+//! written to the disk tier nor read from it. The same holds for what is derived
+//! from it (`Acquired::memory_only`). Each process acquires it again. The caller
+//! decides that; this store only sees the `put`s it is given.
+//!
+//! The root carries a `CACHEDIR.TAG` for the backup tools that honour one, and on
+//! macOS is excluded from Time Machine ([`exclude_from_backup`]). See "What is on
+//! disk" in `docs/CREDENTIALS.md`.
 //!
 //! # Two rules about what is written
 //!
 //! **Material with no expiry is never written to disk.** A one-hour session token
-//! cached for an hour is a convenience; a long-lived API token written to
-//! `<home>/auth/` is a durable secret at rest that nothing will ever clean up.
-//! The rule falls out anyway from a separate fact — material with no expiry has no
-//! defined cache lifetime — and the two reasons agree.
+//! can be cached for an hour. A long-lived API token written to `<home>/auth/`
+//! would be a durable secret on disk that nothing ever removes. Material with no
+//! expiry also has no defined cache lifetime.
 //!
 //! **The key covers the chosen source and the identity that acquired it**, not
 //! just the address. Two sources of one credential yield different material, and
@@ -42,15 +41,15 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 /// misreading them: [`get`](CredentialStore::get) serves only this format,
 /// and the next `put` under the key replaces the old entry.
 ///
-/// 2: an entry records `derived_from`. A format-1 entry does not, so serving
-/// it would serve material derived under a credential since forgotten.
+/// 2: an entry records `derived_from`. A format-1 entry does not, so it could
+/// hold material derived under a credential that was forgotten later.
 const STORE_FORMAT: u32 = 2;
 
-/// The version folded into every [`resolution_key`]. Held apart from
+/// The version folded into every [`resolution_key`]. It is separate from
 /// [`STORE_FORMAT`] so that a change to what an entry records does not move
-/// every key (`credential_keys_golden.rs` pins them): a moved key is a
-/// forced re-acquire, and a format bump already forces one by refusing the
-/// old entries.
+/// every key (`credential_keys_golden.rs` pins them). A moved key forces a new
+/// acquisition, and a format bump already forces one by refusing the old
+/// entries.
 ///
 /// The key names the entry's file, so an entry under another format's key is
 /// never found.
@@ -59,15 +58,15 @@ const STORE_FORMAT: u32 = 2;
 /// `k4` cache key.
 const KEY_FORMAT: u32 = 2;
 
-/// Material and its skew margin are the presenter seam's types: a presenter
+/// `hplugin` defines the material and its skew margin, because a presenter
 /// plugin reads the same `Material` the store writes.
 pub use hplugin::credential::{Material, SKEW_MARGIN};
 
 /// A hit on the disk tier.
 ///
-/// Carries the entry's **own** acquisition time, not the read time: the skew
-/// margin is a fraction of the material's lifetime, so substituting "now" would
-/// silently shrink it for exactly the entries that have been on disk longest.
+/// Carries the entry's **own** acquisition time, not the read time. The skew
+/// margin is a fraction of the material's lifetime, so the read time would
+/// silently shrink the margin, most of all for the oldest entries.
 #[derive(Debug)]
 pub struct Hit {
     pub material: Material,
@@ -82,7 +81,7 @@ pub struct Hit {
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Entry {
     format: u32,
-    /// The address, for `heph auth status` and for a human reading the directory.
+    /// The address, for `heph auth status` and for a person who reads the directory.
     addr: String,
     /// Which source produced this, for `heph auth explain`.
     source: String,
@@ -90,9 +89,9 @@ struct Entry {
     acquired_at: u64,
     material: Material,
     /// The addresses of every credential this material was derived under,
-    /// transitively, sorted: what [`CredentialStore::forget`] drops it with.
-    /// Defaulted only so `forget` still reads an older entry's `addr`; `get`
-    /// never serves one (see [`STORE_FORMAT`]).
+    /// transitively, sorted. [`CredentialStore::forget`] of any of them drops
+    /// this entry. It has a default only so `forget` can read an older entry's
+    /// `addr`. `get` never serves such an entry (see [`STORE_FORMAT`]).
     #[serde(default)]
     derived_from: Vec<String>,
 }
@@ -110,10 +109,9 @@ pub struct Forgotten {
 /// The resolution key an entry is stored under.
 ///
 /// Covers the address, the chosen source's configuration, and the keys of every
-/// credential that source itself needed. That last part is what stops a derived
-/// credential minted under one root identity from being served to a run holding
-/// another — the failure it prevents is a build silently acting as the wrong
-/// principal, which no amount of later auditing recovers from.
+/// credential that source itself needed. Without the last part, a derived
+/// credential minted under one root identity could be served to a run holding
+/// another. That build would silently act as the wrong principal.
 pub fn resolution_key(addr: &str, source_config: &str, parents: &[String]) -> String {
     use std::hash::{Hash as _, Hasher as _};
     let mut h = xxhash_rust::xxh3::Xxh3Default::new();
@@ -133,8 +131,8 @@ pub fn store_root(home: &Path) -> PathBuf {
 
 /// The store's stamp: [`store_root`]'s modification time, which every write
 /// and removal of an entry moves (entries are replaced, never rewritten in
-/// place). `None` when it does not exist. A remembered failure holds until it
-/// moves, as `heph auth login` moves it (D37).
+/// place). `None` when it does not exist. A remembered failure holds until the
+/// stamp moves, and `heph auth login` moves it.
 pub(crate) fn store_stamp(home: &Path) -> Option<SystemTime> {
     std::fs::metadata(store_root(home))
         .and_then(|m| m.modified())
@@ -143,12 +141,16 @@ pub(crate) fn store_stamp(home: &Path) -> Option<SystemTime> {
 
 /// The disk tier.
 ///
-/// A plain directory of `0600` JSON files under a `0700` directory. Deliberately
-/// **not** a keychain: there is no consent dialog to block an unattended agent, no
-/// dependency on a session bus a CI container does not have, and no re-prompt
-/// every time a locally built binary changes its code signature. It is also what
-/// the major cloud CLIs all do — and it is the choice that removes a
-/// per-platform divergence rather than creating one.
+/// A plain directory of `0600` JSON files under a `0700` directory. It is
+/// deliberately **not** a keychain:
+///
+/// - A keychain's consent dialog would block an unattended agent.
+/// - It needs a session bus, which a CI container does not have.
+/// - It would ask again each time a locally built binary changes its code
+///   signature.
+/// - It would differ between platforms. Plain files do not.
+///
+/// The major cloud CLIs all use plain files too.
 pub struct CredentialStore {
     root: PathBuf,
 }
@@ -177,11 +179,10 @@ impl CredentialStore {
 
     /// Where a key's files live until it is known whether they may be kept.
     ///
-    /// Named by pid, and swept of dead pids by the next `heph` that touches the
-    /// store — the same shape the scratch audit directories use. That is what
-    /// lets unbounded producer material exist at all without breaking the
-    /// no-expiry rule: the rule is against a durable secret at rest that nothing
-    /// will ever clean up, and this has a defined end.
+    /// Named by pid, as the scratch audit directories are. A later `heph` that
+    /// uses the store removes those of dead pids. So a producer's material with
+    /// no expiry can be staged here without breaking the rule that nothing may
+    /// leave a durable secret on disk: these files have a defined end.
     pub fn staged_files_dir(&self, key: &str) -> PathBuf {
         self.root
             .join("files")
@@ -192,8 +193,9 @@ impl CredentialStore {
 
     /// Remove staged files belonging to processes that are gone.
     ///
-    /// Best-effort and cheap: one `read_dir` plus a `kill(pid, 0)` per entry,
-    /// run once per process on the first staging.
+    /// Runs before each staging and at the end of [`sweep`](Self::sweep). It is
+    /// cheap: one `read_dir` plus a `kill(pid, 0)` per entry. Failures are
+    /// ignored.
     pub fn sweep_dead_staged(&self) {
         let live = self.root.join("files").join("live");
         let Ok(entries) = std::fs::read_dir(&live) else {
@@ -213,10 +215,10 @@ impl CredentialStore {
         }
     }
 
-    /// Move a key's staged files into their durable home.
+    /// Move a key's staged files to their durable place ([`files_dir`](Self::files_dir)).
     ///
-    /// Called only once the material is known to carry an expiry — which is the
-    /// point at which it is allowed to outlive this process.
+    /// Called only once the material is known to carry an expiry: only then may
+    /// it outlive this process.
     pub fn promote_staged(&self, key: &str) -> anyhow::Result<PathBuf> {
         self.ensure_root()?;
         let from = self.staged_files_dir(key);
@@ -233,18 +235,17 @@ impl CredentialStore {
     /// Create the store root at `0700`, tightening it if it already exists with
     /// looser permissions.
     ///
-    /// Tightening rather than trusting: a directory created by an older heph, or
-    /// by a `mkdir -p` in someone's setup script, would otherwise be world-readable
-    /// and nothing would ever say so.
+    /// Without the tightening, a directory created by an older heph, or by a
+    /// `mkdir -p` in a setup script, could stay world-readable with no warning.
     ///
-    /// It also carries a `CACHEDIR.TAG` ([`write_cachedir_tag`]), on every
-    /// OS, which borg, restic and GNU tar's `--exclude-caches` skip; and on
-    /// macOS it is marked so Time Machine, which ignores the tag, skips it
-    /// ([`exclude_from_backup`]). Both on every call: a root an older heph
-    /// made is marked the first time this one writes to it.
+    /// The root also carries a `CACHEDIR.TAG` ([`write_cachedir_tag`]) on every
+    /// OS, so borg, restic and GNU tar's `--exclude-caches` skip it. Time Machine
+    /// ignores the tag, so on macOS the root is also marked for it
+    /// ([`exclude_from_backup`]). Every call does both, so a root that an older
+    /// heph made is marked the first time this one writes to it.
     ///
-    /// Both go through one descriptor of the root, opened without following
-    /// a link: a root that is a link is used, but not marked.
+    /// Both use one descriptor of the root, opened without following a link. A
+    /// root that is a link is used, but not marked.
     pub fn ensure_root(&self) -> anyhow::Result<()> {
         ensure_private_dir(&self.root)?;
         match rustix::fs::open(
@@ -270,26 +271,25 @@ impl CredentialStore {
 
     /// Read a cached entry, if one exists and is still usable.
     ///
-    /// A malformed or unreadable entry is treated as absent, not as an error: the
-    /// worst case is one extra acquisition, and failing a build because a cache
-    /// file got truncated would be a poor trade.
+    /// A malformed or unreadable entry is treated as absent, not as an error. That
+    /// costs at most one extra acquisition, and a truncated cache file must not
+    /// fail a build.
     pub fn get(&self, key: &str, now: SystemTime) -> Option<Hit> {
         let path = self.entry_path(key);
         let entry = read_entry(&path)?;
-        // Past what a `SystemTime` holds is a malformed entry (R-I15).
+        // A time past what a `SystemTime` holds means a malformed entry.
         let acquired_at = UNIX_EPOCH.checked_add(Duration::from_secs(entry.acquired_at))?;
-        // An entry with no expiry should not be here at all (see `put`), but if
-        // one is — an older heph, a hand-written file — do not honour it: the rule
-        // is that unbounded material is not trusted across processes.
+        // `put` never writes an entry with no expiry, but an older heph or a
+        // person may have. Do not serve it: material with no expiry is not
+        // trusted across processes.
         if entry.material.expires_at.is_none() {
             drop(std::fs::remove_file(&path));
             return None;
         }
         if !entry.material.usable_at(now, acquired_at) {
             drop(std::fs::remove_file(&path));
-            // The entry's files go with it: they are the same material, and
-            // leaving them is exactly the durable-secret-at-rest this store's
-            // rules are written against.
+            // Remove the entry's files too. They are the same material, and
+            // would otherwise stay on disk as a durable secret.
             drop(std::fs::remove_dir_all(self.files_dir(key)));
             return None;
         }
@@ -303,9 +303,9 @@ impl CredentialStore {
 
     /// Whether any entry recorded under `addr`, under whichever key, is
     /// usable at `now`, as [`get`](Self::get) would judge it. Removes
-    /// nothing. For `heph auth status` and `explain`, which say the store
-    /// holds a credential's material when they cannot compute the key a run
-    /// would read it under; never for choosing an entry to serve.
+    /// nothing. This is for `heph auth status` and `explain`. They say that
+    /// the store holds a credential's material when they cannot compute the
+    /// key a run would read it under. Never choose an entry to serve with it.
     pub fn holds_usable(&self, addr: &str, now: SystemTime) -> bool {
         let Ok(entries) = std::fs::read_dir(&self.root) else {
             return false;
@@ -324,11 +324,11 @@ impl CredentialStore {
             })
     }
 
-    /// Read an entry only while it is before its **own** refresh point (R-D5):
-    /// what a refresher takes instead of running the source, when another
-    /// process or run already refreshed. An entry past its point is a miss
-    /// here, though [`get`](Self::get) may still serve it to a first fetch:
-    /// taking it would only re-arm the timer at once.
+    /// Read an entry only while it is before its **own** refresh point. A
+    /// refresher takes it instead of running the source, when another process
+    /// or run already refreshed. An entry past its point is a miss here, though
+    /// [`get`](Self::get) may still serve it to a first fetch. A refresher that
+    /// took such an entry would have to refresh again at once.
     pub fn get_fresher(&self, key: &str, now: SystemTime) -> Option<Hit> {
         let hit = self.get(key, now)?;
         let point =
@@ -336,10 +336,10 @@ impl CredentialStore {
         (now < point).then_some(hit)
     }
 
-    /// The stamp of one key's entry: its file's modification time, which a
-    /// `put` or a removal of **that** entry moves and no other entry's write
-    /// does. `None` when there is no entry. A failed refresh remembered on a
-    /// credential is held until this moves (R-I7).
+    /// The stamp of one key's entry: its file's modification time. A `put` or
+    /// a removal of **that** entry moves it, and no other entry's write does.
+    /// `None` when there is no entry. A failed refresh remembered on a
+    /// credential is held until this moves.
     pub fn entry_stamp(&self, key: &str) -> Option<SystemTime> {
         std::fs::metadata(self.entry_path(key))
             .and_then(|m| m.modified())
@@ -348,16 +348,16 @@ impl CredentialStore {
 
     /// Write an entry, if it may be written at all.
     ///
-    /// Returns whether it was persisted, so a caller can say so in
-    /// `heph auth explain` rather than leaving "why is this re-acquired every
-    /// time?" unanswerable.
+    /// Returns whether it was persisted, so `heph auth explain` can tell the user
+    /// why a credential is acquired again every time.
     ///
     /// An entry already holding identical material from the same source keeps
     /// the earlier of the two acquisition times, and is not rewritten when that
-    /// is its own (R-D5): the same token re-published must neither look newer
-    /// than it is, which would move its refresh point later, nor move the
-    /// entry's stamp. A changed `derived_from` is written, under the earlier
-    /// time: forgetting follows what the material was last derived under.
+    /// is its own. If the same token looked newer than it is, its refresh point
+    /// would move later. A rewrite would also move the entry's stamp. A changed
+    /// `derived_from` is written, under the earlier time, because
+    /// [`forget`](Self::forget) follows what the material was last derived
+    /// under.
     ///
     /// `derived_from` is the addresses of every credential the material was
     /// derived under, transitively, sorted and without duplicates.
@@ -401,17 +401,20 @@ impl CredentialStore {
     }
 
     /// Drop every cached entry for one credential, under any source or parent
-    /// identity. `heph auth login --force`, so the next build acquires from the
-    /// session it just signed in to rather than serving what the old one minted,
-    /// and `heph auth logout <addr>`. Returns what it removed.
+    /// identity. Returns what it removed. `heph auth logout <addr>` uses it, and
+    /// so does `heph auth login --force`: the next build must acquire from the
+    /// new session, not serve what the old one minted.
     ///
-    /// By the `addr` each entry records, because the key is a digest that also
-    /// covers the source and the parents, and every one of those is stale.
-    /// Material derived *under* this credential (another credential whose
-    /// source, or whose source's producer target, consumed it, directly or
-    /// through another) goes too, by the `derived_from` its entry records: it
-    /// was minted from what is being forgotten. One pass, since `derived_from`
-    /// is already transitive.
+    /// Entries are found by the `addr` they record. The key cannot find them: it
+    /// is a digest that also covers the source and the parents, and the entries
+    /// under every source and parent are stale.
+    ///
+    /// Material derived *under* this credential is removed too, by the
+    /// `derived_from` its entry records, because it was minted from what is
+    /// being forgotten. That is the material of another credential whose
+    /// source, or whose source's producer target, consumed this one, directly or
+    /// through another. One pass is enough, since `derived_from` is already
+    /// transitive.
     pub fn forget(&self, addr: &str) -> anyhow::Result<Forgotten> {
         let mut forgotten = Forgotten::default();
         let entries = match std::fs::read_dir(&self.root) {
@@ -462,11 +465,11 @@ impl CredentialStore {
         }
     }
 
-    /// Remove what no process can serve any more.
+    /// Remove what no process can serve.
     ///
     /// The store cannot tell which keys a workspace can still produce: a key
-    /// is a digest, and an entry records no parents. So this does not ask
-    /// whether anyone will want an entry, only whether anyone *could be
+    /// is a digest, and an entry does not record its parents' keys. So this does
+    /// not ask whether a run will want an entry, only whether a run *could be
     /// served* it, and removes:
     ///
     /// - an entry in this format that [`get`](Self::get) would refuse at `now`
@@ -483,10 +486,10 @@ impl CredentialStore {
     ///
     /// A key is removed only under its acquisition lock, taken through
     /// `try_lock` without waiting, and only once its entry has been read again
-    /// under that lock: an acquisition writes its entry and files under the
+    /// under that lock. An acquisition writes its entry and files under the
     /// same lock, so a fresh write is never mistaken for the stale one it
-    /// replaced. A key whose lock is held is skipped. Best-effort throughout:
-    /// a failure skips that name and is logged at debug.
+    /// replaced. A key whose lock is held is skipped. A failure skips that name
+    /// and is logged at debug.
     pub fn sweep<G>(
         &self,
         now: SystemTime,
@@ -592,8 +595,9 @@ fn keys_in(dir: &Path, key_of: impl Fn(&str) -> Option<&str>) -> Vec<String> {
 }
 
 /// Whether `s` has the shape [`resolution_key`] gives a key: sixteen lowercase
-/// hex digits. What the sweep removes is named only by such a key, so a stray
-/// name (`..json`, a directory someone made) can never steer a removal.
+/// hex digits. The sweep builds the paths it removes only from such a key, so a
+/// stray name (`..json`, a directory a user made) can never choose what is
+/// removed.
 fn is_resolution_key(s: &str) -> bool {
     s.len() == 16 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
@@ -620,8 +624,9 @@ pub(crate) fn unix_secs(t: SystemTime) -> u64 {
         .as_secs()
 }
 
-/// The extended attribute Time Machine reads to skip an item, and survives a
-/// move or a restore with: what `tmutil addexclusion` (without `-p`) sets.
+/// The extended attribute that makes Time Machine skip an item. It stays with
+/// the item through a move or a restore. `tmutil addexclusion` (without `-p`)
+/// sets the same one.
 #[cfg(target_os = "macos")]
 const BACKUP_EXCLUDE_XATTR: &str = "com.apple.metadata:com_apple_backup_excludeItem";
 
@@ -638,10 +643,10 @@ const BACKUP_EXCLUDE_VALUE: &[u8] = b"bplist00\x5f\x10\x11com.apple.backupd\x08\
     \0\0\0\0\0\0\0\x1c";
 
 /// Mark the directory open at `dir` (shown as `path`) so Time Machine leaves
-/// it out of backups, unless it already is: credential material, and the
+/// it out of backups, unless it is already marked. Credential material, and the
 /// vendor sign-in files beside it, must not be copied to a backup disk that
-/// outlives their expiry. Best-effort: a filesystem without extended
-/// attributes, or a refusal, is a warning, never a failure.
+/// keeps them after their expiry. A filesystem without extended attributes, or
+/// a refusal, is a warning, never a failure.
 #[cfg(target_os = "macos")]
 pub fn exclude_from_backup(dir: &impl std::os::fd::AsFd, path: &Path) {
     let mut held = [0u8; 64];
@@ -690,29 +695,33 @@ const CACHEDIR_TAG_BODY: &[u8] = b"Signature: 8a477f597d28d172789f06886806bc55\n
 /// ([`CredentialStore::sweep`]) removes one a crash left.
 pub(crate) const TEMP_PREFIX: &str = ".heph-tmp-";
 
-/// How old a [`TEMP_PREFIX`] file must be before the sweep removes it: a
-/// write in flight in another `heph` holds one for microseconds, so only one
-/// a crash left is this old.
+/// How old a [`TEMP_PREFIX`] file must be before the sweep removes it. A
+/// write in flight in another `heph` holds one for microseconds, so only a
+/// file that a crash left is this old.
 const STALE_TEMP: Duration = Duration::from_secs(60);
 
 /// Put a `CACHEDIR.TAG` in the directory open at `root` (shown as `path`)
 /// unless one is there already, so borg, restic, GNU tar's
 /// `--exclude-caches` and the other tools that honour the specification leave
-/// it out of backups, on every OS. The one helper for both credential roots:
-/// the store root and the sign-in state root (`credential_state`).
+/// it out of backups, on every OS. Both credential roots use this: the store
+/// root and the sign-in state root (`credential_state`).
 ///
-/// All through `root`'s descriptor, never through a path: the caller opened
-/// it without following a link, and nothing here follows one either. An
-/// existing file that starts with the signature is left alone, whatever
-/// follows it: it already does its job, and rewriting it would move the
+/// All IO goes through `root`'s descriptor, never through a path: the caller
+/// opened it without following a link, and nothing here follows one either.
+///
+/// An existing file that starts with the signature is left alone, whatever
+/// follows it. It is already a valid tag, and rewriting it would move the
 /// store's stamp ([`store_stamp`]) on every write. It is opened without
 /// following a link and without blocking, so a FIFO in its place cannot hang
-/// the caller. Anything else (a link included: the rename replaces the link,
-/// not what it points at) is replaced atomically by a `0600` temporary named
-/// [`TEMP_PREFIX`]`<random>`, so a reader never sees a partial tag.
-/// Best-effort: the tag only keeps a copy off a backup, so failing to write
-/// it never fails the caller; a temporary it could not rename is removed, and
-/// one a crash left is swept.
+/// the caller.
+///
+/// Anything else is replaced atomically by a `0600` temporary named
+/// [`TEMP_PREFIX`]`<random>`, so a reader never sees a partial tag. For a link,
+/// the rename replaces the link, not what it points at.
+///
+/// The tag only keeps a copy off a backup, so failing to write it never fails
+/// the caller. A temporary it could not rename is removed. The sweep removes one
+/// that a crash left.
 pub(crate) fn write_cachedir_tag(root: &impl std::os::fd::AsFd, path: &Path) {
     if let Err(e) = write_cachedir_tag_at(root.as_fd()) {
         tracing::debug!(
@@ -766,10 +775,10 @@ fn write_cachedir_tag_at(root: std::os::fd::BorrowedFd<'_>) -> std::io::Result<(
 }
 
 /// Remove the [`TEMP_PREFIX`] files in the directory at `root` older than
-/// [`STALE_TEMP`] at `now`: what a crash between a tag write's create and its
-/// rename leaves. Never follows a link (`unlinkat` removes the name), and a
-/// directory of that name is left alone. Best-effort; returns how many it
-/// removed.
+/// [`STALE_TEMP`] at `now`. A crash between a tag write's create and its
+/// rename leaves such a file. Never follows a link (`unlinkat` removes the
+/// name), and a directory of that name is left alone. A failure is never an
+/// error. Returns how many it removed.
 fn sweep_stale_temps(root: &Path, now: SystemTime) -> usize {
     use rustix::fs::{AtFlags, FileType, Mode, OFlags};
     let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -818,19 +827,18 @@ pub fn ensure_private_dir(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Write a file at `0600`, creating it with those permissions rather than
-/// widening then narrowing.
+/// Write a file at `0600`, creating it with those permissions.
 ///
-/// The order matters: `write` then `chmod` leaves a window in which the file
-/// exists at the umask's permissions with the secret already in it. `OpenOptions`
-/// with `mode` closes it, because the mode is applied by `open(2)` itself.
+/// With `write` and then `chmod`, the file would exist for a moment at the
+/// umask's permissions with the secret already in it. `OpenOptions` with `mode`
+/// prevents that, because `open(2)` itself applies the mode.
 pub fn write_private_file(path: &Path, body: &[u8]) -> anyhow::Result<()> {
     use std::io::Write as _;
     if let Some(parent) = path.parent() {
         ensure_private_dir(parent)?;
     }
-    // Truncate through a fresh create so a shorter secret cannot leave a tail of
-    // a longer previous one behind.
+    // Remove the old file first, because `create_new` refuses an existing one.
+    // A new file also cannot keep the end of a longer previous secret.
     drop(std::fs::remove_file(path));
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create_new(true);
@@ -854,19 +862,19 @@ pub enum Replaced {
     Written,
     /// The rename was refused with `EBUSY`: the path is a mount point, as when
     /// a runner bind-mounts this one file into its environment. Nothing
-    /// changed, and the reader keeps the inode it was given (R-E3).
+    /// changed, and the reader keeps the inode it was given.
     Pinned,
 }
 
 /// Replace a presented file's bytes so that a reader sees either the old file
-/// or the new one, never a partial or a missing one (R-I4).
+/// or the new one, never a partial or a missing one.
 ///
 /// The new bytes go to a temporary sibling (`.<random>.tmp`, created at
-/// `0600` by `open(2)` itself), which is then renamed over `path`. Same
-/// directory, so the rename is atomic. Unlike [`write_private_file`], this
-/// never removes `path` first and never creates a directory: once the
-/// directory is gone (the run's teardown removed it), the write fails rather
-/// than bring it back.
+/// `0600` by `open(2)` itself), which is then renamed over `path`. Both are in
+/// the same directory, so the rename is atomic. Unlike [`write_private_file`],
+/// this never removes `path` first and never creates a directory. Once the
+/// run's teardown has removed the directory, the write fails and does not
+/// create it again.
 ///
 /// A symlink at `path` is replaced, not written through. Any failure leaves
 /// the old file as it was and no temporary file behind.
@@ -953,9 +961,9 @@ mod tests {
 
     #[test]
     fn a_very_short_lived_token_is_still_usable_when_fresh() {
-        // A secrets store's cluster engine leases tokens that live for minutes; a flat
-        // margin would make them born unusable, which would rule out exactly the
-        // case the callback presentation exists for.
+        // A secrets store's cluster engine leases tokens that live for minutes. With
+        // a flat margin they would never be usable, and the callback presentation
+        // exists for exactly such tokens.
         let now = SystemTime::now();
         let m = Material {
             expires_at: Some(unix_secs(now) + 40),
@@ -1007,8 +1015,8 @@ mod tests {
         assert!(store.get("k", now).is_none(), "an expired entry is removed");
     }
 
-    /// R-D5: the same token published again, later, must not look newer than
-    /// it is, or its refresh point would move past where the token needs it.
+    /// The same token published again, later, must not look newer than it is.
+    /// Otherwise its refresh point would move too late for the token.
     #[test]
     fn put_of_identical_material_keeps_the_earliest_acquired_at() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1061,9 +1069,9 @@ mod tests {
         );
     }
 
-    /// The same material re-put derived under other credentials records
-    /// them, so forgetting follows it, and keeps its earlier time: what it
-    /// was derived under moving does not make the token newer.
+    /// When the same material is put again, derived under other credentials,
+    /// the entry records them, so `forget` of one of them drops it. It keeps
+    /// its earlier time: new parents do not make the token newer.
     #[test]
     fn put_of_identical_material_under_new_parents_records_them_at_the_earliest_time() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1087,15 +1095,15 @@ mod tests {
         assert_eq!(hit.derived_from, both, "the new parents are recorded");
         assert_eq!(hit.acquired_at, t0, "under the earlier time");
 
-        // Forgetting the parent only the re-put named takes the entry.
+        // Forgetting the parent that only the second put named drops the entry.
         let forgotten = store.forget("//auth:job").expect("forget");
         assert_eq!(forgotten.derived.get("//auth:kc"), Some(&1));
         assert!(store.get("k", t0).is_none());
     }
 
-    /// R-D5, R-I13: an entry another process refreshed is taken while it is
-    /// before its own refresh point, so the refresher runs no source; one past
-    /// its point is not, though a first fetch may still use it.
+    /// An entry that another process refreshed is taken while it is before its
+    /// own refresh point, so the refresher runs no source. One past its point
+    /// is not taken, though a first fetch may still use it.
     #[test]
     fn a_fresher_store_entry_is_taken_without_a_cli_run() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1131,8 +1139,8 @@ mod tests {
         assert!(store.get_fresher("absent", t0).is_none());
     }
 
-    /// R-I7: a remembered failure re-arms on its own entry's stamp, which an
-    /// unrelated credential's write does not move.
+    /// A remembered failure is held until its own entry's stamp moves. A write
+    /// of an unrelated credential must not move that stamp.
     #[test]
     fn an_entry_stamp_moves_only_with_its_own_entry() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1171,8 +1179,8 @@ mod tests {
     }
 
     /// `login --force` forgets one credential under every key it was stored
-    /// at, and only that credential — not one whose address merely starts the
-    /// same way.
+    /// at, and only that credential. One whose address only starts the same way
+    /// is kept.
     #[test]
     fn forget_drops_every_entry_for_one_address_and_no_other() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1278,9 +1286,9 @@ mod tests {
         assert!(store.get("cloud", now).is_some(), "a parent is kept");
     }
 
-    /// An entry of the previous format records no `derived_from`: it is never
+    /// An entry of the previous format records no `derived_from`. It is never
     /// served, since what it was derived under is unknown, and the next `put`
-    /// under its key replaces it. `forget` still drops one filed under the
+    /// under its key replaces it. `forget` still drops one recorded under the
     /// address it forgets.
     #[test]
     fn an_entry_of_the_previous_format_is_never_served() {
@@ -1338,9 +1346,9 @@ mod tests {
     }
 
     /// The store root carries a `CACHEDIR.TAG` on every OS, with the
-    /// specification's signature, written once: a second open leaves the
-    /// same file (same inode), a tag someone else wrote with the signature is
-    /// kept as it is, and a file without it is replaced.
+    /// specification's signature. It is written once: a second open leaves the
+    /// same file (same inode). A tag that another program wrote with the
+    /// signature is kept as it is, and a file without it is replaced.
     #[cfg(unix)]
     #[test]
     fn the_store_root_carries_a_cachedir_tag() {
@@ -1462,9 +1470,9 @@ mod tests {
         assert_eq!(std::fs::read(&tag).expect("read tag"), CACHEDIR_TAG_BODY);
     }
 
-    /// The sweep removes a tag write's temporary a crash left, once it is
-    /// older than a write in flight could make it; a fresh one, a directory
-    /// of that name and the tag itself stay.
+    /// The sweep removes a tag write's temporary that a crash left, once it is
+    /// older than a write in flight could make it. A fresh one, a directory of
+    /// that name and the tag itself stay.
     #[test]
     fn the_sweep_removes_a_stale_tag_temporary() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1492,9 +1500,8 @@ mod tests {
         );
     }
 
-    /// The store's own walks leave the tag alone: `forget` is not confused by
-    /// it and does not remove it, and a `logout` (which removes the root)
-    /// gets it back on the next write.
+    /// `forget` ignores the tag and does not remove it. A `logout` removes the
+    /// root with the tag, and the next write creates the tag again.
     #[test]
     fn the_cachedir_tag_survives_forget_and_returns_after_logout() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1569,8 +1576,8 @@ mod tests {
         );
     }
 
-    /// The key as [`KEY_FORMAT`] 1 made it, written out: an entry an older
-    /// heph left there is valid in itself, and is not served.
+    /// This test builds the key as [`KEY_FORMAT`] 1 made it. An entry that an
+    /// older heph left there is valid in itself, but is not served.
     #[test]
     fn an_entry_under_a_key_of_format_1_is_not_found() {
         use std::hash::{Hash as _, Hasher as _};
@@ -1608,7 +1615,7 @@ mod tests {
         format!("{n:016x}")
     }
 
-    /// Material acquired two hours before `now` that lapsed an hour ago.
+    /// Material acquired two hours before `now` that expired an hour ago.
     fn lapsed(now: SystemTime) -> (Material, SystemTime) {
         let acquired = now - Duration::from_secs(7200);
         (
@@ -1620,8 +1627,8 @@ mod tests {
         )
     }
 
-    /// An entry in this format as an older `heph` or a hand might have left
-    /// it, which `put` would refuse to write.
+    /// Write an entry as an older `heph` or a person might have left it, which
+    /// `put` would refuse to write.
     fn write_raw(store: &CredentialStore, key: &str, format: u32, m: &Material, at: SystemTime) {
         let entry = Entry {
             derived_from: Vec::new(),
@@ -1648,9 +1655,9 @@ mod tests {
         Ok(Some(()))
     }
 
-    /// The sweep removes a lapsed entry, an unbounded one and files no entry
-    /// reaches, and keeps an entry a build could still be served — with its
-    /// files.
+    /// The sweep removes an expired entry, one with no expiry, and files that no
+    /// entry reaches. It keeps an entry that a build could still be served, with
+    /// its files.
     #[test]
     fn the_sweep_removes_what_no_process_can_serve() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1693,8 +1700,8 @@ mod tests {
         assert!(live_files.exists(), "with its files");
     }
 
-    /// An entry inside its skew margin is one `get` refuses, so it goes too:
-    /// the sweep's line is exactly the store's own.
+    /// `get` refuses an entry inside its skew margin, so the sweep removes it
+    /// too: the sweep and `get` must use the same limit.
     #[test]
     fn the_sweep_draws_the_line_get_draws() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1713,7 +1720,7 @@ mod tests {
     }
 
     /// What the sweep cannot judge stays: an entry that does not parse (a
-    /// write in flight), a lapsed entry in another format (another `heph`'s),
+    /// write in flight), an expired entry in another format (another `heph`'s),
     /// a name that is not a resolution key, and this process's staged files.
     #[test]
     fn the_sweep_keeps_what_it_cannot_judge() {
@@ -1772,9 +1779,9 @@ mod tests {
         assert!(orphan.exists(), "an orphan's key held mid-promotion");
     }
 
-    /// The entry is read again under its lock: an acquisition that wrote a
-    /// fresh entry (and files) over the lapsed one while the sweep waited for
-    /// nothing but the lock keeps what it wrote.
+    /// The entry is read again under its lock. Otherwise the sweep would remove
+    /// a fresh entry and files that an acquisition wrote over the expired one
+    /// just before the sweep got the lock.
     #[test]
     fn the_sweep_rereads_an_entry_under_its_lock() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1866,8 +1873,9 @@ mod replace_tests {
     fn replace_private_file_never_shows_a_reader_a_partial_or_missing_file() {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("token");
-        // A long and a short body: a truncate-then-write would show a reader
-        // an empty file, and a write in place a long body's tail.
+        // A long and a short body. A truncate and then a write would show a
+        // reader an empty file. A write in place would show the end of the long
+        // body after the short one.
         let long = vec![b'a'; 64 * 1024];
         let short = b"bbbbbbbbbbbbbbbbb".to_vec();
         write_private_file(&path, &long).expect("seed");

@@ -1,4 +1,4 @@
-//! See the module. It holds every test.
+//! Tests of an engine with a real plugin library. The modules hold them all.
 
 mod hosted;
 mod protocol_kinds_off;

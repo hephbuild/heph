@@ -19,13 +19,14 @@ use std::sync::Arc;
 
 /// Awaits every artifact whose bytes are not readable yet
 /// ([`hcore::hartifactcontent::Content::pending`]: a plugin asset nothing
-/// fetched yet), one after another, until each is readable. Stops at once,
-/// with a bare [`hplugin::error::CancelledError`], when `rs` is cancelled;
-/// the dropped wait lets a fetch no one else waits on abort. A failed fetch
-/// carries `what` as its context. Cheap when nothing is pending: one call per
-/// artifact.
+/// fetched yet), one after another, until each is readable.
 ///
-/// `target` is the one that waits, as the events of a download name it.
+/// When `rs` is cancelled, it stops at once with a bare
+/// [`hplugin::error::CancelledError`]. The dropped wait aborts a fetch that
+/// nothing else waits on. A failed fetch carries `what` as its context. When
+/// nothing is pending, the cost is one call per artifact.
+///
+/// `target` is the target that waits. The events of a download name it.
 ///
 /// Takes the futures, collected by [`pending_of`] before the first await, so
 /// no borrow of the artifacts is held across it.
@@ -64,14 +65,16 @@ pub(crate) struct ExecuteFlags {
     pub shell: bool,
     /// Run without the target's scratch slots (`--no-scratch`).
     pub no_scratch: bool,
-    /// This target's outputs are credential material. The one thing it
-    /// changes is the failure path — see the `Err` arm in `execute`.
+    /// This target's outputs are credential material: the run gets no live
+    /// log, and a failure always removes the sandbox (the `Err` arm in
+    /// `execute`).
     pub outputs_are_material: bool,
-    /// A stop of the caller's own, heard by the run as its request's token
-    /// is ([`RunStop`](crate::engine::run_timeout::RunStop)): a credential
-    /// producer flight's token, which its owner leaving cancels. A caller
-    /// that is not a memo cell has no abandonment, and a run that holds its
-    /// thread (exec's output park on macOS) never sees its future dropped.
+    /// A stop of the caller's own. The run obeys it as it obeys its request's
+    /// token ([`RunStop`](crate::engine::run_timeout::RunStop)). It is the
+    /// token of a credential producer flight, cancelled when the flight's
+    /// owner leaves. The run needs it because a caller that is not a memo cell
+    /// has no abandonment, and a run that holds its thread (exec's output park
+    /// on macOS) never sees its future dropped.
     pub stop: Option<hcore::hasync::StdCancellationToken>,
 }
 
@@ -92,7 +95,7 @@ pub(crate) struct Executed {
     pub artifacts: Vec<OutputArtifact>,
     /// The host paths the driver declared, as it returned them: not yet
     /// deduplicated, capped or checked to exist. The caller checks them
-    /// before it writes the entry (I6, I8).
+    /// before it writes the entry.
     pub host_paths: Vec<hplugin::driver::HostPath>,
     pub teardown: crate::engine::sandbox_cleaner::SandboxTeardown,
     pub sandbox_guards: Vec<hplugin::driver::SandboxGuard>,
@@ -100,9 +103,9 @@ pub(crate) struct Executed {
     /// The live log's guard: held until the entry that replaces it is
     /// written, then dropped to unlink it.
     pub live_log: Option<crate::engine::run_log::LiveGuard>,
-    /// The run's output reached a terminal: a failure past the run (hashing
-    /// its outputs, their host paths) carries it on its slot, so its box
-    /// leaves out the tail the user already saw.
+    /// The run's output reached a terminal. A failure after the run (hashing
+    /// its outputs, checking their host paths) records this on its slot, so
+    /// the failure box leaves out the tail that the user already saw.
     pub streamed: bool,
     /// The identity of each credential the run held.
     pub credentials: Vec<crate::engine::credential::HeldIdentity>,
@@ -138,8 +141,8 @@ impl Engine {
             .cloned()?;
         // A target run can reach the codegen index (the fs driver's lookups).
         self.open_codegen_index(&rs).await?;
-        // The backstop for a direct `result_addr` on an entrypoint: it runs
-        // only through `Engine::invoke`, never in a sandbox (D30, I8).
+        // Refuses a direct `result_addr` on an entrypoint: an entrypoint runs
+        // only through `Engine::invoke`, never in a sandbox.
         if def.target.entrypoint.is_some() {
             return Err(crate::engine::invoke::EntrypointNotBuildable {
                 addr: addr.clone(),
@@ -164,10 +167,10 @@ impl Engine {
             .await
             .stage(Boundary::ResolveScratch, addr)?;
 
-        // Deferred option values. A `${read://…}` producer is already built (it
-        // is a `hashed` input, so `hashin` waited on it), and what is left here
-        // is reading its bytes; a `${runtime_read://…}` one may first be built
-        // here. Inside `execute`, so a cache hit resolves nothing.
+        // Deferred option values. A `${read://…}` producer is already built: it
+        // is a `hashed` input, so `hashin` waited on it, and only its bytes are
+        // left to read. A `${runtime_read://…}` producer may first be built
+        // here. This is inside `execute`, so a cache hit resolves nothing.
         hcore::hmemoizer::set_phase("execute:deferred_resolve");
         let deferred_refs = self.deferred_refs(spec, &spec.driver)?;
         // Read now, substituted after admission: `${resource:…}` is this run's
@@ -177,9 +180,9 @@ impl Engine {
             .await
             .stage(Boundary::ResolveDeferred, addr)?;
 
-        // Resolution (which declaration does each reference name, and is the
-        // set coherent?) already happened at `get_def`; this repeats it on the
-        // finalized def. Acquisition happens in `admit_with_credentials`.
+        // `get_def` already resolved the credentials: which declaration each
+        // reference names, and whether the set is coherent. This repeats it on
+        // the finalized def. `admit_with_credentials` acquires them.
         let resolved_credentials = self
             .resolve_credentials(&rs, addr, &def.target.inputs)
             .await
@@ -215,15 +218,15 @@ impl Engine {
             )
             .await?;
         // What a producer's credential is derived from: the identities this
-        // run holds, once a lapse refreshed them, not what a cell holds once
-        // it ends.
+        // run holds, after any lapsed one is refreshed. What a cell holds when
+        // the run ends can differ.
         let held_identities = credentials.identities();
 
-        // This target resolves again: its last failure no longer describes it.
-        // Under the execute lock, before the sandbox exists, so a failure of
-        // this run fills a slot nothing clears behind it. (A `Process` run's
-        // lock is this process's own: another heph running the same address
-        // may clear or replace the slot, whole either way.)
+        // This target runs again, so its last failure does not describe it.
+        // Cleared under the execute lock, before the sandbox exists, so that
+        // nothing clears the slot after a failure of this run fills it. The
+        // lock of a `Process` run is local to this process: another heph that
+        // runs the same address may clear or replace the slot, always whole.
         rs.clear_failure(&self.failure_slots, addr).await;
 
         // Counted once the reservation is actually in hand.
@@ -236,15 +239,15 @@ impl Engine {
             &deferred_reads,
             hplugin::driver::RuntimeValues {
                 allotment: Some(&allotment),
-                // A build binds no endpoint (EP5).
+                // A build binds no endpoint.
                 endpoints: &no_endpoints,
             },
         )
         .stage(Boundary::ResolveDeferred, addr)?;
 
         let addr_str = addr.format();
-        // Telemetry: per-target execute wall time. This path runs only on a real
-        // execution (cache misses), so it captures exactly the executed targets.
+        // Telemetry: per-target execute wall time. This path runs only on a
+        // cache miss, so it covers exactly the executed targets.
         let exec_started = std::time::Instant::now();
         let mut start = execute_start(
             addr_str.clone(),
@@ -261,13 +264,14 @@ impl Engine {
                 Vec::new()
             },
         );
-        // Held until the run ends; a failed run hands it back before keeping
-        // what it failed with (D17).
+        // The reservation is held until the run ends. A failed run hands it
+        // back before the engine keeps the failure's log and outputs.
         if let crate::engine::event::BuildEventKind::ExecuteStart {
             log_not_streamed, ..
         } = &mut start
         {
-            // Diagnostics only: a reader's wording while no byte has arrived.
+            // Diagnostics only: it picks the text that a log reader shows
+            // while no byte has arrived.
             *log_not_streamed = !driver.driver.streams_log();
         }
         let mut reservation = Some(reservation);
@@ -281,13 +285,12 @@ impl Engine {
                 error: error.map(crate::engine::event::ErrorDetail::into_message),
             },
             async {
-                // The run's live log (never on a cache hit). Its file is
-                // created by the run's first byte, so a run that writes
-                // nothing touches no file. Not for a `--shell`, which is the
-                // user's own session (R22), nor for a credential source,
-                // whose output is material and whose log stays in its
-                // sandbox, as before. A file that cannot be created fails
-                // the run (`end_run_log`): its output would go nowhere.
+                // The run's live log. The run's first byte creates its file,
+                // so a run that writes nothing touches no file. A `--shell`
+                // has none, because it is the user's own session. A credential
+                // source has none either: its output is material, and its log
+                // stays in its sandbox. A file that cannot be created fails
+                // the run (`end_run_log`), because its output would be lost.
                 let live = if shell || outputs_are_material {
                     None
                 } else {
@@ -308,40 +311,39 @@ impl Engine {
                         dir.join(format!("__target_{}_{}", addr.name, addr.hash_str()))
                     }
                 };
-                // Claim the sandbox path for this execute — inline, before any
-                // removal job is queued. The claim is what orders this run
-                // against every straggler: it happens synchronously here, so a
-                // predecessor's queued job (in any queue, under any lock-grant
-                // order) that runs after this line sees a stale claim and
-                // declines. See `sandbox_cleaner::generation`; `claim` takes
-                // only the fast generation lock, never the walk lock, so it is
-                // safe on the async path.
+                // Claim the sandbox path for this execute, synchronously and
+                // before any removal job is queued. The claim orders this run
+                // against the queued removals of earlier runs: one that starts
+                // after this line, whatever its queue or the lock order, finds
+                // its own claim stale and does nothing. See
+                // `sandbox_cleaner::generation`. `claim` takes only the fast
+                // generation lock, never the walk lock, so it is safe on the
+                // async path.
                 let sandbox_generation = (reach != RunReach::Process)
                     .then(|| crate::engine::sandbox_cleaner::generation::claim(&sandbox_dir));
-                // From the moment the path is claimed, its teardown is owned,
-                // and every exit resolves it exactly once:
-                // - completion hands the bridge's cleanup job to `complete()`
-                //   in `execute_and_cache_inner`;
-                // - a *failing* run resolves it in the match below: as
-                //   `defer_for_failure` then `reclaim` once the failure slot
-                //   is filled (the slot keeps the log and `failure_out`, and
-                //   the failure box reads the tail from the slot, never from
-                //   the sandbox); as `leave_for_diagnostics` under
-                //   `--keep-failed-sandboxes` (credential material is
-                //   reclaimed regardless);
-                // - a deferred teardown dropped without its `reclaim` — a
+                // Once the path is claimed, this run owns its teardown, and
+                // every exit resolves the teardown exactly once:
+                // - A run that passes hands the bridge's cleanup job to
+                //   `complete()` in `execute_and_cache_inner`.
+                // - A run that fails resolves it in the match below. By
+                //   default that is `defer_for_failure`, then `reclaim` once
+                //   the failure slot is filled. The slot keeps the log and
+                //   `failure_out`, and the failure box reads the tail from
+                //   the slot, never from the sandbox. Under
+                //   `--keep-failed-sandboxes` it is `leave_for_diagnostics`,
+                //   but credential material is always reclaimed.
+                // - A deferred teardown dropped without its `reclaim` (a
                 //   cancellation during the fill, or a run abandoned after
-                //   its timeout — queues nothing and leaves the tree to this
-                //   addr's next run;
-                // - a bare drop of the armed teardown — cancellation or an
-                //   unwind, and only those — queues a generation-checked
-                //   reclaim of the directory. Without that leg, mass
-                //   fail-fast leaves one abandoned sandbox tree per
-                //   *cancelled* execute and nothing ever collects them (`gc`
-                //   has no sandbox sweep).
-                // The run's `sandbox` slot rides in the teardown from here:
-                // released when the removal it queues returns, or at once by
-                // a path that queues none.
+                //   its timeout) queues nothing and leaves the tree to this
+                //   addr's next run.
+                // - A drop of the armed teardown (only a cancellation or an
+                //   unwind) queues a generation-checked reclaim of the
+                //   directory. Without it, fail-fast would leave one sandbox
+                //   tree per cancelled execute, and nothing would collect
+                //   them: `gc` does not sweep sandboxes.
+                // The teardown holds the run's `sandbox` slot from here. The
+                // slot is released when the removal it queues returns, or at
+                // once on a path that queues none.
                 let mut sandbox_teardown = self.sandbox_teardown(
                     sandbox_dir.clone(),
                     sandbox_generation,
@@ -351,17 +353,16 @@ impl Engine {
                 );
 
                 // Everything fallible between the claim and the run response
-                // lives in the shared block, so an `Err` — a failing target
-                // above all — can be told apart from a drop: the error keeps
-                // the sandbox until the failure slot is filled, the drop
-                // reclaims it at once.
+                // is in `run_in_sandbox`, so that an `Err` differs from a
+                // drop. An error keeps the sandbox until the failure slot is
+                // filled; a drop reclaims it at once.
                 // Only a managed driver makes a sandbox tree (its layer
-                // creates the directory); a plain one (`fs`, `template`, …)
+                // creates the directory). A plain one (`fs`, `template`, …)
                 // runs with none, and its failure box has no sandbox to name.
                 let managed = driver.managed;
-                // Boxed: inlined, the run's future pushes this scope's past
-                // `large_futures`, and one allocation per run is nothing
-                // next to the sandbox it prepares.
+                // Boxed, because the inlined future makes this scope's future
+                // exceed the `large_futures` lint. One allocation per run is
+                // small next to the cost of the sandbox.
                 let ran = Box::pin(self.run_in_sandbox(
                         &rs,
                         addr,
@@ -378,7 +379,7 @@ impl Engine {
                             shell,
                             options: crate::engine::driver::RunOptions::default(),
                             allotment: Some(allotment),
-                            // A build binds no endpoint (EP5).
+                            // A build binds no endpoint.
                             endpoints: hplugin::driver::EndpointBinding::default(),
                             log: live.as_ref().map(|(log, _)| Arc::clone(log)),
                             stop: stop.clone(),
@@ -387,14 +388,14 @@ impl Engine {
                     .await;
                 // The outer `Err` is heph's own failure around the run: the
                 // stale removal, the credentials' presentation, the wrapper.
-                // Past it the driver was called, and a managed one has made
-                // its tree.
+                // Without it, the driver was called, and a managed one has
+                // made its tree.
                 let had_sandbox = managed && ran.is_ok();
-                // Whether the run's output reached a terminal: what a failure
-                // box reads to leave out a tail the user already saw (D6.1).
+                // Whether the run's output reached a terminal. The failure box
+                // then leaves out the tail that the user already saw.
                 let streamed = ran.as_ref().is_ok_and(|(_, t)| t.streamed);
-                // The run itself failed: whether it was a stop was decided
-                // when it returned, and is on its error (CQ-3).
+                // The run itself failed. Whether that was a stop was decided
+                // when it returned, and its error says so.
                 let stop_decided = matches!(&ran, Ok((Err(_), _)));
                 let run = ran.and_then(|(ran, _)| ran.stage(Boundary::Run, addr));
                 // End the live log while the sandbox still exists: a log the
@@ -408,49 +409,48 @@ impl Engine {
                     }
                     None => (run, None),
                 };
-                // Here, so that it fails the target as its own run does.
+                // Checked here, so that a clash fails the target as a failed
+                // run does.
                 let run = crate::engine::output_case::fail_on_clash(addr, run).await;
 
                 let res = match run {
                     Ok(res) => res,
                     Err(err) => {
                         // The run is over: its capacity goes back before
-                        // the engine keeps anything (D17). The managed layer
+                        // the engine keeps anything. The managed layer
                         // already packed `failure_out` into a tar in the
-                        // sandbox inside the run, under the reservation; what
-                        // is left — the write-back and unpacking that tar into
-                        // the slot — holds no pool.
+                        // sandbox inside the run, under the reservation. The
+                        // write-back and the unpacking of that tar into the
+                        // slot are left, and they hold no pool.
                         drop(reservation.take());
-                        // What becomes of the sandbox is settled before the
-                        // fill is awaited (D17), and it is removed only once
-                        // the write-back and the fill are done reading it:
-                        // - credential material: always removed, the teardown
-                        //   staying armed meanwhile, since no diagnostic is
-                        //   worth the secret a kept tree would leave on disk —
-                        //   an abandoned run's included, whose removal may
-                        //   race its writer: a partial removal still beats
-                        //   leaving the credentials;
-                        // - `--keep-failed-sandboxes`: left on disk, nothing
-                        //   queued; this addr's next run reclaims it;
-                        // - a run abandoned after its timeout: left on disk,
-                        //   nothing queued, the slot back at once. Its
-                        //   process may still be writing to the tree, and a
-                        //   removal racing that writer can neither finish
-                        //   nor be counted as done; the next run's
-                        //   `remove_stale` reclaims it;
-                        // - otherwise: deferred, then removed. Deferring
-                        //   disarms the drop reclaim, so a cancellation
-                        //   during the fill queues no removal under the
-                        //   blocking job still unpacking the `failure_out`
-                        //   tar out of it; that tree is left to the next run
-                        //   instead.
+                        // What happens to the sandbox is decided before the
+                        // fill is awaited. The sandbox is removed only once
+                        // the write-back and the fill have read it:
+                        // - Credential material is always removed, and the
+                        //   teardown stays armed until then: no diagnostic
+                        //   justifies a secret left on disk. This includes an
+                        //   abandoned run, whose removal may race its writer.
+                        //   A partial removal is better than none.
+                        // - `--keep-failed-sandboxes` leaves it on disk and
+                        //   queues nothing. This addr's next run reclaims it.
+                        // - A run abandoned after its timeout leaves it on
+                        //   disk, queues nothing and returns the slot at once.
+                        //   Its process may still write to the tree, and a
+                        //   removal that races that writer can neither finish
+                        //   nor be counted as done. The next run's
+                        //   `remove_stale` reclaims it.
+                        // - Otherwise it is deferred, then removed. Deferring
+                        //   disarms the reclaim on drop. A cancellation during
+                        //   the fill then queues no removal while the blocking
+                        //   job still unpacks the `failure_out` tar, and the
+                        //   tree is left to the next run.
                         // A removal holds the `sandbox` slot until the tree
                         // is gone, as a passing run's does.
                         //
-                        // The failure box's `sandbox:` line comes out of the
-                        // same branch, and only for a run that had a tree.
-                        // Material says nothing unless the flag asked to keep
-                        // it: its removal is not a choice to explain.
+                        // The same branch decides the failure box's `sandbox:`
+                        // line, which only a run that had a tree gets. For
+                        // material there is no line unless the flag asked to
+                        // keep the sandbox.
                         let keep = self.cfg.keep_failed_sandboxes;
                         let (removal, fate) = if outputs_are_material {
                             (
@@ -474,18 +474,20 @@ impl Engine {
                         // The target failed. Keep its log and its `failure_out`
                         // in the failure slot (for material, the log's tail in
                         // memory and `out/` only) before anything is done to
-                        // the sandbox they live in. Here, under the execute
-                        // lock, once per run — not per caller.
-                        // A cancelled run did not fail: nothing to keep. A
+                        // the sandbox that holds them. This is under the
+                        // execute lock, so it happens once per run, not once
+                        // per caller.
+                        //
+                        // A cancelled run did not fail, so it keeps nothing. A
                         // driver may report a cancellation as an error of its
-                        // own (exec's bare "cancelled", log attached so that a
-                        // timeout keeps it), so the stop decides — the
-                        // request's token, or this execute abandoned by
-                        // fail-fast — except for a timeout, which is a failure
+                        // own (exec's bare "cancelled", with the log attached
+                        // so that a timeout keeps it). So the stop decides: the
+                        // request's token, or fail-fast abandoning this
+                        // execute. A timeout is the exception: it is a failure
                         // even when the request was cancelled during its grace.
-                        // A run that returned was decided as it returned
-                        // (the same answer its wrapper's line got); heph's
-                        // own failure around the run is judged here.
+                        // For a run that returned, this was decided as it
+                        // returned, and its wrapper's line got the same answer.
+                        // heph's own failure around the run is decided here.
                         let cancelled = hplugin::error::is_cancelled(&err)
                             || (!stop_decided
                                 && crate::engine::run_timeout::stop_requested(
@@ -496,10 +498,10 @@ impl Engine {
                         let kept = if cancelled {
                             None
                         } else {
-                            // An `in_place` run's fixes go over the tree
-                            // first, while the sandbox still holds their tars
-                            // (nothing removes it before the fill is done), so
-                            // the slot can list what was written (D21).
+                            // The fixes of an `in_place` run are written to the
+                            // tree first, so that the slot can list them. The
+                            // sandbox still holds their tars: nothing removes
+                            // it before the fill is done.
                             let write_back = self
                                 .materialize_codegen_on_failure(&rs, def, shell, &err)
                                 .await;
@@ -514,9 +516,9 @@ impl Engine {
                                 keep_log: true,
                                 scrub: rs.scrub_for(&[addr]),
                             };
-                            // A run with a live log keeps it, through the
-                            // descriptor; its guard unlinks it once the slot
-                            // is in place, at the end of this arm.
+                            // The slot reads a run's live log through its
+                            // descriptor. The log's guard unlinks it once the
+                            // slot is in place, at the end of this arm.
                             let slot = match live {
                                 Some((_, _, file)) => {
                                     self.failure_slots.fill_live(fill, file).await
@@ -528,38 +530,40 @@ impl Engine {
                             Some((slot, write_back.error))
                         };
                         // Not `complete`: a failed run handed over no bridge
-                        // job, so it would enqueue nothing and leave the tree
-                        // (presented credentials included) on disk — in the
-                        // FUSE upper side, under FUSE, which goes too.
+                        // job, so `complete` would queue nothing and leave the
+                        // tree, with any presented credentials, on disk. Under
+                        // FUSE the tree is in the upper side, which is removed
+                        // too.
                         if let Some(teardown) = removal {
                             teardown.reclaim(self.fuse_upper(&sandbox_dir));
                         }
                         let Some((slot, write_back_error)) = kept else {
-                            // The stop decided, so the error says so: what
-                            // classifies it from here (`failure_fate`, the
-                            // CLI's exit) reads the type, not the token, and
-                            // would record exec's bare "cancelled" as this
-                            // target's failure.
+                            // The run was stopped, so the error must have the
+                            // cancelled type. `failure_fate` and the CLI's exit
+                            // read the type, not the token. They would record
+                            // exec's bare "cancelled" as this target's failure.
                             if hplugin::error::is_cancelled(&err) {
                                 return Err(err);
                             }
                             return Err(err.context(hplugin::error::CancelledError));
                         };
-                        // Past the reclaim: it reads no sandbox, and a lookup
-                        // of the generator must not hold the `sandbox` slot.
+                        // After the reclaim: this reads no sandbox, and a
+                        // lookup of the generator must not hold the `sandbox`
+                        // slot.
                         let err = Arc::clone(&self)
                             .reword_removed_generator(&rs, addr, err)
                             .await;
                         let out_error = slot.out_error.clone();
                         let err = err.context(slot);
-                        // I7: the keep failed, the failure did not.
+                        // An error while keeping `failure_out` is added to the
+                        // target's own error and never replaces it.
                         let err = match out_error {
                             Some(e) => err.context(hplugin::error::FailureOutNotKept(e)),
                             None => err,
                         };
-                        // I5: a refused write-back is reported beside the
-                        // tool's own error, never in its place. Typed, so a
-                        // streamed run tells it after its line (U43).
+                        // A refused write-back is reported beside the tool's
+                        // own error, never in its place. It is typed, so that
+                        // a streamed run reports it after its own line.
                         let err = match write_back_error {
                             Some(e) => err.context(e),
                             None => err,
@@ -568,19 +572,19 @@ impl Engine {
                     }
                 };
 
-                // Bridge owns the cleanup closure (knows whether the sandbox
-                // lives in the plain `<home>/sandbox/...` tree or under the
-                // FUSE upper-side dir). It rides inside the teardown guard from
-                // here: `execute_and_cache_inner` completes the teardown after
-                // `cache_locally` (which reads from the sandbox), and any drop
-                // on the way there queues the generation-checked reclaim
-                // instead. Slot guards travel with the response so result.rs
-                // can drop them before completing the teardown.
+                // The bridge makes the cleanup closure, because it knows
+                // whether the sandbox is in the plain `<home>/sandbox/...` tree
+                // or under the FUSE upper-side dir. The teardown guard holds
+                // the closure from here. `execute_and_cache_inner` completes
+                // the teardown after `cache_locally`, which reads from the
+                // sandbox. A drop before that queues the generation-checked
+                // reclaim instead. The slot guards go with the response, so
+                // that result.rs drops them before it completes the teardown.
                 sandbox_teardown.set_job(res.sandbox_cleanup);
                 let mut artifacts = res.artifacts;
-                // The live log becomes the entry's `Log` artifact, read by
-                // path while `cache_locally` packs it; the guard rides with
-                // the artifacts and unlinks it after. A `cache = false`
+                // The live log becomes the entry's `Log` artifact, which
+                // `cache_locally` reads by path. The guard goes with the
+                // artifacts and unlinks the log after that. A `cache = false`
                 // success has no entry: its log stays readable until this
                 // heph exits.
                 let live = match live {
@@ -637,12 +641,12 @@ impl Engine {
     /// error, and import the log the run returned itself, if any.
     ///
     /// A driver may return its log as an artifact at the end of the run
-    /// instead of streaming it, or do both: the returned one is complete, so
-    /// it wins, imported once and scrubbed, only from a
-    /// regular file inside the sandbox or inline bytes. Every other `Log` a
-    /// run returns is dropped, so the live file is the only log that
-    /// reaches the entry or the slot. Returns the finalized file, `None` when
-    /// the run wrote no byte and imported none.
+    /// instead of streaming it, or do both. The returned log is complete, so
+    /// it replaces the streamed one. It is imported once and scrubbed, only
+    /// from a regular file inside the sandbox or from inline bytes. Every
+    /// other `Log` that a run returns is dropped, so the live file is the only
+    /// log that reaches the entry or the slot. Returns the finalized file, or
+    /// `None` when the run wrote no byte and imported none.
     async fn end_run_log(
         &self,
         addr: &Addr,
@@ -652,9 +656,9 @@ impl Engine {
     ) -> (anyhow::Result<RunResponse>, Option<std::fs::File>) {
         use crate::engine::driver::outputartifact::Type as ArtifactType;
         use crate::engine::run_log::Returned;
-        // Closed for writes now; `ended` only once the import is in place,
-        // so a follower never finishes on the streamed file while the
-        // returned one is renamed over it.
+        // The log is closed for writes here, but `ended` only once the import
+        // is in place. Otherwise a follower could finish on the streamed file
+        // while the returned one is renamed over it.
         let file = log.take_file();
         let returned_of = |a: &OutputArtifact| match &a.content {
             crate::engine::driver::outputartifact::Content::File(f) => {
@@ -725,18 +729,18 @@ async fn import_run_log(
 impl Engine {
     /// The fs driver refuses a generated path naming the row's generator, but
     /// it cannot read defs, so it cannot tell a generator that still exists
-    /// from one that was removed (Decision 18). On this failure path only, the
-    /// row's addr is resolved once: when it is not found, the error is rebuilt
-    /// to name `codegen keep` / `discard` instead of "depend on". Any other
-    /// error, or a lookup that fails otherwise, is returned unchanged.
+    /// from one that was removed. On this failure path only, the row's addr is
+    /// resolved once. When it is not found, the error is rebuilt to name
+    /// `codegen keep` / `discard` instead of "depend on". Any other error, or
+    /// a lookup that fails otherwise, is returned unchanged.
     ///
-    /// The lookup is a *tracked* edge from this fs target to the generator.
-    /// A provider whose `get` of the generator builds this fs target (the go
-    /// provider's `_golist` shape) closes a cycle the request's dep graph
-    /// reports, instead of waiting on the in-flight spec or execute it is
-    /// itself part of; the cycle is "any other error", so the original
-    /// wording stands. fs targets reserve nothing, so the lookup holds no
-    /// capacity another target could be waiting for.
+    /// The lookup is a *tracked* edge from this fs target to the generator. A
+    /// provider's `get` of the generator may build this fs target (the go
+    /// provider's `_golist` does). The request's dep graph then reports a
+    /// cycle, instead of the lookup waiting on the in-flight spec or execute
+    /// that it is part of. The cycle counts as "any other error", so the
+    /// original wording stays. fs targets reserve nothing, so the lookup holds
+    /// no capacity that another target could wait for.
     async fn reword_removed_generator(
         self: Arc<Self>,
         rs: &Arc<RequestState>,
@@ -786,8 +790,8 @@ impl Engine {
     }
 
     /// The backing-side directory a run in `sandbox_dir` wrote to, when FUSE
-    /// is mounted: what the FUSE bridge's cleanup job removes after a passing
-    /// run, and what a failed run's reclaim removes beside the plain one.
+    /// is mounted. The FUSE bridge's cleanup job removes it after a passing
+    /// run; a failed run's reclaim removes it beside the plain one.
     /// Allocates nothing when FUSE is off.
     pub(crate) fn fuse_upper(&self, sandbox_dir: &std::path::Path) -> Option<std::path::PathBuf> {
         self.fuse_sandbox_paths(sandbox_dir)?.upper
@@ -802,12 +806,12 @@ impl Engine {
     }
 
     /// The plain, lower and upper paths of a *build's* sandbox leased at
-    /// `sandbox_dir`: the bridge's own mapping (ED17), redirected only when
-    /// FUSE is mounted; `None` when it is not, before anything is allocated.
+    /// `sandbox_dir`, by the bridge's own mapping. `None` when FUSE is not
+    /// mounted, before anything is allocated.
     ///
-    /// Never an invocation's: an invocation never goes through FUSE, on any
-    /// platform (the bridge picks the OS runner for every entrypoint), so its
-    /// paths are the plain ones.
+    /// Not for an invocation's sandbox: an invocation never goes through FUSE,
+    /// on any platform (the bridge picks the OS runner for every entrypoint),
+    /// so its paths are the plain ones.
     fn fuse_sandbox_paths(
         &self,
         sandbox_dir: &std::path::Path,
@@ -837,25 +841,25 @@ impl Engine {
         None
     }
 
-    /// The one sandbox block every run goes through, a build's
+    /// Every run in a sandbox goes through this function, a build's
     /// ([`execute`](Self::execute)) and an invocation's
-    /// ([`invoke`](Self::invoke)) alike (R12, E7): prepare the leased
-    /// directory, present the credentials into it, assemble the
-    /// [`RunRequest`] and call the driver's `run` or `run_shell` through the
-    /// interactive wrapper.
+    /// ([`invoke`](Self::invoke)) alike. It prepares the leased directory,
+    /// presents the credentials into it, assembles the [`RunRequest`] and
+    /// calls the driver's `run` or `run_shell` through the interactive
+    /// wrapper.
     ///
-    /// Two results, apart: the outer `Err` is heph's own failure around the
-    /// run (preparing the sandbox, credentials, the wrapper); the inner one is
-    /// the driver's `run` itself. An invocation reads a process exit off the
-    /// inner one only, so a dep's or a credential source's `ProcessFailed`
-    /// further out can never pass for the tool's own exit. Beside the inner
-    /// result, what the wrapper did with the terminal: whether the run's
-    /// output streamed to one.
+    /// It returns two separate results. The outer `Err` is heph's own failure
+    /// around the run (preparing the sandbox, credentials, the wrapper). The
+    /// inner one is the driver's `run` itself. An invocation reads a process
+    /// exit from the inner one only, so the `ProcessFailed` of a dep or of a
+    /// credential source is never taken for the tool's own exit. Beside the
+    /// inner result is what the wrapper did with the terminal: whether the
+    /// run's output streamed to one.
     ///
-    /// The lease decides what "prepare" means; resolving it after the run —
-    /// reclaim, keep on disk, complete — stays with the caller, which
-    /// owns it ([`SandboxTeardown`](crate::engine::sandbox_cleaner::SandboxTeardown)
-    /// or [`InvokeSandbox`](crate::engine::invoke_sandbox::InvokeSandbox)).
+    /// The lease decides what "prepare" means. The caller owns the lease, a
+    /// [`SandboxTeardown`](crate::engine::sandbox_cleaner::SandboxTeardown) or
+    /// an [`InvokeSandbox`](crate::engine::invoke_sandbox::InvokeSandbox). It
+    /// resolves the lease after the run: reclaim, keep on disk or complete.
     pub(crate) async fn run_in_sandbox(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -879,8 +883,8 @@ impl Engine {
             log,
             stop: caller_stop,
         } = run;
-        // N6/N9: only an entrypoint's run is ever sent anything but the
-        // default options, whichever path assembled them.
+        // Only an entrypoint's run may get anything but the default options,
+        // whichever path assembled them.
         if !options.is_default() && target.entrypoint.is_none() {
             anyhow::bail!(
                 "{addr}: run options are only sent to an entrypoint (`entrypoint = True`); this \
@@ -892,15 +896,16 @@ impl Engine {
         hcore::hmemoizer::set_phase("execute:sandbox_remove");
         lease.prepare().await?;
 
-        // Presented *inside* the sandbox lease, so the files land under a
-        // directory this run owns and its teardown deletes them whatever the
-        // outcome — including a build's failure path, which keeps the rest of
-        // the sandbox while the failure slot is filled, and on disk under
-        // `--keep-failed-sandboxes`. The log is what makes that useful, not
-        // the token. Only presented: the material was
-        // acquired before the run took any pool (`acquire_credentials`).
-        // An environment variable holding material that expires within the
-        // run is a snapshot, and says so once (R-I9): hence the timeout.
+        // Presented *inside* the sandbox lease, so the files are under a
+        // directory this run owns, and the teardown deletes them whatever the
+        // outcome. A build that fails keeps the rest of its sandbox while the
+        // failure slot is filled, and on disk under `--keep-failed-sandboxes`,
+        // but not these files: the log helps a diagnosis, the token does not.
+        // The material itself was acquired before the run took any pool
+        // (`acquire_credentials`).
+        // The timeout is passed because an environment variable cannot be
+        // refreshed: one whose material expires within the run gets one
+        // warning.
         let (credential_mounts, credential_teardown) = self
             .present_credentials(
                 rs,
@@ -913,25 +918,25 @@ impl Engine {
             )
             .await
             .stage(Boundary::Credentials, addr)?;
-        // Before the command starts: an endpoint the run's process has to
-        // reach on this host, through a runner that says it cannot, refuses
-        // the run here rather than leaving the tool to report only that it
-        // found nothing there.
+        // Some runs must reach an endpoint on this host, and a runner can say
+        // that its processes cannot. Such a run is refused before the command
+        // starts. Otherwise the tool would report only that it found nothing
+        // there.
         // Boxed: it reads the runner's result, whose future would otherwise
-        // be inlined into every run's.
+        // be inlined into the future of every run.
         Box::pin(self.refuse_unreachable_client(rs, addr, &target, &credential_teardown))
             .await
             .stage(Boundary::Credentials, addr)?;
-        // The log's needles, set before the run so its first byte is
-        // scrubbed: the target's whole scrub set, which its recorded failure
-        // is scrubbed of too, registered when the material was acquired (I7,
-        // `acquire_credentials`). That is every presented value and also the
-        // material of each credential's sources' own credentials, which a
-        // presented value can be minted from and the run can print a part
-        // of; the presented values are joined in as well, should one ever be
-        // presented without being registered.
-        // Which of them are which credential's: a refresh takes a value out
-        // only once nothing the run was handed holds it (R-E7).
+        // The values to scrub from the log, set before the run so that its
+        // first byte is scrubbed. They are the target's whole scrub set, which
+        // its recorded failure is scrubbed of too. `acquire_credentials`
+        // registers it when it acquires the material: every presented value,
+        // and the material of the credentials that each source itself uses. A
+        // presented value can be minted from that material, and the run can
+        // print a part of it. The presented values are added again here, in
+        // case one is presented without being registered.
+        // Each value is tied to its credential, because a refresh removes a
+        // value only once nothing that the run was given holds it.
         if let Some(log) = &log {
             let scrub = rs.scrub_for(&[addr]);
             log.set_needles(hdriver_support::redact::Needles::new(
@@ -954,15 +959,15 @@ impl Engine {
 
         let (tx, rx) = tokio::sync::oneshot::channel::<anyhow::Result<RunResponse>>();
         // A run in the caller's terminal has heph's own fds or the host's PTY,
-        // whichever the handover picks: there is nothing to copy, so whatever
-        // the wrapper hands in is not passed on, a `--shell` entrypoint's
-        // included.
+        // whichever the handover picks. There is nothing to copy, so the
+        // wrapper's sinks are not passed on, for a `--shell` entrypoint too.
         let inherit = matches!(options.stdio, crate::engine::driver::RunStdio::Inherit(_));
 
         // Taken here, on the execute's own task: the wrapper may run `inner`
-        // anywhere, and only this task can see the memo cell it would be
-        // abandoned through. Taking it moves the rest of the execute off its
-        // caller's stack, whatever was ready before (see `RunStop::new`).
+        // on any task, and only this one can see the memo cell through which
+        // the run can be abandoned. Taking it moves the rest of the execute
+        // off its caller's stack, whatever was ready before (see
+        // `RunStop::new`).
         let stop =
             crate::engine::run_timeout::RunStop::new(rs.ctoken(), caller_stop.as_ref()).await;
         let inner: InteractiveInner = Box::new(enclose!(
@@ -975,9 +980,9 @@ impl Engine {
                     req.tree_root_path = engine.cfg.root.clone();
                     req.inputs = inputs;
                     req.hashin = hashin.as_deref();
-                    // A captured build run's writers are its live log, teed
-                    // into whatever sinks the wrapper handed in. Never on a
-                    // run in the caller's terminal: nothing is copied there.
+                    // A captured build run writes to its live log and to the
+                    // sinks that the wrapper gave, if any. A run in the
+                    // caller's terminal does not: nothing is copied there.
                     let (mut log_out, mut log_err) = match log.as_ref().filter(|_| !inherit) {
                         Some(log) => (
                             Some(crate::engine::run_log::RunLogWriter::new(
@@ -1017,21 +1022,22 @@ impl Engine {
                     req.options = options;
                     req.allotment = allotment;
                     req.endpoints = endpoints;
-                    // A plain driver spawns straight from `run`; a managed
-                    // one materializes first and its layer fires it.
+                    // A plain driver spawns straight from `run`. A managed one
+                    // materializes its inputs first, and its layer fires the
+                    // handover.
                     if !driver.managed {
                         req.options.fire_handover().context("handing over the terminal")?;
                     }
-                    // A `--shell` is a person at a prompt: never timed. A
-                    // run without a timeout gets its stop as is.
+                    // A `--shell` is a person at a prompt, so it is never
+                    // timed. A run without a timeout gets its stop as is.
                     let res = match target.timeout {
                         _ if shell => driver.driver.run_shell(req, &stop).await,
                         None => driver.driver.run(req, &stop).await,
                         Some(timeout) => {
                             let run_token = hcore::hasync::StdCancellationToken::new();
                             // A driver that arms the clock is timed from its
-                            // process's spawn to its exit; any other, over
-                            // its whole `run`.
+                            // process's spawn to its exit. Any other driver is
+                            // timed over its whole `run`.
                             let clock = driver.driver.arms_run_clock().then(|| {
                                 let (clock, reader) = hplugin::driver::RunClock::new();
                                 req.clock = clock;
@@ -1050,18 +1056,18 @@ impl Engine {
                             .await
                         }
                     };
-                    // The run returned: each stream's held-back tail goes to
-                    // the sinks as well as the file. Not after an abandoned
+                    // The run returned, so the tail that each stream held back
+                    // goes to the sinks and the file. Not after an abandoned
                     // run, whose process may still be writing.
                     if !matches!(&res, Err(e) if crate::engine::run_timeout::is_abandoned(e)) {
                         for w in [log_out.as_mut(), log_err.as_mut()].into_iter().flatten() {
                             w.finish().await;
                         }
                     }
-                    // Whether the run was stopped rather than failed, decided
-                    // once, here, and carried on the error, so the line the
-                    // wrapper tells and the failure the execute keeps cannot
-                    // disagree (CQ-3). A driver may report a stop as an error
+                    // Whether the run was stopped or failed is decided once,
+                    // here, and carried on the error. So the line that the
+                    // wrapper prints and the failure that the execute keeps
+                    // cannot disagree. A driver may report a stop as an error
                     // of its own (exec's bare "cancelled"), so the stop
                     // decides: the request's token, or this execute abandoned
                     // by fail-fast. A timeout is a failure even when the
@@ -1076,8 +1082,8 @@ impl Engine {
                         }
                         res => res,
                     };
-                    // What the wrapper may say of a failed process while it
-                    // still holds the terminal (D6.1c). A stop is not one.
+                    // What the wrapper may print about a failed process while
+                    // it still holds the terminal. A stop is not a failure.
                     let end = crate::engine::RunEnd {
                         exec_failure: match &res {
                             Err(e) if !hplugin::error::is_cancelled(e) => {
@@ -1105,24 +1111,24 @@ impl Engine {
             let res = rx
                 .await
                 .map_err(|_recv_err| anyhow::anyhow!("wrapper never invoked inner"))?;
-            // A failed run names each credential whose refresh ahead failed
-            // (R-I8).
+            // A failed run names each credential whose early refresh failed.
             let res =
                 res.map_err(|e| credential_teardown.with_refresh_hints(e, self.wall_clock.now()));
             anyhow::Ok((res, terminal))
         }
         .await;
-        // The teardown, and with it the timer, ends here, whatever the
-        // outcome: the files are removed, on the blocking pool, before the
-        // caller resolves the lease. An abandoned run's drop detaches it.
+        // The credential teardown and its timer end here, whatever the
+        // outcome. The files are removed, on the blocking pool, before the
+        // caller resolves the lease. When an abandoned run is dropped, the
+        // removal is detached.
         hcore::hmemoizer::set_phase("execute:credential_teardown");
         credential_teardown.close().await;
         ran
     }
 
-    /// The artifacts `consumer`'s run stages from its linked `inputs`, each
-    /// hashed input's held to its key record first (D7), and every one
-    /// readable.
+    /// The artifacts that `consumer`'s run stages from its linked `inputs`,
+    /// all readable. Those of a hashed input are first checked against its key
+    /// record.
     pub(crate) async fn inputs_result_exec(
         self: Arc<Self>,
         rc: Arc<RequestState>,
@@ -1132,28 +1138,29 @@ impl Engine {
         let fail_fast = rc.fail_fast();
         let futs = inputs.iter().map(|input| {
             enclose!((self => engine, rc) async move {
-                // Unfetched: one wait below fetches for every input.
+                // Unfetched, because one wait below fetches for every input.
                 let mut res = engine.clone().result_for_unfetched(rc.clone(), &input.r#ref, &ResultOptions::default()).await?;
                 // A dep that hands out files realizes its own set first
-                // (`Engine::execute_and_cache`). One staged for its support
-                // files alone looks there like a caller that wants only
-                // hashes, so it is done here. Set by now if any dep has such
-                // a target below it: the result above keyed this one.
+                // (`Engine::execute_and_cache`). That function cannot tell a
+                // dep staged only for its support files from a caller that
+                // wants only hashes, so that case is realized here.
+                // `realize_sets` is already filled if any dep has such a
+                // target below it, because the result above keyed this dep.
                 if input.output_names.is_empty() && !rc.data.realize_sets.is_empty() {
                     let set = engine.clone().meta(rc.clone(), &input.target.addr).await?.realize;
                     if rc.unrealized(&set) {
-                        // No read of the dep held while others build. If a
-                        // `clean` or a GC removes its entry meanwhile, the
-                        // second read fails with `RevisionChangedError`: rare,
-                        // and the next run works.
+                        // Hold no read of the dep while other targets build.
+                        // If a `clean` or a GC removes its entry meanwhile,
+                        // the second read fails with `RevisionChangedError`.
+                        // That is rare, and the next run works.
                         drop(res);
                         engine.realize(&rc, &set).await?;
                         res = engine.clone().result_for_unfetched(rc.clone(), &input.r#ref, &ResultOptions::default()).await?;
                     }
                 }
                 if input.hashed {
-                    // The record's entries, from the result the key read:
-                    // memoized by now.
+                    // The record's entries, from the result that the key read.
+                    // They are already memoized.
                     let key = engine.clone().dep_key(rc.clone(), &input.target).await?;
                     let hashouts = |arts: &[Arc<dyn hcore::hartifactcontent::Content>]| {
                         arts.iter()
@@ -1175,14 +1182,16 @@ impl Engine {
                     }
                 }
                 for output in &input.tool_outputs_counted_at_run {
-                    // The one selected output's artifacts are `res`'s; with
-                    // several, ask for that output's alone (memoized).
+                    // With one selected output, its artifacts are those of
+                    // `res`. With several, ask for this output alone
+                    // (memoized).
                     let artifacts = if input.output_names.len() == 1 {
                         res.artifacts.clone()
                     } else {
                         engine.clone().result_addr(rc.clone(), &input.target.addr, OutputMatcher::Exact(vec![output.clone()]), &ResultOptions::default()).await?.artifacts.clone()
                     };
-                    // Counting reads artifact indexes: off the workers.
+                    // Counting reads artifact indexes, so it runs off the async
+                    // workers.
                     let (addr, output, filters) = (input.target.addr.clone(), output.clone(), input.r#ref.filters.clone());
                     let hint = link::tool_hint(&input.annotations).map(str::to_owned);
                     hcore::blocking::run(move || {
@@ -1190,9 +1199,9 @@ impl Engine {
                     })
                     .await?;
                 }
-                // Two contents of a dep that is unhashed, or keyed on its
-                // `hashin`, give `consumer` one key, so its run is told
-                // neither's hash.
+                // A dep that is unhashed, or keyed on its `hashin`, can have
+                // two contents under one key of `consumer`. So the run is not
+                // told the hash of the content.
                 let (hashes, support_hash) = if !input.hashed {
                     (vec![InputHash::Unhashed; res.artifacts.len()], InputHash::Unhashed)
                 } else if input.target.dependents_key() == DependentsKey::Hashin {
@@ -1215,11 +1224,11 @@ impl Engine {
                     filters: input.r#ref.filters.clone(),
                     annotations: input.annotations.clone(),
                 });
-                // Support artifacts share the dep's origin_id/source_addr/
-                // annotations but are routed as Type::Support so the managed
-                // bridge materializes them into the sandbox without a list
-                // file. Filters don't apply — support files are an all-or-
-                // nothing per-dep set.
+                // Support artifacts share the dep's origin_id, source_addr and
+                // annotations. Their type is `Type::Support`, so the managed
+                // bridge puts them into the sandbox without a list file.
+                // Filters do not apply: a dep's support files are staged all
+                // together or not at all.
                 let support_inputs = res.support_artifacts.iter().map(|art| RunInput {
                     artifact: InputArtifact {
                         r#type: Type::Support,
@@ -1240,9 +1249,9 @@ impl Engine {
         let results = crate::engine::fanout::join_all_failable(futs, fail_fast).await?;
         let staged: Vec<RunInput> = results.into_iter().flatten().collect();
 
-        // Inputs whose bytes are not yet readable (a plugin asset nothing
-        // fetched yet): fetched now, before admission and before the run or
-        // the invocation, so a failed fetch fails `consumer` with nothing
+        // Fetch the inputs whose bytes are not yet readable (a plugin asset
+        // nothing fetched yet) before admission and before the run or the
+        // invocation. A failed fetch then fails `consumer` with nothing
         // cached, and a cancelled request stops waiting at once.
         hcore::hmemoizer::set_phase("execute:pending_inputs");
         let pending = pending_of(staged.iter().map(|i| &i.artifact.content));
@@ -1251,57 +1260,59 @@ impl Engine {
         Ok(staged)
     }
 
-    /// Everything a run takes before its sandbox exists, in the one order
+    /// Everything a run takes before its sandbox exists, in the only order
     /// that cannot deadlock: credential material, the scratch slots, the
-    /// execute lock, then admission — whose request, for a managed driver, carries the run's
-    /// `sandbox` slot beside its cpu (see `resource_pool`'s module docs).
+    /// execute lock, then admission. For a managed driver, the admission
+    /// request has the run's `sandbox` slot beside its cpu (see
+    /// `resource_pool`'s module docs).
     ///
-    /// **Material before both.** Acquiring can build — a producer source is
-    /// an `execute` of its own, needing its deps, the producer's gateway and
-    /// execute lock, and its own admission (cpu and a sandbox slot) — so a run
-    /// holding any of its own while it acquires can wait on itself:
+    /// **Material comes first.** Acquiring can build. A producer source is an
+    /// `execute` of its own, which needs its deps, the producer's gateway and
+    /// execute lock, and its own admission (cpu and a sandbox slot). So a run
+    /// that holds any of its own while it acquires can wait on itself:
     ///
-    /// - only admission may be waited for under the execute lock
-    ///   (`ResultLock::lock_execute`): nothing of
-    ///   the target graph is acquired under it (an in-place refresh, below,
-    ///   takes none), and a producer's gateway would be;
-    /// - the producer, or a dep of it, waits for the sandbox slot or the cpu
-    ///   its consumer holds — at once with `--resource sandbox=1`, or at
-    ///   `-j 1`;
-    /// - a plain run of the producer holds the producer's gateway while it
-    ///   waits for a slot the consumer holds, and the consumer waits for
+    /// - Only admission may be waited for under the execute lock
+    ///   (`ResultLock::lock_execute`). Nothing of the target graph may be
+    ///   acquired under it, and a producer's gateway would be. An in-place
+    ///   refresh, below, takes nothing of the graph.
+    /// - The producer, or a dep of it, waits for the sandbox slot or the cpu
+    ///   that its consumer holds. This happens at once with
+    ///   `--resource sandbox=1`, or at `-j 1`.
+    /// - A plain run of the producer holds the producer's gateway while it
+    ///   waits for a slot that the consumer holds, and the consumer waits for
     ///   that gateway.
-    ///
-    /// - a producer that declares one of the consumer's scratch slots waits
+    /// - A producer that declares one of the consumer's scratch slots waits
     ///   for the consumer to give it back, at any `-j`.
     ///
-    /// Acquiring first, the consumer holds only what its caller does (its
-    /// result lock, its deps' riding reads), none of which a producer's
-    /// build takes. A round that finds material lapsed gives the scratch
-    /// slots back with everything else.
+    /// When it acquires first, the consumer holds only what its caller holds
+    /// (its result lock, and the read locks on its deps). A producer's build
+    /// takes none of these. A round that finds material lapsed gives the
+    /// scratch slots back with everything else.
     ///
-    /// **One admission for cpu and sandbox**, atomic: a run waiting
-    /// for cleanup holds no cpu, and a run waiting for cpu holds no slot for
-    /// a sandbox not yet made. Slots come back from the reclaim lane, which
+    /// **One atomic admission covers cpu and sandbox.** A run that waits for
+    /// cleanup holds no cpu, and a run that waits for cpu holds no slot for a
+    /// sandbox not yet made. Slots come back from the reclaim lane, which
     /// waits on nothing, so the wait ends.
     ///
-    /// **Material that lapsed while the run waited** (expired, or inside its
-    /// skew margin) is refreshed in place, keeping everything held (D-W17):
-    /// a refresh ([`Engine::refresh_lapsed`]) re-runs the source component's
-    /// command from the resolution that produced the material. It walks
-    /// nothing, builds nothing, takes no permit and no lock of the target
-    /// graph; its waits are on other refreshes and command flights, which
-    /// wait on nothing a run holds. So it is not the deadlock above.
+    /// **Material can lapse while the run waits** (expired, or inside its skew
+    /// margin). It is then refreshed in place, and the run keeps everything it
+    /// holds. A refresh ([`Engine::refresh_lapsed`]) re-runs the source
+    /// component's command from the resolution that produced the material. It
+    /// walks nothing, builds nothing, and takes no permit and no lock of the
+    /// target graph. It waits only on other refreshes and command flights,
+    /// which wait on nothing that a run holds, so it cannot deadlock as above.
+    ///
     /// A source that cannot re-run in place (a producer, a delegation, a
-    /// command under a runner) answers `RefreshCannot`, and only then is
+    /// command under a runner) answers `RefreshCannot`. Only then is
     /// everything handed back and the material acquired again. Any other
     /// refresh error fails the run: its command already ran once and failed.
-    /// Only when refreshing or acquiring again can help, and bounded (each
-    /// refresh and each acquisition is a round): material already lapsed
-    /// when its source handed it back, or handed back again with the expiry
-    /// that just lapsed, fails the run at once naming the source; material
-    /// the wait outlives fails it after a few rounds with what was measured
-    /// (`CredentialLapsed`, `credential_lapse.rs`).
+    ///
+    /// The run retries only when that can help, and a bounded number of times:
+    /// each refresh and each acquisition is a round. The run fails at once,
+    /// naming the source, when the source returns material that has already
+    /// lapsed, or returns it again with the expiry that just lapsed. When the
+    /// wait outlives the material each time, the run fails after a few rounds
+    /// with what was measured (`CredentialLapsed`, `credential_lapse.rs`).
     async fn admit_with_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1316,27 +1327,28 @@ impl Engine {
         };
         let admitted = self
             .acquire_usable(rs, addr, resolved, move || async move {
-                // Scratch slots, after the credentials and before the worker
-                // permit — see `acquire_scratch` for why the permit side is
-                // load-bearing. After the credentials, because a credential's
-                // producer may declare the same slot: acquiring it while holding
-                // the slot would wait on itself, at any `-j`.
+                // Scratch slots come before the worker permit (`acquire_scratch`
+                // says why) and after the credentials. A credential's producer
+                // may declare the same slot, so a run that held the slot while
+                // it acquired would wait on itself, at any `-j`.
                 //
-                // The guards ride to the end of the run in `Admitted`.
+                // `Admitted` holds the guards until the end of the run.
                 hcore::hmemoizer::set_phase("execute:scratch_acquire");
                 let (scratch_mounts, scratch_guards) = self
                     .acquire_scratch(rs, addr, scratch.resolved, scratch.no_scratch)
                     .await
                     .stage(Boundary::AcquireScratch, addr)?;
 
-                // One run of this target at a time, in any process: its sandbox
-                // is per addr. After deps and credentials (holding it across a
-                // build could deadlock with a forced rebuild of that build).
-                // Returned to the caller, which holds it until the outputs are
-                // cached. See `ResultLock::lock_execute`. Within this process
-                // only when nothing of the run is shared with another
-                // (`RunReach`): thousands of source files and globs each made
-                // and deleted a lock file on every warm build.
+                // One run of this target at a time, in any process, because its
+                // sandbox is per addr. It is taken after deps and credentials:
+                // holding it across a build could deadlock with a forced
+                // rebuild of that build. The caller holds it until the outputs
+                // are cached. See `ResultLock::lock_execute`.
+                //
+                // The lock is local to this process when the run shares nothing
+                // with another process (`RunReach`). Otherwise thousands of
+                // source files and globs would each make and delete a lock file
+                // on every warm build.
                 hcore::hmemoizer::set_phase("execute:execute_lock");
                 let execute_guard = self
                     .acquire_with_notice(rs, addr, None, async {
@@ -1352,21 +1364,22 @@ impl Engine {
                     })
                     .await?;
 
-                // Admission AFTER dep resolution so nothing is reserved while
-                // waiting for deps — prevents the classic diamond deadlock where
-                // mid-nodes hold capacity while waiting for a leaf that also needs
-                // some.
+                // Admission comes after dep resolution, so that nothing is
+                // reserved while the run waits for deps. Otherwise the middle
+                // targets of a diamond could hold all the capacity while they
+                // wait for a leaf that also needs some.
                 hcore::hmemoizer::set_phase("execute:semaphore_acquire");
                 let admit_started = std::time::Instant::now();
                 let mut reservation = self
                     .admit(rs, addr, &def.target.demand, reach == RunReach::Sandbox)
                     .await?;
-                // On `ExecuteStart`, so a wait under the notice threshold (which
-                // announces nothing) is still answerable from the stream.
+                // Reported on `ExecuteStart`, so that the event stream also shows
+                // a wait below the notice threshold, which announces nothing.
                 let queued_ms = elapsed_ms(admit_started);
-                // The sandbox slot outlives the run: it rides in the sandbox's
-                // teardown into its removal. Split off before anything reads the
-                // grant, so it is never part of the allotment or `reserved`.
+                // The sandbox slot outlives the run: the sandbox's teardown holds
+                // it until the removal is done. It is split off before anything
+                // reads the grant, so it is never part of the allotment or
+                // `reserved`.
                 let sandbox_slot = reservation.split_off(hplugin::provider::PoolName::SANDBOX);
                 anyhow::Ok(Slots {
                     reservation,
@@ -1378,8 +1391,8 @@ impl Engine {
                 })
             })
             .await?;
-        // No stage over a lapse: a producer's run is named by the frame its
-        // consumer's acquisition adds over this failure.
+        // A lapse gets no stage of its own: when a producer's run fails here,
+        // its consumer's acquisition adds the frame that names the run.
         let (credentials, slots) = admitted.map_err(|e| anyhow::Error::new(*e))?;
         Ok(Admitted {
             credentials,
@@ -1415,23 +1428,23 @@ impl Engine {
     }
 
     /// Reserve what `addr` declares (`resources`; an undeclared `cpu` is one
-    /// CPU) from the engine's pools, parking until it is admitted
-    /// (`resource_pool`'s module docs say who is, and in what order); a
-    /// request needing nothing of a bounded pool is granted at once. A pool whose capacity is 0 fails
-    /// the target here, before it runs, naming the override that would set it.
+    /// CPU) from the engine's pools, and wait until it is admitted
+    /// (`resource_pool`'s module docs give the order). A request that needs
+    /// nothing of a bounded pool is granted at once. A pool whose capacity is
+    /// 0 fails the target here, before it runs, and the error names the
+    /// override that would set it.
     ///
-    /// The reservation is held until the run ends and returns itself on drop;
-    /// dropping this future mid-wait leaves the queue (`resource_pool`'s module
-    /// docs give the contract).
+    /// The reservation is held until the run ends and returns itself on drop.
+    /// Dropping this future during the wait leaves the queue (`resource_pool`'s
+    /// module docs give the contract).
     ///
-    /// A wait that outlasts the notice threshold (`admission_notice`, the
-    /// result lock's) is announced as `AdmissionWaitStart`, paired with
-    /// `AdmissionWaitEnd` on grant or cancellation, the way
-    /// `acquire_with_notice` announces a lock wait. A grant within the
-    /// threshold announces nothing.
+    /// A wait longer than the notice threshold (`admission_notice`, the same
+    /// as the result lock's) is announced as `AdmissionWaitStart`, paired with
+    /// `AdmissionWaitEnd` on grant or cancellation, as `acquire_with_notice`
+    /// announces a lock wait. A grant within the threshold announces nothing.
     ///
-    /// `managed`: the run makes a sandbox, so the request carries `sandbox:
-    /// 1` on top of what the target declares, granted atomically with it.
+    /// `managed`: the run makes a sandbox, so the request has `sandbox: 1` on
+    /// top of what the target declares, granted atomically with it.
     /// The caller splits it off the grant (`Reservation::split_off`).
     pub(crate) async fn admit(
         &self,
@@ -1441,10 +1454,10 @@ impl Engine {
         managed: bool,
     ) -> anyhow::Result<crate::engine::resource_pool::Reservation> {
         let pool = self.pools.get();
-        // Observed *before* the acquire, so the stamp times the wait rather than
-        // its end. This queue is invisible everywhere else: admission happens
-        // after dep resolution but before `ExecuteStart`, so a target parked
-        // here has no open `execute` span and shows only as an open `result`.
+        // Observed *before* the acquire, so that the stamp marks the start of
+        // the wait. Nothing else shows this queue: admission is after dep
+        // resolution but before `ExecuteStart`, so a target that waits here has
+        // no open `execute` span, only an open `result`.
         let d = crate::engine::diag::global();
         d.limiter("workers").observe(
             crate::engine::engine::cpu_free_cpus(&self.pools),
@@ -1461,9 +1474,9 @@ impl Engine {
             .acquire_with(resources, implicit)
             .map_err(|err| anyhow::anyhow!("{addr} {err}"))?;
         tokio::pin!(acquire);
-        // Raced against the request's cancellation: a `sandbox` slot comes
-        // back only once a removal finishes, which a cancellation does not
-        // hurry, so a cancelled run must not wait for one. Dropping the
+        // Raced against the request's cancellation. A `sandbox` slot comes back
+        // only once a removal finishes, and a cancellation does not make that
+        // faster, so a cancelled run must not wait for one. Dropping the
         // acquire leaves the queue.
         let wait = async {
             match tokio::time::timeout(self.admission_notice, &mut acquire).await {
@@ -1497,8 +1510,8 @@ impl Engine {
             }
         };
         let reservation = granted.stage(Boundary::Admit, addr)?;
-        // What the run is allotted: the `sandbox` slot the caller splits off
-        // is the engine's, never part of it, so the logs leave it out.
+        // What the run is allotted. The `sandbox` slot that the caller splits
+        // off belongs to the engine, so the logs leave it out.
         let allotment = || {
             reservation
                 .iter()
@@ -1524,17 +1537,19 @@ impl Engine {
     }
 }
 
-/// Whose sandbox directory a run is in, which decides how it is prepared
-/// (R12). Borrowed: the caller owns the lease itself — a build's
+/// Whose sandbox directory a run is in, which decides how it is prepared.
+/// Borrowed: the caller owns the lease itself and resolves it after the run. A
+/// build's is a
 /// [`SandboxTeardown`](crate::engine::sandbox_cleaner::SandboxTeardown), an
-/// invocation's [`InvokeSandbox`](crate::engine::invoke_sandbox::InvokeSandbox)
-/// — and resolves it after the run.
+/// invocation's an
+/// [`InvokeSandbox`](crate::engine::invoke_sandbox::InvokeSandbox).
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum SandboxLease<'l> {
-    /// A build's per-address directory, reused run after run and ordered
-    /// against a predecessor's stragglers by its generation claim. Prepared
-    /// by a generation-checked stale removal; on failure the owner keeps the
-    /// tree for the failure diagnostic, on a drop it reclaims it.
+    /// A build's per-address directory, which every run of the address reuses.
+    /// Its generation claim orders it against the queued removals of earlier
+    /// runs. A generation-checked stale removal prepares it. On failure the
+    /// owner keeps the tree for the failure diagnostic; on a drop it reclaims
+    /// the tree.
     PerAddr {
         dir: &'l std::path::Path,
         /// `None` for a run that claimed none ([`RunReach::Process`]): the
@@ -1591,16 +1606,14 @@ impl<'l> SandboxLease<'l> {
                 dir,
                 generation: Some(generation),
             } => {
-                // Stale cleanup only — the driver bridge owns the create step
-                // because it may redirect this path into a FUSE mount (v2
-                // single-mount mode). Creating here would waste an inode and
-                // leave an orphan empty dir when the bridge picks the FUSE side.
+                // Stale cleanup only. The driver bridge creates the directory,
+                // because it may redirect this path into a FUSE mount. Creating
+                // it here would then leave an unused empty directory.
                 //
-                // Queued with this run's claim: if this future is cancelled at
-                // the await below (the production wedge's phase), the job still
-                // runs eventually — and by then a successor may own the path,
-                // in which case the job declines rather than deleting the
-                // successor's live sandbox.
+                // Queued with this run's claim. If this future is cancelled at
+                // the await below, the job still runs later, when a later run
+                // may own the path. The job then sees that its claim is stale
+                // and does not delete that run's live sandbox.
                 let owned = dir.to_path_buf();
                 sync_fs_op_on_thread(move || {
                     crate::engine::sandbox_cleaner::generation::remove_stale(&owned, generation)
@@ -1616,40 +1629,48 @@ impl<'l> SandboxLease<'l> {
     }
 }
 
-/// What of a run another heph process on the same home could be using at the
-/// same time, and so which execute lock orders it: decided once per run, from
-/// what the engine knows of the driver, the def and the caller's flags.
+/// Which parts of a run another heph process on the same home could use at the
+/// same time. This decides which execute lock orders the run. It is decided
+/// once per run, from the driver, the def and the caller's flags.
 ///
-/// The execute lock's file orders these between processes: the per-address
-/// sandbox, with what is presented in it (credentials) and read back out of
-/// it into the cache; and an `in_place` run's fixes over the tree. The rest
-/// needs no such order: a failed run's slot is put in place whole, a run log
-/// is this engine's own file, an uncached run's outputs are stored under a
-/// key and blob names of their own, a scratch slot and a codegen write-back
-/// have locks of their own, and an upload follows a stored entry, which the
-/// target's gateway orders.
+/// The execute lock's file orders two things between processes:
+///
+/// - the per-address sandbox, with the credentials presented in it and the
+///   outputs read from it into the cache;
+/// - the fixes that an `in_place` run writes to the tree.
+///
+/// The rest needs no such order:
+///
+/// - a failed run's slot is put in place whole;
+/// - a run log is this engine's own file;
+/// - an uncached run's outputs are stored under a key and blob names of their
+///   own;
+/// - a scratch slot and a codegen write-back have locks of their own;
+/// - an upload follows a stored entry, which the target's gateway orders.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RunReach {
-    /// A managed driver's run: it has the per-address sandbox. The lock file.
+    /// A managed driver's run, which has the per-address sandbox. It takes the
+    /// lock file.
     Sandbox,
-    /// No sandbox tree, but not proven to share nothing. The lock file.
+    /// No sandbox tree, but the run may share something else. It takes the
+    /// lock file.
     Home,
     /// No sandbox, nothing cached, nothing written to the tree, no
-    /// credential, no scratch: only this process has a part in it. It neither
-    /// claims nor removes the per-address directory, and its driver is not
-    /// told of it ([`NO_SANDBOX`]): another worktree on this home may give the
-    /// same address a sandbox, and be running it.
+    /// credential, no scratch: the run shares nothing with another process.
+    /// It neither claims nor removes the per-address directory, and its driver
+    /// gets [`NO_SANDBOX`] instead of the path. Another worktree on this home
+    /// may give the same address a sandbox and be running in it.
     ///
-    /// This lock puts no order between two processes' runs of one address:
-    /// they may run at once, and end in any order. What a plain driver writes
-    /// outside its outputs is not known here; its trait's docs tell it not to
-    /// count on more.
+    /// This lock does not order two processes' runs of one address: they may
+    /// run at once, and end in any order. The engine does not know what a
+    /// plain driver writes outside its outputs. The docs of the driver trait
+    /// tell it not to rely on any order.
     Process,
 }
 
-/// What a [`RunReach::Process`] run's driver gets as its `sandbox_dir`: a path
-/// nothing can be created at, so one that writes there after all fails, rather
-/// than write into another process's sandbox.
+/// What a [`RunReach::Process`] run's driver gets as its `sandbox_dir`. Nothing
+/// can be created at this path, so a driver that writes there fails instead of
+/// writing into another process's sandbox.
 const NO_SANDBOX: &str = "/dev/null/heph-no-sandbox";
 
 impl RunReach {
@@ -1683,8 +1704,8 @@ impl RunReach {
     }
 }
 
-/// All that [`RunReach::of`] decides from: a new condition is a new field,
-/// which its table of tests then has to have a row for.
+/// Everything that [`RunReach::of`] decides from. A new condition is a new
+/// field, and the test table then needs a row for it.
 #[derive(Debug, Clone, Copy)]
 struct RunFacts {
     /// The driver runs in the sandbox layer.
@@ -1744,7 +1765,7 @@ struct RunScratch<'a> {
 /// took them.
 struct Admitted {
     credentials: crate::engine::credential::HeldCredentials,
-    /// The run's scratch mounts, and the slot guards that ride to its end.
+    /// The run's scratch mounts, and the slot guards, held until its end.
     scratch_mounts: Vec<crate::engine::driver::ScratchMount>,
     scratch_guards: Vec<crate::engine::scratch::ScratchGuard>,
     execute_guard: crate::engine::result_lock::ExecuteGuard,
@@ -1758,10 +1779,10 @@ struct Admitted {
     queued_ms: u64,
 }
 
-/// What [`Engine::admit_with_credentials`] takes after the material: given
-/// back in this field order when the material lapsed while it waited and
-/// cannot be refreshed in place (the grant, the sandbox slot, the execute
-/// lock, then the scratch slots).
+/// What [`Engine::admit_with_credentials`] takes after the material. When the
+/// material lapsed during the wait and cannot be refreshed in place, these are
+/// given back in field order: the grant, the sandbox slot, the execute lock,
+/// then the scratch slots.
 struct Slots {
     reservation: crate::engine::resource_pool::Reservation,
     sandbox_slot: Option<crate::engine::resource_pool::Reservation>,
@@ -1772,20 +1793,20 @@ struct Slots {
 }
 
 impl Engine {
-    /// Refuse a run whose credentials are presented through an endpoint on
-    /// this host (a listener, or the helper socket a rendering hands the
-    /// target) that the run's process cannot reach, before its command
-    /// starts: the tool would otherwise report only that it found nothing
-    /// there. The error ([`ClientUnreachable`]) names the target, the
-    /// credential and its presenter, the endpoint, the runner, the runner's
-    /// reason and the presenter's remedy.
+    /// Refuse a run, before its command starts, when its process cannot reach
+    /// an endpoint on this host that presents its credentials. An endpoint is
+    /// a listener, or the helper socket that a rendering gives the target.
+    /// Without this, the tool would report only that it found nothing there.
+    /// The error ([`ClientUnreachable`]) names the target, the credential and
+    /// its presenter, the endpoint, the runner, the runner's reason and the
+    /// presenter's remedy.
     ///
-    /// Where the process runs is known only to whatever runs it, so the
-    /// run's runner is asked, at run time (`HostRoute::route_to_client`):
-    /// a container's answer depends on its daemon. A run with no runner
-    /// input runs here and reaches every endpoint. Nothing is resolved and
-    /// nothing asked for a run with no endpoint, and nothing here reaches a
-    /// hash or is cached: the answer is the runner's, per run.
+    /// Only the runner knows where the process runs, so it is asked at run
+    /// time (`HostRoute::route_to_client`): a container's answer depends on
+    /// its daemon. A run with no runner input runs on this host and reaches
+    /// every endpoint. For a run with no endpoint, nothing is resolved or
+    /// asked. The answer holds for one run, so it is not cached and reaches no
+    /// hash.
     ///
     /// [`ClientUnreachable`]: crate::engine::credential::ClientUnreachable
     async fn refuse_unreachable_client(
@@ -1814,12 +1835,12 @@ impl Engine {
                 {
                     ClientRoute::Direct => continue,
                     ClientRoute::Unreachable { reason } => reason,
-                    // An answer this heph does not know is no route it can
-                    // set up.
+                    // This heph cannot set up a route that it does not know.
                     _ => "the runner answered with a route this heph does not know".to_string(),
                 };
-                // A stop while the runner was asked (its runner.json read, a
-                // daemon queried) is the stop, not a refusal to record.
+                // When the request is cancelled while the runner is asked (its
+                // runner.json read, a daemon queried), the result is a
+                // cancellation, not a refusal to record.
                 if rs.ctoken().is_cancelled() {
                     return Err(hplugin::error::CancelledError.into());
                 }
@@ -1857,13 +1878,13 @@ pub(crate) struct SandboxRun {
     /// reservation, an invocation's full cpu capacity.
     pub allotment: Option<hplugin::driver::Allotment>,
     /// The ports the client bound for the target's endpoints
-    /// (`RunRequest.endpoints`): an invocation's alone, empty for every build
-    /// (EP5). Never hashed, never kept past the run.
+    /// (`RunRequest.endpoints`). Only an invocation has any; a build's is
+    /// empty. Never hashed, never kept after the run.
     pub endpoints: hplugin::driver::EndpointBinding,
-    /// The run's live log, for a captured build run: its writers go into
-    /// `RunRequest.stdout` / `stderr`, teed with the wrapper's sinks, and the
-    /// driver is told `log_capture`. `None` for an invocation, a `--shell`
-    /// and a credential source (see [`Engine::execute`]).
+    /// The run's live log, for a captured build run. Its writers go into
+    /// `RunRequest.stdout` / `stderr` and also write to the wrapper's sinks,
+    /// and the driver is told `log_capture`. `None` for an invocation, a
+    /// `--shell` and a credential source (see [`Engine::execute`]).
     pub log: Option<Arc<crate::engine::run_log::RunLog>>,
     /// [`ExecuteFlags::stop`]: `None` but for a credential producer's run.
     pub stop: Option<hcore::hasync::StdCancellationToken>,
@@ -1874,11 +1895,13 @@ pub(crate) struct SandboxRun {
 static SANDBOX_IMPLICIT: std::sync::LazyLock<(hplugin::provider::PoolName, u64)> =
     std::sync::LazyLock::new(|| (hplugin::provider::PoolName::sandbox(), 1));
 
-/// The `AdmissionWaitStart` event for a queued request: the first pool it does
-/// not fit in, or — fitting everywhere but queued behind others — the first it
-/// needs. On a `sandbox` wait it carries `removals_pending`, the pool's count
-/// of finished runs whose sandbox has not been removed yet: the wait's cause.
-/// A request that fits and is held back for the oldest waiter carries
+/// The `AdmissionWaitStart` event for a queued request. It names the first pool
+/// that the request does not fit in. When the request fits everywhere but is
+/// queued behind others, it names the first pool that the request needs.
+///
+/// On a `sandbox` wait it carries `removals_pending`, the pool's count of
+/// finished runs whose sandbox is not removed yet, which is why it waits. A
+/// request that fits and is held back for the oldest waiter carries
 /// `yielding_to`, that waiter's need.
 fn admission_wait_start(
     addr: String,
@@ -1926,8 +1949,8 @@ fn admitted_kind(admitted: crate::engine::resource_pool::Admitted) -> hcore::eve
     }
 }
 
-/// What a run is told of its reservation: `cpu` is what it was granted, and
-/// every other pool what it was granted ([`render_allotment`]).
+/// What a run is told of its reservation: the amount it was granted of `cpu`
+/// and of every other pool ([`render_allotment`]).
 pub(crate) fn allotment_of(
     reservation: &crate::engine::resource_pool::Reservation,
     unit_of: impl Fn(&str) -> Option<hcore::capacity::Unit>,
@@ -1940,8 +1963,8 @@ pub(crate) fn allotment_of(
     )
 }
 
-/// What an entrypoint run is told, having reserved nothing: `cpu` is the
-/// whole `cpu_capacity`, and every other pool its declared amount
+/// What an entrypoint run is told. It reserves nothing, so `cpu` is the whole
+/// `cpu_capacity`, and every other pool is its declared amount
 /// ([`render_allotment`]).
 pub(crate) fn entrypoint_allotment(
     cpu_capacity: u64,
@@ -1951,11 +1974,11 @@ pub(crate) fn entrypoint_allotment(
     render_allotment(cpu_capacity, demand.iter(), unit_of)
 }
 
-/// The `${resource:<pool>}` values: `cpu` always, `cpu_micros` in whole CPUs
-/// (rounded up, at least 1, so a zero-cost grant is told 1), and every other
-/// pool of `amounts` above 0, each rendered by its pool's unit (`unit_of`,
-/// the engine's pools; else the name's default). A `cpu` in `amounts` is
-/// ignored: `cpu_micros` is the cpu.
+/// The `${resource:<pool>}` values. `cpu` is always there: `cpu_micros` in
+/// whole CPUs, rounded up and at least 1, so a zero-cost grant is told 1. A
+/// `cpu` in `amounts` is ignored. Every other pool of `amounts` above 0 is
+/// rendered by its pool's unit (`unit_of`, from the engine's pools, or else the
+/// default for the name).
 fn render_allotment<'a>(
     cpu_micros: u64,
     amounts: impl Iterator<Item = (&'a hplugin::provider::PoolName, u64)>,
@@ -1977,11 +2000,10 @@ fn render_allotment<'a>(
 }
 
 /// The `ExecuteStart` event: what the target declared (only its declared
-/// keys, in each pool's unit's base) and what it was granted, after
-/// clamping, how long admission took and how the grant came about.
-/// `reserved` always carries `cpu`, 0 on a zero-cost grant. `output_groups`
-/// is the target's declared group names, for a consumer to show before the
-/// run has written any.
+/// keys, in the base of each pool's unit), what it was granted after clamping,
+/// how long admission took and how the run was admitted. `reserved` always has
+/// `cpu`, 0 on a zero-cost grant. `output_groups` is the target's declared
+/// group names, which a consumer can show before the run has written any.
 pub(crate) fn execute_start(
     addr: String,
     driver: String,
@@ -2014,7 +2036,7 @@ pub(crate) fn execute_start(
     }
 }
 
-/// A sink borrowed for a shorter while: the request may also hold the run
+/// Borrows a sink for a shorter lifetime. The request may also hold the run
 /// log's writers, which live only as long as the run.
 fn shorten<'s>(
     w: &'s mut (dyn tokio::io::AsyncWrite + Send + Sync + Unpin + '_),
@@ -2022,9 +2044,9 @@ fn shorten<'s>(
     w
 }
 
-/// The `Log` artifact a successful run's live log becomes: packed into the
-/// cache entry, never passed through, and like every `Log` kept out of the
-/// output hashes.
+/// The `Log` artifact that a successful run's live log becomes. It is packed
+/// into the cache entry, never passed through. Like every `Log`, it is not part
+/// of the output hashes.
 fn live_log_artifact(path: &std::path::Path) -> anyhow::Result<OutputArtifact> {
     use crate::engine::driver::outputartifact::{Content, ContentFile, Type};
     Ok(OutputArtifact {
@@ -2046,9 +2068,9 @@ fn live_log_artifact(path: &std::path::Path) -> anyhow::Result<OutputArtifact> {
 
 /// Run a synchronous `std::fs` operation through `hcore::blocking::run`.
 ///
-/// Not `tokio::fs::*` — that routes through `spawn_blocking` too, but outside
-/// `hcore::blocking`'s concurrency bound — and not inline on the worker (which
-/// parks it without telling the runtime). See `hcore::blocking`.
+/// Not `tokio::fs::*`: that also uses `spawn_blocking`, but outside
+/// `hcore::blocking`'s concurrency bound. Not inline on the worker either: that
+/// blocks the worker without telling the runtime. See `hcore::blocking`.
 async fn sync_fs_op_on_thread<F, T>(f: F) -> std::io::Result<T>
 where
     F: FnOnce() -> std::io::Result<T> + Send + 'static,
@@ -2083,9 +2105,9 @@ mod tests {
         assert_eq!(made.kind(), std::io::ErrorKind::NotADirectory);
     }
 
-    /// Each fact of a run, alone, takes a run that shares nothing with another
-    /// process to the lock file. A new fact, reach or codegen mode does not
-    /// compile here until it has its row or its arm.
+    /// Each fact alone is enough to make a run that otherwise shares nothing
+    /// with another process take the lock file. A new fact, reach or codegen
+    /// mode does not compile here until it has its row or its arm.
     #[test]
     fn each_fact_alone_takes_a_run_to_the_lock_file() {
         use hplugin::driver::targetdef::path::{CodegenMode, Content, Path};
@@ -2116,7 +2138,7 @@ mod tests {
                 }],
             }];
         }
-        // The run as it is, with a plain output, but for one change.
+        // The default run, with a plain output and one change.
         let facts = |change: Change| {
             let mut run = Run::default();
             run.target.cache = CacheConfig::off();
@@ -2239,8 +2261,8 @@ mod tests {
         .expect("granted")
     }
 
-    /// D8: 16 CPUs declared on a 4-CPU pool announces `declared: 16` and
-    /// `reserved: 4`, the clamped grant.
+    /// A target that declares 16 CPUs on a 4-CPU pool announces `declared: 16`
+    /// and `reserved: 4`, the clamped grant.
     #[test]
     fn execute_start_reserved_is_the_granted_amount() {
         let declared = req(&[("cpu", 16 * CPU)]);
@@ -2282,8 +2304,8 @@ mod tests {
         );
     }
 
-    /// `ExecuteStart.admitted` is what the pool says of that grant: a run
-    /// that queued and started as the oldest waiter says `head`, not the
+    /// `ExecuteStart.admitted` is what the pool reports for that grant. A run
+    /// that queued and started as the oldest waiter reports `head`, not the
     /// `arrival` of the run it waited for.
     #[test]
     fn execute_start_says_how_the_run_was_admitted() {
@@ -2331,9 +2353,9 @@ mod tests {
         }
     }
 
-    /// `AdmissionWaitStart` carries the pool's `yielding_to` — the oldest
-    /// waiter's pool and need, which need not be the pool the event names —
-    /// and nothing when the waiter is not held back for it.
+    /// `AdmissionWaitStart` carries the pool's `yielding_to`: the oldest
+    /// waiter's pool and need. That pool can differ from the one that the event
+    /// names. A waiter that is not held back for the oldest one carries none.
     #[test]
     fn admission_wait_start_carries_what_the_waiter_yields_to() {
         use crate::engine::resource_pool::{PoolNeed, WaitInfo, YieldingTo};
@@ -2415,9 +2437,9 @@ mod tests {
         }
     }
 
-    /// The allotment rounds the granted cpu up to whole CPUs and carries every
-    /// other pool granted more than 0, each rendered by its unit — custom pools
-    /// included.
+    /// The allotment rounds the granted cpu up to whole CPUs. It has every
+    /// other pool granted more than 0, custom pools included, each rendered by
+    /// its unit.
     #[test]
     fn allotment_is_every_granted_pool_rendered_by_its_unit() {
         let caps = [
@@ -2444,16 +2466,17 @@ mod tests {
             "memory clamped to 4 GiB; the unbounded pool carries what was declared"
         );
 
-        // Nothing declared: cpu alone; a pool declared at 0 is not granted.
+        // With nothing declared, only cpu is there. A pool declared at 0 is not
+        // granted.
         for undeclared in [req(&[]), req(&[("gpu", 0)])] {
             let a = allotment_of(&grant(&caps, &undeclared), units);
             assert_eq!(a.iter().collect::<Vec<_>>(), [("cpu", "1")]);
         }
     }
 
-    /// An entrypoint reserves nothing: it is told the whole cpu capacity in
-    /// whole CPUs (at least 1), whatever cpu it declared, and every other pool
-    /// it declared above 0, unclamped, each rendered by its unit.
+    /// An entrypoint reserves nothing. It is told the whole cpu capacity in
+    /// whole CPUs (at least 1), whatever cpu it declared. It is also told every
+    /// other pool it declared above 0, unclamped, each rendered by its unit.
     #[test]
     fn entrypoint_allotment_is_the_cpu_capacity_and_every_declared_pool() {
         let declared = req(&[
@@ -2475,9 +2498,9 @@ mod tests {
         assert_eq!(a.iter().collect::<Vec<_>>(), [("cpu", "1")], "at least 1");
     }
 
-    /// A driver whose `run` holds its thread until its stop is heard, as
-    /// exec's `block_in_place` output park on macOS does, and reports
-    /// whether it heard it (giving up after 20s).
+    /// A driver whose `run` holds its thread until it sees its stop, as exec's
+    /// `block_in_place` output park on macOS does. It reports whether it saw
+    /// the stop, and gives up after 20s.
     struct HoldsItsThread {
         started: Arc<std::sync::atomic::AtomicBool>,
         heard: std::sync::mpsc::Sender<bool>,
@@ -2542,13 +2565,13 @@ mod tests {
         }
     }
 
-    /// An execute none of whose awaits before the run suspends (an
-    /// invocation's lease has nothing to prepare) reaches its run in the
-    /// memo cell's inline first poll, on its caller's stack. That caller is
-    /// a join, as the dep join is, whose sibling fails once the run has
-    /// started. Unless the execute leaves the caller's stack before the run,
-    /// the join is stuck inside the run, never sees the failure, never
-    /// abandons the cell, and the run's stop never comes.
+    /// When no await before the run suspends (an invocation's lease has nothing
+    /// to prepare), an execute reaches its run in the memo cell's inline first
+    /// poll, on its caller's stack. Here the caller is a join, like the dep
+    /// join, and a sibling fails once the run has started. The execute must
+    /// leave the caller's stack before the run. Otherwise the join is stuck
+    /// inside the run: it never sees the failure and never abandons the cell,
+    /// so the run is never stopped.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_run_reached_inline_hears_its_stop_when_a_sibling_fails() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -2628,8 +2651,8 @@ mod tests {
     }
 
     /// The refusal names the target, the credential, its presenter, the
-    /// endpoint, the runner and its reason, with the presenter's own remedy
-    /// after them, and nothing after them when the presenter declared none.
+    /// endpoint, the runner and its reason. The presenter's own remedy comes
+    /// last, if it declared one.
     #[test]
     fn an_unreachable_client_names_the_runner_and_the_presenters_remedy() {
         let parse = |s| hmodel::htaddr::parse_addr(s).expect("addr");

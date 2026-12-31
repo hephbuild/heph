@@ -1,15 +1,15 @@
-//! The kept fetch sandbox of a credential source with `tools` (D29).
+//! The kept fetch sandbox of a credential source with `tools`.
 //!
-//! A credential's first fetch stages its source's tools through the same
-//! shared stage as a target's tools — no copy of a tool tree — into a
-//! directory of its own, `<home>/auth/fetch/<pid>/<credential>-<n>`, owner-only.
-//! The tools' results are dropped once staging returns, and with them their
-//! riding read locks: what keeps the staged content alive is the
-//! [`StageHold`]s, shared flocks on the content-addressed stage entries, which
-//! never block a `--force` rebuild of the tool. The engine keeps the sandbox
-//! (in [`KeptSandboxes`], on the `CredentialCache`) for its life, so every
-//! later fetch — a refresh under a target's lock included — runs the command
-//! there with no result lock and no engine round-trip.
+//! A credential's first fetch stages its source's tools into an owner-only
+//! directory of its own, `<home>/auth/fetch/<pid>/<credential>-<n>`. It uses
+//! the same shared stage as a target's tools, so no tool tree is copied.
+//! The tools' results are dropped once staging returns, and with them the read
+//! locks they hold. The [`StageHold`]s keep the staged content alive: they are
+//! shared flocks on the content-addressed stage entries, and never block a
+//! `--force` rebuild of the tool. The engine keeps the sandbox (in
+//! [`KeptSandboxes`], on the `CredentialCache`) for its life. Every later
+//! fetch, a refresh under a target's lock included, runs the command there
+//! with no result lock and no call to the engine.
 //!
 //! The directory is removed when the last [`Arc<KeptSandbox>`] drops: the loser
 //! of an install race at once, the installed one at engine exit. A crash or a
@@ -17,9 +17,9 @@
 //! directory nobody holds ([`sweep_unheld_fetch_sandboxes`]). Each engine
 //! holds a shared `flock` on `<pid>/.lock` ([`PidDirHold`]) from its first
 //! sandbox to its exit, and the kernel drops it when the process dies. The
-//! lock, not the pid number, says whether a directory is in use: a pid number
-//! is reused, and in another PID namespace a live engine's pid is one this
-//! process cannot see.
+//! lock, not the pid number, says whether a directory is in use. A pid number
+//! is reused, and this process cannot see the pid of a live engine in another
+//! PID namespace.
 
 use crate::engine::result::EResult;
 use anyhow::Context as _;
@@ -65,12 +65,15 @@ pub(crate) fn fetch_root(home: &Path) -> PathBuf {
 
 /// A credential's kept fetch sandbox. Removed on drop.
 ///
-/// Layout: `tools/` is the link root every tool is staged into, `lists/<i>` the
-/// per-file list of the `i`th tool, and `bin/` one symlink per basename the
-/// tools provide, the first in tools order winning a clash, as for a target's
-/// tools; `ws/` the command's working directory, where the tools'
-/// `transitive` runtime deps are linked and whatever the command writes stays
-/// owner-only until the sandbox goes.
+/// Layout:
+///
+/// - `tools/` is the link root every tool is staged into.
+/// - `lists/<i>` is the per-file list of the `i`th tool.
+/// - `bin/` has one symlink per basename the tools provide. On a clash the
+///   first in tools order wins, as for a target's tools.
+/// - `ws/` is the command's working directory. The tools' `transitive` runtime
+///   deps are linked there, and whatever the command writes stays owner-only
+///   until the sandbox is removed.
 #[derive(Debug)]
 pub(crate) struct KeptSandbox {
     dir: PathBuf,
@@ -135,9 +138,9 @@ impl KeptSandbox {
 
 impl Drop for KeptSandbox {
     fn drop(&mut self) {
-        // `hcore`'s variant makes a read-only dir a staged tree left behind
-        // writable first. It never follows a link, so the stage entries the
-        // links point at are untouched.
+        // A staged tree leaves read-only directories. `hcore`'s variant makes
+        // them writable first. It never follows a link, so the stage entries
+        // that the links point at are untouched.
         match hcore::fsutil::remove_dir_all(&self.dir) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
@@ -194,10 +197,10 @@ impl PidDirHold {
     /// Hold `dir`, creating it (`0700`) and its lock file.
     ///
     /// A sweep that took the lock first renames the directory away before it
-    /// releases it, so the file this locks may no longer be `dir`'s: the hold
+    /// releases the lock, so the file locked here may not be `dir`'s. The hold
     /// counts only once the path names the inode it locked, and starts over
-    /// otherwise. The shared lock waits on a sweep's exclusive one, which the
-    /// sweep holds across one `stat` and one `rename` and never while waiting
+    /// otherwise. The shared lock waits on a sweep's exclusive one. The sweep
+    /// holds that across one `stat` and one `rename`, and never while it waits
     /// on anything, so the wait is bounded.
     fn take_at(dir: PathBuf) -> anyhow::Result<Self> {
         let lock_path = dir.join(PID_LOCK);
@@ -245,12 +248,12 @@ impl PidDirHold {
 /// Whether opening, with `O_CREAT`, a file in a pid directory failed because a
 /// sweep removed the directory under the open: `ENOENT`, or `EINVAL`.
 ///
-/// macOS (APFS) returns `EINVAL` when the open lands while `rmdir` removes the
-/// directory; an open after the `rmdir` returns `ENOENT`. Measured on macOS 27.2
-/// with a C reproduction of the race (holder threads `mkdir` + `open(O_CREAT)`,
-/// a sweeper thread renames the directory away): `EINVAL` came up only when the
-/// sweeper also `rmdir`ed the directory, never when it only renamed it or also
-/// unlinked the lock file. Linux returns `ENOENT` there; an `EINVAL` with another
+/// macOS (APFS) returns `EINVAL` when the open happens while `rmdir` removes the
+/// directory; an open after the `rmdir` returns `ENOENT`. A C reproduction of
+/// the race on macOS 27.2 shows it (holder threads `mkdir` + `open(O_CREAT)`, a
+/// sweeper thread renames the directory away). `EINVAL` comes up only when the
+/// sweeper also `rmdir`s the directory, never when it only renames it or also
+/// unlinks the lock file. Linux returns `ENOENT` there. An `EINVAL` with another
 /// cause fails the hold once the attempts run out, with the errno in the error.
 fn removed_under_open(e: &std::io::Error) -> bool {
     e.kind() == std::io::ErrorKind::NotFound
@@ -262,9 +265,9 @@ fn removed_under_open(e: &std::io::Error) -> bool {
 ///
 /// `dir` already existing is not an error, even when a sweep renames it away
 /// right after: [`PidDirHold::take_at`] finds that out from the lock file and
-/// starts over. A recursive create cannot be used for `dir` itself: it treats
+/// starts over. A recursive create cannot be used for `dir` itself. It treats
 /// `EEXIST` as success only if the path is still a directory when it looks
-/// again, so a sweep landing between its `mkdir` and that look failed the hold.
+/// again, so a sweep between its `mkdir` and that look would fail the hold.
 fn create_pid_dir(dir: &Path) -> anyhow::Result<()> {
     if let Some(parent) = dir.parent() {
         std::fs::DirBuilder::new()
@@ -308,7 +311,7 @@ fn names_file(path: &Path, file: &std::fs::File) -> anyhow::Result<bool> {
 /// Create a fresh `0700` directory for `credential` in the held pid directory.
 ///
 /// Unique per call, not per credential: two requests may stage one
-/// credential's tools at once (D34), and the loser removes only its own.
+/// credential's tools at once, and the loser removes only its own.
 fn create_dir(pid_dir: &PidDirHold, credential: &str) -> anyhow::Result<PathBuf> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let parent = &pid_dir.dir;
@@ -346,9 +349,9 @@ fn create_dir(pid_dir: &PidDirHold, credential: &str) -> anyhow::Result<PathBuf>
 /// `pid_dir` is the engine's hold on its pid directory
 /// ([`KeptSandboxes::pid_dir`]), where the sandbox is made.
 ///
-/// `transitive` is what the tools hand down: its tools are staged after
-/// `tools` the same way, its runtime deps linked into `ws/` from the same
-/// shared stage, and its env kept for the command.
+/// `transitive` is what the tools hand down. Its tools are staged after
+/// `tools` the same way, its runtime deps are linked into `ws/` from the same
+/// shared stage, and its env is kept for the command.
 pub(crate) async fn prepare(
     home: &Path,
     pid_dir: Arc<PidDirHold>,
@@ -420,7 +423,7 @@ pub(crate) async fn prepare(
                 sb.holds.extend(hold);
             }
         }
-        // The result's riding read locks go now, not at engine exit: a
+        // Release the result's read locks here, not at engine exit: a
         // `--force` rebuild of the tool must not wait on this sandbox.
         drop(tool.result);
         // A declared tool must provide a file (it is what `run[0]` names); a
@@ -443,9 +446,10 @@ pub(crate) async fn prepare(
             sb.roots.push(root);
         }
     }
-    // After `roots` is fixed: a program resolves into a tool, never into a
-    // dep. Each dep is linked from the shared stage, unfiltered as the
-    // largest non-colliding subtrees (never copied), as a target's deps are.
+    // This comes after `roots` is fixed: a program resolves into a tool, never
+    // into a dep. Each dep is linked from the shared stage, never copied, as a
+    // target's deps are. One without filters is linked as the largest subtrees
+    // that do not collide.
     for (dep, filters) in deps {
         let refused = refuse_case_clash(&dep).await;
         refused.with_context(|| format!("credential {credential}: staging {}", dep.addr))?;
@@ -474,18 +478,18 @@ pub(crate) async fn prepare(
     Ok(sb)
 }
 
-/// On a Mac, refuse a target two of whose artifacts bring one file: a run on a
-/// Mac never makes such a pair, but one on Linux may, for a remote cache, and
-/// staging would put the second in the first's place.
+/// On a Mac, refuse a target when two of its artifacts bring one file. A run
+/// on a Mac never makes such a pair, but a run on Linux can, and a remote cache
+/// then serves it. Staging would put the second file in the first's place.
 async fn refuse_case_clash(tool: &ToolResult) -> anyhow::Result<()> {
     let result = &tool.result;
     let contents = result.artifacts.iter().chain(&result.support_artifacts);
     let contents: Vec<_> = contents.cloned().collect();
-    // One alone has been checked when it was made, or downloaded.
+    // A single artifact is checked when it is made or downloaded.
     if !hcore::case_clash::refused_here() || contents.len() < 2 {
         return Ok(());
     }
-    // It reads the cache.
+    // Listing the paths reads the cache, which blocks.
     let paths = hcore::blocking::run(move || {
         let listed = contents.iter().map(|content| content.entry_paths());
         listed.collect::<anyhow::Result<Vec<_>>>()
@@ -504,7 +508,7 @@ async fn refuse_case_clash(tool: &ToolResult) -> anyhow::Result<()> {
 /// provide at least one file.
 fn link_bin(bin: &Path, lists: &[(String, PathBuf, bool)]) -> anyhow::Result<()> {
     let mut linked = HashMap::<OsString, &str>::new();
-    // `Cli` and `cli` are two tools on Linux; of the two names a Mac holds one.
+    // `Cli` and `cli` are two files on Linux, but one file on a Mac.
     let mut names = hcore::case_clash::refused_here().then(hcore::case_clash::CaseNames::default);
     for (addr, list, required) in lists {
         // No list: the tool had no artifact that is not a support file.
@@ -544,21 +548,21 @@ fn link_bin(bin: &Path, lists: &[(String, PathBuf, bool)]) -> anyhow::Result<()>
     Ok(())
 }
 
-/// Resolve `program` — a source's `run[0]` or a login's `argv[0]` — inside the
-/// tools (D2, T-T). The host `PATH` is never searched.
+/// Resolve `program` (a source's `run[0]` or a login's `argv[0]`) inside the
+/// tools. The host `PATH` is never searched.
 ///
-/// - A bare name matches an entry of `bin` **byte for byte** (O17), never by a
+/// - A bare name matches an entry of `bin` **byte for byte**, never by a
 ///   lookup through the filesystem, which on macOS is case-insensitive: `CLI`
 ///   does not find a tool's `cli` on either OS.
 /// - A relative path with a slash (`./cli`, `../cli`, `x/cli`) names no tool
 ///   and is refused.
 /// - An absolute path is accepted only if it resolves inside a tool.
 ///
-/// Whatever it names must resolve — every link followed — inside one of
-/// `roots` (canonical paths: the held stage entries and the tools dir), so a
-/// link in a tool pointing at the host is refused, naming the link; and it
-/// must be an executable file. Returns the path to spawn: `bin/<name>` for a
-/// bare name, `program` itself for an absolute path.
+/// With every link followed, the program must resolve inside one of `roots`
+/// (canonical paths: the held stage entries and the tools dir). A link in a
+/// tool that points at the host is therefore refused, and the error names the
+/// link. The program must also be an executable file. Returns the path to
+/// spawn: `bin/<name>` for a bare name, `program` itself for an absolute path.
 pub(crate) fn resolve_run0(
     bin: &Path,
     roots: &[PathBuf],
@@ -619,12 +623,12 @@ pub(crate) fn resolve_run0(
 /// a login's `argv[0]`, a sign-in command's `argv[0]`. One order for all
 /// three, so a change to it reaches every kind of command:
 ///
-/// 1. With tools (`sandbox`), the tools' and only theirs ([`resolve_run0`]),
-///    under a runner too: the host PATH is never searched.
-/// 2. Else, with no runner, the host's `PATH`, which the probe also asks: a
+/// 1. With tools (`sandbox`), only the tools are searched ([`resolve_run0`]),
+///    under a runner too, and never the host's `PATH`.
+/// 2. Else, with no runner, the host's `PATH` is searched, as the probe does. A
 ///    command spawned into a cleared environment would otherwise resolve
-///    against `confstr(_CS_PATH)`. A name it does not find is spawned as
-///    given, and the spawn says what is wrong.
+///    against `confstr(_CS_PATH)`. A name that is not found is spawned as
+///    given, and the spawn's error says what is wrong.
 /// 3. Else `program` as given: the runner supplies the PATH and resolves the
 ///    name itself.
 ///
@@ -663,13 +667,13 @@ pub(crate) fn compose_path(bin: &Path, base: Option<&OsStr>) -> anyhow::Result<O
 /// Remove every pid directory under `<home>/auth/fetch` that no engine holds
 /// ([`PidDirHold`]), and what an interrupted sweep left (`.sweep-*`).
 ///
-/// Whether a directory is held is the lock's answer, never the pid number's:
-/// a held directory is kept whatever its number, an unheld one is removed even
+/// The lock says whether a directory is held, never the pid number. A held
+/// directory is kept whatever its number, and an unheld one is removed even
 /// when a live process has that number. This process's own directory is also
-/// kept: on a filesystem that turns `flock` into process-owned record locks
-/// (Linux NFS without `local_lock=flock`), a second engine of this process
-/// would otherwise take the lock its sibling holds. A leftover of an engine of
-/// this process cannot outlive the process, so the next one sweeps it.
+/// kept. Some filesystems turn `flock` into record locks that the process owns
+/// (Linux NFS without `local_lock=flock`), where a second engine of this
+/// process would otherwise take the lock that the first one holds. The next
+/// process sweeps what an engine of this process leaves behind.
 ///
 /// One `read_dir`, and per pid directory an `open` and a non-blocking `flock`;
 /// nothing when the root does not exist. Best-effort: a failure is logged.
@@ -719,13 +723,13 @@ pub(crate) fn sweep_unheld_fetch_sandboxes(home: &Path) {
 
 /// Remove the pid directory `dir` (under `root`) if no engine holds it.
 ///
-/// Under an exclusive non-blocking lock on its `.lock`, and only if that path
-/// still names the file locked, the directory is renamed to `.sweep-*` and the
-/// lock released; then the renamed tree is removed. An engine taking its hold
-/// meanwhile waits on the lock at most across that `rename`, then finds the
-/// path no longer names what it locked and makes the directory afresh
-/// ([`PidDirHold::take_at`]). Never blocks: a held lock means the directory is
-/// skipped.
+/// The sweep takes an exclusive non-blocking lock on the directory's `.lock`.
+/// If that path still names the locked file, it renames the directory to
+/// `.sweep-*`, releases the lock and removes the renamed tree. An engine that
+/// takes its hold meanwhile waits on the lock at most across that `rename`. It
+/// then finds that the path does not name the file it locked, and makes the
+/// directory again ([`PidDirHold::take_at`]). The sweep never blocks: it skips
+/// a directory whose lock is held.
 fn sweep_pid_dir(root: &Path, dir: &Path) -> anyhow::Result<()> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let lock_path = dir.join(PID_LOCK);
@@ -785,14 +789,13 @@ const GRAVE_ATTEMPTS: usize = 8;
 /// Remove `grave`, a pid directory a sweep renamed away, with `remove`
 /// ([`hcore::fsutil::remove_dir_all`] outside tests).
 ///
-/// A holder whose `open(O_CREAT)` of the lock file looked the directory up
-/// before the rename creates a fresh lock file in `grave` once the sweep has
-/// unlinked the old one, and the final `rmdir` fails `ENOTEMPTY`; the removal
-/// then starts over. Each holder adds at most one file: its hold check then
-/// fails, and its next attempt looks the name up afresh, never in `grave`
-/// again. So only holders in flight at the rename can add one, and the attempts
-/// are bounded; whatever is left after them is removed by a later sweep, as
-/// any `.sweep-*` is.
+/// The `open(O_CREAT)` of a holder may look the directory up before the rename.
+/// It then creates a new lock file in `grave` once the sweep has unlinked the
+/// old one. The final `rmdir` fails with `ENOTEMPTY`, and the removal starts
+/// over. Each holder adds at most one file: its hold check then fails, and its
+/// next attempt looks the name up again, so never in `grave`. Only the holders
+/// that were opening at the rename can add a file, so the attempts are bounded.
+/// A later sweep removes whatever is left, as it does any `.sweep-*`.
 fn remove_grave(
     grave: &Path,
     mut remove: impl FnMut(&Path) -> std::io::Result<()>,
@@ -808,7 +811,7 @@ fn remove_grave(
 
 /// The engine's kept sandboxes, keyed by credential address and source config
 /// key. Never cleared before engine exit: an installed sandbox stays even when
-/// the request that installed it is cancelled (D30, D34).
+/// the request that installed it is cancelled.
 #[derive(Default)]
 pub(crate) struct KeptSandboxes {
     map: parking_lot::Mutex<HashMap<String, Arc<KeptSandbox>>>,
@@ -823,8 +826,8 @@ impl KeptSandboxes {
     /// first call. A failure holds nothing; the next call tries again.
     ///
     /// The mutex is held across [`PidDirHold::take`], whose only wait is on a
-    /// sweep's exclusive lock; a sweep takes no other lock and never this
-    /// mutex, so the wait cannot close a cycle.
+    /// sweep's exclusive lock. A sweep takes no other lock and never this
+    /// mutex, so this wait cannot cause a deadlock.
     pub(crate) fn pid_dir(&self, home: &Path) -> anyhow::Result<Arc<PidDirHold>> {
         let mut slot = self.pid_dir.lock();
         if let Some(h) = slot.as_ref() {
@@ -849,8 +852,8 @@ impl KeptSandboxes {
     }
 
     /// Install `sb` unless a sandbox is already installed for the key, and
-    /// return the installed one. A loser is dropped before this returns — its
-    /// directory removed and its holds released — outside the map's lock.
+    /// return the installed one. A loser is dropped before this returns, outside
+    /// the map's lock: its directory is removed and its holds are released.
     pub(crate) fn install(
         &self,
         addr: &str,
@@ -1018,8 +1021,8 @@ mod tests {
         assert!(!b_dir.exists(), "the loser's directory is removed at once");
         drop((first, second));
 
-        // Only the winner holds the stage entries now: once it goes, GC takes
-        // every one of them, so the loser left no hold behind.
+        // Only the winner still holds the stage entries. Once it is dropped, GC
+        // removes every one of them, so the loser left no hold behind.
         let entries = stage_entries(home).len();
         drop(kept);
         assert!(!a_dir.exists());
@@ -1331,10 +1334,10 @@ mod tests {
         let sb = prepared(home).await;
 
         // Nothing under the sandbox is a copy. The support tree (40 files) is
-        // one subtree link into its stage entry; the 6 per-file tool files are
-        // what the stage's `share_file` puts in any target's sandbox (a
-        // hardlink on Linux, an APFS clone on macOS: no data copied); bin/
-        // holds symlinks; the only other regular files are heph's lists.
+        // one subtree link into its stage entry. The 6 per-file tool files are
+        // what the stage's `share_file` puts in any target's sandbox: a
+        // hardlink on Linux, an APFS clone on macOS, with no data copied.
+        // `bin/` holds symlinks. The only other regular files are heph's lists.
         let tools_dir = sb.dir().join("tools");
         let mut shared = Vec::new();
         let mut stack = vec![sb.dir().to_path_buf()];
@@ -1425,9 +1428,10 @@ mod tests {
         assert_eq!(hdriver_support::stage::clear_stage(&stage).0, 3);
     }
 
-    /// The one lookup acquire, login and sign-in commands share: the tools'
-    /// (under a runner too, and never the host PATH), else the host's PATH,
-    /// else the name as given for the runner to resolve.
+    /// Acquire, login and sign-in commands share one lookup. With tools it
+    /// searches only the tools, under a runner too, and never the host's PATH.
+    /// Else it searches the host's PATH, or with a runner leaves the name as
+    /// given for the runner to resolve.
     #[tokio::test]
     async fn command_program_looks_in_tools_then_host_path_then_runner() {
         let tmp = hcore::fsutil::tempdir().expect("tempdir");
@@ -1597,8 +1601,8 @@ mod tests {
         }
     }
 
-    /// A hand-built tool layout for the T-T table: `root` is one tool's output,
-    /// `bin` links into it, `outside` is the host.
+    /// A hand-built tool layout for the `run0_*` tests: `root` is one tool's
+    /// output, `bin` links into it, `outside` is the host.
     struct Layout {
         _tmp: hcore::fsutil::TempDir,
         root: PathBuf,
@@ -1652,7 +1656,8 @@ mod tests {
         assert!(msg.contains(needle), "{program:?}: {msg}");
     }
 
-    /// Table T-T. The tool-build-failure row is the fetch's, not the resolver's.
+    /// A tool that fails to build is not covered here: the fetch reports it, not
+    /// the resolver.
     #[test]
     fn run0_outside_the_tools_is_refused() {
         let l = layout();
@@ -1700,7 +1705,7 @@ mod tests {
         assert_eq!(run0(&l, name).expect("non-utf8"), l.bin.join(name));
     }
 
-    /// O17: `CLI` does not resolve to a tool's `cli`, though macOS's
+    /// `CLI` does not resolve to a tool's `cli`, though macOS's
     /// case-insensitive filesystem would open it.
     #[test]
     fn run0_case_is_compared_byte_exact_on_every_platform() {

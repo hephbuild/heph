@@ -1,18 +1,13 @@
 //! Shared `LocalCache` test double.
 //!
 //! `ForwardingCache` forwards every call to a wrapped `inner` cache, with
-//! optional hooks on the handful of calls existing tests observe (`reader`,
-//! `exists`, `list_target_entries`). Before this module, three call sites each
-//! hand-copied the full ten-method `LocalCache` forwarding impl to instrument
-//! one or two of those calls — the exact shape that let #252 happen: a method
-//! added to the trait gets forwarded correctly on the copies a PR's author
-//! remembers to touch, compiles green because the others still satisfy the
-//! trait via whatever the last edit left them at, and only reddens whichever
-//! unrelated test exercises the copy that fell behind. Consolidating the
-//! forwarding into one place means there is only one copy to keep in sync.
+//! optional hooks on the calls that tests observe or make fail.
 //!
-//! Add another `on_*` hook here, not another struct, if a test needs to watch
-//! a different call.
+//! If a test needs to watch another call, add an `on_*` hook here, not another
+//! struct. Each copy of the forwarding code must forward every method of the
+//! trait. A copy that misses a new method with a default body still compiles, and
+//! then fails in an unrelated test:
+//! https://github.com/hephbuild/heph/pull/252
 
 use crate::engine::local_cache::{
     EntryWriter, Existence, LocalCache, SizedReader, StampedEntry, TargetStream,
@@ -145,11 +140,9 @@ impl ForwardingCache {
     /// Run `f` as each target key is *pulled* from the `list_targets` iterator,
     /// not when the iterator is handed out.
     ///
-    /// The distinction is the point: it makes the enumeration's laziness
-    /// observable, so a consumer that is supposed to interleave enumeration with
-    /// work — rather than drain the whole list up front — can be held to it. A
-    /// hook that fired once, at `list_targets` time, could not tell the two
-    /// apart.
+    /// So a test can check that a consumer does its work while it enumerates, and
+    /// does not read the whole list first. A hook that fired once, at
+    /// `list_targets` time, could not tell the two apart.
     pub(crate) fn on_list_targets_item(mut self, f: impl Fn(&str) + Send + Sync + 'static) -> Self {
         self.on_list_targets_item = Some(Arc::new(f));
         self
@@ -165,11 +158,11 @@ impl ForwardingCache {
         self
     }
 
-    /// Run `f` when a writer handed out by `writer` is finished with — committed,
-    /// or dropped uncommitted — i.e. when that write has *completed*, not merely
-    /// started. Lets ordering tests assert "B opened only after A finished"
-    /// rather than the weaker "after A opened". The hook also fires when a write
-    /// is abandoned on an error path, after the inner writer has discarded it.
+    /// Run `f` when a writer handed out by `writer` is committed or dropped
+    /// uncommitted, so when that write has *completed*. An ordering test can then
+    /// assert "B opened only after A finished", which is stronger than "after A
+    /// opened". The hook also fires when a write is abandoned on an error path,
+    /// after the inner writer has discarded it.
     pub(crate) fn on_writer_done(
         mut self,
         f: impl Fn(&Addr, &str, &str) + Send + Sync + 'static,
@@ -200,10 +193,10 @@ impl ForwardingCache {
     }
 }
 
-/// Forwards writes; fires the `on_writer_done` hook exactly once, when the write
-/// finishes — on commit, or on drop for an abandoned write. Either way the inner
-/// writer is finalized (committed or discarded) *before* the hook runs, so a
-/// hook that probes the cache observes the write's final state.
+/// Forwards writes, and fires the `on_writer_done` hook exactly once: on commit,
+/// or on drop for an abandoned write. The inner writer is committed or discarded
+/// *before* the hook runs, so a hook that probes the cache sees the final state
+/// of the write.
 struct DoneWriter {
     inner: Option<Box<dyn EntryWriter>>,
     done: Option<Box<dyn FnOnce() + Send>>,
@@ -239,7 +232,7 @@ impl EntryWriter for DoneWriter {
 
 impl Drop for DoneWriter {
     fn drop(&mut self) {
-        // Discard the inner writer before signaling done — see the type doc.
+        // Discard the inner writer before the hook runs, as the type's doc says.
         drop(self.inner.take());
         if let Some(done) = self.done.take() {
             done();
@@ -359,8 +352,8 @@ impl LocalCache for ForwardingCache {
         let Some(hook) = self.on_list_targets_item.as_ref().map(Arc::clone) else {
             return Ok(inner);
         };
-        // Wrapped lazily so the hook fires per `next()`, preserving whatever
-        // laziness the inner stream has.
+        // `inspect` is lazy: the hook fires per `next()`, and the inner stream
+        // stays as lazy as it is.
         Ok(Box::new(inner.inspect(move |item| {
             if let Ok(key) = item {
                 hook(key);
@@ -415,11 +408,8 @@ mod tests {
         engine.local_cache.clone()
     }
 
-    // A hook that is never installed must not fire — otherwise `on_exists`
-    // firing on a `reader` call (or vice versa) would silently miscount every
-    // caller that only wires up one hook, exactly the kind of cross-wiring
-    // bug this double exists to keep out of every call site that reaches for
-    // it.
+    // Each hook fires only for its own call. If `on_exists` fired on a `reader`
+    // call, every test that sets one hook would silently count wrong.
     #[test]
     fn unset_hooks_are_silent_and_set_hooks_fire_only_their_own_call() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -483,8 +473,7 @@ mod tests {
             "reader must not re-fire the exists hook"
         );
 
-        // Unset hook: call must still forward correctly and must not panic on
-        // the no-op default.
+        // With its hook unset, the call must still forward.
         let entries = cache.list_target_entries(&a).expect("list_target_entries");
         assert_eq!(
             entries,

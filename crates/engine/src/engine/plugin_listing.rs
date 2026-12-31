@@ -1,7 +1,7 @@
 //! What a manifest plugin is beyond its components, for `heph tool plugin
 //! list`: its version, where its manifest is pinned, the hosts it runs on and
-//! the state of each asset. Read from the manifest kept at load and the
-//! plugin store; nothing is fetched.
+//! the state of each asset. It comes from the manifest kept at load and from
+//! the plugin store. Nothing is fetched.
 
 use std::path::Path;
 
@@ -23,7 +23,8 @@ pub struct ManifestPluginInfo {
     /// Where `.hephconfig` pins the manifest: a `url:` without userinfo or
     /// query, or a `path:` relative to the workspace root when under it.
     pub manifest: String,
-    /// Whether its assets are `local`, used in place and live.
+    /// Whether its assets are `local`: used in place, so an edit takes effect
+    /// without a new release.
     pub local: bool,
     /// One row per host it runs on, by name.
     pub hosts: Vec<HostInfo>,
@@ -66,14 +67,15 @@ pub struct ProvidedHost {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AssetInfo {
     pub name: String,
-    /// Named by `entries`, so fetched at load; lazy otherwise.
+    /// Whether `entries` name it, so that it is fetched at load. Any other asset
+    /// is fetched on first use.
     pub startup: bool,
     /// Whether the selected variant is in the plugin store; `None` for a
     /// `local` asset, used in place.
     pub fetched: Option<bool>,
-    /// The selected variant's resolved url without userinfo or query (a
-    /// relative url in a `path:` manifest: the file it names); `None` for a
-    /// `local` asset or when no variant serves this platform.
+    /// The selected variant's resolved url without userinfo or query. For a
+    /// relative url in a `path:` manifest, it is the file that the url names.
+    /// `None` for a `local` asset or when no variant serves this platform.
     pub url: Option<String>,
     /// The selected variant's platform, `None` for a platform-less one.
     pub platform: Option<String>,
@@ -85,8 +87,8 @@ pub struct AssetInfo {
 
 impl Engine {
     /// `name`'s manifest details, when it is a loaded manifest plugin. Holds
-    /// each stored asset's entry for a moment to tell whether it is fetched;
-    /// fetches nothing.
+    /// each stored asset's entry for a moment to tell whether it is fetched.
+    /// Fetches nothing.
     pub fn manifest_plugin_info(&self, name: &str) -> Option<ManifestPluginInfo> {
         let loaded = self.plugin_files.get(name)?;
         let store = self.plugin_files.store();
@@ -126,7 +128,7 @@ impl PluginLoad {
     }
 }
 
-/// Holds its entry in `store` for a moment to tell.
+/// Whether `variant` is in `store`. Holds its entry for a moment to tell.
 fn is_stored(store: &Store, variant: &Variant) -> bool {
     matches!(store.hold(variant, &|| false), Ok(Some(_)))
 }
@@ -144,8 +146,8 @@ impl ProvidedHost {
     }
 }
 
-/// `m`'s details on `platform`, `fetched` answering whether a stored variant
-/// is in the store (`None`: there is no store to ask).
+/// `m`'s details on `platform`. `is_fetched` answers whether a stored variant
+/// is in the store, or `None` when there is no store to ask.
 pub fn describe(
     m: &Manifest,
     base: &ManifestBase,
@@ -231,8 +233,8 @@ pub(crate) fn shown_base(base: &ManifestBase, root: &Path) -> String {
     }
 }
 
-/// `path` relative to the workspace root when under it, so the listing reads
-/// the same in every checkout; as is otherwise.
+/// `path` relative to the workspace root when it is under it, so the listing
+/// is the same in every checkout. Any other path is unchanged.
 fn shown_path(path: &Path, root: &Path) -> String {
     path.strip_prefix(root)
         .unwrap_or(path)

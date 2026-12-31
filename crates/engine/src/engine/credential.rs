@@ -6,34 +6,33 @@
 //! with `hashed: false, runtime: false`, marked by
 //! [`CREDENTIAL_ANNOTATION`](hdriver_support::credential::CREDENTIAL_ANNOTATION).
 //!
-//! # The load-bearing claim
+//! # Two rules that other code relies on
 //!
-//! **Nothing about a credential enters `hashin`** — not the material, not the
+//! **Nothing about a credential enters `hashin`**: not the material, not the
 //! chosen source, not the declaration, not even the names of the variables it
-//! presents. That is structural rather than conventional: `hashin` is computed
-//! over `hashed: true` inputs only, so an edge with both flags false has no path
-//! to it. The test that proves it is the same shape as scratch's.
+//! presents. The structure guarantees this. `hashin` is computed over
+//! `hashed: true` inputs only, so an edge with both flags false cannot reach it.
 //!
-//! **A credential is acquired only on a miss.** Everything in this module hangs
-//! off `execute`, which a cache hit never reaches. A fully cached build probes
-//! nothing, spawns nothing and prompts nobody.
+//! **A credential is acquired only on a miss.** `execute` calls everything in
+//! this module, and a cache hit never reaches `execute`. A fully cached build
+//! probes nothing, spawns nothing and prompts nobody.
 //!
-//! # Where a run's credential files live, and why the path is load-bearing
+//! # Where a run's credential files live, and why
 //!
-//! Presentation files are written at `<sandbox_dir>/.heph/auth/<addr>/<name>` — a
-//! sibling of the workspace directory, **never inside it**. This is not tidiness.
-//! Output collection is rooted at the workspace directory and packs every regular
-//! file it walks, and unlike a scratch mount (a symlink to an absolute path, which
-//! the artifact packer refuses) a token file is an ordinary file that would pack
-//! silently, land in the local cache, and be pushed to the shared remote
-//! automatically.
+//! Presentation files are written at `<sandbox_dir>/.heph/auth/<addr>/<name>`.
+//! This is a sibling of the workspace directory, **never inside it**. Output
+//! collection starts at the workspace directory and packs every regular file it
+//! finds there. The artifact packer refuses a scratch mount, which is a symlink
+//! to an absolute path. A token file is an ordinary file: it would be packed
+//! without an error, stored in the local cache and pushed to the shared remote.
 //!
-//! Two more rules fall out of the same reasoning. The directory is named by the
-//! full sanitized *address* rather than the target name, so two credentials called
-//! `cloud` in different packages cannot collide. And it is deleted at run end
-//! regardless of outcome — a failed target's sandbox can be kept for
-//! inspection (`--keep-failed-sandboxes`), and its log is what makes it
-//! useful, not the token.
+//! Two more rules apply to the directory:
+//!
+//! - It is named by the full sanitized *address*, not by the target name. So two
+//!   credentials called `cloud` in different packages cannot collide.
+//! - It is deleted at the end of the run, whatever the outcome. A failed target's
+//!   sandbox can be kept for inspection (`--keep-failed-sandboxes`), but the log
+//!   is what makes it useful, not the token.
 
 use crate::engine::Engine;
 use crate::engine::credential_claims::{PresentationClaims, check_consumer, check_uniform};
@@ -91,35 +90,35 @@ pub struct ResolvedCredential {
     pub def: CredentialDef,
     /// Deferred references in this declaration's own config.
     ///
-    /// A role ARN, a workload-identity audience: values whose owner is the
-    /// Terraform that created them rather than this BUILD file.
+    /// Examples are a role ARN or a workload-identity audience: values that
+    /// belong to the Terraform that created them, not to this BUILD file.
     ///
-    /// These become inputs on the **consumer**, not on the credential — and that
-    /// is the load-bearing part. A credential target's `get_def` is never called
-    /// on a build path (a reference resolves through `get_spec` +
-    /// `parse_declaration`), so an edge appended to the credential's own def is
-    /// never resolved and never reaches any key. A deferred value that shapes a
-    /// run and moves no cache key is the silently-wrong-build direction this
-    /// whole mechanism exists to forbid — one build reads `registry.dev`, the
-    /// next reads `registry.prod` under an identical `hashin`, and the second is
-    /// served the first's artifact.
+    /// These become inputs of the **consumer**, not of the credential. A build
+    /// never calls `get_def` on a credential target: a reference resolves
+    /// through `get_spec` and `parse_declaration`. So an edge added to the
+    /// credential's own def would never be resolved and would reach no key. A
+    /// deferred value that shapes a run but moves no cache key gives a wrong
+    /// build without an error. One build reads `registry.dev`, the next reads
+    /// `registry.prod` under the same `hashin`, and gets the first one's
+    /// artifact.
     ///
-    /// So the producer rides to the consumer as an ordinary `hashed: true,
-    /// runtime: false` input, exactly as a driver-option reference does. The cost
-    /// is over-invalidation — changing a role ARN rebuilds the targets that use
-    /// it — which is the direction that errs toward a spurious miss rather than a
-    /// wrong build, and is why *material* stays on the other side of the line: it
-    /// is unhashed because a target's output must be identical whichever identity
-    /// produced it, which is not true of an ARN that selects an account.
+    /// So the consumer gets the producer as an ordinary `hashed: true, runtime:
+    /// false` input, as for a reference in a driver option. The cost is that a
+    /// changed role ARN rebuilds the targets that use it. That is an unneeded
+    /// miss, not a wrong build.
+    ///
+    /// The *material* stays unhashed, because a target's output must be the same
+    /// whichever identity produced it. That is not true of an ARN that selects
+    /// an account.
     pub deferred: Vec<crate::engine::deferred::DeferredRef>,
 }
 
-/// A target's credentials with their material acquired and not yet presented:
-/// what [`Engine::acquire_credentials`] hands to
+/// A target's credentials with their material acquired and not yet presented.
+/// [`Engine::acquire_credentials`] hands them to
 /// [`Engine::present_credentials`] across the wait for the run's pools.
 ///
-/// Held in memory only. The material is the same the process cache holds;
-/// nothing here writes it anywhere.
+/// Held in memory only. The process cache holds the same material, and nothing
+/// here writes it anywhere.
 pub(crate) struct HeldCredentials {
     held: Vec<HeldCredential>,
 }
@@ -128,16 +127,16 @@ pub(crate) struct HeldCredentials {
 struct HeldCredential {
     rc: ResolvedCredential,
     acquired: Acquired,
-    /// When its acquisition returned, on the engine's wall clock: where the
-    /// wait for the run starts. Not `acquired.acquired_at`, which is when
-    /// the source started (a command takes seconds) or, for material the
-    /// store or the process cache served, when it was first acquired.
+    /// When its acquisition returned, on the engine's wall clock. The wait for
+    /// the run starts here. `acquired.acquired_at` is earlier: it is when the
+    /// source started, and a command takes seconds. For material that the store
+    /// or the process cache served, it is when it was first acquired.
     got_at: SystemTime,
 }
 
 impl HeldCredentials {
-    /// Each held credential's resolution key and the values of its
-    /// material a log scrubs: what the run is handed at spawn.
+    /// Each held credential's resolution key, and the values of its material
+    /// that a log scrubs. The run is handed these at spawn.
     pub(crate) fn spawn_values(
         &self,
     ) -> impl Iterator<Item = (&str, impl Iterator<Item = &str> + '_)> + '_ {
@@ -146,9 +145,9 @@ impl HeldCredentials {
             .map(|h| (h.acquired.key.as_str(), h.acquired.material.secrets()))
     }
 
-    /// Which identity of each credential the run holds: what a producer's
-    /// credential is derived from, read from the run rather than from a cell
-    /// another request may have dropped or refilled meanwhile.
+    /// Which identity of each credential the run holds. A producer's credential
+    /// is derived from these. They are read from the run, because another
+    /// request may have dropped or refilled the cell meanwhile.
     pub(crate) fn identities(&self) -> Vec<HeldIdentity> {
         self.held
             .iter()
@@ -160,9 +159,9 @@ impl HeldCredentials {
             .collect()
     }
 
-    /// Hold each credential's spawn values in the plugin log set's history
-    /// (HE2): a refresh of another credential handed the same value then
-    /// leaves it scrubbed while this one still holds it.
+    /// Hold each credential's spawn values in the history of the plugin log
+    /// set. Another credential may be handed the same value and then refresh.
+    /// The value then stays scrubbed while this credential still holds it.
     pub(crate) fn seed_plugin_logs(&self) {
         for (key, values) in self.spawn_values() {
             hplugin_runtime::logs::seed_log_redaction(key, values);
@@ -223,35 +222,38 @@ pub(crate) struct HeldIdentity {
 /// What led to a credential: the addresses already being acquired, and the
 /// resolution keys of the parents whose identity this one is derived under.
 ///
-/// The two halves are deliberately separate because they answer different
-/// questions. `visited` is the **recursion guard** — a credential that names
-/// itself, directly or through another, must fail rather than deadlock, and it
-/// has to be checked in address space. `keys` is the **identity** — material
-/// minted under one root must never be served to a run holding another, which is
-/// checked in key space, both in the process cache and in the disk store.
+/// The two are separate because they answer different questions:
 ///
-/// Conflating them is how the guard came to compare a 16-hex resolution key
-/// against `"//auth:x"` and therefore never fire.
+/// - `visited` is the **recursion guard**, and holds addresses. A credential
+///   that names itself, directly or through another, must fail, not deadlock.
+/// - `keys` is the **identity**, and holds resolution keys. Material minted
+///   under one root must never be served to a run that holds another. The
+///   process cache and the disk store both check this.
+///
+/// A guard that compared a 16-hex resolution key with `"//auth:x"` would never
+/// stop a loop.
 ///
 /// `consumer` is the target the whole chain is acquired for, when there is
-/// one: every material acquired along the chain, a source's own credentials
-/// included, is added to that target's failure scrub (U20). It is neither
-/// identity nor guard, so it reaches no cell and no key.
+/// one. Every material acquired along the chain, a source's own credentials
+/// included, is added to that target's failure scrub. It is neither identity
+/// nor guard, so it reaches no cell and no key.
 ///
-/// **Every store entry is written under a key some presentation reads.** The
-/// store is written in one place, `acquire_source`, under the key derived from
-/// the chain it was handed, and every chain is built the same way from the
-/// declarations alone: empty for a consumer's credential (and `heph auth`'s),
-/// `descend` plus the keys of the credentials before it for a source's
-/// credential and a delegation, and for a presentation or a helper refresh
-/// the chain the material was first fetched under
-/// ([`for_source_credential`](Self::for_source_credential), the helper slot's
-/// chain). So the next run with the same declarations asks for every key this
-/// one wrote. A chain built any other way — a source's credential presented
-/// under the chain that already holds its own key, as before
-/// `for_source_credential` — runs its source a second time and files an entry
-/// no run asks for again, which then holds live material until it lapses and
-/// the store's sweep takes it.
+/// **Every store entry is written under a key some presentation reads.** Only
+/// `acquire_source` writes the store, under the key derived from the chain it
+/// was handed. Every chain is built from the declarations alone:
+///
+/// - for a consumer's credential, and for `heph auth`: empty;
+/// - for a source's credential and a delegation: `descend`, plus the keys of
+///   the credentials before it;
+/// - for a presentation or a helper refresh: the chain the material was first
+///   fetched under ([`for_source_credential`](Self::for_source_credential), the
+///   helper slot's chain).
+///
+/// So the next run with the same declarations asks for every key this one
+/// wrote. A chain built any other way breaks this, for example a source's
+/// credential presented under the chain that already holds its own key. It runs
+/// its source a second time and stores an entry that no run asks for again. That
+/// entry holds live material until it lapses and the store's sweep removes it.
 #[derive(Debug, Clone, Default)]
 pub struct Chain {
     visited: Vec<Addr>,
@@ -274,11 +276,11 @@ impl Chain {
         }
     }
 
-    /// The loop entering `addr` would close, when `addr` is already being
-    /// acquired further up: from `addr` to the credential whose source names
-    /// it (the last one entered, the loop's closing credential), then `addr`
-    /// again. The credentials before `addr` led into the loop and are not
-    /// part of it.
+    /// The loop that entering `addr` would close, when `addr` is already being
+    /// acquired further up. It runs from `addr` to the loop's closing
+    /// credential, then to `addr` again. The closing credential is the last one
+    /// entered, whose source names `addr`. The credentials before `addr` led
+    /// into the loop and are not part of it.
     fn loop_through(&self, addr: &Addr) -> Option<(Vec<Addr>, &Addr)> {
         let start = self.visited.iter().position(|a| a == addr)?;
         let closing = self.visited.last()?;
@@ -313,13 +315,14 @@ impl Chain {
     }
 
     /// The chain a producer target's dependency closure acquires its
-    /// credentials under before the producer's key is computed. No keys: the
-    /// cell the producer's run, and each of its deps' runs, acquire them from
-    /// as consumers, so what keys the material is what those runs are
-    /// handed. The visited path is kept, so a producer whose closure uses the
-    /// credential it produces is a [`CredentialLoop`] rather than a wait on
-    /// that credential's own cell; the consumer is kept, so its failure is
-    /// scrubbed of these too.
+    /// credentials under, before the producer's key is computed.
+    ///
+    /// It has no keys. The producer's run and each of its deps' runs acquire
+    /// from the same cell, as consumers. So what keys the material is what those
+    /// runs are handed. The visited path is kept: a producer whose closure uses
+    /// the credential it produces is a [`CredentialLoop`], not a wait on that
+    /// credential's own cell. The consumer is kept, so its failure is scrubbed
+    /// of these too.
     pub(crate) fn for_producer(&self) -> Self {
         Self {
             visited: self.visited.clone(),
@@ -334,14 +337,14 @@ impl Chain {
     }
 }
 
-/// Scrub `acquired`'s material out of the failure of the chain's consumer,
-/// if it has one, from the moment it is held: a failure presenting it, or
-/// acquiring anything after it, a later source's command quoting it
-/// included, is recorded scrubbed. Every field, as `present_material`'s
-/// `redact`, whose floor `add_scrub` applies.
+/// Scrub `acquired`'s material out of the failure of the chain's consumer, if
+/// it has one, from the moment it is held. A failure to present it, or to
+/// acquire anything after it, is then recorded scrubbed. That includes a later
+/// source's command that quotes it. Every field is scrubbed, as
+/// `present_material`'s `redact` does, and `add_scrub` applies the same floor.
 ///
-/// Also adds it to the plugins' live redaction set, which a value already in
-/// it costs a read lock.
+/// Also adds it to the plugins' live redaction set. A value already in the set
+/// costs a read lock.
 fn scrub_for_consumer(rs: &RequestState, chain: &Chain, acquired: &Acquired) {
     redact_plugin_logs(&acquired.key, &acquired.material);
     if let Some(consumer) = &chain.consumer {
@@ -349,17 +352,16 @@ fn scrub_for_consumer(rs: &RequestState, chain: &Chain, acquired: &Acquired) {
     }
 }
 
-/// Whom the material a refresh obtains is scrubbed for: what a first fetch
-/// does through `chain.consumer` (U20), for refresh mode, which has no walk
-/// to carry the consumer down. [`Engine::refresh_from`] applies it to every
-/// nested credential it refreshes, at any depth; its caller, to what it
-/// returns.
+/// Whom the material a refresh obtains is scrubbed for. A first fetch scrubs
+/// through `chain.consumer`; a refresh has no walk to carry the consumer down.
+/// [`Engine::refresh_from`] applies it to every nested credential it refreshes,
+/// at any depth. Its caller applies it to what it returns.
 #[derive(Clone, Copy)]
 pub(crate) enum RefreshScrub<'a> {
     /// The consumer `chain` names, on its request.
     Consumer(&'a RequestState, &'a Chain),
-    /// No consumer at hand: a command flight's helper refresh, which serves
-    /// the process. The plugins' log redaction only.
+    /// No consumer is known: a command flight's helper refresh serves the
+    /// whole process. Only the plugins' logs are scrubbed.
     LogsOnly,
 }
 
@@ -373,9 +375,9 @@ impl RefreshScrub<'_> {
 }
 
 /// A consumer's acquisition error, typed as a stop when its request was
-/// stopped. A stop while a source ran reaches the consumer as that source's
-/// own error (a spawn's "cancelled", a command killed): the request's token
-/// decides, and the error says so by type, as an execute's does, so nothing
+/// stopped. A stop while a source runs reaches the consumer as that source's
+/// own error (a spawn's "cancelled", a command killed). So the request's token
+/// decides, and the error says it by type, as an execute's does. Nothing then
 /// records it as the consumer's failure.
 fn stop_reads_as_one(rs: &RequestState, e: anyhow::Error) -> anyhow::Error {
     if !hplugin::error::is_cancelled(&e) && hcore::hasync::Cancellable::is_cancelled(rs.ctoken()) {
@@ -385,10 +387,10 @@ fn stop_reads_as_one(rs: &RequestState, e: anyhow::Error) -> anyhow::Error {
     }
 }
 
-/// What a mount scrubs from its run's log: every material field, and the
-/// secret of the listener the presentation was handed, which a presenter may
-/// render into a file the tool reads and the run could print; each at least
-/// [`REDACT_MIN_LEN`](hplugin::driver::REDACT_MIN_LEN) long.
+/// What a mount scrubs from its run's log: every material field, and the secret
+/// of the listener the presentation was handed. A presenter may render that
+/// secret into a file the tool reads, and the run could print it. Each value is
+/// at least [`REDACT_MIN_LEN`](hplugin::driver::REDACT_MIN_LEN) long.
 fn mount_redact(
     material: &Material,
     listener: Option<&hplugin::credential::ListenerHandle>,
@@ -401,44 +403,47 @@ fn mount_redact(
         .collect()
 }
 
-/// Scrub `material`'s secrets out of every line a plugin logs from now on
-/// (D14): a cdylib's tracing reaches the host unredacted. Called wherever
-/// material comes into this process, before any plugin is handed it: read
-/// from the store, freshly acquired (a chain walk's winner and a helper's
-/// refresh both), and on every hand-out (`scrub_for_consumer`). The floor
-/// (`REDACT_MIN_LEN`) applies there as it does to the run log.
+/// Scrub `material`'s secrets out of every line a plugin logs from now on. A
+/// cdylib's tracing reaches the host unredacted. This is called wherever
+/// material comes into this process, before any plugin is handed it:
 ///
-/// `key` is the credential's resolution key: the material counts as that
-/// credential's, so its values stay scrubbed until every credential that
-/// holds them has refreshed past them (R-E7), not just the first to. A
-/// fresh acquisition records it under the key it was acquired under, before
-/// any environment digest (D22) moves it; the hand-out records it under the
-/// final key too, and its values leave once both have let them go.
+/// - when it is read from the store;
+/// - when it is freshly acquired, by a chain walk or by a helper's refresh;
+/// - on every hand-out (`scrub_for_consumer`).
+///
+/// The floor (`REDACT_MIN_LEN`) applies there as it does to the run log.
+///
+/// `key` is the credential's resolution key, and the material counts as that
+/// credential's. So its values stay scrubbed until every credential that holds
+/// them has refreshed past them, not just the first. A fresh acquisition records
+/// the material under the key it was acquired under, before a digest of host
+/// environment values changes that key. The hand-out also records it under the
+/// final key. The values leave once both keys have let them go.
 fn redact_plugin_logs(key: &str, material: &Material) {
     hplugin_runtime::logs::add_log_redaction(key, material.secrets());
 }
 
 /// A run's own redaction sets, which [`redact_adopted`] adds a refreshed
 /// material to: the failure scrub of the run's consumer and its live log
-/// (`None` for a run without log capture, R-E6).
+/// (`None` for a run without log capture).
 #[derive(Debug, Clone, Copy)]
 pub struct RunRedaction<'a> {
     pub(crate) consumer: Option<&'a Addr>,
     pub(crate) log: Option<&'a crate::engine::run_log::RunLog>,
 }
 
-/// The redaction steps of adopting `new`, which replaces `held` as the
-/// material of the credential resolved under `key` mid-run (R-I16 steps 1 to
-/// 3, in that order), done before the material is held, served or written:
+/// Redact `new`, which replaces `held` mid-run as the material of the
+/// credential resolved under `key`. This happens before the new material is
+/// held, served or written, in this order:
 ///
-/// 1. every plugin log line, process-wide (D14);
+/// 1. every plugin log line, process-wide;
 /// 2. the consumer's recorded failure ([`RequestState::rotate_scrub`]);
 /// 3. the run's live log, from its next byte ([`RunLog::add_needles`]).
 ///
-/// `run` is `None` once the run is closed: steps 2 and 3 are skipped, as
-/// R-I16 asks. Each set keeps the credential's current material and the 4
-/// before it, `held` (the material the run started with) among them; an
-/// older value leaves every set (R-E7).
+/// `run` is `None` once the run is closed, and steps 2 and 3 are then skipped.
+/// Each set keeps the credential's current material and the 4 before it, `held`
+/// (the material the run started with) among them. An older value leaves every
+/// set.
 ///
 /// [`RunLog::add_needles`]: crate::engine::run_log::RunLog::add_needles
 pub fn redact_adopted(
@@ -472,16 +477,15 @@ pub struct Acquired {
     /// The store key this was cached under. A child credential folds its
     /// parents' keys into its own.
     pub key: String,
-    /// The resolution key before any `env_digest` is folded in (cq 9): what
-    /// the command flight and the credential lock that produced it are keyed
-    /// by, which a refresh joins. Equal to `key` for material whose source
-    /// derives nothing from the host environment, the only material the
-    /// store keeps.
+    /// The resolution key before any `env_digest` is folded in. It keys the
+    /// command flight and the credential lock that produced the material, and a
+    /// refresh joins those. It equals `key` for material whose source derives
+    /// nothing from the host environment, the only material the store keeps.
     pub(crate) flight_key: String,
     /// Whether it came from the disk tier rather than being freshly acquired.
     pub from_disk: bool,
-    /// Whether the material was derived from host environment values a
-    /// declaration names (D22): its own source's (`key` folds the digest),
+    /// Whether the material was derived from host environment values that a
+    /// declaration names. They are its own source's (`key` folds the digest),
     /// or those of the credential it delegated to (`key` folds that one's
     /// key). Such material is never written to disk. A store hit is never
     /// env-derived.
@@ -494,13 +498,13 @@ pub struct Acquired {
     /// transitively, sorted and without duplicates: those its source named,
     /// the one it delegated to, those its producer target's dependency
     /// closure used, and theirs. Forgetting any of them forgets this too, in
-    /// both tiers. Shared: every run holding this material, and every
-    /// credential derived from it, reads the same list.
+    /// both tiers. Every run that holds this material, and every credential
+    /// derived from it, shares the same list.
     pub derived_from: Arc<[String]>,
-    /// Whether the material is kept in this process's memory only: its
+    /// Whether the material is kept in this process's memory only. Either its
     /// credential declares `persist = False`, or one it was derived from is
-    /// kept so (a credential its source names, the one it delegates to, one a
-    /// producer's closure uses). Such material is never written to disk and
+    /// kept so: a credential its source names, the one it delegates to, one a
+    /// producer's closure uses. Such material is never written to disk and
     /// never served from it. A store hit is never memory-only.
     pub memory_only: bool,
 }
@@ -537,17 +541,17 @@ pub enum CannotRefresh {
     /// for it, nor for a credential its source needs.
     NotHeld,
     /// The source runs its command from `tools`, and this engine kept no
-    /// fetch sandbox for them: a refresh never builds one (D29). Phase B
-    /// builds it only when the command may run (the store had nothing) or
-    /// a helper presents the material; stored material presented any other
-    /// way builds nothing, so its refresh walks again.
+    /// fetch sandbox for them. A refresh never builds one. The walk builds it
+    /// only when the command may run (the store had nothing) or a helper
+    /// presents the material. Stored material presented any other way builds
+    /// nothing, so its refresh walks again.
     NoKeptSandbox,
     /// The declaration has no source at the position the first fetch
     /// chose: a run's refresh speaks for that source only.
     NoSource,
-    /// The hold is a sign-in's own command's (`heph auth login`), which runs
-    /// under its state's lock: it is served what was acquired before the
-    /// lock was taken, and never waits on a refresh under it.
+    /// The hold belongs to the command of a sign-in (`heph auth login`), which
+    /// runs under the lock of its state. It is served what was acquired before
+    /// the lock was taken, and never waits on a refresh under that lock.
     DuringSignIn,
 }
 
@@ -582,17 +586,17 @@ pub struct RefreshCannot {
 }
 
 /// Who waits on a refresh from a kept resolution
-/// ([`Engine::rerun_without_engine`]): what decides its bound and its
-/// [`PermitClass`].
+/// ([`Engine::rerun_without_engine`]). This decides its bound and its
+/// [`PermitClass`]. `W` below is `Engine::lapse_lock_wait`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RefreshWaiter {
-    /// A target's hold (its timer, its helper socket): D33's `W` over the
-    /// time its flight waits on another process. `nested`: the hold is a
-    /// credential command's, served through the helper socket its command
-    /// flight handed it, and takes no permit (D-W10).
+    /// A target's hold (its timer, its helper socket): at most `W` over the
+    /// time its flight waits on another process. `nested`: the hold belongs to
+    /// a credential's command, served through the helper socket its command
+    /// flight handed it, and takes no permit.
     Target { nested: bool },
     /// The remote cache client: one `W` over its whole wait, the permit
-    /// included (D-W5).
+    /// included.
     CacheClient,
 }
 
@@ -604,13 +608,13 @@ struct ProducerInputKey {
     /// The target that reads it.
     consumer: String,
     /// Its key record there ([`crate::engine::meta::key_record`]), the one
-    /// the consumer's `hashin` holds: where it is read, how it is staged,
-    /// what is selected of it and the hashouts of that. No hashouts for a
-    /// [`ProducerInputFrom::Def`], whose output keys nothing.
+    /// the consumer's `hashin` holds. It says where the input is read, how it
+    /// is staged, what is selected of it and the hashouts of that. It has no
+    /// hashouts for a [`ProducerInputFrom::Def`], whose output keys nothing.
     record: Vec<u8>,
-    /// The dep's address, which a `hashin` leaves out where the run cannot
-    /// see it. Kept here: minting again for nothing is safe, serving another
-    /// arrangement's material is not.
+    /// The dep's address. A `hashin` leaves it out where the run cannot see
+    /// it. This key holds it: to mint again without need is safe, but to serve
+    /// the material of another arrangement of deps is not.
     dep: String,
     from: ProducerInputFrom,
 }
@@ -620,21 +624,21 @@ struct ProducerInputKey {
 enum ProducerInputFrom {
     /// The hashouts in its record.
     Record,
-    /// An uncached input with inputs of its own, not run: its driver and def
-    /// hash. Neither says which dep is read where, so each of its inputs
-    /// is keyed beside it, as this dep reads it.
+    /// An uncached input that has inputs of its own and was not run: its
+    /// driver and def hash. Neither says which dep is read where, so each of
+    /// its inputs is keyed beside it, as this dep reads it.
     Def { driver: String, hash: Vec<u8> },
 }
 
 /// The key part over a producer's hashed inputs: where each is read and what
-/// it holds. None when it has no hashed input, so such a producer keys as it
-/// did before inputs were folded.
+/// it holds. `None` when it has no hashed input: such a producer keeps the key
+/// that older versions of heph stored its material under.
 ///
-/// The def hash beside it holds the names the producer gives its deps, not
-/// what is read under them, so two deps trading places must move this part. The entries
-/// are hashed sorted, so the order they were met in does not reach the key,
-/// and none is dropped as a duplicate. Every field is length-prefixed, so no
-/// two lists of entries write the same bytes.
+/// The def hash beside it holds the names the producer gives its deps, not what
+/// is read under them. So this part must change when two deps swap places. The
+/// entries are hashed sorted, so the order they were met in does not reach the
+/// key, and none is dropped as a duplicate. Every field is length-prefixed, so
+/// no two lists of entries write the same bytes.
 fn producer_inputs_part(mut keys: Vec<ProducerInputKey>) -> Option<String> {
     use std::hash::Hasher as _;
     if keys.is_empty() {
@@ -662,9 +666,9 @@ fn producer_inputs_part(mut keys: Vec<ProducerInputKey>) -> Option<String> {
     Some(format!("producer-inputs:{:016x}", h.finish()))
 }
 
-/// `rs` entered at `addr`, as [`Engine::meta`] enters it: the edge from the
-/// current parent tracked (a cycle back fails rather than waits on its own
-/// cell), and `addr` the parent of what is resolved under it.
+/// `rs` entered at `addr`, as [`Engine::meta`] enters it. The edge from the
+/// current parent is tracked, so a cycle back fails instead of waiting on its
+/// own cell. `addr` becomes the parent of what is resolved under it.
 fn entered(rs: &Arc<RequestState>, addr: &Addr) -> anyhow::Result<Arc<RequestState>> {
     if rs.parent() == Some(addr) {
         return Ok(Arc::clone(rs));
@@ -673,7 +677,7 @@ fn entered(rs: &Arc<RequestState>, addr: &Addr) -> anyhow::Result<Arc<RequestSta
     Ok(rs.with_parent(addr.clone()))
 }
 
-/// What [`Engine::rerun_without_engine`] came to.
+/// The outcome of [`Engine::rerun_without_engine`].
 #[derive(Debug)]
 #[expect(
     clippy::large_enum_variant,
@@ -685,28 +689,27 @@ pub(crate) enum Rerun {
     /// The source cannot re-run from what is kept ([`RefreshCannot`]), and
     /// why.
     Cannot(CannotRefresh),
-    /// Its bound passed before the refresh had material: it detached, and the
-    /// flight runs on and publishes (D-W12).
+    /// Its bound passed before the refresh had material. It detached, and the
+    /// flight continues and publishes.
     Busy,
 }
 
 /// How long a waiter waits on a command flight before it detaches and
-/// answers [`CredentialLockBusy`] (D33, D-W5). Whatever the bound, a wait
-/// that ends on it detaches: the flight runs to its source's bound and
-/// publishes, so the material is there for a later operation (D-W12).
+/// answers [`CredentialLockBusy`]. Whatever the bound, a wait that ends on it
+/// detaches. The flight runs to its source's bound and publishes, so the
+/// material is there for a later operation. `W` is `Engine::lapse_lock_wait`.
 #[derive(Debug, Clone, Copy)]
 pub(crate) enum WaitBound {
-    /// A first fetch: as long as the flight takes. Every source run is
-    /// bounded by heph (D-W13), and another process's sign-in is what a first
-    /// fetch is there to wait for (T31).
+    /// A first fetch: as long as the flight takes. heph bounds every source
+    /// run, and a first fetch must wait for another process's sign-in.
     None,
-    /// A refresh (D33): at most `W` — and at most the source's own `timeout`
-    /// — over the time its flight waits for another process's hold of the
-    /// credential lock (`AwaitingOtherProcess`). A flight that is running
-    /// its source is waited for with no clock.
+    /// A refresh: at most `W`, and at most the source's own `timeout`. The
+    /// bound covers only the time its flight waits for another process's hold
+    /// of the credential lock (`AwaitingOtherProcess`). A flight that is
+    /// running its source is waited for with no clock.
     OtherProcess(std::time::Duration),
-    /// The remote cache client's refresh (D-W5): one bound over its whole
-    /// wait, whatever the flight is doing.
+    /// The remote cache client's refresh: one bound over its whole wait,
+    /// whatever the flight is doing.
     Deadline(tokio::time::Instant),
 }
 
@@ -716,29 +719,30 @@ impl WaitBound {
     }
 }
 
-/// Whether a command flight a wait creates counts against
-/// [`REFRESH_CLI_MAX`](crate::engine::live_credential::REFRESH_CLI_MAX)
-/// (R-I13, D-W10).
+/// Whether a command flight that a wait creates counts against
+/// [`REFRESH_CLI_MAX`](crate::engine::live_credential::REFRESH_CLI_MAX).
 ///
-/// The permit comes before the flight: a waiter of class
+/// The permit comes before the flight. A waiter of class
 /// [`TopLevel`](Self::TopLevel) joins a flight already on its key with no
-/// permit, and only when it would create one takes a permit and moves it
-/// into the flight, which holds it until its command exits (through any
-/// detach) or gives it back before it waits on another process's credential
-/// lock (D-W11). So no flight ever waits on a permit: a permit holder waits
-/// only on its own command, which heph bounds, on the lock, which it waits
-/// for with no permit, and on nested flights, which take none.
+/// permit. Only when it would create a flight does it take a permit, which it
+/// moves into the flight. The flight holds the permit until its command exits,
+/// even when the waiter detaches. It gives the permit back early when it has to
+/// wait on another process's credential lock.
+///
+/// So no flight ever waits on a permit. A flight waits only on its own command,
+/// which heph bounds, on the lock, with no permit held, and on nested flights,
+/// which take none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PermitClass {
     /// A top-level refresh: a target's (its timer, its helper socket), the
     /// remote cache client's, or a first fetch that found the key's material
-    /// lapsed (D-W20). The nested credentials it refreshes first (step 2 of
-    /// refresh mode) are top-level too: each finishes before the caller
-    /// takes its own permit, so none is held across another's wait (A1).
+    /// lapsed. The nested credentials it refreshes first are top-level too.
+    /// Each finishes before the caller takes its own permit, so none is held
+    /// across another's wait.
     TopLevel,
-    /// Takes none: a refresh through the helper socket of a credential's own
-    /// command, whose flight holds a permit already, at any depth below it
-    /// (A1), and a first fetch with nothing lapsed.
+    /// Takes none. This is a first fetch with nothing lapsed, or a refresh
+    /// through the helper socket of a credential's own command, at any depth
+    /// below it: the flight of that command holds a permit already.
     Exempt,
 }
 
@@ -765,8 +769,8 @@ pub(crate) fn parse_tool(
         .with_context(|| format!("credential {credential}: tool {raw:?} is not an address"))
 }
 
-/// `tools`, a source's, as the inputs of a target whose `tools` they were: what
-/// they hand down is collected as such a target's would be.
+/// A source's `tools`, as the inputs of a target that lists them as its own
+/// `tools`. So what they hand down is collected as for such a target.
 pub(crate) fn tool_inputs(tools: &[hplugin::driver::TargetAddr]) -> Vec<Input> {
     tools
         .iter()
@@ -798,13 +802,14 @@ pub struct WalkStep {
     pub skipped: Option<String>,
     /// What to tell a human, when this source was skipped.
     pub hint: String,
-    /// Skipped for a reason running its `login` repairs: what the probe
-    /// looked for is what a sign-in writes. Never for a missing program, an
-    /// unmet `when` or a probe that failed: no sign-in fixes those.
+    /// Skipped for a reason that its `login` repairs: the probe looked for
+    /// what a sign-in writes. Never for a missing program, an unmet `when` or
+    /// a probe that failed: no sign-in fixes those.
     pub sign_in_repairs: bool,
 }
 
-/// One source's side of the kind check (I14), as `heph auth explain` shows it.
+/// One source's side of the check that its presenters accept the kind it
+/// yields, as `heph auth explain` shows it.
 #[derive(Debug, Clone)]
 pub struct SourceKinds {
     /// What the source yields, known from its declaration or at acquire.
@@ -843,9 +848,8 @@ impl Skip {
     }
 }
 
-/// Every source was skipped. The commonest failure in CI, and today an
-/// unreadable one — so the error prints the walk, with the fix attached to the
-/// line that failed.
+/// Every source was skipped, the most common failure in CI. The error prints
+/// the walk, with the fix on the line that failed.
 #[derive(Debug)]
 pub struct NoApplicableSourceError {
     pub addr: Addr,
@@ -882,11 +886,11 @@ impl std::error::Error for NoApplicableSourceError {}
 
 /// A credential exists here but needs a human to sign in.
 ///
-/// A build never signs anyone in: it fails with the exact command to run, and a
+/// A build never signs anyone in. It fails with the exact command to run, and a
 /// human runs it. The command is a hint ([`AuthRequiredError::hint`]), not
-/// part of the sentence, so no renderer glues the next cause onto the
-/// address; the `login` argvs travel as structured data so `--json`
-/// consumers and the TUI render the same instruction.
+/// part of the sentence, so no renderer joins the next cause onto the address.
+/// The `login` argvs are structured data, so `--json` consumers and the TUI
+/// render the same instruction.
 ///
 /// Raised only when a source with a `login` was skipped for a reason its
 /// sign-in repairs ([`WalkStep::sign_in_repairs`]); `source` names that
@@ -898,8 +902,8 @@ pub struct AuthRequiredError {
     /// Empty for a source that signs in itself: `heph auth login <addr>`
     /// drives it.
     pub login: Vec<Vec<String>>,
-    /// I-W6's marker, as on [`AcquireFailed::remember`]: `addr`'s own source
-    /// answered that it needs a sign-in, in a flight a refresh started.
+    /// As [`AcquireFailed::remember`]: `addr`'s own source answered that it
+    /// needs a sign-in, in a flight a refresh started.
     pub remember: bool,
     /// Why, when the source said ("not signed in", "no role chosen …").
     pub reason: Option<String>,
@@ -921,9 +925,9 @@ impl std::fmt::Display for AuthRequiredError {
 
 impl std::error::Error for AuthRequiredError {}
 
-/// A run refused before its command starts: a credential is presented
-/// through an endpoint on this host (a listener, the helper socket) that the
-/// run's process has to reach, and the run's runner says it cannot
+/// A run refused before its command starts. A credential is presented through
+/// an endpoint on this host (a listener, the helper socket) that the run's
+/// process has to reach. The run's runner says that it cannot
 /// (`HostRoute::route_to_client`). Nothing ran and nothing is cached.
 #[derive(Debug, Clone)]
 pub struct ClientUnreachable {
@@ -1010,8 +1014,8 @@ const STDERR_BYTES: usize = 4096;
 
 /// The end of a source's stderr, as a failure records it: its last
 /// [`STDERR_LINES`] lines within [`STDERR_BYTES`], and how many earlier
-/// lines were left out. Whatever is kept is recorded wherever the failure
-/// goes (the message, `diagnostic.json`, the session's events).
+/// lines were left out. What is kept is recorded everywhere the failure goes:
+/// the message, `diagnostic.json` and the session's events.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StderrTail {
     pub text: String,
@@ -1036,8 +1040,8 @@ impl StderrTail {
         }
         let omitted = lines.len() - kept;
         let mut text = lines.get(omitted..).unwrap_or_default().join("\n");
-        // One last line over the cap on its own: its end, which is where a
-        // command says what went wrong.
+        // The last line alone is over the cap: keep its end, where a command
+        // says what went wrong.
         if text.len() > STDERR_BYTES {
             let mut cut = text.len() - STDERR_BYTES;
             while !text.is_char_boundary(cut) {
@@ -1052,8 +1056,8 @@ impl StderrTail {
 impl std::error::Error for CommandFailedError {}
 
 /// The context on a source's failure to acquire: which credential, through
-/// which source, and whether its sign-in may repair it — typed, so the
-/// record offers `heph auth login` from the fact rather than from the words.
+/// which source, and whether its sign-in may repair it. It is typed, so the
+/// record offers `heph auth login` from the fact, not from the words.
 #[derive(Debug)]
 pub struct AcquireFailed {
     pub addr: Addr,
@@ -1061,11 +1065,11 @@ pub struct AcquireFailed {
     /// The source declares a `login` and its command ran and failed: what
     /// a lapsed sign-in looks like from here.
     pub sign_in: bool,
-    /// I-W6's marker: this is `addr`'s own source failing, in a command
-    /// flight a refresh started, not stopped by its own token unless heph's
-    /// bound on the source stopped it. Only then does the D37 memory (the
-    /// helper socket's, the remote cache client's) keep the failure. Set by
-    /// the flight, typed; see [`remembered_failure`].
+    /// Whether the helper socket and the remote cache client remember this
+    /// failure; see [`remembered_failure`]. They do only when `addr`'s own
+    /// source failed, in a command flight that a refresh started. A flight that
+    /// its own token stopped does not count, unless heph's bound on the source
+    /// stopped it. The flight sets this.
     pub remember: bool,
 }
 
@@ -1078,21 +1082,23 @@ impl std::fmt::Display for AcquireFailed {
 impl std::error::Error for AcquireFailed {}
 
 /// Context over a credential producer's own process failing: `producer`'s
-/// `execute` failed with a process that ended (it exited non-zero, was
-/// killed, timed out). Not over any other failure of its run (its own
-/// credential lapsing before its process started keeps its consumer the
-/// culprit, as the lapse diagnosis words it), nor over reading its outputs
-/// into the store afterwards, nor over anything before the run (its approval,
-/// its lock). The classifier blames the producer, as it blames a failing
-/// dependency, so the consumer that never ran is not headed by the
-/// producer's exit (`✗ //app:use · exit status 1`).
+/// `execute` failed with a process that ended (it exited non-zero, was killed,
+/// timed out). It is not put over any other failure:
 ///
-/// Says nothing (an empty frame is no row). With the producer the culprit,
-/// its record's message also leaves out every frame above this one (the
-/// `AcquireFailed` frame, `credential K via target(<producer>)`): that is the
-/// way its consumer reached it, which the record's path already says
-/// (`reached by: //app:use → K → <producer>`), as a failing dependency's
-/// box says nothing of the frames above its run.
+/// - Another failure of its run. For example, when the producer's own credential
+///   lapses before its process starts, its consumer stays the culprit.
+/// - A failure to read its outputs into the store afterwards.
+/// - A failure before the run (its approval, its lock).
+///
+/// The classifier blames the producer, as it blames a failing dependency. So the
+/// consumer, which never ran, is not shown with the producer's exit
+/// (`✗ //app:use · exit status 1`).
+///
+/// Its own text is empty, and an empty frame gets no row. When the producer is
+/// the culprit, its record's message also leaves out every frame above this one
+/// (the `AcquireFailed` frame, `credential K via target(<producer>)`). Those
+/// frames say how the consumer reached it, and the record's path already says
+/// that (`reached by: //app:use → K → <producer>`).
 #[derive(Debug, Clone)]
 pub struct ProducerRunFailed {
     pub producer: Addr,
@@ -1107,11 +1113,13 @@ impl std::fmt::Display for ProducerRunFailed {
 impl std::error::Error for ProducerRunFailed {}
 
 /// A bounded refresh ([`WaitBound`]) left its command flight at its bound:
-/// under D33, another process held the cross-process credential lock past
-/// `W` (likely a sign-in waiting on a browser); under the cache client's
-/// deadline, the flight had no material within `W`. The waiter detached, and
-/// the flight runs on and publishes. Never remembered: it does not say the
-/// source fails (I-W6).
+///
+/// - Under [`WaitBound::OtherProcess`], another process held the cross-process
+///   credential lock past the bound. It is likely a sign-in waiting on a browser.
+/// - Under [`WaitBound::Deadline`], the flight had no material in time.
+///
+/// The waiter detached, and the flight continues and publishes. This failure is
+/// never remembered, because it does not say that the source fails.
 #[derive(Debug)]
 pub struct CredentialLockBusy {
     pub addr: Addr,
@@ -1137,19 +1145,21 @@ impl std::error::Error for CredentialLockBusy {}
 pub(crate) enum StoreHit {
     /// Any entry still usable: a fetch's, before it creates a flight.
     Usable,
-    /// Only an entry before its own refresh point (R-I3, R-D5) that expires
-    /// later than the material a run holds, expiring at the given time (R-D6):
-    /// a usable entry is the very material the run is replacing, and so is
-    /// one still before its point, which the held entry is whenever the
-    /// run's timer fires inside its jitter. A fresher one is another
-    /// process's refresh (R-I13).
+    /// Only an entry that is before its own refresh point and expires later
+    /// than the material a run holds, which expires at the given time.
+    ///
+    /// A merely usable entry can be the very material the run is replacing. So
+    /// can one still before its refresh point, because the run's timer may fire
+    /// inside its jitter. An entry that expires later is another process's
+    /// refresh.
     FresherThan(Option<u64>),
 }
 
 impl StoreHit {
-    /// Whether usable material in the cell expiring at `expires_at` is an
-    /// answer: any, for a fetch; for a refresh, only material expiring later
-    /// than what it replaces, which a refresh ahead finds still usable.
+    /// Whether usable material in the cell that expires at `expires_at` is an
+    /// answer. For a fetch, any is. For a refresh, only material that expires
+    /// later than what it replaces: a refresh ahead of time finds the material
+    /// it replaces still usable.
     pub(crate) fn accepts(self, expires_at: Option<u64>) -> bool {
         match self {
             Self::Usable => true,
@@ -1180,13 +1190,13 @@ impl AcquireFailed {
     }
 }
 
-/// A source's probe did not answer within [`PROBE_BOUND`] (I8).
+/// A source's probe did not answer within [`PROBE_BOUND`].
 ///
-/// A failure of the walk, not a skip: a slow probe is not an answer to "is
-/// this source applicable here?", and skipping it would hand the chain to the
-/// next source, a different identity chosen because a tool was slow. So the
-/// walk stops here, and the acquisition, `heph auth explain` and a refresh
-/// fail naming the source and the bound.
+/// This is a failure of the walk, not a skip. A slow probe does not answer "is
+/// this source applicable here?". A skip would give the chain to the next
+/// source, so a slow tool would choose a different identity. The walk stops
+/// here. The acquisition, `heph auth explain` and a refresh fail, and name the
+/// source and the bound.
 #[derive(Debug)]
 pub struct ProbeTimedOut {
     pub credential: Addr,
@@ -1214,14 +1224,15 @@ impl std::fmt::Display for ProbeTimedOut {
 
 impl std::error::Error for ProbeTimedOut {}
 
-/// A source's command asked for a runner its walk never resolved: neither
-/// the source's own `runner` nor one its probe named in `resolves`.
+/// A source's command asked for a runner that its walk never resolved. It is
+/// neither the source's own `runner` nor one its probe named in `resolves`.
 ///
-/// Every runner a credential's command runs under is resolved by the walk,
-/// on the credential's own request state, so its build is an edge of the
-/// dependency graph (a runner that depends on the credential's consumer is a
-/// cycle error) and never runs under the probe bound or inside a command. A
-/// runner first named at acquire would be built there, so it is refused.
+/// The walk resolves every runner a credential's command runs under, on the
+/// credential's own request state. So the runner's build is an edge of the
+/// dependency graph: a runner that depends on the credential's consumer is a
+/// cycle error. The build also never runs under the probe bound or inside a
+/// command. A runner first named at acquire would be built there, so it is
+/// refused.
 #[derive(Debug)]
 pub struct RunnerNotResolved {
     pub credential: Addr,
@@ -1279,33 +1290,36 @@ impl WalkRunners {
     }
 }
 
-/// Whether `e` is, or wraps, a dependency cycle: a walk fails on one rather
-/// than skipping the source it was resolving for. Found through the walker,
-/// as the engine finds one: a cycle riding one member of an aggregate counts.
+/// Whether `e` is, or wraps, a dependency cycle. A walk fails on a cycle; it
+/// does not skip the source it was resolving for. The search is the one the
+/// engine uses, so a cycle in one member of an aggregate counts.
 fn is_cycle(e: &anyhow::Error) -> bool {
     hcore::hmemoizer::find::<hplugin::error::CycleError>(e).is_some()
 }
 
-/// `producer`'s resolution, failed on a dependency cycle whose closing edge
-/// runs from `producer` itself into a credential `chain` is acquiring, is
-/// that credential's [`CredentialLoop`]: the producer uses the credential it
-/// produces, directly (`a → a`) or through another credential's producer
-/// (`a → b → a`). Phase B resolves the producer on the credential's own
-/// edges, so the producer's `get_def`, whose `resolve_credentials` names the
-/// credential, meets the cycle before `producer_closure` could name the loop
-/// as `acquire_credential` does; this names it the same way.
+/// Turn a dependency cycle that failed `producer`'s resolution into a
+/// [`CredentialLoop`], when the cycle's closing edge runs from `producer` itself
+/// into a credential that `chain` is acquiring. The producer then uses the
+/// credential it produces, directly (`a → a`) or through another credential's
+/// producer (`a → b → a`).
 ///
-/// Read from the cycle's typed path, never its text: the path starts at the
-/// member the rejected edge re-entered and its next-to-last member is where
-/// that edge came from. When the producer's own edges were recorded first, by
-/// the cycle check before the consumer's build (`Engine::refuse_build_cycle`),
-/// it is the credential's edge to the producer that is rejected: the path then
-/// starts at the producer, and its second member is what the producer uses. A
-/// cycle closed anywhere else stays the dependency
-/// cycle it is: one re-entering the consumer, or a credential reached
-/// through a target in the producer's closure (that target's own credential
-/// edge closes it, as `a_plain_run_of_the_producer_racing_a_consumer_is_two_cycle_errors`
-/// asserts).
+/// The walk resolves the producer on the credential's own edges. So the
+/// producer's `get_def`, whose `resolve_credentials` names the credential, meets
+/// the cycle before `producer_closure` could name the loop as
+/// `acquire_credential` does. This function names it the same way.
+///
+/// It reads the cycle's typed path, never its text. The path starts at the
+/// member that the rejected edge re-entered, and its next-to-last member is where
+/// that edge came from. The cycle check before the consumer's build
+/// (`Engine::refuse_build_cycle`) may have recorded the producer's own edges
+/// first. The rejected edge is then the credential's edge to the producer: the
+/// path starts at the producer, and its second member is what the producer uses.
+///
+/// A cycle closed anywhere else stays a dependency cycle. Examples are one that
+/// re-enters the consumer, and a credential reached through a target in the
+/// producer's closure. In the second, that target's own credential edge closes
+/// the cycle, as
+/// `a_plain_run_of_the_producer_racing_a_consumer_is_two_cycle_errors` asserts.
 async fn cycle_into_loop(
     rs: &Arc<RequestState>,
     producer: &Addr,
@@ -1331,14 +1345,16 @@ async fn cycle_into_loop(
     .into()
 }
 
-/// A credential whose source needs a credential already being acquired
-/// further up, under the source's `credentials` or as the source itself (a
-/// delegation): a loop, which no acquisition can finish. Its failure is the
-/// closing credential's, the one whose source names the earlier member
-/// (`blame`), located at that credential's `sources`, the option both
-/// spellings sit in; a consumer that led into it is skipped behind it. A target
-/// dependency cycle is the requested target's instead: it has no one site
-/// that closes it, where a loop is caught at the edge that does.
+/// A credential whose source needs a credential already being acquired further
+/// up, under the source's `credentials` or as the source itself (a delegation).
+/// This is a loop, which no acquisition can finish.
+///
+/// The failure belongs to the closing credential, the one whose source names the
+/// earlier member (`blame`). It is located at that credential's `sources`, the
+/// option that holds both spellings. A consumer that led into the loop is
+/// skipped because of it. A target dependency cycle belongs to the requested
+/// target instead, because no single site closes it. A loop is caught at the
+/// edge that closes it.
 #[derive(Debug)]
 pub struct CredentialLoop {
     /// The loop in walk order, from the member the walk reached first back
@@ -1411,11 +1427,10 @@ impl std::fmt::Display for NotACredential {
 
 impl std::error::Error for NotACredential {}
 
-/// A credential listed as an ordinary input (`deps`, `tools`, …): the
-/// inverse of [`NotACredential`]. Refused rather than given nothing: an input
-/// of an `auth.credential` target has no outputs, so the consumer ran without
-/// the identity it named, with nothing to say so. Decided by the input's
-/// driver, never by its name.
+/// A credential listed as an ordinary input (`deps`, `tools`, …): the inverse
+/// of [`NotACredential`]. An `auth.credential` target has no outputs. If this
+/// were accepted, the consumer would run without the identity it named, and
+/// nothing would say so. The input's driver decides, never its name.
 #[derive(Debug)]
 pub struct CredentialAsInput {
     pub consumer: Addr,
@@ -1459,9 +1474,9 @@ pub struct CredentialNotRunnable {
 }
 
 impl Engine {
-    /// Refuse `addr` when it is a credential, for a command that would run
-    /// it directly. Decided by its spec's driver; a spec that does not
-    /// resolve is left for the run to report.
+    /// Refuse `addr` when it is a credential, for a command that would run it
+    /// directly. The driver of its spec decides. The run reports a spec that
+    /// does not resolve.
     pub async fn refuse_credential_run(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1477,10 +1492,10 @@ impl Engine {
 }
 
 /// The context on a presentation that failed because the credential's
-/// `present` names what it does not have ([`UnknownPresentRef`]): a defect
-/// of the credential's declaration, as a missing dep is its declarer's. Its
-/// failure is the credential's (`blame`), located at its `present`, and the
-/// consumer is skipped behind it.
+/// `present` names what it does not have ([`UnknownPresentRef`]). This is a
+/// defect of the credential's declaration, as a missing dep is a defect of the
+/// target that declares it. The failure belongs to the credential (`blame`), is
+/// located at its `present`, and the consumer is skipped because of it.
 #[derive(Debug)]
 pub struct PresentDefect {
     pub credential: Addr,
@@ -1534,9 +1549,9 @@ impl AuthRequiredError {
 
     /// This error, with the chain walk that produced it as its cause.
     ///
-    /// Both, deliberately: the walk says *why nothing applied*, and this says
-    /// *what to run about it*. A `--json` consumer downcasts to this; a human
-    /// reads both paragraphs.
+    /// Both are needed: the walk says *why nothing applied*, and this error says
+    /// *what to run about it*. A `--json` consumer downcasts to this error. A
+    /// human reads both paragraphs.
     fn context(self, walk: NoApplicableSourceError) -> anyhow::Error {
         anyhow::Error::new(walk).context(self)
     }
@@ -1550,10 +1565,10 @@ pub fn source_login(src: &SourceDecl) -> &[Vec<String>] {
     src.login()
 }
 
-/// True when this input is a credential reference rather than an ordinary dep.
+/// True when this input is a credential reference, not an ordinary dep.
 ///
-/// Both flags false *and* the annotation. The flags alone are the scratch shape
-/// too, so the annotation is what tells them apart.
+/// It has both flags false *and* the annotation. A scratch input has the same
+/// flags, so only the annotation tells them apart.
 pub fn is_credential_input(i: &Input) -> bool {
     !i.hashed && !i.runtime && is_credential(&i.annotations)
 }
@@ -1561,35 +1576,36 @@ pub fn is_credential_input(i: &Input) -> bool {
 /// The per-process acquisition cache.
 ///
 /// Not the engine's [`Memoizer`](hcore::hmemoizer::Memoizer): a memoized cell is
-/// computed once and kept forever, and material expires. A three-hour build with
-/// a one-hour token would otherwise hand a target starting at hour two material
-/// that lapsed an hour earlier. So each key gets a [`CredentialCell`], which
-/// gives single-flighting *and* re-acquisition on expiry from the same
-/// structure.
+/// computed once and kept forever, and material expires. In a three-hour build
+/// with a one-hour token, a target that starts at hour two would get material
+/// that lapsed an hour earlier. So each key gets a [`CredentialCell`]. It runs
+/// one fetch at a time *and* acquires again on expiry.
 #[derive(Default)]
 pub struct CredentialCache {
     cells: parking_lot::Mutex<std::collections::HashMap<String, Arc<CredentialCell>>>,
-    /// The kept fetch sandboxes of sources with `tools` (D29). Apart from the
-    /// cells: neither `clear` nor `forget` touches them, since material lapses
-    /// and a sandbox stays until engine exit.
+    /// The kept fetch sandboxes of sources with `tools`. They are apart from the
+    /// cells because material lapses, but a sandbox stays until the engine
+    /// exits. Neither `clear` nor `forget` touches them.
     sandboxes: crate::engine::credential_sandbox::KeptSandboxes,
 }
 
 /// One credential's slot in the [`CredentialCache`].
 ///
-/// Two halves, so a reader never waits on a fetch (D26): `current` is what a
-/// reader takes — the helper socket serving a running target, a consumer that
-/// finds usable material — and `flights` single-flights every source run that
-/// replaces it, one per resolution key in the process, a first fetch and a
-/// helper refresh alike (phase C, [`credential_flight`]). Nothing waits on the
-/// cell while it walks: a walk (phase B) is the request's own, on its own
-/// edges, and only the source run is shared. A flight in the air leaves the
-/// previous material readable until it publishes the new.
+/// It has two halves, so a reader never waits on a fetch:
 ///
+/// - `current` is what a reader takes. A reader is the helper socket that serves
+///   a running target, or a consumer that finds usable material.
+/// - `flights` holds every source run that replaces `current`, for a first fetch
+///   and for a helper refresh ([`credential_flight`]). At most one runs per
+///   resolution key in the process.
 ///
-/// It is also the identity a refresh mid-run is remembered on (R-I7,
-/// R-I13): `live` holds the failure memory and the source the first fetch
-/// chose, shared by every run and helper holding this credential.
+/// Nothing waits on the cell while a request walks the chain. Each request does
+/// its own walk, on its own edges, and only the source run is shared. The
+/// previous material stays readable until a flight publishes the new one.
+///
+/// `live` holds what a refresh mid-run is remembered by: the failure memory and
+/// the source the first fetch chose. Every run and helper that holds this
+/// credential shares it.
 ///
 /// [`credential_flight`]: crate::engine::credential_flight
 #[derive(Default)]
@@ -1599,8 +1615,8 @@ pub(crate) struct CredentialCell {
     pub(crate) live: crate::engine::live_credential::CellLive,
 }
 
-/// `v` as an [`Acquired::derived_from`] is kept: sorted, without
-/// duplicates, so an entry re-put with the same parents is the same entry.
+/// `v` in the form of an [`Acquired::derived_from`]: sorted, without
+/// duplicates. So an entry stored again with the same parents is the same entry.
 fn settled(mut v: Vec<String>) -> Arc<[String]> {
     v.sort_unstable();
     v.dedup();
@@ -1608,7 +1624,7 @@ fn settled(mut v: Vec<String>) -> Arc<[String]> {
 }
 
 /// Whether material expiring at `new` expires later than material expiring
-/// at `old`. No expiry counts as the latest (R-D6).
+/// at `old`. No expiry counts as the latest.
 pub(crate) fn expires_later(new: Option<u64>, old: Option<u64>) -> bool {
     match (new, old) {
         (_, None) => false,
@@ -1637,11 +1653,11 @@ impl CredentialCell {
         self.current.read().as_ref().map(|a| a.key.clone())
     }
 
-    /// D37: the failure of `addr`'s own source this cell remembers for its
-    /// current material's key (a refresh's), while that key's store entry
-    /// is as the failure left it. A consumer's first fetch takes it as its
-    /// answer, typed and worded as a fetch of its own would fail, rather
-    /// than running the source again. Costs no stat when none is remembered.
+    /// The failure of `addr`'s own source that this cell remembers for its
+    /// current material's key, while that key's store entry is as the failure
+    /// left it. A refresh left the failure. A consumer's first fetch takes it as
+    /// its answer, with the type and the words of a failed fetch, and does not
+    /// run the source again. Costs no stat when none is remembered.
     async fn remembered_source_failure(
         &self,
         addr: &Addr,
@@ -1652,8 +1668,8 @@ impl CredentialCell {
     }
 
     /// The failure of `addr`'s own source this cell remembers under `key`,
-    /// while `key`'s store entry is as the failure left it (R-I7). Costs no
-    /// stat when none is remembered.
+    /// while `key`'s store entry is as the failure left it. Costs no stat when
+    /// none is remembered.
     async fn remembered_source_failure_under(
         &self,
         addr: &Addr,
@@ -1669,10 +1685,10 @@ impl CredentialCell {
             .map(hcore::hmemoizer::unwrap_arc_err)
     }
 
-    /// Publish a refresh's `acquired` as [`set`](Self::set) does (only a
-    /// later expiry replaces the current material), and only over material
-    /// from the same source: a refresh speaks for the source the first fetch
-    /// chose, and a consumer's walk chooses for itself.
+    /// Publish a refresh's `acquired` as [`set`](Self::set) does: only a later
+    /// expiry replaces the current material. It also replaces only material from
+    /// the same source. A refresh answers for the source the first fetch chose,
+    /// and a consumer's walk chooses its own.
     pub(crate) fn publish(&self, acquired: Acquired) -> bool {
         let mut current = self.current.write();
         let replaces = current.as_ref().is_none_or(|c| {
@@ -1701,11 +1717,11 @@ impl CredentialCell {
         self.usable(now).filter(|a| a.source_index == index)
     }
 
-    /// Publish `acquired`, only if it expires later than what the cell holds
-    /// (R-D6). No expiry counts as the latest. A publish that loses changes
-    /// nothing, so a consumer starting after a refresh presents the token that
-    /// refresh published, never an older one a slower fetch finished with.
-    /// Returns whether it replaced the current material.
+    /// Publish `acquired`, only if it expires later than what the cell holds.
+    /// No expiry counts as the latest. A publish that loses changes nothing. So
+    /// a consumer that starts after a refresh presents the token that refresh
+    /// published, never an older one from a slower fetch. Returns whether it
+    /// replaced the current material.
     fn set(&self, acquired: Acquired) -> bool {
         let mut current = self.current.write();
         let later = current
@@ -1771,7 +1787,8 @@ impl CredentialCache {
     }
 
     /// Install `sb` as the kept sandbox unless one is installed already, and
-    /// return the installed one; a losing `sb` is removed before this returns.
+    /// return the installed one. An `sb` that is not installed is removed before
+    /// this returns.
     pub(crate) fn install_sandbox(
         &self,
         addr: &str,
@@ -1792,13 +1809,11 @@ impl CredentialCache {
 
     /// The cell for one credential *under one root identity*.
     ///
-    /// Keyed on the address **and** the parents' resolution keys, not the address
-    /// alone. That is the same invariant the disk store's key enforces, and
-    /// dropping it here would reintroduce one tier up exactly what the disk key
-    /// exists to prevent: a derived credential is reachable both directly from a
-    /// consumer and as a source-credential under some parent, and whichever
-    /// material landed in the cell first would then serve both for the rest of
-    /// the process.
+    /// Keyed on the address **and** the parents' resolution keys, as the disk
+    /// store's key is. A derived credential can be reached directly from a
+    /// consumer, and also as a source's credential under some parent. With the
+    /// address alone as the key, the material that reached the cell first would
+    /// serve both for the rest of the process.
     pub(crate) fn cell(&self, addr: &str, parents: &[String]) -> Arc<CredentialCell> {
         let key = Self::cell_key(addr, parents);
         Arc::clone(self.cells.lock().entry(key).or_default())
@@ -1861,9 +1876,9 @@ impl Engine {
     /// reject an incoherent set.
     ///
     /// Done on the finalized def, like `resolve_scratch`, so every driver gets the
-    /// checks and a BUILD-file mistake surfaces at `get_def` — where the author is
-    /// still looking at the file — rather than as an identity that quietly does
-    /// nothing much later.
+    /// checks. A mistake in a declaration then fails at `get_def`, while the
+    /// author still works on the file. Otherwise the identity would do nothing,
+    /// much later, without an error.
     ///
     /// Returns immediately for a target with no references, which is nearly all
     /// of them.
@@ -1914,8 +1929,8 @@ impl Engine {
 
             let def = parse_for_fetch(&spec)
                 .with_context(|| format!("{consumer} references credential {addr}"))?;
-            // I14: what each source yields against what its presentation
-            // reads, before anything is acquired. A defect of the
+            // Check what each source yields against what its presentation
+            // reads, before anything is acquired. A mismatch is a defect of the
             // credential's declaration, located at its `present`.
             let checked = self.check_declared_kinds(&addr, &def);
             if let Err(e) = unless_cancelled(rs.ctoken(), checked).await {
@@ -1945,10 +1960,11 @@ impl Engine {
 
     /// Acquire a credential's material, or return the material already held.
     ///
-    /// Single-flighted per address across the process, expiry-aware, and backed by
-    /// the disk tier. `parents` carries the store keys of the credentials that
-    /// *led* here, so a derived credential minted under one root identity is never
-    /// served to a run holding another; it is also the recursion guard.
+    /// The process runs one source at a time per resolution key. Lapsed material
+    /// is acquired again, and the disk store is read first. `chain` carries the
+    /// keys of the credentials that *led* here, so a derived credential minted
+    /// under one root identity is never served to a run that holds another. It is
+    /// also the recursion guard.
     #[async_recursion::async_recursion]
     pub async fn acquire_credential<'a>(
         self: &'a Arc<Self>,
@@ -1956,9 +1972,8 @@ impl Engine {
         addr: &'a Addr,
         chain: &'a Chain,
     ) -> anyhow::Result<Acquired> {
-        // Before anything takes a lock. A credential that names itself would
-        // otherwise park on its own cell forever — a one-line BUILD typo turning
-        // into a wedged build with no diagnostic, no timeout and no error.
+        // Before anything takes a lock. Otherwise a credential that names itself
+        // would wait on its own cell forever, with no timeout and no error.
         if let Some((path, closing)) = chain.loop_through(addr) {
             let at = rs.decl_field_loc(closing, Some("sources")).await;
             return Err(CredentialLoop {
@@ -1968,16 +1983,17 @@ impl Engine {
             }
             .into());
         }
-        // Its tools' and its producer's closure are resolved here and staged
-        // later, with no consumer's resolution around them under `heph auth`.
+        // The closures of its tools and of its producer are resolved here and
+        // staged later. Under `heph auth`, no consumer's resolution holds them.
         let _resolving = self.resolving(rs).await?;
         let spec = Arc::clone(self).get_spec(rs.clone(), addr).await?;
         if spec.driver != DRIVER_NAME {
             anyhow::bail!("{addr} is a `{}` target, not a credential", spec.driver);
         }
         let def = parse_for_fetch(&spec).with_context(|| format!("credential {addr}"))?;
-        // A nested or delegated credential, or a sign-in, reaches here without
-        // a consumer's `resolve_credentials`: the same check, before any lock.
+        // A nested or delegated credential, or a sign-in, gets here without a
+        // consumer's `resolve_credentials`. So the same check runs here, before
+        // any lock.
         unless_cancelled(rs.ctoken(), self.check_declared_kinds(addr, &def)).await?;
         self.acquire_declared(rs, addr, &def, chain).await
     }
@@ -1991,22 +2007,22 @@ impl Engine {
     ) -> anyhow::Result<Acquired> {
         let addr_s = addr.format();
         let cell = self.credential_cache.cell(&addr_s, chain.keys());
-        // Built on the first miss, so a warm hit pays for neither. On the
-        // credential's own state: everything the walk resolves (a runner, a
-        // nested credential, a producer) is an edge from `addr`, so a
-        // dependency back to its consumer is a cycle error, not a wait.
+        // Built on the first miss, so a warm hit pays for neither. The state is
+        // the credential's own. Everything the walk resolves (a runner, a nested
+        // credential, a producer) is an edge from `addr`, so a dependency back
+        // to its consumer is a cycle error, not a wait.
         let mut walk: Option<(Arc<RequestState>, Arc<CredentialDef>)> = None;
         let mut lapses = 0usize;
         loop {
-            // A: the cell, with nothing allocated (the credential's state
-            // and the def's copy wait for a miss) and nothing held.
+            // First the cell, with nothing held and nothing allocated: the
+            // credential's state and the def's copy wait for a miss.
             if let Some(a) = cell.usable(self.wall_clock.now()) {
                 scrub_for_consumer(rs, chain, &a);
                 return Ok(a);
             }
-            // D37: a refresh of this credential's own source failed, and
-            // its entry has not moved since: that failure is the answer,
-            // with no source run (I-W6 decided what was remembered).
+            // A refresh of this credential's own source failed, and its store
+            // entry has not changed since. That failure is the answer, and no
+            // source runs. `remembered_failure` decides what is remembered.
             if let Some(e) = cell
                 .remembered_source_failure(addr, self.credential_store())
                 .await
@@ -2015,11 +2031,11 @@ impl Engine {
             }
             let (crs, def) =
                 &*walk.get_or_insert_with(|| (rs.with_parent(addr.clone()), Arc::new(def.clone())));
-            // B: this request's walk, once per `(addr, chain keys)`. No
-            // context naming `addr` here: every error it returns names it
+            // Then this request's walk, once per `(addr, chain keys)`. No
+            // context names `addr` here: every error it returns names it
             // already, and a consumer's failure names the credential once.
             let res = self.resolve_walk(crs, addr, def, chain).await?;
-            // C: the process's flight on the resolution key.
+            // Last, the process's flight on the resolution key.
             match self
                 .run_resolution(crs, &cell, addr, &res, Origin::Fetch)
                 .await
@@ -2029,12 +2045,11 @@ impl Engine {
                     cell.set(acquired.clone());
                     return Ok(acquired);
                 }
-                // A cancelled flight (`FlightCancelled` says by what), seen
-                // by a waiter whose own request was not (§10 A5): from
-                // phase A again.
+                // The flight was cancelled (`FlightCancelled` says by what), but
+                // this waiter's own request was not: start again from the cell.
                 Err(e) if hcore::hmemoizer::find::<FlightCancelled>(&e).is_some() => {}
-                // A nested credential lapsed before the source ran: its own
-                // A/B/C fetches it again, as the admission lapse rule does.
+                // A nested credential lapsed before the source ran. The next
+                // round's walk fetches it again.
                 Err(e) if hcore::hmemoizer::find::<InputsLapsed>(&e).is_some() => {
                     lapses += 1;
                     if lapses >= LAPSE_ROUNDS {
@@ -2049,15 +2064,16 @@ impl Engine {
     /// The kept fetch sandbox of `addr`'s `source`, prepared on the first call.
     ///
     /// A first fetch resolves each tool on the edge credential → tool, so a
-    /// tool that needs this credential itself is a [`CycleError`] naming the
-    /// cycle (D19, I13), builds it, stages it into a sandbox of its own and
-    /// installs that for the engine's life (D29). Concurrent first fetches in
-    /// one request share one memo cell; another request stages on its own
-    /// edges, and the first to install wins (D34).
+    /// tool that needs this credential itself is a [`CycleError`] that names the
+    /// cycle. It builds the tools, stages them into a sandbox of their own and
+    /// installs that sandbox until the engine exits. Concurrent first fetches in
+    /// one request share one memo cell. Another request stages on its own edges,
+    /// and the first to install wins.
     ///
-    /// `crs` is the credential's own state (`rs.with_parent(addr)`), as phase
-    /// B's: the builds are edges from `addr`. Called from B and before a
-    /// command flight is created, never from inside one or from a refresh.
+    /// `crs` is the credential's own state (`rs.with_parent(addr)`), as in the
+    /// walk, so the builds are edges from `addr`. This is called from the walk
+    /// and before a command flight is created. It is never called from inside a
+    /// flight or from a refresh.
     ///
     /// [`CycleError`]: hplugin::error::CycleError
     pub(crate) async fn kept_fetch_sandbox(
@@ -2124,18 +2140,20 @@ impl Engine {
             .map_err(hcore::hmemoizer::unwrap_arc_err)
     }
 
-    /// What `tools` hand down through their `transitive`, merged as for a
-    /// target whose `tools` they were (the same walk), then built and
-    /// resolved for the credential's fetch sandbox: the tools and runtime
-    /// deps built on the credential's edge, the env resolved.
+    /// What `tools` hand down through their `transitive`. It is merged with the
+    /// same walk as for a target that lists them as its `tools`. Then the tools
+    /// and runtime deps are built on the credential's edge, and the env is
+    /// resolved, for the credential's fetch sandbox.
     ///
-    /// A tool the source also declares is not staged twice. A hash-only dep
-    /// is left out, as a target leaves it out of its sandbox. An env literal
-    /// holding a deferred reference is refused as the exec driver refuses
-    /// it, and `PATH` is refused as a source's own `env` refuses it: the
-    /// tools' `bin/` is what goes first on it. A passed variable is read
-    /// from this process's environment; nothing about any of it reaches a
-    /// key.
+    /// - A tool the source also declares is not staged twice.
+    /// - A hash-only dep is left out, as a target leaves it out of its sandbox.
+    /// - An env literal that holds a deferred reference is refused, as the exec
+    ///   driver refuses it.
+    /// - `PATH` is refused, as a source's own `env` refuses it, because the
+    ///   tools' `bin/` goes first on it.
+    /// - A passed variable is read from this process's environment.
+    ///
+    /// Nothing about any of this reaches a key.
     async fn credential_tools_transitive(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -2205,8 +2223,8 @@ impl Engine {
         Ok(out)
     }
 
-    /// Phase B, memoized on the request: walk the chain, and resolve the
-    /// winning source on `crs`'s edges, holding no credential lock.
+    /// Walk the chain, and resolve the winning source on `crs`'s edges, holding
+    /// no credential lock. Memoized on the request.
     async fn resolve_walk(
         self: &Arc<Self>,
         crs: &Arc<RequestState>,
@@ -2234,15 +2252,13 @@ impl Engine {
         .map_err(hcore::hmemoizer::unwrap_arc_err)
     }
 
-    /// Walk the chain and acquire from the first applicable source.
+    /// Walk the chain and resolve the first applicable source.
     ///
-    /// > A probe answers "is this source applicable here?", not "will it
-    /// > succeed?". The first applicable source *is* the source; an acquire
-    /// > failure is terminal, not a fallthrough.
-    ///
-    /// If a chain fell through on failure, a misconfigured role in CI would
-    /// silently fall back to whatever ambient identity the runner happened to
-    /// have — which is precisely the class of accident this feature prevents.
+    /// A probe answers "is this source applicable here?", not "will it
+    /// succeed?". The first applicable source *is* the source. When it fails to
+    /// acquire, the credential fails, and the next source is not tried.
+    /// Otherwise a role misconfigured in CI would fall back to whatever identity
+    /// the runner has, without an error.
     async fn walk_and_resolve(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -2253,17 +2269,15 @@ impl Engine {
         let runners = Arc::new(WalkRunners::default());
         let walk = self.walk_chain_on(rs, addr, def, &runners).await?;
         let Some(step) = walk.iter().find(|s| s.skipped.is_none()) else {
-            // A chain that applies nowhere but *could* be repaired by signing in
-            // is a different failure from one that could not, and the difference
-            // is the whole value of the message: one is a command to run, the
-            // other is a configuration bug. The login argvs travel as structured
-            // data so `--json` consumers and the terminal render the same
-            // instruction. Only a skip a sign-in repairs counts: a source whose
-            // program is not installed declares a `login` too, and running it
-            // would fail the same way.
-            // A source that signs in itself has no command to show: its
-            // hint is `heph auth login <addr>`, and its skip says why. Known:
-            // the probe that said so asked for its sign-in first.
+            // When no source applies, a sign-in may repair it, or the
+            // configuration is wrong. The message must say which: the first is a
+            // command to run. Only a skip that a sign-in repairs counts. A
+            // source whose program is not installed may declare a `login` too,
+            // and running it would fail the same way.
+            //
+            // A source that signs in itself has no command to show. Its hint is
+            // `heph auth login <addr>`, and its skip says why. The sign-in is
+            // known here, because the probe that skipped it asked for it first.
             let repairable: Vec<(&WalkStep, &SourceDecl)> = walk
                 .iter()
                 .filter(|s| s.sign_in_repairs)
@@ -2304,19 +2318,19 @@ impl Engine {
         Ok(res)
     }
 
-    /// Phase B's tool step, on `crs`'s edges and holding nothing: the kept
-    /// fetch sandbox of the winner's tools, when its command may run (the
-    /// store has nothing under its key), so phase C runs it in a sandbox
-    /// already kept and builds nothing (I-W1, D19).
+    /// The walk's tool step, on `crs`'s edges and holding nothing. It prepares
+    /// the kept fetch sandbox of the winner's tools when its command may run,
+    /// that is when the store has nothing under its key. The flight then runs the
+    /// command in a sandbox already kept, and builds nothing.
     ///
-    /// Under a helper presentation, the one a target refreshes mid-run
-    /// (D29), the source and every credential under it are prepared
-    /// whatever is stored: a refresh never builds one, and it refreshes
-    /// the credentials under it in place.
+    /// A target can refresh a helper presentation mid-run. For one, the source
+    /// and every credential under it are prepared whatever is stored. A refresh
+    /// never builds a sandbox, and it refreshes the credentials under it in
+    /// place.
     ///
-    /// Stored material that lapses before C is prepared by
-    /// [`run_resolution`](Self::run_resolution) on its store miss, before
-    /// it creates the flight; nothing loops back here.
+    /// Stored material may lapse before the flight.
+    /// [`run_resolution`](Self::run_resolution) then prepares the sandbox on its
+    /// store miss, before it creates the flight. Nothing comes back here.
     async fn walk_sandboxes(
         self: &Arc<Self>,
         crs: &Arc<RequestState>,
@@ -2337,8 +2351,8 @@ impl Engine {
                 .inspect(|hit| redact_plugin_logs(&res.key, &hit.material))
                 .is_some()
         };
-        // A memory-only credential's command runs whatever is stored (C
-        // does not read the store for it).
+        // A memory-only credential's command runs whatever is stored: nothing
+        // reads the store for it.
         if has_tools(source) && (res.memory_only || !stored()) {
             self.source_sandbox(crs, addr, source).await?;
         }
@@ -2388,11 +2402,11 @@ impl Engine {
             })
     }
 
-    /// Resolve the source at `index` in `def`'s chain, under `chain`: phase
-    /// B's half of what a chain walk's winner and a helper refresh share, so
-    /// the two key the material alike. The source's own credentials first,
-    /// whose keys make this one's identity-specific; then what the source run
-    /// needs, resolved on `rs`'s edges, so the run reaches no engine edge.
+    /// Resolve the source at `index` in `def`'s chain, under `chain`. A chain
+    /// walk's winner and a helper refresh both use this, so the two key the
+    /// material alike. The source's own credentials come first: their keys make
+    /// this one's key specific to an identity. Then what the source run needs is
+    /// resolved on `rs`'s edges, so the run reaches no engine edge.
     ///
     /// `rs` is the credential's own state, and `runners` what its walk (or
     /// the refresh's probe) resolved: a command runs only under those.
@@ -2434,14 +2448,14 @@ impl Engine {
         let label = source.label();
         let label = label.as_str();
 
-        // The parents this source itself needs, acquired first — their keys are
-        // what makes this credential's key identity-specific. `descend` is what
-        // arms the recursion guard for everything below.
+        // The parents this source itself needs are acquired first: their keys
+        // make this credential's key specific to an identity. `descend` adds
+        // `addr` to the recursion guard for everything below.
         let mut inner = chain.descend(addr);
         let mut nested = Vec::with_capacity(source.credentials.len());
-        // What forgetting forgets this with: each credential this source
-        // named and what that one was derived under; a target source adds its
-        // own below.
+        // Forgetting any of these forgets this material too: each credential
+        // this source named, and what that one was derived under. A target
+        // source adds its own below.
         let mut derived_from = Vec::new();
         // `persist = False` on this credential, or on any it is derived from:
         // the disk tier is neither read nor written for it.
@@ -2452,19 +2466,19 @@ impl Engine {
                 .acquire_credential(rs, &cred_addr, &inner)
                 .await
                 .map_err(|e| {
-                    // A loop is the closing credential's failure, and its
-                    // path names each hop of it: no hop restates one, and
-                    // none that led into it (a consumer's route is the
-                    // record's path, as a dependency cycle's is). Found
-                    // through the walk memo's sharing wrapper.
+                    // A loop is the closing credential's failure, and its path
+                    // names each credential in it. So no context is added here,
+                    // for one in the loop or for one that led into it: the
+                    // record's path shows the consumer's route. `find` also sees
+                    // through the wrapper that the walk's memo shares errors in.
                     if hcore::hmemoizer::find::<CredentialLoop>(&e).is_some() {
                         e
                     } else {
                         e.context(format!("{addr} source {label} needs {cred_addr}"))
                     }
                 })?;
-            // What presenting it to the source's command needs, resolved
-            // here so the command flight reaches no engine edge (I-W1).
+            // Resolve here what presenting it to the source's command needs, so
+            // the command flight reaches no engine edge.
             let cred_spec = Arc::clone(self).get_spec(rs.clone(), &cred_addr).await?;
             let cred_def = Arc::new(parse_declaration(&cred_spec)?);
             // A source credential's own declaration may name deferred values too.
@@ -2496,11 +2510,11 @@ impl Engine {
         let config = source_config_key(source, &self.cfg.root)
             .with_context(|| format!("credential {addr} via {label}"))?;
 
-        // A source that signs in itself keys its material under the
-        // generation this run read, beside the parents (I-S7): a re-login
-        // re-keys it and everything derived from it. Read before the store,
-        // the choice and the command; signed out fails here. Every other
-        // source's key is what it always was.
+        // A source that signs in itself keys its material under the parents and
+        // the sign-in generation this run read. So a new login changes the key
+        // of the material and of everything derived from it. The generation is
+        // read before the store, the choice and the command. A signed-out state
+        // fails here. Every other source's key has no generation in it.
         let sign_in = self.source_sign_in(rs, source).await?;
         let generation = match generation {
             GenerationKey::Read => {
@@ -2517,8 +2531,9 @@ impl Engine {
                 sign_in: sign_in.map(Arc::new),
             },
             None => {
-                // No component is a target; one that is neither is a
-                // declaration the parser let through, never an empty address.
+                // A source with no component must be a target. One that is
+                // neither is a declaration the parser should have refused: fail,
+                // and do not use an empty address.
                 let Some(target) = source.target() else {
                     anyhow::bail!(
                         "credential {addr}: source {} names neither a source kind nor a target",
@@ -2531,25 +2546,26 @@ impl Engine {
                     .map_err(|e| acquire_failed(e, addr, source))?
             }
         };
-        // `persist = False` up what a target source was derived from: the
-        // credential it delegates to, or one its producer's closure uses.
+        // `persist = False` also applies when it is set on what a target source
+        // was derived from: the credential it delegates to, or one its
+        // producer's closure uses.
         memory_only |= match &run {
             SourceRun::Delegated { memory_only, .. } => *memory_only,
             SourceRun::Producer { closure, .. } => closure.memory_only,
             SourceRun::Component { .. } => false,
         };
         // A producer's definition is part of what decides its material, as an
-        // `exec` source's command is; the def is in hand from `resolve_producer`.
+        // `exec` source's command is. `resolve_producer` already gave the def.
         let config = match &run {
             SourceRun::Producer { spec, linked, .. } => {
                 producer_config_key(config, &spec.driver, &linked.target.hash)
             }
             SourceRun::Component { .. } | SourceRun::Delegated { .. } => config,
         };
-        // A delegation's material is its delegate's: the delegate's key, which
-        // folds its parents and any `env_digest` of its own, keys it apart
-        // (D22). The chain's keys alone would hand job 2 what job 1's
-        // environment derived.
+        // A delegation's material is its delegate's, so the delegate's key is
+        // part of its key. That key folds the delegate's parents and any
+        // `env_digest` of its own. With the chain's keys alone, a second CI job
+        // would get what the first job's environment derived.
         let key = match &run {
             SourceRun::Delegated { delegate, .. } => {
                 let mut parents = Vec::with_capacity(inner.keys().len().saturating_add(1));
@@ -2557,16 +2573,18 @@ impl Engine {
                 parents.push(format!("delegate:{delegate}"));
                 crate::engine::credential_store::resolution_key(&addr.format(), &config, &parents)
             }
-            // A producer's material is minted with the credentials its run
-            // and its deps' runs hold: their keys, digest-folded for env
-            // material, key it apart (D22), as a delegate's key does a
-            // delegation's, and so does which of those runs holds which
-            // ([`producer_credential_parent`]). What its hashed inputs hold,
-            // and where each is read, follows as `producer-inputs:<digest>`:
-            // the def hash leaves out what reaches only `hashin` (a source
-            // file's content, a dep's outputs, which dep is read where). A
-            // producer whose closure uses none and that has no hashed input
-            // keys as the chain alone.
+            // A producer's material is minted with the credentials its run and
+            // its deps' runs hold. So their keys are part of its key, with the
+            // digest folded in for env material. Which of those runs holds which
+            // credential is part of it too ([`producer_credential_parent`]).
+            //
+            // What its hashed inputs hold, and where each is read, follows as
+            // `producer-inputs:<digest>`. The def hash leaves out what reaches
+            // only `hashin`: a source file's content, a dep's outputs, which dep
+            // is read where.
+            //
+            // A producer whose closure uses no credential and that has no hashed
+            // input is keyed by the chain alone.
             SourceRun::Producer {
                 closure, inputs, ..
             } if !closure.parents.is_empty() || inputs.is_some() => {
@@ -2582,9 +2600,9 @@ impl Engine {
                 parents.extend(inputs.iter().cloned());
                 crate::engine::credential_store::resolution_key(&addr.format(), &config, &parents)
             }
-            // The parents' keys, then the generation of a source that signs
-            // in itself, then the values an `exec` source passes through:
-            // a source with neither keys exactly as it always has.
+            // The parents' keys, then the generation of a source that signs in
+            // itself, then the values an `exec` source passes through. A source
+            // with neither adds nothing, so older store entries keep their key.
             SourceRun::Component { .. } => chain_key(
                 addr,
                 &config,
@@ -2606,17 +2624,20 @@ impl Engine {
         })
     }
 
-    /// Check, bound by `ttl` and store what a source yielded: what every
-    /// source run does with its material, a flight's and a delegation's alike.
-    /// The material keeps `res`, which a refresh starts from. `derived` says
-    /// whether a delegation's material came from the host environment, or a
-    /// producer's run held another identity than its key names;
-    /// `derived_from` is what it was derived under, `res`'s unless a
-    /// producer's run held more. `accepted` is what the source's
-    /// presentation reads, asked before the credential's lock was taken
-    /// ([`accepted_by_calls`]): a flight calls this under that lock, and
-    /// waits on no presenter there. Synchronous, so what it stores is
-    /// stored whole or not at all.
+    /// Check what a source yielded, bound it by `ttl` and store it. Every source
+    /// run does this with its material, in a flight or in a delegation. The
+    /// material keeps `res`, which a refresh starts from.
+    ///
+    /// - `derived` says whether a delegation's material came from the host
+    ///   environment, or a producer's run held another identity than its key
+    ///   names.
+    /// - `derived_from` is what the material was derived under. It is `res`'s
+    ///   unless a producer's run held more.
+    /// - `accepted` is what the source's presentation reads. It is asked before
+    ///   the credential's lock is taken ([`accepted_by_calls`]), because a flight
+    ///   calls this under that lock and must not wait on a presenter there.
+    ///
+    /// Synchronous, so what it stores is stored whole or not at all.
     #[expect(
         clippy::too_many_arguments,
         reason = "one yield of one resolution, as its flight ended"
@@ -2640,14 +2661,15 @@ impl Engine {
         let key = res.key.clone();
         // Before anything else can log it: a presenter will be handed it.
         redact_plugin_logs(&key, &material);
-        // D22: material derived from host environment values the declaration
-        // names is never persisted, and the key it is handed out under moves
-        // with those values, so a credential acquired through it keys apart
-        // on a machine whose next job brings another identity. Taken off
-        // here: nothing past this point (store, presenters) sees it. What the
-        // key folds in is the digest keyed with this home's secret: the key is
-        // stored and printed, and a plain digest of a secret there would let
-        // a reader confirm a guess at it.
+        // Material derived from host environment values the declaration names is
+        // never persisted, and the key it is handed out under changes with those
+        // values. So a credential acquired through it gets another key when the
+        // machine's next job brings another identity.
+        //
+        // The digest is taken off here, and nothing past this point (store,
+        // presenters) sees it. The key folds in the digest keyed with this home's
+        // secret. The key is stored and printed, and a plain digest of a secret
+        // would let a reader confirm a guess of that secret.
         let env_digest = material.env_digest.take();
         let key = match &env_digest {
             Some(digest) => crate::engine::credential_store::resolution_key(
@@ -2657,13 +2679,13 @@ impl Engine {
             ),
             None => key,
         };
-        // E2: a target's or a deferred kind's yield is known only now. Checked
-        // before anything is stored or presented; a producer's staged files go
-        // with the refusal.
+        // The yield of a target, or of a kind that defers it, is known only here.
+        // It is checked before anything is stored or presented. A refusal also
+        // removes a producer's staged files.
         self.check_acquired_kind(addr, index, source, &material, &key, accepted)?;
 
-        // A declared `ttl` fills in for material whose source reports no expiry —
-        // and is also what makes such material cacheable at all.
+        // A declared `ttl` stands in for the expiry when a source reports none.
+        // Without either, such material is never cached on disk.
         if material.expires_at.is_none()
             && let Some(ttl) = def.ttl
         {
@@ -2676,33 +2698,38 @@ impl Engine {
             material.expiry_note = Some(hplugin::credential::ExpiryNote::Ttl);
         }
 
-        // The no-expiry rule covers *files* too, and it cannot be applied inside
-        // `put`: a producer's outputs are written before anything knows whether
-        // the material has an expiry. So they are staged under a per-process
-        // directory — swept of dead pids by the next `heph` — and promoted into
-        // their durable home only once the material has earned the right to
-        // outlive this process. An unbounded producer credential still works for
-        // the whole run; what it does not do is leave a `0600` secret behind
-        // that only `heph auth logout` would ever collect.
+        // Material without an expiry is not kept on disk, and that covers *files*
+        // too. `put` cannot apply this rule, because a producer's outputs are
+        // written before anything knows whether the material has an expiry. So
+        // they are staged under a per-process directory, and the next heph
+        // process removes the directories of dead pids. They move to their
+        // durable place only when the material may outlive this process.
+        //
+        // A producer credential without an expiry still works for the whole run.
+        // It does not leave behind a `0600` secret that only `heph auth logout`
+        // would remove.
         let staged = !material.files.is_empty()
             && material
                 .files
                 .values()
                 .any(|p| p.starts_with(store.staged_files_dir(&key)));
-        // A delegation to env-derived material, or a producer whose closure
-        // used some, is env-derived itself (D22): its key already moves with
-        // that material's, through `delegate:<key>` or
-        // `producer-credential:<addr>:<key>:<digest>`, and it is not written
+        // A delegation to env-derived material, or a producer whose closure used
+        // some, is env-derived itself. Its key already changes with that
+        // material's, through `delegate:<key>` or
+        // `producer-credential:<addr>:<key>:<digest>`. It is not written to disk
         // either.
         let env_derived = env_digest.is_some() || matches!(derived, Derived::Env);
-        // Nor is what a producer minted holding another identity of one of
-        // its credentials than the key names (one forgotten and acquired
-        // again under another source or sign-in meanwhile): that key would
-        // serve it to a later run holding the identity the key does name.
-        // This run still holds it, as its own process's cell does. Nor, last,
-        // is memory-only material (`persist = False` here or up what it was
-        // derived from): a producer's files stay staged under this pid, which
-        // the next `heph` sweeps once this one has exited.
+        // Two more kinds of material are not written to disk:
+        //
+        // - What a producer minted while it held another identity of one of its
+        //   credentials than the key names. That happens when the credential was
+        //   forgotten and acquired again under another source or sign-in
+        //   meanwhile. The key would serve the material to a later run that holds
+        //   the identity the key does name. This run and this process's cell
+        //   still hold it.
+        // - Memory-only material (`persist = False` here or on what it was
+        //   derived from). A producer's files stay staged under this pid, and
+        //   the next heph process removes them once this one has exited.
         let memory_only = res.memory_only;
         let persist = !env_derived && !matches!(derived, Derived::Diverged) && !memory_only;
         if persist && material.expires_at.is_some() && staged {
@@ -2746,24 +2773,24 @@ impl Engine {
     /// Re-acquire from **one named source**, for the helper socket when the
     /// material it presented has lapsed.
     ///
-    /// Deliberately not a chain walk. The host already chose, and a refresh
-    /// must not choose differently, so this either acquires from that source or
-    /// fails saying why it cannot — never silently from another. It runs in the
-    /// main heph process, in the host's environment, never in the target's
-    /// sandbox.
+    /// This is not a chain walk. The host already chose, and a refresh must not
+    /// choose differently. So this either acquires from that source or fails and
+    /// says why it cannot. It never uses another source. It runs in the main heph
+    /// process, in the host's environment, never in the target's sandbox.
     ///
-    /// Otherwise it is refresh mode ([`refresh_from`](Self::refresh_from)),
-    /// from the resolution the cell's material from that source keeps: the
-    /// same key and the same nested credentials, so it reads and writes the
-    /// store entry the first acquire did, joining the command flight on that
-    /// key rather than starting a second run. Only a source component's
-    /// command without a runner refreshes; any other source is
-    /// [`RefreshCannot`], before anything is resolved.
+    /// Material from that source that is still usable is returned as it is.
+    /// Otherwise this refreshes ([`refresh_from`](Self::refresh_from)) from the
+    /// resolution that the cell's material from that source keeps. The key and
+    /// the nested credentials are the same, so it reads and writes the store
+    /// entry the first acquire did. It joins the command flight on that key and
+    /// does not start a second run. Only a source component's command without a
+    /// runner refreshes. Any other source is [`RefreshCannot`], before anything
+    /// is resolved.
     ///
-    /// When the cell keeps nothing from that source (a test's entry point,
-    /// after [`forget_credentials`](Self::forget_credentials)), it resolves
-    /// the source once on `rs` (phase B, with no probe: the host already
-    /// chose), then refreshes from that.
+    /// The cell may keep nothing from that source: this is a test's entry point,
+    /// after [`forget_credentials`](Self::forget_credentials). It then resolves
+    /// the source once on `rs`, with no probe because the host already chose, and
+    /// refreshes from that.
     pub async fn refresh_credential_source(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -2812,9 +2839,9 @@ impl Engine {
         Ok(fresh.material)
     }
 
-    /// Resolve `def`'s source `source_index` once on `rs` (phase B with no
-    /// probe: the host already chose), for a refresh of material that kept
-    /// no resolution.
+    /// Resolve `def`'s source `source_index` once on `rs`, for a refresh of
+    /// material that kept no resolution. There is no probe: the host already
+    /// chose.
     async fn resolve_for_refresh(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -2828,8 +2855,8 @@ impl Engine {
             .get(source_index)
             .map(SourceDecl::label)
             .unwrap_or_default();
-        // On the credential's own state, as a walk is: what it resolves are
-        // edges from `addr`.
+        // On the credential's own state, as a walk is, so everything it resolves
+        // is an edge from `addr`.
         let crs = rs.with_parent(addr.clone());
         let runners = Arc::new(WalkRunners::default());
         Ok(Arc::new(
@@ -2839,12 +2866,11 @@ impl Engine {
         ))
     }
 
-    /// A live hold on `addr`'s material `held`, as a helper would have it
-    /// (no run): what tests drive the refresh path through. Resolves the
-    /// declaration now; `held` names the chosen source and the key. Material
-    /// that kept no resolution (built outside a fetch) gets one resolved
-    /// once here, as [`refresh_credential_source`] does, when its source
-    /// refreshes at all.
+    /// A live hold on `addr`'s material `held`, as a helper would have it, with
+    /// no run. Tests drive the refresh path through it. It resolves the
+    /// declaration at once, and `held` names the chosen source and the key.
+    /// Material built outside a fetch kept no resolution. When its source can
+    /// refresh, one is resolved here, as [`refresh_credential_source`] does.
     ///
     /// [`refresh_credential_source`]: Self::refresh_credential_source
     #[cfg(any(test, feature = "test-support"))]
@@ -2886,25 +2912,25 @@ impl Engine {
 
     /// Re-run the source a holder's material came from, for a holder outside
     /// any request whose material lapsed: a target's live hold (its timer,
-    /// its helper socket) or a cache client mid-operation (D11, D29, D33).
+    /// its helper socket) or a cache client mid-operation.
     ///
-    /// Refresh mode from the kept resolution `res` (the one the first fetch
-    /// produced the material with) into `cell`, the one the holder's chain
-    /// names (a nested credential's own, for a credential command's hold): no
-    /// request state, no spec, no tool, no result lock, no edge (D-W18). It
-    /// joins the command flight on `res`'s key, which every holder of the
-    /// credential and a first fetch share, or creates it. A source that
-    /// cannot re-run in place ([`RefreshCannot`]: a target source, one under
-    /// a runner, tools with no kept sandbox here, a nested credential with
-    /// nothing held) is [`Rerun::Cannot`].
+    /// It refreshes from `res`, the resolution the first fetch produced the
+    /// material with, into `cell`, the one the holder's chain names. For the hold
+    /// of a credential's command, that is the nested credential's own cell. It
+    /// uses no request state, no spec, no tool, no result lock and no edge.
     ///
-    /// `waiter` bounds the wait: a target's by D33's `W`, the cache client's
-    /// whole wait by `W` ([`WaitBound::Deadline`]). Past it, the refresh
-    /// **detaches** from the flight it waits on and answers [`Rerun::Busy`].
-    /// The flight runs on to its source's bound and publishes, so a later
-    /// refresh finds the material (D-W12). A timeout around the wait would
-    /// instead drop its attachment as a cancel, and kill a flight this was
-    /// the only waiter of. Dropping this future leaves as a cancel.
+    /// It joins the command flight on `res`'s key, or creates it. Every holder of
+    /// the credential and a first fetch share that key. A source that cannot
+    /// re-run in place ([`RefreshCannot`]) is [`Rerun::Cannot`]: a target source,
+    /// one under a runner, tools with no kept sandbox here, or a nested
+    /// credential with nothing held.
+    ///
+    /// `waiter` decides the bound on the wait ([`RefreshWaiter`]). Past it, the
+    /// refresh **detaches** from the flight it waits on and answers
+    /// [`Rerun::Busy`]. The flight continues to its source's bound and publishes,
+    /// so a later refresh finds the material. Do not put a timeout around the
+    /// wait instead: dropping this future counts as a cancel, and kills a flight
+    /// that has no other waiter.
     pub(crate) async fn rerun_without_engine(
         self: &Arc<Self>,
         addr: &Addr,
@@ -2940,25 +2966,22 @@ impl Engine {
         )
     }
 
-    /// D33's bound on a refresh: `W`, over the time its flight waits on
-    /// another process.
+    /// The bound on a target's refresh: `lapse_lock_wait`, over the time its
+    /// flight waits on another process.
     fn refresh_bound(&self) -> WaitBound {
         WaitBound::OtherProcess(self.lapse_lock_wait())
     }
 
     /// Run one sign-in command, in the environment its source runs in.
     ///
-    /// Through `hexecrunner`, not `std::process::Command`, and for the same reason
-    /// the *probe* goes through it: if a source names a runner because its tool
-    /// lives in a devenv shell, then the login for that tool lives there too. A
-    /// probe that correctly asks the runner, followed by a login that runs on the
-    /// bare host, is two halves of one feature disagreeing about where the tool
-    /// is — and the user is left being told to run a command that cannot work.
+    /// It goes through `hexecrunner`, not `std::process::Command`, as the *probe*
+    /// does. A source may name a runner because its tool lives in a devenv shell,
+    /// and the login for that tool lives there too. If the login ran on the bare
+    /// host, the user would be told to run a command that cannot work.
     ///
-    /// Stdio is **inherited**, deliberately. A browser flow needs the terminal
-    /// when there is one, and an agent needs to *see* the URL and code on its own
-    /// output when there is not; capturing would strand the second case with no
-    /// path forward.
+    /// Stdio is **inherited**. A browser flow needs the terminal when there is
+    /// one. When there is none, an agent needs to *see* the URL and the code on
+    /// its own output, and captured output would hide them.
     pub async fn run_login(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -2969,10 +2992,10 @@ impl Engine {
         self.run_login_with(rs, addr, source, argv, false).await
     }
 
-    /// [`run_login`](Self::run_login), with the command's stdout sent to
-    /// heph's stderr when `stdout_to_stderr`: heph's own stdout then carries
-    /// a document (`heph auth login --json`), and the URL and code still
-    /// reach whoever reads stderr.
+    /// [`run_login`](Self::run_login), with the command's stdout sent to heph's
+    /// stderr when `stdout_to_stderr`. heph's own stdout then carries a document
+    /// (`heph auth login --json`), and a reader of stderr still gets the URL and
+    /// the code.
     pub async fn run_login_with(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -2988,9 +3011,9 @@ impl Engine {
             .runner()
             .map(|r| self.parse_credential_addr(r, addr))
             .transpose()?;
-        // A source with tools signs in with its tools, so the tools are built
-        // and staged first (D13), into the sandbox its fetches run in, and
-        // argv[0] is looked up among them as run[0] is.
+        // A source with tools signs in with its tools. So the tools are built and
+        // staged first, into the sandbox its fetches run in, and argv[0] is
+        // looked up among them as run[0] is.
         let sandbox = if has_tools(source) {
             Some(
                 self.kept_fetch_sandbox(&rs.with_parent(addr.clone()), addr, source)
@@ -3002,14 +3025,16 @@ impl Engine {
         };
         let program_path = command_program(sandbox.as_deref(), runner_addr.is_some(), program)
             .with_context(|| format!("credential {addr} via {}", source.label()))?;
-        // A login is interactive and belongs to the user, not to a build, so it
-        // gets the user's own environment rather than the acquire allowlist: a
-        // browser flow reads `BROWSER`, `DISPLAY`, proxy settings and whatever
-        // else the vendor CLI needs to open a page. The source's own `env` goes
-        // on top: a login that read a different `TOOL_CONFIG` from the one
-        // its command reads would sign in to a session the command never sees.
-        // With tools, the tools' `transitive` env goes between the two, as for
-        // the command, and the tools go first on the user's PATH.
+        // A login is interactive and belongs to the user, not to a build. So it
+        // gets the user's own environment, not the acquire allowlist. A browser
+        // flow reads `BROWSER`, `DISPLAY`, proxy settings and whatever else the
+        // vendor CLI needs to open a page.
+        //
+        // The source's own `env` goes on top. Otherwise a login could read
+        // another `TOOL_CONFIG` than its command reads, and sign in to a session
+        // the command never sees. With tools, the tools' `transitive` env goes
+        // between the two, as for the command, and the tools go first on the
+        // user's PATH.
         let own_env = source_env(source, &self.cfg.root)?;
         let mut env = layer_env(std::env::vars_os().collect(), sandbox.as_deref(), &own_env);
         if let Some(sb) = &sandbox {
@@ -3048,17 +3073,20 @@ impl Engine {
         .await
     }
 
-    /// Probe every source in order, recording why each was skipped.
+    /// Probe the sources in order until one applies, and record a step for every
+    /// source, with why it was skipped.
     ///
-    /// The whole walk is computed rather than stopping at the winner, because
     /// `heph auth explain` and the "no source applies" error print the same
-    /// structure — so the diagnostic and the failure can never drift apart.
+    /// structure, so the two always agree.
     ///
-    /// Fails only on a probe that does not answer within [`PROBE_BOUND`]
-    /// ([`ProbeTimedOut`]): no source after it is probed, since choosing one
-    /// would switch identity because a tool was slow. And on a source's runner
-    /// that closes a dependency cycle ([`CycleError`]), which no source below
-    /// it repairs.
+    /// The walk fails in these cases:
+    ///
+    /// - A probe does not answer within [`PROBE_BOUND`] ([`ProbeTimedOut`]). No
+    ///   source after it is probed, because choosing one would switch identity
+    ///   only because a tool was slow.
+    /// - A source's runner closes a dependency cycle ([`CycleError`]). No source
+    ///   below it repairs that.
+    /// - The request is cancelled.
     ///
     /// [`CycleError`]: hplugin::error::CycleError
     pub async fn walk_chain(
@@ -3108,15 +3136,17 @@ impl Engine {
                 .map_err(|e| stop_reads_as_one(rs, e))
             {
                 Ok(skip) => skip,
-                // A probe that did not answer said nothing about whether its
-                // source applies: the walk fails rather than fall through.
-                // A runner that closes a cycle is a broken graph, which the
-                // next source down would only hide. A stop (the request's,
-                // typed by `stop_reads_as_one` whatever the probe or the
-                // runner's build returned) is the request's end, not this
-                // source's answer: falling through would run the next
-                // source for a request that is gone, and publish its
-                // identity to the cell for every later one.
+                // These three fail the walk; the next source is not tried:
+                //
+                // - A probe that did not answer said nothing about whether its
+                //   source applies.
+                // - A runner that closes a cycle is a broken graph, and the next
+                //   source would only hide it.
+                // - A stop is the end of the request, not this source's answer.
+                //   `stop_reads_as_one` types it, whatever the probe or the
+                //   runner's build returned. The next source would run for a
+                //   request that is gone, and publish its identity to the cell
+                //   for every later request.
                 Err(e)
                     if e.is::<ProbeTimedOut>()
                         || is_cycle(&e)
@@ -3124,11 +3154,10 @@ impl Engine {
                 {
                     return Err(e);
                 }
-                // A probe that *errors* is a skip with the error as the reason:
-                // it answers "not applicable here" just as well as a clean miss,
-                // and turning it into a build failure would make an unrelated
-                // broken tool on PATH fatal to a chain that has a working
-                // alternative below it.
+                // A probe that *errors* is a skip with the error as the reason.
+                // It means "not applicable here", as a clean miss does. If it
+                // failed the build, an unrelated broken tool on PATH would break
+                // a chain that has a working source below it.
                 Err(e) => Some(Skip::because(format!("{e:#}"))),
             };
             chosen |= skip.is_none();
@@ -3144,9 +3173,10 @@ impl Engine {
         Ok(out)
     }
 
-    /// The sources of `def` a walk of its chain could choose here, in order,
-    /// without probing any: not one whose `when` is unmet, nor one below a
-    /// target source whose `when` holds, which always applies.
+    /// The sources of `def` that a walk of its chain could choose here, in order,
+    /// without probing any. It leaves out a source whose `when` is unmet. It also
+    /// leaves out every source below a target source whose `when` holds, because
+    /// that one always applies.
     pub(crate) fn candidate_sources<'d>(
         &self,
         def: &'d CredentialDef,
@@ -3166,11 +3196,10 @@ impl Engine {
 
     /// `Ok(None)` = applicable. `Ok(Some(skip))` = skipped, with the reason.
     ///
-    /// A source whose `when` holds has its own `runner` resolved into
-    /// `runners` first, on `rs` and outside the probe's bound: a runner's
-    /// build is a build, which waits for its pools like any other, not a
-    /// probe that hangs. A cancel of `rs` ends the wait for the probe and
-    /// drops it.
+    /// When a source's `when` holds, its own `runner` is resolved into `runners`
+    /// first, on `rs` and outside the probe's bound. A runner's build is a build
+    /// that waits for its pools like any other, not a probe that hangs. A cancel
+    /// of `rs` ends the wait for the probe and drops it.
     async fn probe_source(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -3191,16 +3220,15 @@ impl Engine {
                 .await
                 .with_context(|| format!("resolve runner {runner_addr}"))?;
         }
-        // A target has no cheap probe — you cannot ask "is this applicable
-        // here?" of a target without running it — so it is selected by `when`
-        // alone, which is exactly right for the case it serves: "am I in CI"
-        // is a `when`, "is the cloud CLI installed" is a probe.
+        // A target has no cheap probe: only a run of it says whether it applies
+        // here. So `when` alone selects it. "Am I in CI" is a `when`; "is the
+        // cloud CLI installed" is a probe.
         let Some((component, kind)) = self.source_component(source)? else {
             return Ok(None);
         };
         let config = source.config()?;
-        // A source that signs in itself and finds no generation is signed
-        // out, whatever its state holds (I-S8): `heph auth login` repairs it.
+        // A source that signs in itself and finds no generation is signed out,
+        // whatever its state holds. `heph auth login` repairs it.
         let sign_in = self.source_sign_in(rs, source).await?;
         if let Some(skip) = self.signed_out_skip(rs, sign_in.as_ref()).await? {
             return Ok(Some(skip));
@@ -3243,14 +3271,14 @@ impl Engine {
         Ok(Some((component, kind)))
     }
 
-    /// The parse-time half of the kind check (I14): every source whose yield
-    /// is known from its declaration, against every presenter call of the
-    /// presentation it uses. A target source, and any source whose kind
-    /// defers its yield, is checked at acquire instead (E2).
+    /// The parse-time half of the kind check. It checks every source whose yield
+    /// is known from its declaration against every presenter call of the
+    /// presentation it uses. A target source, and any source whose kind defers
+    /// its yield, is checked at acquire instead.
     ///
-    /// Then each presenter call of every presentation is checked by its
-    /// presenter (G2), and every source makes the same claims of each
-    /// presenter that asks for it ([`check_uniform`]).
+    /// Then each presenter checks its own calls in every presentation. Every
+    /// source must also make the same claims of each presenter that asks for it
+    /// ([`check_uniform`]).
     pub async fn check_declared_kinds(
         &self,
         addr: &Addr,
@@ -3273,8 +3301,8 @@ impl Engine {
                 guarded_source(component, || kind.yields(&config, self.presenters.kinds()))
                     .await
                     .with_context(|| format!("credential {addr}: source `{component}`"))?;
-            // A sign-in its declaration gets wrong fails here, before any
-            // run, not at the first acquire or login.
+            // A wrong sign-in declaration fails here, before any run, not at
+            // the first acquire or login.
             self.ask_sign_in(entry)
                 .await
                 .with_context(|| format!("credential {addr}: source `{component}`"))?;
@@ -3307,7 +3335,7 @@ impl Engine {
         check_uniform(&self.presenters, &sources).with_context(|| format!("credential {addr}"))
     }
 
-    /// D7: every presenter a presentation of `def` calls (the credential's
+    /// Check that every presenter a presentation of `def` calls (the credential's
     /// own and each source's) belongs to a configured plugin. A presenter's
     /// plugin is its component's prefix; one that is not configured is a
     /// [`PresenterPluginMissing`] naming the entry to add. A configured plugin
@@ -3336,15 +3364,16 @@ impl Engine {
         Ok(())
     }
 
-    /// What the kind check (I14) sees of one source, for `heph auth explain`:
-    /// what it yields ([`Yield::Deferred`] for a target, and for a kind that
-    /// knows only at acquire), and each presenter call of the presentation it
-    /// uses with the kinds that presenter accepts, in call order.
+    /// What the kind check sees of one source, for `heph auth explain`. That is
+    /// what the source yields, and each presenter call of its presentation with
+    /// the kinds that presenter accepts, in call order. The yield is
+    /// [`Yield::Deferred`] for a target, and for a kind that knows only at
+    /// acquire.
     ///
-    /// A presenter of an unconfigured plugin is D7's
-    /// [`PresenterPluginMissing`], as on every other path, never the
-    /// registry's bare [`UnknownPresenter`]: the user is told which
-    /// `.hephconfig` entry to add.
+    /// A presenter of a plugin that is not configured is a
+    /// [`PresenterPluginMissing`], as on every other path. The registry's bare
+    /// [`UnknownPresenter`] would not tell the user which `.hephconfig` entry
+    /// to add.
     ///
     /// A cancel of `rs` ends the wait on the source and on its presenters.
     ///
@@ -3384,10 +3413,10 @@ impl Engine {
         })
     }
 
-    /// The one kind check parse and acquire share (I14, E2): `yields` against
-    /// the fields each presenter call of `source`'s presentation reads.
-    /// Fails with a typed [`KindMismatch`] naming the source; holds no
-    /// material.
+    /// The kind check that parse and acquire share. It checks `yields` against
+    /// the fields that each presenter call of `source`'s presentation reads.
+    /// It fails with a typed [`KindMismatch`] that names the source and holds
+    /// no material.
     async fn check_source_kind(
         &self,
         addr: &Addr,
@@ -3403,9 +3432,9 @@ impl Engine {
         self.check_accepted(addr, index, source, yields, accepted)
     }
 
-    /// [`check_source_kind`](Self::check_source_kind) once each presenter
-    /// call was asked what it reads: `yields` against `accepted`, in call
-    /// order.
+    /// The part of [`check_source_kind`](Self::check_source_kind) that comes
+    /// after each presenter call said what it reads. It checks `yields` against
+    /// `accepted`, in call order.
     fn check_accepted(
         &self,
         addr: &Addr,
@@ -3434,9 +3463,10 @@ impl Engine {
         Ok(())
     }
 
-    /// The acquire-time half (E2): what was acquired, before it is stored
-    /// or presented. A refusal takes a producer's staged files under `key`
-    /// with it, whether the chain or a helper's refresh acquired them.
+    /// The acquire-time half of the kind check. It checks what was acquired,
+    /// before that is stored or presented. A refusal also deletes a producer's
+    /// staged files under `key`, whether the chain or a helper's refresh
+    /// acquired them.
     fn check_acquired_kind(
         &self,
         addr: &Addr,
@@ -3458,19 +3488,20 @@ impl Engine {
         refused
     }
 
-    /// Whether every tool of a source resolves, building none of them (I8).
+    /// Whether every tool of a source resolves. Returns why not, naming the
+    /// tool, and the source is then skipped.
     ///
-    /// Each tool's def is resolved on the edge credential → tool, so `heph
-    /// auth status` and a walk stay as cheap as a def lookup. A tool that does
-    /// not resolve skips the source, naming the tool. A cycle through the
-    /// credential does not: it is a configuration error, not "not applicable
-    /// here", so the source applies and its first fetch fails hard, naming the
-    /// cycle (I13). run[0] is not checked: it is looked up in the staged tools,
-    /// and a miss there is the fetch's failure.
+    /// It builds no tool. It resolves each tool's def on the edge credential →
+    /// tool, so `heph auth status` and the walk cost only a def lookup.
     ///
-    /// Part of phase B: `crs` is the credential's own state, as the walk's.
-    /// A stop of the request is an error, never a skip, so the walk ends
-    /// rather than fall through to the next source.
+    /// A cycle through the credential does not skip the source, because it is a
+    /// configuration error. The source applies, and its first fetch fails and
+    /// names the cycle. `run[0]` is not checked: the fetch looks it up in the
+    /// staged tools and fails when it is missing.
+    ///
+    /// This is part of the walk, and `crs` is the credential's own state.
+    /// A stop of the request is an error and not a skip, so the walk ends
+    /// instead of trying the next source.
     async fn probe_tools(
         self: &Arc<Self>,
         crs: &Arc<RequestState>,
@@ -3496,14 +3527,13 @@ impl Engine {
 
     /// Whether `program` resolves where this source would run it.
     ///
-    /// Under a runner the question is about the *runner's* environment, not this
-    /// host's: probing the host for a program that lives in a devenv shell answers
-    /// the wrong question, and answering it wrongly is how a chain silently picks
-    /// the next source down.
+    /// Under a runner, this looks in the *runner's* environment and not on this
+    /// host. A program may exist only in a devenv shell. A probe of the host
+    /// would miss it, and the chain would silently use the next source.
     ///
-    /// The runner is resolved into the walk's `runners` (on `rs`, the
-    /// credential's own state) when the source did not name it already, so a
-    /// command the source runs later may run under it.
+    /// When the source did not name the runner already, it is resolved into the
+    /// walk's `runners` (on `rs`, the credential's own state). A command that
+    /// the source runs later may then run under it.
     async fn probe_program(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -3533,9 +3563,9 @@ impl Engine {
 
 /// Whether `program` resolves on this host, from the workspace `root`.
 fn probe_local(root: &Path, program: &str) -> Option<String> {
-    // A name with a `/` is a path, as `execvp` reads it: never looked
-    // up on PATH, so say what is wrong with the path itself. A
-    // relative one is from the workspace root, where it is spawned.
+    // `execvp` reads a name with a `/` as a path and does not look it up on
+    // PATH, so the message says what is wrong with the path itself. A relative
+    // path starts at the workspace root, where the program is spawned.
     if program.contains('/') {
         return program_path_unusable(&root.join(program));
     }
@@ -3553,9 +3583,9 @@ async fn probe_under(
     token: &hcore::hasync::StdCancellationToken,
 ) -> anyhow::Result<Option<String>> {
     {
-        // `command -v` through a POSIX shell is the portable "does this resolve
-        // here" question, and it is the only one that can be asked *inside*
-        // another environment without running the tool itself.
+        // `command -v` in a POSIX shell is the portable way to ask whether a
+        // program resolves. It is also the only way to ask *inside* another
+        // environment without running the program itself.
         let spec = hproc::proc_exec::Spec {
             program: PathBuf::from("sh"),
             args: vec![
@@ -3580,8 +3610,8 @@ async fn probe_under(
 }
 
 impl Engine {
-    /// `res`'s own credentials, taken again through their own A (normally a
-    /// hit), in order; one that now comes from another source than B saw is
+    /// `res`'s own credentials, in order, each taken again through its own cell
+    /// (normally a hit). One whose key differs from the key the walk saw is a
     /// [`NestedSourceChanged`].
     async fn take_nested(
         self: &Arc<Self>,
@@ -3610,12 +3640,12 @@ impl Engine {
         Ok(nested)
     }
 
-    /// Phase C: run what B resolved, or take what the store holds.
+    /// Run what the walk resolved, or take what the store holds.
     ///
-    /// The source's own credentials are taken again first, through their own
-    /// A (normally a hit): fresh, so the flight's re-check of them sees
-    /// what is current. Then the store, then the flight on the resolution
-    /// key: joined, or created.
+    /// First it takes the source's own credentials again, each through its own
+    /// cell (normally a hit), so that the flight checks current material. Then
+    /// it reads the store. Last, it joins the flight on the resolution key, or
+    /// creates it.
     async fn run_resolution(
         self: &Arc<Self>,
         crs: &Arc<RequestState>,
@@ -3628,28 +3658,26 @@ impl Engine {
         let nested = self.take_nested(crs, addr, res).await?;
 
         let store = self.credential_store();
-        // D-W20: material for this key that lapsed (in the cell, or an entry
-        // the read below finds unusable) makes this fetch a refresh, which
-        // counts against the process's cap if it creates the flight. Peeked
-        // before the sweep, which would remove a lapsed entry unseen; the
-        // entry's stat only when the cell has nothing, off the runtime's
-        // workers.
-        // A memory-only credential's entry is not its material (below), so it
-        // does not make this fetch a refresh either.
+        // Lapsed material for this key, in the cell or in the store, makes this
+        // fetch a refresh. A refresh that creates the flight counts against the
+        // process's cap. This looks before the sweep, which would remove a
+        // lapsed entry. It stats the entry only when the cell has nothing, and
+        // off the runtime's workers.
+        // The store entry of a memory-only credential is not its material (see
+        // below), so it does not make this fetch a refresh.
         let lapsed = cell.current_under(&res.key)
             || (!res.memory_only && {
                 let (store, key) = (self.credential_store(), res.key.clone());
                 hcore::blocking::run(move || store.entry_stamp(&key).is_some()).await
             });
         self.sweep_credential_store_once();
-        // The entry's own acquisition time rides back with it. Substituting `now`
-        // would shrink the skew margin — which is `min(60s, lifetime/2)` — for
-        // exactly the entries that have been sitting longest, so a one-hour token
-        // read with seventy seconds left would be handed out with a 35-second
-        // margin instead of the sixty it was written to have.
-        // Memory-only material is not served from the disk tier either: an
-        // entry written before `persist = False` was declared (the option is
-        // not in the key) must not outlive that declaration.
+        // The entry comes back with its own acquisition time. With `now`
+        // instead, the skew margin (`min(60s, lifetime/2)`) would shrink for the
+        // oldest entries: a one-hour token with 70 seconds left would get a
+        // margin of 35 seconds instead of 60.
+        // Memory-only material is never served from the store. The key does not
+        // hold `persist`, so an entry written before `persist = False` was
+        // declared may still be there, and it must not be used.
         if !res.memory_only
             && let Some(hit) = StoreHit::Usable.get(&store, &res.key, self.wall_clock.now())
         {
@@ -3663,8 +3691,8 @@ impl Engine {
                 delegate,
                 ..
             } => {
-                // The delegated credential's own flight is the single flight;
-                // this one only stores under its own key.
+                // The delegated credential has its own flight, so none is needed
+                // here. This credential only stores under its own key.
                 let accepted = unless_cancelled(
                     crs.ctoken(),
                     accepted_by_calls(&self.presenters, &res.def, source),
@@ -3675,7 +3703,8 @@ impl Engine {
                     .acquire_credential(crs, target, chain)
                     .await
                     .map_err(|e| acquire_failed(e, addr, source))?;
-                // The key folds the delegate's key as the walk found it.
+                // This credential's key holds the delegate's key as the walk
+                // found it.
                 if got.key != *delegate {
                     return Err(NestedSourceChanged {
                         credential: target.clone(),
@@ -3702,15 +3731,15 @@ impl Engine {
                 )
             }
             SourceRun::Component { .. } => {
-                // B left the sandbox to a miss here when the store had the
-                // material; it lapsed since. Prepared on `crs`'s edges
-                // before the flight exists, so the flight builds nothing
-                // (a hit when B prepared it).
+                // The walk does not prepare the sandbox when the store has the
+                // material, and that material may have lapsed since. The sandbox
+                // is prepared on `crs`'s edges before the flight exists, so the
+                // flight builds nothing. It is a hit when the walk prepared it.
                 if has_tools(source) {
                     self.source_sandbox(crs, addr, source).await?;
                 }
-                // Phase C of a fetch: no clock on another process's sign-in,
-                // which is what a first fetch waits for (T31).
+                // The wait has no bound (`WaitBound::None`): a first fetch must
+                // wait for another process's sign-in.
                 let class = if lapsed {
                     PermitClass::TopLevel
                 } else {
@@ -3730,17 +3759,18 @@ impl Engine {
                 .await
             }
             SourceRun::Producer { target, .. } => {
-                // P's `hashin` (its inputs built, its uncached deps run),
-                // only now the store has nothing: a hit never reaches here,
-                // so it runs none of them. On `crs`'s edges before the
-                // flight exists, as a command's sandbox is, so the flight
-                // resolves nothing but P's own execute (I-W1).
+                // The producer's `hashin` builds its inputs and runs its uncached
+                // deps. It is computed only here, after a store miss, so a hit
+                // runs none of them. As with a command's sandbox, this is on
+                // `crs`'s edges before the flight exists, so the flight resolves
+                // nothing but the producer's own execute.
                 let meta = Arc::clone(self)
                     .meta(crs.clone(), target)
                     .await
                     .with_context(|| format!("credential {addr} via {}", source.label()))?;
-                // P is about to run (H3). For the same reason, before the
-                // flight.
+                // The producer is about to run, so the deps that were keyed
+                // without running here must be realized. This is before the
+                // flight for the same reason.
                 if crs.unrealized(&meta.realize) {
                     self.realize(crs, &meta.realize)
                         .await
@@ -3752,16 +3782,16 @@ impl Engine {
         }
     }
 
-    /// Join the command flight on `res`'s key, or create it with `nested`
-    /// (what C took of the source's own credentials), and wait on it until
-    /// `token` is cancelled or `bound` passes (then it detaches).
+    /// Join the command flight on `res`'s key, or create it with `nested`, the
+    /// material of the source's own credentials. Then wait on it until `token`
+    /// is cancelled or `bound` passes. When `bound` passes, the waiter detaches.
     ///
-    /// A [`PermitClass::TopLevel`] waiter joins a flight in the air with no
-    /// permit; only when it would create one does it take a permit first
-    /// (holding nothing else), and move it into the flight. A flight created
-    /// on its key while it waits for the permit is joined and the wait
-    /// dropped ([`join_or_permit`]); one that appeared after it got the
-    /// permit is joined, and the permit given back (D-W10).
+    /// A [`PermitClass::TopLevel`] waiter joins a running flight without a
+    /// permit. Only to create a flight does it take a permit first, while it
+    /// holds nothing else, and the permit moves into the flight. When a flight
+    /// on its key appears during the wait for the permit, the waiter joins it
+    /// and stops waiting ([`join_or_permit`]). When one appears after it got
+    /// the permit, the waiter joins it and gives the permit back.
     #[expect(
         clippy::too_many_arguments,
         reason = "a flight's identity (cell, addr, res), what it is seeded \
@@ -3780,8 +3810,9 @@ impl Engine {
         bound: WaitBound,
         want: StoreHit,
     ) -> anyhow::Result<Acquired> {
-        // D33: at most the source's own `timeout` too, so a short source
-        // gives up on another process's sign-in sooner.
+        // The source's own `timeout` also limits the wait for another process,
+        // so a source with a short one gives up sooner on that process's
+        // sign-in.
         let bound = match bound {
             WaitBound::OtherProcess(w) => {
                 WaitBound::OtherProcess(w.min(source_timeout(res.source(addr)?)))
@@ -3803,8 +3834,9 @@ impl Engine {
             }
         };
         let fe = FlightEngine::of(self);
-        // `permit` moves into the flight this creates; when a flight is
-        // joined instead, the closure drops it unrun: given back.
+        // `permit` moves into the flight this creates. When a flight is joined
+        // instead, the closure is dropped without running, which gives the
+        // permit back.
         let (id, owner, done) =
             cell.flights
                 .join_or_create(&res.key, FlightKind::Command, |seed| {
@@ -3828,22 +3860,24 @@ impl Engine {
         await_flight(token, attached, done, bound, addr).await
     }
 
-    /// Refresh mode: run `res` again, for material it produced that lapsed,
-    /// and publish to `cell`.
+    /// Refresh mode: run `res` again, because material it produced lapsed or is
+    /// about to, and publish to `cell`.
     ///
-    /// It walks nothing and resolves nothing (no phase B, no engine edge):
-    /// the source's own credentials come from their kept resolutions
-    /// ([`refresh_nested`](Self::refresh_nested)), then the store, then the
-    /// command flight on `res`'s key, joined or created. Only a source
-    /// component's command without a runner runs this way; anything else is
-    /// [`RefreshCannot`]. It holds nothing while it waits but its attachment
-    /// to a flight, which `token` ends as a cancel and `bound` ends as a
-    /// detach ([`CredentialLockBusy`]), and, of class
-    /// [`PermitClass::TopLevel`] only, the wait for a permit right before it
-    /// creates a flight, when it holds nothing at all. Every wait in it,
-    /// nested refreshes included, is under the same `bound` and `class`: a
-    /// nested credential's refresh finishes before this one takes its own
-    /// permit (A1).
+    /// It does no walk and adds no engine edge. The source's own credentials
+    /// come from their kept resolutions
+    /// ([`refresh_nested`](Self::refresh_nested)). Then it reads the store, and
+    /// last it joins or creates the command flight on `res`'s key. Only a source
+    /// component's command without a runner runs this way. Anything else is a
+    /// [`RefreshCannot`].
+    ///
+    /// While it waits on a flight, it holds only its attachment to that flight.
+    /// `token` ends the attachment as a cancel, and `bound` ends it as a detach
+    /// ([`CredentialLockBusy`]). Class [`PermitClass::TopLevel`] also waits for
+    /// a permit right before it creates a flight, and holds nothing then.
+    ///
+    /// Every wait here, nested refreshes included, has the same `bound` and
+    /// `class`. A nested credential's refresh finishes before this one takes its
+    /// own permit.
     #[async_recursion::async_recursion]
     #[expect(
         clippy::too_many_arguments,
@@ -3870,9 +3904,9 @@ impl Engine {
             }
             .into());
         }
-        // Part of the path check, so it is decided before any nested
-        // refresh runs: a refresh never builds a sandbox (D29). Kept
-        // sandboxes outlive every resolution, so one B prepared is here.
+        // A refresh never builds a sandbox, so without a kept one it fails here,
+        // before any nested refresh runs. Kept sandboxes outlive every
+        // resolution, so one that the walk prepared is still there.
         if has_tools(source) {
             let source_key = source_config_key(source, &self.cfg.root)
                 .with_context(|| format!("credential {addr} via {}", source.label()))?;
@@ -3890,13 +3924,13 @@ impl Engine {
         }
         let mut lapses = 0usize;
         loop {
-            // Not the material this refresh replaces (`want`): a refresh
-            // ahead runs while it is still usable (R-D5).
+            // `want` excludes the material that this refresh replaces. A refresh
+            // ahead of the expiry runs while that material is still usable.
             if let Some(a) = cell.answer_under(self.wall_clock.now(), &res.key, want) {
                 return Ok(a);
             }
-            // Going round again past the cache client's deadline: start no
-            // flight that nobody would wait on.
+            // Past the cache client's deadline, a new flight would have no
+            // waiter, so start none.
             if bound.passed() {
                 return Err(CredentialLockBusy {
                     addr: addr.clone(),
@@ -3912,7 +3946,8 @@ impl Engine {
                     .with_context(|| {
                         format!("{addr} source {} needs {}", source.label(), n.addr)
                     })?;
-                // Before the source's command can quote it (U20).
+                // Registered before the source's command runs, because the
+                // command may print the material.
                 scrub.scrub(&got);
                 nested.push(got);
             }
@@ -3943,10 +3978,10 @@ impl Engine {
                     cell.publish(a.clone());
                     return Ok(a);
                 }
-                // As a fetch does, and never back to a walk: a flight its
-                // last waiter cancelled, or a nested credential that lapsed
-                // before the source ran, goes round again from the kept
-                // resolutions.
+                // Two failures start the loop again, as in a fetch: the last
+                // waiter cancelled the flight, or a nested credential lapsed
+                // before the source ran. The loop uses the kept resolutions and
+                // never goes back to the walk.
                 Err(e) if hcore::hmemoizer::find::<FlightCancelled>(&e).is_some() => {}
                 Err(e) if hcore::hmemoizer::find::<InputsLapsed>(&e).is_some() => {
                     lapses += 1;
@@ -3959,12 +3994,16 @@ impl Engine {
         }
     }
 
-    /// One of a refreshed source's own credentials, without a walk: its
-    /// cell's material under the key the resolution recorded, else the
-    /// store's, else the command flight already running on that key, else a
-    /// refresh from its own kept resolution. A producer flight is never
-    /// joined: it runs on its owner's request state, which a refresh has
-    /// none of.
+    /// One of a refreshed source's own credentials, without a walk. It takes the
+    /// first of these that exists:
+    ///
+    /// 1. its cell's material under the key that the resolution recorded;
+    /// 2. the store's material;
+    /// 3. the command flight already running on that key;
+    /// 4. a refresh from its own kept resolution.
+    ///
+    /// It never joins a producer flight. That one runs on its owner's request
+    /// state, and a refresh has no request state.
     async fn refresh_nested(
         self: &Arc<Self>,
         n: &NestedDecl,
@@ -3978,8 +4017,8 @@ impl Engine {
             return Ok(a);
         }
         let kept = cell.kept_under(&n.key).or_else(|| n.kept.clone());
-        // Memory-only material is never served from the store, whatever an
-        // entry written before `persist = False` was declared holds.
+        // Memory-only material is never served from the store. An entry written
+        // before `persist = False` was declared may still be there.
         if !n.memory_only
             && let Some(hit) = self.credential_store().get(&n.key, self.wall_clock.now())
         {
@@ -3987,13 +4026,14 @@ impl Engine {
             cell.publish(a.clone());
             return Ok(a);
         }
-        // Flights are keyed before the `env_digest` (cq 9).
+        // A flight's key does not hold the `env_digest`, so this is
+        // `flight_key` and not `key`.
         if let Some((id, done)) = cell.flights.join(&n.flight_key, FlightKind::Command) {
             let attached = Attached::new(Arc::clone(&cell), n.flight_key.clone(), id, false);
-            // A4: a nested refresh applies D33's bound too.
+            // The caller's `bound` holds for a nested credential too.
             match await_flight(token, attached, done, bound, &n.addr).await {
                 Ok(a) => return Ok(a),
-                // Ended without material for anyone: refresh it here.
+                // The flight ended without material, so refresh it here.
                 Err(e)
                     if hcore::hmemoizer::find::<FlightCancelled>(&e).is_some()
                         || hcore::hmemoizer::find::<InputsLapsed>(&e).is_some() => {}
@@ -4007,8 +4047,8 @@ impl Engine {
             }
             .into());
         };
-        // A nested credential's own material is not what the outer refresh
-        // replaces: any usable material answers it.
+        // The outer refresh does not replace a nested credential's material, so
+        // any usable material is enough here.
         self.refresh_from(
             &n.addr,
             &cell,
@@ -4024,22 +4064,20 @@ impl Engine {
 
     /// Resolve an address written in a credential declaration.
     ///
-    /// Relative to the *declaring credential's* package, not the consumer's:
-    /// a chain is written once and read from everywhere, so what `:secrets` means
-    /// must not depend on who asked.
+    /// It is relative to the package of the credential that *declares* it, not to
+    /// the consumer's. Many packages use the same chain, so the meaning of
+    /// `:secrets` must not depend on the consumer.
     pub(crate) fn parse_credential_addr(&self, raw: &str, from: &Addr) -> anyhow::Result<Addr> {
         parse_credential_addr(raw, from)
     }
 
     /// A source that is a target: either another credential (a delegation) or a
-    /// producer whose outputs are the material.
-    ///
-    /// The driver of the referenced target decides which, so this needs no syntax
-    /// of its own.
+    /// producer whose outputs are the material. The driver of the target decides
+    /// which, so a declaration needs no syntax for it.
     ///
     /// Adds to `derived_from` the credential delegated to, or each credential
-    /// the producer's dependency closure uses, with what each was derived
-    /// under.
+    /// that the producer's dependency closure uses. It also adds what each of
+    /// these was derived from.
     async fn resolve_target_source(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -4048,22 +4086,24 @@ impl Engine {
         derived_from: &mut Vec<String>,
     ) -> anyhow::Result<SourceRun> {
         // A delegation back into the chain is a loop, and `acquire_credential`
-        // says so before anything is resolved. Resolving the spec first would
-        // commit `rs`'s credential → `target` to the graph, and the loop would
-        // surface as a dependency cycle instead.
+        // reports it before it resolves anything. Resolving the spec first would
+        // add the edge from `rs`'s credential to `target` to the graph, and the
+        // user would see a dependency cycle instead of the loop.
         let delegated = chain.loop_through(target).is_some()
             || match Arc::clone(self).get_spec(rs.clone(), target).await {
                 Ok(spec) => spec.driver == DRIVER_NAME,
                 Err(e) => return Err(cycle_into_loop(rs, target, chain, e).await),
             };
         if delegated {
-            // Delegation: take that credential's material, apply this
+            // A delegation takes that credential's material and applies this
             // credential's presentation. `chain` already includes the delegating
-            // credential, so `a → a` and `a → b → a` are caught rather than
-            // parking on a flight. Fetched here, in B, like a source's own
-            // credentials: its key is part of this credential's (a delegation
-            // to job 1's environment-derived token must not key as job 2's),
-            // and C takes it again from its cell.
+            // credential, so `a → a` and `a → b → a` fail instead of waiting on
+            // a flight forever.
+            //
+            // The walk fetches it here, like a source's own credentials, because
+            // its key is part of this credential's key. Otherwise a delegation
+            // to the environment-derived token of one CI job would have the same
+            // key in another job. `run_resolution` takes it again from its cell.
             let got = self.acquire_credential(rs, target, chain).await?;
             derived_from.push(target.format());
             derived_from.extend(got.derived_from.iter().cloned());
@@ -4084,11 +4124,14 @@ impl Engine {
         Ok(run)
     }
 
-    /// Each credential `producer`'s dependency closure uses, acquired under
-    /// [`Chain::for_producer`] — the cell their runs read — before the
-    /// producer's key is computed, as a delegate is: their keys are part of
-    /// the producer's (a cluster config minted from job 1's environment-derived
-    /// token must not key as job 2's).
+    /// Each credential that `producer`'s dependency closure uses. Each is
+    /// acquired under [`Chain::for_producer`], which names the cell that the
+    /// runs read.
+    ///
+    /// As with a delegate, this happens before the producer's key is computed,
+    /// because their keys are part of it. Otherwise a cluster config made from
+    /// the environment-derived token of one CI job would have the same key in
+    /// another job.
     async fn producer_closure(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -4123,13 +4166,13 @@ impl Engine {
                 })?;
             closure.env_derived |= got.env_derived;
             closure.memory_only |= got.memory_only;
-            // How the runs are handed it. A source's own `present` is in
-            // `got.key`; the credential's, which most declare, is not, as it
-            // changes no material.
+            // The presentation is how the runs receive the material. A source's
+            // own `present` is in `got.key`. The credential's `present`, which
+            // most declare, is not, because it changes no material.
             let spec = Arc::clone(self).get_spec(rs.clone(), cred).await?;
             let def = parse_for_fetch(&spec)?;
-            // One with no presentation fails the run that names it, not the
-            // key.
+            // A credential with no presentation fails the run that names it. It
+            // does not fail the key.
             let present = def
                 .sources
                 .get(got.source_index)
@@ -4150,21 +4193,23 @@ impl Engine {
     }
 
     /// Track the edges from `rs`'s credential to `producer` and on to `cred`,
-    /// which the producer's closure uses. If `cred` is being acquired further
-    /// up, that is the `CycleError` resolving them fails with.
+    /// which the producer's closure uses. If `cred` is already being acquired
+    /// further up the chain, this fails with the same `CycleError` as resolving
+    /// the edges.
     ///
-    /// Resolving them does not always meet it: a definition the request has
-    /// already is handed out with no edge tracked, and the check before a build
-    /// ([`Engine::refuse_build_cycle`]) resolves these under no credential. A
-    /// query skips a candidate for a cycle and fails with a [`CredentialLoop`],
-    /// so which one it is must not depend on who resolved them first.
+    /// Resolving them does not always find the cycle. A definition that the
+    /// request already has is returned with no edge tracked, and the check before
+    /// a build ([`Engine::refuse_build_cycle`]) resolves these under no
+    /// credential. A query skips a candidate for a cycle, but fails for a
+    /// [`CredentialLoop`]. So which of the two errors it gets must not depend on
+    /// who resolved the edges first.
     async fn track_use(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         producer: &Addr,
         cred: &Addr,
     ) -> anyhow::Result<()> {
-        // Each target met, with the one that led to it.
+        // Each target found, with the index of the one that led to it.
         let mut met: Vec<(Addr, Option<usize>)> = vec![(producer.clone(), None)];
         let mut seen = rustc_hash::FxHashSet::from_iter([producer.clone()]);
         let mut next = 0;
@@ -4198,15 +4243,15 @@ impl Engine {
         Ok(())
     }
 
-    /// Every credential `producer`'s dependency closure uses — its own and
-    /// those of each target it reaches through its inputs (deps, tools and
-    /// runners alike), transitively — sorted by address, without
-    /// duplicates. Credentials are not walked into: what one was derived
-    /// from is folded into its own key.
+    /// Every credential that `producer`'s dependency closure uses, sorted by
+    /// address, without duplicates. The closure is the producer and each target
+    /// it reaches through its inputs (deps, tools and runners), transitively. It
+    /// stops at a credential, because a credential's own key holds what it was
+    /// derived from.
     ///
-    /// What `heph auth`'s walk from a producer reaches. A producer-sourced
-    /// credential's key folds the same walk, with where each is used
-    /// ([`producer_credential_parent`]).
+    /// `heph auth` uses this to list what it reaches from a producer. The key of
+    /// a credential with a producer source holds the same credentials, with
+    /// where each is used ([`producer_credential_parent`]).
     pub async fn producer_closure_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -4217,8 +4262,8 @@ impl Engine {
     }
 
     /// [`producer_closure_credentials`](Self::producer_closure_credentials),
-    /// each with its uses. Walked once per producer per request, however many
-    /// consumers acquire its credential.
+    /// each with its uses. A request computes this once per producer, however
+    /// many consumers acquire its credential.
     async fn closure_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -4237,10 +4282,11 @@ impl Engine {
         .map_err(hcore::hmemoizer::unwrap_arc_err)
     }
 
-    /// [`closure_credentials`](Self::closure_credentials)' walk, breadth
-    /// first, each level's targets resolved concurrently. The order the
-    /// levels resolve in reaches nothing: the credentials found are sorted,
-    /// and so are the uses of each where they are keyed.
+    /// The traversal behind [`closure_credentials`](Self::closure_credentials).
+    /// It is breadth first, and resolves the targets of a level concurrently.
+    /// The order in which they resolve does not change the result: the
+    /// credentials are sorted, and the uses of each are sorted where they are
+    /// keyed.
     async fn walk_closure_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -4293,24 +4339,28 @@ impl Engine {
         Ok(found.into_values().collect())
     }
 
-    /// Where each of `producer`'s hashed inputs is read and what it holds, as
-    /// far as that is known without keying on the output of a target whose
-    /// output need not be a function of its inputs: what its credential's key
-    /// folds beside its def hash, in no order.
+    /// Where each of `producer`'s hashed inputs is read and what it holds, in no
+    /// order. The key of the producer's credential holds this beside the
+    /// producer's def hash. It leaves out the output of any uncached target that
+    /// has inputs, because that output may not be a function of the inputs.
     ///
     /// Each dep is resolved once, and contributes once for every place in
     /// every target that reads it.
     ///
-    /// An input that is cacheable, or has no hashed input of its own (a
-    /// source file, a glob), is resolved as `hashin` resolves it — a cache
-    /// hit, a build, or a run of an input-less leaf — and keys on its
-    /// hashouts. An uncached input with hashed inputs of its own is not run
-    /// here (the producer's `hashin` may run it; its output keys nothing):
-    /// it keys on its driver and def hash, and its own inputs are walked the
-    /// same way. No typed signal says a run is a function of its inputs, so
-    /// an uncached input-less leaf that is not (`date > out`) keys the
-    /// producer's credential apart in every process: over-keyed, the safe
-    /// way. Runtime-only inputs and credentials reach no `hashin`, nor this.
+    /// - An input that is cacheable, or has no hashed input of its own (a
+    ///   source file, a glob), is resolved as `hashin` resolves it: a cache
+    ///   hit, a build, or a run of a target without inputs. It keys on its
+    ///   hashouts.
+    /// - An uncached input with hashed inputs of its own is not run here. It
+    ///   keys on its driver and def hash, and its own inputs are handled the
+    ///   same way. The producer's `hashin` may run it, but its output is in no
+    ///   key.
+    /// - Runtime-only inputs and credentials are in no `hashin`, and not here.
+    ///
+    /// Nothing typed says whether a run is a function of its inputs. So an
+    /// uncached target without inputs that is not one (`date > out`) gives the
+    /// producer's credential another key in every process. That costs a fetch,
+    /// and never serves the wrong material.
     async fn producer_input_keys(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -4408,27 +4458,25 @@ impl Engine {
         Ok(keys)
     }
 
-    /// Run a producer target and take its outputs into the credential store.
+    /// Resolve a producer target, whose outputs are the material, into the
+    /// source run that [`run_producer`](Self::run_producer) performs.
     ///
-    /// **This is the interception the design prices as the one piece of real
-    /// engine work.** A target's outputs normally land in the artifact store, and
-    /// material in the build cache is the invariant this whole feature exists to
-    /// preserve. So a producer is run through `execute` directly and its output
-    /// bytes are copied into the credential store at `0600`; `cache_locally` is
-    /// never reached and no artifact for it ever exists.
+    /// Material must never reach the build cache, where a target's outputs
+    /// normally go. So a producer runs through `execute` directly, and its
+    /// output bytes are copied into the credential store at `0600`. The run
+    /// never reaches `cache_locally`, and no artifact for it exists.
     ///
-    /// `cache = False` is required and enforced here rather than documented,
-    /// because a cacheable producer would be pushed to the shared remote before
-    /// anything here could intervene.
+    /// This refuses a producer without `cache = False`. A cacheable one would
+    /// be pushed to the shared remote before anything here could stop it.
     ///
-    /// The producer's run is an ordinary one as far as the pools go — its
-    /// deps, its admission for cpu and a `sandbox` slot — which is sound only
-    /// because nothing up the stack holds any of them: a consumer acquires
-    /// before its execute lock and admission (`Engine::acquire_credentials`).
+    /// The producer's run uses the resource pools as any run does: its deps, its
+    /// admission for cpu and a `sandbox` slot. That cannot deadlock only because
+    /// no caller holds any of them: a consumer acquires before its execute lock
+    /// and its admission (`Engine::acquire_credentials`).
     ///
     /// `rs` is the credential's own state, so the producer and everything it
-    /// resolves are edges from the credential: a producer that depends on the
-    /// credential's consumer is a cycle error.
+    /// resolves are edges from the credential. A producer that depends on the
+    /// credential's consumer is then a cycle error.
     async fn resolve_producer(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -4444,21 +4492,22 @@ impl Engine {
                  cache and pushed to the shared remote automatically"
             );
         }
-        // Before P's closure is built: a closure that uses the credential P
-        // produces is a `CredentialLoop` here, not a wait on its own cell.
+        // Before anything in the producer's closure is built. A closure that
+        // uses the credential that the producer produces is a `CredentialLoop`
+        // here, and does not wait on its own cell.
         let closure = self.producer_closure(rs, target, chain).await?;
         let linked = Arc::clone(self)
             .link(rs.clone(), Arc::clone(&def.target_def))
             .await
             .with_context(|| format!("link credential source {target}"))?;
-        // P's whole closure is already on the credential's edges: the
-        // closure walk resolved every node's def, so a producer that reaches
-        // its consumer is a cycle error here, before any wait (I-W0). P's
-        // `hashin`, which runs P's uncached deps, waits for a store miss
-        // (`run_resolution`).
+        // `producer_closure` resolved the def of every target in the producer's
+        // closure, so the whole closure is on the credential's edges already. A
+        // producer that reaches its consumer is therefore a cycle error before
+        // any wait. The producer's `hashin` runs its uncached deps, so it is
+        // computed only on a store miss (`run_resolution`).
         //
-        // After the closure's credentials, so a loop through one fails as a
-        // loop before any input is built.
+        // This comes after the closure's credentials, so a loop through one of
+        // them fails as a loop before any input is built.
         let inputs = self
             .producer_input_keys(rs, target)
             .await
@@ -4472,20 +4521,23 @@ impl Engine {
         })
     }
 
-    /// The producer flight's run: P's approval, its execute lock and its
-    /// `execute`, on the owner's `rs`, then its outputs into the store.
+    /// The producer flight's run: the producer's approval, its execute lock and
+    /// its `execute`, on the owner's `rs`. Then its outputs go into the store.
     ///
-    /// Approval is asked here rather than in B, so a producer whose material
-    /// the store already holds never prompts.
+    /// It asks for approval here and not in the walk, so a producer whose
+    /// material the store already holds never prompts.
     ///
-    /// `stop` is the flight's token, P's run's own stop besides `rs`'s.
+    /// `stop` is the flight's token. It stops the producer's run, as `rs`'s
+    /// token does.
     ///
-    /// With the material, the identity of each credential P's run held, read
-    /// from the run itself: a cell another request dropped (`heph auth
-    /// logout`) or refilled meanwhile would name another identity than the
-    /// run's, or none. The runs of P's deps hold theirs out of sight; their
-    /// keys are the ones the closure acquired unless one was forgotten and
-    /// acquired again under another while they ran.
+    /// It returns the material, and the identity of each credential that the
+    /// producer's run held. The identities come from the run itself. Another
+    /// request may drop a cell (`heph auth logout`) or refill it during the run,
+    /// and the cell would then name another identity, or none.
+    ///
+    /// The credentials that the runs of the producer's deps held are not
+    /// returned. Their keys are the ones the closure acquired, unless one was
+    /// forgotten and acquired again under another identity during those runs.
     async fn run_producer(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -4508,12 +4560,13 @@ impl Engine {
             .await
             .with_context(|| format!("approval {target}"))?;
 
-        // The per-addr execute lock, taken by hand because this path deliberately
-        // sidesteps `result_addr`. Without it two runs of one producer — this one
-        // and an ordinary `heph run` of the same target — both claim
-        // `<home>/sandbox/<pkg>/__target_<name>`, and the second claim's
-        // `remove_stale` deletes the first's live tree. `credential_lock` does not
-        // cover this: it is keyed on a resolution key, not on an address.
+        // The execute lock of the producer's address. It is taken here because
+        // this path does not go through `result_addr`. Without it, this run and
+        // an ordinary `heph run` of the same target both claim
+        // `<home>/sandbox/<pkg>/__target_<name>`, and the `remove_stale` of the
+        // second claim deletes the first run's live tree. `credential_lock` does
+        // not prevent that, because its key is a resolution key and not an
+        // address.
         let _w = self
             .acquire_with_notice(
                 rs,
@@ -4547,20 +4600,24 @@ impl Engine {
                     // The outputs are material: a failure removes the sandbox
                     // even under `--keep-failed-sandboxes`.
                     outputs_are_material: true,
-                    // The owner leaving stops P's process even while the run
-                    // holds its thread (see `join_producer_flight`).
+                    // When the owner leaves, this stops the producer's process
+                    // even while the run holds its thread (see
+                    // `join_producer_flight`).
                     stop: Some(stop.clone()),
                     ..Default::default()
                 },
             ))
             .await;
 
-        // A credential source has no live log (its output is material), and
-        // is never cached, so its host paths have no entry to ride. A failed
-        // run adds no frame a renderer shows: the only caller's
-        // `AcquireFailed` frame, `credential K via target(<target>)`, already
-        // names the target, right above it. A run whose process ended adds
-        // the silent marker that makes the target the failure's culprit.
+        // The fields left out here have no use. A credential source has no live
+        // log, because its output is material. It is never cached, so no cache
+        // entry can record its host paths.
+        //
+        // A failed run adds no frame that a renderer shows. The only caller adds
+        // an `AcquireFailed` frame right above, `credential K via
+        // target(<target>)`, which already names the target. A run whose process
+        // ended adds the silent marker that makes the target the failure's
+        // culprit.
         let crate::engine::execute::Executed {
             artifacts,
             teardown,
@@ -4588,19 +4645,21 @@ impl Engine {
 
     /// Run an inline `exec` source's command and return its stdout.
     ///
-    /// Goes through `hexecrunner` like every other subprocess heph spawns, so a
-    /// source can name a runner and its command runs inside that environment —
-    /// and so a source that shells out to a secret manager can be handed the
-    /// credentials it needs, presented exactly as they would be to a consumer.
+    /// The command goes through `hexecrunner`, like every other subprocess that
+    /// heph spawns. So a source can name a runner, and its command runs inside
+    /// that environment. A source that calls a secret manager can also get the
+    /// credentials it needs, presented exactly as to a consumer.
     ///
-    /// Still running at `timeout`, the command is stopped and the source fails
-    /// with [`CommandExit::TimedOut`] — a failure, not a cancellation.
+    /// A command that still runs at `timeout` is stopped, and the source fails
+    /// with [`CommandExit::TimedOut`]. That is a failure, not a cancellation.
     ///
-    /// It runs inside a command flight, which holds no request state and no
-    /// engine (I-W1): the source's credentials are the ones B resolved and C
-    /// took again, its runner one B prepared, and the engine is borrowed only
-    /// for the synchronous presentation. A sign-in's command runs through
-    /// here too ([`CommandRun`]), with what it resolved before its lock.
+    /// This runs inside a command flight, which holds no request state and no
+    /// engine. The walk resolved the source's credentials, and `run_resolution`
+    /// took them again. The walk also prepared the runner. The engine is
+    /// borrowed only for the synchronous part of the presentation.
+    ///
+    /// A sign-in's command runs through here too ([`CommandRun`]), with what it
+    /// resolved before its lock.
     async fn run_flight_command(
         run: CommandRun<'_>,
         source: &SourceDecl,
@@ -4619,19 +4678,21 @@ impl Engine {
             .split_first()
             .ok_or_else(|| anyhow::anyhow!("empty credential command"))?;
 
-        // With tools, run[0] is the tools' and only theirs: looked up among
-        // the kept sandbox's `bin/` entries, byte-exact (O17), and the tools go
-        // first on PATH. The sandbox is the one phase B (or C's store miss,
-        // before the flight) kept; a flight never prepares one, since that
-        // builds targets and a flight reaches no engine edge (I-W1), and a
-        // refresh is refused before its flight when none is kept. It is held
-        // until the command exits.
+        // With tools, `run[0]` must be one of the tools. It is looked up in the
+        // `bin/` of the kept sandbox by its exact bytes, and the tools go first
+        // on PATH.
         //
-        // With tools the command also runs *in* the kept sandbox, in its
-        // `ws/`: whatever it writes is owner-only and goes when the engine
-        // exits, never into the checkout. A workspace file is named
-        // `${workspace}/…` (rendered by the source) or by an absolute path.
-        // Without tools it runs in the workspace root, as it always has.
+        // The walk kept the sandbox, or `run_resolution` did after a store miss,
+        // before the flight. A flight never prepares one, because that builds
+        // targets and a flight adds no engine edge. A refresh is refused before
+        // its flight when no sandbox is kept. The sandbox is held until the
+        // command exits.
+        //
+        // With tools, the command also runs *in* the kept sandbox, in its
+        // `ws/`. What it writes is readable only by the owner, never lands in
+        // the checkout, and is deleted when the engine exits. The command names
+        // a workspace file by `${workspace}/…` (rendered by the source) or by an
+        // absolute path. Without tools, it runs in the workspace root.
         let sandbox = if has_tools(source) {
             let key = source_config_key(source, &fe.root)?;
             let sb = fe
@@ -4647,38 +4708,38 @@ impl Engine {
             None
         };
 
-        // The source's own credentials, presented to its subprocess. The machinery
-        // is the consumer's, unchanged: an acquire subprocess is just another
-        // consumer of a presentation.
+        // The source's own credentials are presented to its subprocess by the
+        // same code that presents them to a consumer.
         //
-        // The presented files ride an RAII guard rather than a deferred cleanup
-        // list: this function can leave by `?` (a second credential's
-        // presentation fails) or by being dropped (cancellation), and both used to
-        // leave a 0600 token on disk with nothing to collect it.
-        // The tools' `transitive` env over the allowlist, and the source's own
-        // `env` over both: what the author wrote is what the command gets,
-        // `HOME` included if they chose to set it.
+        // An RAII guard (`presented`) deletes the presented files. This function
+        // can end by `?` (a second credential's presentation fails) or by a drop
+        // (cancellation). Without the guard, both would leave a 0600 token on
+        // disk that nothing deletes.
+        //
+        // The tools' `transitive` env overrides the allowlist, and the source's
+        // own `env` overrides both. So the command gets what the author wrote,
+        // even for `HOME`.
         let mut env = layer_env(acquire_base_env(), sandbox.as_deref(), &own_env);
-        // What is presented to the command is written under the store's root:
-        // made private, and kept out of backups, before anything is.
+        // The presented files go under the store's root, so the root is made
+        // private and kept out of backups before anything is written.
         fe.store()
             .ensure_root()
             .context("prepare the credential store")?;
         let mut presented = CredentialTeardown::none();
         let mut source_mounts = Vec::with_capacity(source.credentials.len());
         let store_root = fe.store().root().to_path_buf();
-        // What C took again: the fetch B made, presented under the chain it
-        // was acquired under, so a refresh through the helper finds its cell.
+        // Each is presented under the chain it was acquired under, so a refresh
+        // through the helper finds its cell.
         for (n, acquired) in run.res.nested.iter().zip(run.nested) {
             let cred_addr = &n.addr;
             let present = match n.def.sources.get(acquired.source_index) {
                 Some(sd) => n.def.presentation_for(sd)?,
                 None => anyhow::bail!("credential {cred_addr} chose a source that vanished"),
             };
-            // Unique per acquisition, not per resolution key: two credentials
-            // naming one source-credential resolve to the same key, and a shared
-            // directory means one acquisition's teardown deletes the other's
-            // files while its subprocess is still reading them.
+            // The directory is unique per acquisition, not per resolution key.
+            // Two credentials that name one source credential resolve to the
+            // same key. With a shared directory, the teardown of one acquisition
+            // would delete the files that the other's subprocess still reads.
             let dir = presented.add_under(&store_root)?;
             let slot = HelperSlot {
                 owner: run.helper_owner(),
@@ -4689,8 +4750,8 @@ impl Engine {
                 rewritable: false,
                 snapshot_by: None,
             };
-            // The engine for the synchronous half only: what waits on a
-            // presenter waits on the flight's own registry.
+            // This borrows the engine for the synchronous half only. The half
+            // that waits on a presenter uses the flight's own registry.
             let to_render = fe.with(|e| {
                 e.prepare_presentation(cred_addr, present, acquired, &dir, &n.deferred, slot)
             })?;
@@ -4714,16 +4775,15 @@ impl Engine {
         .context("present the per-consumer documents to a credential command")?;
         for mount in mounts {
             for (k, v) in mount.env {
-                // The source's `env` and a credential it names both setting
-                // one variable is a conflict, refused as it is on a target.
-                // The same value is already in `env`.
+                // When the source's `env` and a credential it names set the same
+                // variable, that is a conflict and is refused, as on a target.
+                // An equal value is no conflict, and is in `env` already.
                 if let Some((_, mine)) = own_env.iter().find(|(n, _)| *n == k) {
                     if *mine == v {
                         continue;
                     }
-                    // Which of the source's two settings put it there, from
-                    // the declaration: `pass_env` when its `env` does not
-                    // set it.
+                    // The declaration says which of the source's two settings
+                    // set the variable: `pass_env` when its `env` does not.
                     if source.passes_env(&k) {
                         anyhow::bail!(
                             "credential {} presents `{k}`, but this source's `pass_env` passes it \
@@ -4744,8 +4804,8 @@ impl Engine {
             }
         }
 
-        // Only a runner the walk resolved: building one here would put a
-        // build inside a command, off the credential's graph.
+        // Only a runner that the walk resolved is used. Building one here would
+        // put a build inside a command, outside the credential's graph.
         let prepared = runner
             .map(|r| {
                 let runner_addr = parse_credential_addr(r, addr)?;
@@ -4758,12 +4818,11 @@ impl Engine {
                 })
             })
             .transpose()?;
-        // The probe answered with `which::which` against *this* PATH, so the
-        // spawn has to ask the same question or the two disagree: a bare program
-        // name spawned into a cleared environment resolves against `confstr(_CS_PATH)`,
-        // which is `/usr/bin:/bin` — where no cloud or secrets-store CLI is
-        // installed on any supported target. Under a runner the runner supplies
-        // the PATH and resolves the name itself, so leave it alone there.
+        // The probe used `which::which` with heph's own PATH, so the spawn must
+        // look there too. In a cleared environment, a bare program name resolves
+        // against `confstr(_CS_PATH)`, which is `/usr/bin:/bin`. No supported
+        // target has a cloud or secrets-store CLI there. A runner supplies its
+        // own PATH and resolves the name itself, so the name stays as it is.
         if let Some(sb) = &sandbox {
             set_tools_path(&mut env, sb)?;
         }
@@ -4786,13 +4845,17 @@ impl Engine {
             Some(p) => hexecrunner::RunnerRef::prepared(p),
             None => hexecrunner::RunnerRef::local(),
         };
-        // The command's own token: the request's cancel forwarded to it, and
-        // cancelled as timed out at `timeout`. Watched from a task of its own
-        // rather than raced against the wait, because the wait may hold its
-        // thread (the output park on macOS) and a race would not be polled
-        // until it let go; cancelling the token is what stops the process.
-        // The clock covers the runner's preparation too (its session, not its
-        // build: the walk resolved the runner already).
+        // The command's own token. Cancelling it is what stops the process. A
+        // cancel of `run.token` cancels it, and at `timeout` it is cancelled as
+        // timed out.
+        //
+        // A separate task watches for both. A `select!` with the wait would not
+        // work, because the wait may hold its thread (on macOS, while it waits
+        // for output), and the `select!` would not be polled until then.
+        //
+        // The clock also covers the start of the runner's session. It does not
+        // cover the runner's build, because the walk resolved the runner
+        // already.
         let deadline = hcore::hasync::StdCancellationToken::new();
         let _watchdog = crate::engine::run_timeout::AbortOnDrop(tokio::spawn(enclose::enclose!(
             (run.token => parent, deadline => token) async move {
@@ -4805,10 +4868,10 @@ impl Engine {
         )));
         let out = hexecrunner::output(runner_ref, spec, &deadline).await;
         presented.close().await;
-        // Only a wait that was stopped: a command that exited as the clock
-        // ran out is reported as it ended.
+        // `is_err` means that the wait was stopped. A command that exited just
+        // as the clock ran out is reported with its own exit.
         if out.is_err() && deadline.timed_out() {
-            // What it printed before it was stopped is not kept by the wait.
+            // The wait does not keep what the command printed before the stop.
             return Err(CommandFailedError {
                 program: program.clone(),
                 exit: CommandExit::TimedOut(timeout),
@@ -4816,8 +4879,9 @@ impl Engine {
             }
             .into());
         }
-        // The wait's own error of a stop is a bare text: said by type here,
-        // where it is known, since a source passes on what it is given.
+        // The wait reports a stop as plain text. This code knows that it was a
+        // stop, so it gives the error its type. A source only passes on the
+        // error it gets.
         let cancelled = || {
             let e = anyhow::Error::new(hplugin::error::CancelledError);
             e.context(format!("run {program}"))
@@ -4832,12 +4896,13 @@ impl Engine {
             if run.sign_in && sign_in::ended_by_ctrl_c(exit) {
                 return Err(cancelled());
             }
-            // stderr, never stdout: stdout is the credential. A command that
-            // printed its material and then failed may have said it on
-            // stderr too, so the tail is scrubbed of it, and of the source's
-            // own credentials it was handed, before any sink sees it (D35).
-            // A flight holds no request, so those are what it scrubs; each
-            // consumer's failure record scrubs its own request's values too.
+            // The error quotes stderr and never stdout, because stdout is the
+            // credential. A command that printed its material and then failed
+            // may have printed it on stderr too. So the tail is scrubbed of the
+            // material, and of the source's own credentials that the command
+            // got, before anything shows or records it.
+            // A flight holds no request, so it can scrub only those. Each
+            // consumer's failure record also scrubs its own request's values.
             let mut handed = crate::engine::failure_record::Scrub::default();
             handed.extend(
                 run.nested
@@ -4858,20 +4923,24 @@ impl Engine {
     /// Acquire the material of every credential a target declared, without
     /// presenting any of it.
     ///
-    /// Called before the target takes its execute lock or its admission (cpu
-    /// and a `sandbox` slot): acquiring can *build* — a producer source is an
-    /// `execute` of its own, with deps, the producer's build lock, and cpu
-    /// and a sandbox slot of its own — and a consumer holding any of those
-    /// while it waits on that build deadlocks once the pool is small enough
-    /// (`-j 1`, `--resource sandbox=1`) or a plain
-    /// run of the producer holds the producer's lock while it waits for the
-    /// pool. [`present_credentials`](Self::present_credentials) writes the
-    /// material into the sandbox once the run has its pools.
+    /// This is called before the target takes its execute lock or its admission
+    /// (cpu and a `sandbox` slot), because acquiring can *build*. A producer
+    /// source is an `execute` of its own, with deps, the producer's build lock,
+    /// cpu and a sandbox slot. A consumer that held any of these while it waited
+    /// on that build would deadlock in two cases:
     ///
-    /// Runs strictly *downstream* of runner preparation, which is the rule
-    /// that keeps the devenv `wrap` runner's environment capture — a cached,
-    /// remotely-shippable `runner.json` — from ever seeing material: the
-    /// runner is a dep, and deps have resolved before this is called.
+    /// - the pool is small (`-j 1`, `--resource sandbox=1`);
+    /// - a plain run of the producer holds the producer's lock while it waits
+    ///   for the pool.
+    ///
+    /// [`present_credentials`](Self::present_credentials) writes the material
+    /// into the sandbox once the run has its pools.
+    ///
+    /// This must always run *after* the runner is prepared. The devenv `wrap`
+    /// runner captures its environment into a `runner.json` that is cached and
+    /// may go to the remote cache, so that capture must never see material. The
+    /// order holds because the runner is a dep, and deps are resolved before
+    /// this call.
     pub(crate) async fn acquire_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -4880,17 +4949,17 @@ impl Engine {
     ) -> anyhow::Result<HeldCredentials> {
         let mut held = Vec::with_capacity(resolved.len());
         for rc in resolved {
-            // The chain names the consumer, so `acquire_declared` scrubs the
-            // consumer's failure, and its run's log, of every material it
-            // holds, this one's and its sources' own credentials' (I7, H-M2,
-            // U20). No context naming either: the failure is the consumer's,
-            // which its record names, and the error names the credential.
+            // The chain names the consumer, so `acquire_declared` scrubs every
+            // material from the consumer's failure and from its run's log. That
+            // covers this material and the credentials of its sources.
+            // The error gets no context here. The failure is the consumer's,
+            // whose record names it, and the error names the credential.
             let acquired = self
                 .acquire_declared(rs, &rc.addr, &rc.def, &Chain::for_consumer(consumer))
                 .await
                 .map_err(|e| stop_reads_as_one(rs, e))?;
-            // On the clock the cell and the store age material by, and the
-            // one `LapseWatch` reads.
+            // `got_at` uses the clock by which the cell and the store age
+            // material. `LapseWatch` reads the same clock.
             held.push(HeldCredential {
                 rc,
                 acquired,
@@ -4900,17 +4969,18 @@ impl Engine {
         Ok(HeldCredentials { held })
     }
 
-    /// Refresh, in place, every credential in `held` whose material is no
-    /// longer usable: the in-slot refresh of a consumer that lapsed while it
-    /// held its scratch slots, its execute lock and its admission (D-W17).
+    /// Refresh, in place, every credential in `held` whose material lapsed. The
+    /// consumer holds its scratch slots, its execute lock and its admission
+    /// during this.
     ///
-    /// Each one re-runs from the resolution that produced it
-    /// ([`refresh_from`](Self::refresh_from)): it walks nothing, builds
-    /// nothing and takes no permit, so it waits on nothing that waits for
-    /// what the consumer holds. A credential with no kept resolution, or
-    /// whose source cannot re-run in place, fails with [`RefreshCannot`],
-    /// which the caller answers by handing everything back and acquiring
-    /// again. Any other error is the run's: the source failed.
+    /// Each refresh runs from the resolution that produced the material
+    /// ([`refresh_from`](Self::refresh_from)). It does no walk and builds
+    /// nothing, so it waits on nothing that waits for what the consumer holds.
+    ///
+    /// A credential with no kept resolution, or whose source cannot run again in
+    /// place, fails with [`RefreshCannot`]. The caller then gives back
+    /// everything it holds and acquires again. Any other error means that the
+    /// source failed, and it is the run's error.
     ///
     /// Material replaced here is scrubbed from the consumer's failure as
     /// [`acquire_credentials`](Self::acquire_credentials) scrubs it.
@@ -4954,27 +5024,30 @@ impl Engine {
                 .map_err(|e| stop_reads_as_one(rs, e))?;
             scrub_for_consumer(rs, &chain, &fresh);
             *acquired = fresh;
-            // Where the next wait starts, as for an acquisition.
+            // The next wait starts here, as after an acquisition.
             *got_at = self.wall_clock.now();
         }
         Ok(())
     }
 
-    /// Present material [`acquire_credentials`](Self::acquire_credentials)
-    /// returned into the sandbox `lease` holds.
+    /// Present the material that
+    /// [`acquire_credentials`](Self::acquire_credentials) returned, into the
+    /// sandbox that `lease` holds.
     ///
-    /// Returns the mounts the driver applies, plus a teardown that deletes the
-    /// presented files. Acquires nothing: whatever builds happened before the
-    /// run took its pools. `log` is the run's live log, which refreshed
-    /// material is scrubbed from (`None` without log capture, R-E6).
+    /// Returns the mounts that the driver applies, and a teardown that deletes
+    /// the presented files. It acquires nothing, because anything that builds
+    /// must happen before the run takes its pools.
     ///
-    /// `timeout` is the target's: an environment variable holding material
-    /// that expires within `max(SNAPSHOT_WARN, timeout)` is reported once
-    /// per credential as a snapshot (R-I9).
+    /// `log` is the run's live log, from which refreshed material is scrubbed.
+    /// It is `None` without log capture.
     ///
-    /// `inputs` are the consumer def's: when a file qualifies for a rewrite,
-    /// its runner inputs decide whether the target ever sees one (R-E3,
-    /// [`runner_pins_files`](Self::runner_pins_files)).
+    /// `timeout` is the target's. An environment variable is a snapshot: the
+    /// process keeps the value it started with. When its material expires within
+    /// `max(SNAPSHOT_WARN, timeout)`, that is reported once per credential.
+    ///
+    /// `inputs` are those of the consumer's def. When a file qualifies for a
+    /// rewrite, the runner inputs decide whether the target ever sees a
+    /// rewritten file ([`runner_pins_files`](Self::runner_pins_files)).
     #[expect(
         clippy::too_many_arguments,
         reason = "each is one fact of the run the presentation is for; a struct would only rename them"
@@ -4996,10 +5069,10 @@ impl Engine {
         let snapshot_by = Some(crate::engine::credential_refresh::snapshot_by(now, timeout));
         let sandbox_dir = lease.dir();
         let root = credential_dir(sandbox_dir);
-        // Armed before the first file is written: a presentation failing
-        // half-way (the second credential's template) returns by `?`, and the
-        // first credential's files must not outlive it in a failed sandbox
-        // kept by `--keep-failed-sandboxes`.
+        // The teardown exists before the first file is written. When the second
+        // credential's template fails, this returns by `?`, and the first
+        // credential's files must be deleted. Otherwise they would stay in a
+        // failed sandbox that `--keep-failed-sandboxes` keeps.
         let mut teardown = CredentialTeardown::at(root.clone());
         teardown.claim = lease.generation().map(|generation| SandboxClaim {
             dir: sandbox_dir.to_path_buf(),
@@ -5013,9 +5086,9 @@ impl Engine {
             })?;
             let present = rc.def.presentation_for(source)?;
             let dir = root.join(sanitize_addr(&rc.addr));
-            // Deferred values this declaration named, resolved from the store.
-            // The producers are already built: they are `hashed` inputs on the
-            // credential's own def, so its `hashin` waited on them.
+            // The deferred values that this declaration names, read from the
+            // store. Their producers are built already: they are `hashed` inputs
+            // of the credential's own def, so its `hashin` waited on them.
             let values = self
                 .deferred_values(rs, &rc.deferred, &rc.addr)
                 .await
@@ -5052,18 +5125,18 @@ impl Engine {
                 }
             }
         }
-        // R-I9: taken out before the merge consumes the rest, and reported
-        // once it succeeded. Empty, and allocating nothing, unless an
-        // environment variable holds a snapshot.
+        // Taken out before the merge consumes the rest, and reported after the
+        // merge succeeds. This is empty and allocates nothing, unless an
+        // environment variable holds a snapshot that expires too soon.
         let snapshots: Vec<(usize, BTreeSet<String>)> = presented
             .iter_mut()
             .enumerate()
             .filter(|(_, p)| !p.snapshot_env.is_empty())
             .map(|(i, p)| (i, std::mem::take(&mut p.snapshot_env)))
             .collect();
-        // Taken out before the merge consumes the rest; collected only when
-        // something qualified, so a run with nothing to rewrite allocates
-        // nothing for it (R-I14).
+        // Taken out before the merge consumes the rest. It is collected only when
+        // something qualifies, so a run with nothing to rewrite allocates
+        // nothing for it.
         let qualifying: Option<Vec<(String, Option<Qualifying>)>> =
             presented.iter().any(|p| p.qualifying.is_some()).then(|| {
                 presented
@@ -5077,7 +5150,7 @@ impl Engine {
         )
         .await
         .with_context(|| format!("present the per-consumer documents to {consumer}"))?;
-        // Once per credential, at first present.
+        // Reported once per credential, when it is first presented.
         crate::engine::credential_refresh::warn_env_snapshots(
             rs,
             consumer,
@@ -5092,8 +5165,8 @@ impl Engine {
             now,
         );
         if let Some(qualifying) = qualifying {
-            // Asked only here: a run with nothing to rewrite resolves no
-            // runner for it (R-I14).
+            // This is asked only here, so a run with nothing to rewrite resolves
+            // no runner for it.
             let runner_pins = self.runner_pins_files(rs, inputs).await;
             let kept = qualifying
                 .into_iter()
@@ -5112,8 +5185,8 @@ impl Engine {
                 runner_pins,
             })
             .map(Arc::new);
-            // A live hold per qualifying credential, the timer's; one a
-            // helper already made is shared (R-D2).
+            // The refresh timer needs one live hold per qualifying credential.
+            // When a helper made one already, the timer shares it.
             if let Some(files) = teardown.files.clone() {
                 for (_, credential) in files.rewritable() {
                     let Some(HeldCredential { rc, acquired, .. }) = credentials
@@ -5142,11 +5215,12 @@ impl Engine {
         Ok((finished.mounts, teardown))
     }
 
-    /// The half of a presentation that needs the engine: open what the
-    /// rendering names (the run's helper socket, a presenter's listener, the
-    /// live hold both answer from), all owned by `slot.teardown`.
-    /// Synchronous, writes no file and calls no presenter:
-    /// [`ToRender::render`] does, holding no engine.
+    /// The half of a presentation that needs the engine. It opens what the
+    /// rendering names: the run's helper socket, a presenter's listener, and the
+    /// live hold that both answer from. `slot.teardown` owns all of them.
+    ///
+    /// It is synchronous, writes no file and calls no presenter.
+    /// [`ToRender::render`] does these, and holds no engine.
     fn prepare_presentation<'a>(
         self: &Arc<Self>,
         addr: &'a Addr,
@@ -5159,37 +5233,38 @@ impl Engine {
         let qualify = slot.rewritable;
         let material = &acquired.material;
         let calls = present.calls()?;
-        // R-I2: the expiry first. Material with none renders no dummy and
-        // keeps nothing.
+        // The expiry is checked first. Material that never expires renders no
+        // dummy and keeps nothing.
         let dummies = (qualify && material.expiry().is_some())
             .then(|| crate::engine::credential_presenter::dummy_materials(material));
-        // R-I9: an environment variable whose value moves with material
-        // expiring before `snapshot_by` is a snapshot the run reports. Found
-        // by the same dummy renders, so a value derived from the material (a
-        // `Basic` header, an escaped JSON blob) counts as well.
+        // The run reports an environment variable whose value depends on
+        // material that expires before `snapshot_by`. The same dummy renders
+        // find it, so a value derived from the material (a `Basic` header, an
+        // escaped JSON blob) counts too.
         let env_snapshot = slot
             .snapshot_by
             .zip(material.expiry())
             .is_some_and(|(by, expiry)| expiry < by);
 
-        // Registered on the consumer's helper socket before anything that
-        // might name it, because every helper document's argv points at it.
-        // For every helper, a web-identity token file included: it calls nothing
-        // back itself, but its presentation's templates may still name
-        // `${helper:command}`/`${helper:args}`. Nothing is written to disk:
-        // the socket answers from memory, for the run's life only (D6).
-        // The helper's own presenter answers it: its component is the call's
-        // and the argv's.
+        // The credential is registered on the consumer's helper socket before
+        // anything that may name the socket, because the argv in every helper
+        // document points at it. This holds for every helper. A web-identity
+        // token file calls nothing back itself, but the templates of its
+        // presentation may still name `${helper:command}` or `${helper:args}`.
+        //
+        // Nothing is written to disk. The socket answers from memory, only while
+        // the run lasts. The helper's own presenter answers, so the call and the
+        // argv name the same component.
         let responder = calls.iter().find(|c| {
             c.helper == Some(c.component)
                 && self
                     .presenter(c.component)
                     .is_ok_and(|p| p.declaration().responds)
         });
-        // The run's one live hold, shared by its socket and its listener.
-        // A consumer's run scrubs refreshed material from its log; a command
-        // flight's own command holds no request (I-W1): served inside a
-        // flight that holds a permit, its refreshes take none (D-W10).
+        // The run has one live hold per credential, and its socket and its
+        // listener share it. A consumer's run scrubs refreshed material from its
+        // log. The command of a command flight has no request. Its flight may
+        // hold a permit already, so its refreshes take none.
         let make_live = || {
             let run = match &slot.owner {
                 HelperOwner::Consumer(rs) => {
@@ -5208,13 +5283,13 @@ impl Engine {
                 run,
             )
         };
-        // With the socket's token for this credential and the component
-        // that answers it, so a rendering that hands the target the helper
-        // can be told apart from one that does not (`hands_helper`).
+        // The socket's token for this credential, and the component that answers
+        // it. They show whether a rendering gives the helper to the target
+        // (`hands_helper`).
         let mut helper_token: Option<(String, &str)> = None;
         let helper = match (&present.helper, responder) {
             (Some(_), Some(call)) => {
-                // A flight's refreshes are recorded on the flight (A4).
+                // The refreshes of a flight's command are recorded on the flight.
                 let nested = match &slot.owner {
                     HelperOwner::Consumer(_) => None,
                     HelperOwner::Flight(answers) | HelperOwner::SignIn(answers) => {
@@ -5246,10 +5321,10 @@ impl Engine {
             }
             _ => None,
         };
-        // A presenter that serves a listener gets one for this credential,
-        // opened before it renders, since its rendering names the address.
-        // Like the socket, it answers from the run's live hold, for the
-        // run's life only.
+        // A presenter that serves a listener gets one for this credential. The
+        // listener opens before the presenter renders, because the rendering
+        // names its address. Like the socket, it answers from the run's live
+        // hold, only while the run lasts.
         let mut serving = Vec::new();
         for call in calls.iter().filter(|c| c.helper == Some(c.component)) {
             if let Some(decl) = self
@@ -5281,9 +5356,10 @@ impl Engine {
                             live,
                         },
                     )?;
-                    // Scrubbed like the material (I7): out of the consumer's
-                    // failure record, failure slot and exec failure, not only
-                    // its live log (the mount's `redact`, below).
+                    // The listener's secret is scrubbed like the material: from
+                    // the consumer's failure record, failure slot and exec
+                    // failure. `CredentialMount::redact` scrubs only its live
+                    // log.
                     if let (HelperOwner::Consumer(rs), Some(consumer)) =
                         (&slot.owner, slot.chain.consumer())
                     {
@@ -5308,10 +5384,10 @@ impl Engine {
     }
 }
 
-/// `work`, or a cancel once `token` is one.
+/// Run `work`, or fail with a cancel once `token` is cancelled.
 ///
-/// The token is asked first at every poll, so a presentation whose presenter
-/// answers after its run was stopped is dropped there and writes nothing.
+/// Every poll checks the token first. So when a presenter answers after its run
+/// was stopped, the presentation is dropped and writes nothing.
 async fn unless_cancelled<T>(
     token: &hcore::hasync::StdCancellationToken,
     work: impl Future<Output = anyhow::Result<T>>,
@@ -5325,41 +5401,42 @@ async fn unless_cancelled<T>(
     }
 }
 
-/// A presentation ready to render ([`Engine::prepare_presentation`]): it
-/// holds no engine, so a flight renders it without keeping one alive.
+/// A presentation ready to render ([`Engine::prepare_presentation`]). It
+/// holds no engine, so a flight renders it without keeping the engine alive.
 ///
-/// Its files go under `dir`, which the teardown it is rendered with already
-/// owns: dropped at any await, what it wrote goes with that teardown.
+/// Its files go under `dir`, which the teardown passed to
+/// [`render`](Self::render) already owns. So a render dropped at any await
+/// leaves no file: the teardown deletes what it wrote.
 struct ToRender<'a> {
     addr: &'a Addr,
     material: &'a Material,
     present: &'a Presentation,
     dir: &'a Path,
     deferred: &'a BTreeMap<String, String>,
-    /// Set when the presentation is checked for what moves with its
-    /// material (R-I2).
+    /// Set when the presentation is checked for which of its files and
+    /// variables change with the material.
     dummies: Option<[Material; 2]>,
     env_snapshot: bool,
     helper: Option<HelperCall>,
     /// The helper socket's token for this credential, and the component
     /// that answers it.
     helper_token: Option<(String, &'a str)>,
-    /// The component a listener was opened for, and what it is handed of it.
+    /// The component that a listener was opened for, and the handle it gets.
     listener: Option<(&'a str, hplugin::credential::ListenerHandle)>,
 }
 
 impl ToRender<'_> {
-    /// Turn material plus a presentation into a mount, writing any files.
+    /// Turn material and a presentation into a mount, and write its files.
     ///
-    /// Each of the presentation's presenter calls (`Presentation::calls`, in
-    /// order) renders through its registered presenter, is checked against
-    /// that presenter's declaration and is written by the host. Sections for
-    /// a per-consumer document (a cloud CLI's profile, netrc machines) are
-    /// kept on the result for [`finish_presented`] to merge with the
-    /// consumer's other credentials.
+    /// The presenter calls run in the order of `Presentation::calls`. Each
+    /// renders through its registered presenter, is checked against that
+    /// presenter's declaration and is written by the host. The result keeps the
+    /// sections for a per-consumer document (a cloud CLI's profile, netrc
+    /// machines). [`finish_presented`] merges them with those of the consumer's
+    /// other credentials.
     ///
-    /// Each write follows a wait on a presenter, so a caller whose run can
-    /// be stopped meanwhile awaits this through [`unless_cancelled`].
+    /// Each write follows a wait on a presenter. A caller whose run can be
+    /// stopped during that wait must await this through [`unless_cancelled`].
     async fn render(
         self,
         presenters: &PresenterRegistry,
@@ -5381,13 +5458,14 @@ impl ToRender<'_> {
         let mut snapshot_env: BTreeSet<String> = BTreeSet::new();
         let mut kept: Vec<RenderCall> = Vec::new();
         let mut first_bytes: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-        // Files earlier presenters of this presentation wrote, for a kept
-        // call's `earlier`.
+        // The files that earlier presenters of this presentation wrote. A kept
+        // call takes them as its `earlier`.
         let mut presented_files: BTreeMap<String, PathBuf> = BTreeMap::new();
         let mut hands_the_helper = false;
 
-        // Material files first; each presenter's own files join them, so a
-        // later call (an `env` template, a web-identity token file) may name one.
+        // This starts with the material's files. Each presenter's own files are
+        // added, so a later call (an `env` template, a web-identity token file)
+        // may name one.
         let mut files: BTreeMap<String, PathBuf> = material.files.clone();
         let mut written: BTreeMap<String, &str> = BTreeMap::new();
         let mut path_prefix: Vec<PathBuf> = Vec::new();
@@ -5450,7 +5528,7 @@ impl ToRender<'_> {
             }
             for (name, value) in out.env {
                 // Two presenters of one credential must not silently shadow
-                // each other: the same value is no conflict.
+                // each other. An equal value is no conflict.
                 if let Some(existing) = env.get(&name)
                     && *existing != value
                 {
@@ -5499,20 +5577,19 @@ impl ToRender<'_> {
             addr: addr.clone(),
             env,
             path_prefix,
-            // Every material *field*, whether or not this presentation uses it —
-            // so a credential that presents only `${access_key_id}` still scrubs
-            // its session token, which is the value a build step is most likely
-            // to echo.
+            // Every material *field*, whether or not this presentation uses it.
+            // So a credential that presents only `${access_key_id}` still scrubs
+            // its session token, which is the value that a build step is most
+            // likely to print.
             //
-            // File-backed material is deliberately **not** here. A path is not a
-            // secret and redacting it would mangle ordinary output; what is in
-            // the file is the file's problem, and files are `0600` inside a
-            // sandbox that is deleted at run end. The stated consequence is that
-            // a target which `cat`s its own cluster config puts that token in
-            // `log.txt` — see `docs/CREDENTIALS.md`, "Redaction".
+            // Material in files is **not** scrubbed. A path is not a secret, and
+            // redacting it would damage ordinary output. The files are `0600`,
+            // inside a sandbox that is deleted when the run ends. As a result, a
+            // target that runs `cat` on its own cluster config puts that token
+            // in `log.txt` (`docs/CREDENTIALS.md`, "Redaction").
             //
-            // The floor is applied here so a driver receives only what it can
-            // safely scrub.
+            // `mount_redact` drops values that are too short, so a driver gets
+            // only what it can safely scrub.
             redact: mount_redact(material, listener.as_ref().map(|(_, h)| h)),
             netrc: own_netrc,
         };
@@ -5536,15 +5613,15 @@ impl ToRender<'_> {
 }
 
 impl Engine {
-    /// Drop every credential this process has acquired. `heph auth logout`.
+    /// Drop every credential that this process acquired, for `heph auth logout`.
     pub fn forget_credentials(&self) {
         self.credential_cache.clear();
     }
 
-    /// Drop everything held for one credential, and everything derived under
-    /// it, in this process and on disk. `heph auth login --force` and `heph
-    /// auth logout <addr>`. Returns what the disk tier held: a fresh `heph`
-    /// holds nothing in its process tier.
+    /// Drop everything held for one credential, and everything derived from it,
+    /// in this process and on disk. `heph auth login --force` and `heph auth
+    /// logout <addr>` call this. It returns only what the disk held, because a
+    /// `heph` process that just started holds nothing in memory.
     pub fn forget_credential(
         &self,
         addr: &Addr,
@@ -5556,7 +5633,7 @@ impl Engine {
             .with_context(|| format!("forget credential {addr}"))
     }
 
-    /// Test-only: every credential flight in the air in this process.
+    /// Test-only: how many credential flights this engine has running.
     #[cfg(any(test, feature = "test-support"))]
     pub fn credential_flights_for_test(&self) -> usize {
         self.credential_cache
@@ -5567,8 +5644,8 @@ impl Engine {
             .sum()
     }
 
-    /// Test-only: the waiters attached to `addr`'s flights, under every
-    /// parent identity.
+    /// Test-only: how many waiters are attached to `addr`'s flights, under
+    /// every parent identity.
     #[cfg(any(test, feature = "test-support"))]
     pub fn credential_waiters_for_test(&self, addr: &Addr) -> usize {
         self.credential_cache
@@ -5578,8 +5655,9 @@ impl Engine {
             .sum()
     }
 
-    /// `W` (D-W19): what a refresh waits on another process's credential
-    /// lock (D33), and the remote cache client's whole refresh wait.
+    /// How long a refresh waits at most for another process's credential lock.
+    /// It also bounds the whole refresh wait of the remote cache client. The
+    /// default is `LAPSE_LOCK_WAIT`.
     pub(crate) fn lapse_lock_wait(&self) -> std::time::Duration {
         std::time::Duration::from_millis(
             self.lapse_lock_wait
@@ -5587,8 +5665,8 @@ impl Engine {
         )
     }
 
-    /// Test-only: set this engine's `W` (D-W19), so a test shrinks the bound
-    /// rather than sleeping through 20s.
+    /// Test-only: set this engine's `lapse_lock_wait`, so that a test does not
+    /// wait for the default of 20s.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_lapse_lock_wait_for_test(&self, w: std::time::Duration) {
         self.lapse_lock_wait.store(
@@ -5597,8 +5675,9 @@ impl Engine {
         );
     }
 
-    /// The permits this engine's top-level refreshes take
-    /// ([`PermitClass::TopLevel`]): the process's, unless a test set its own.
+    /// The permits that this engine's top-level refreshes take
+    /// ([`PermitClass::TopLevel`]). They are the process's, unless a test set
+    /// its own.
     pub(crate) fn refresh_permits(&self) -> Arc<tokio::sync::Semaphore> {
         #[cfg(any(test, feature = "test-support"))]
         if let Some(p) = &*self.refresh_permits.lock() {
@@ -5607,11 +5686,11 @@ impl Engine {
         crate::engine::live_credential::refresh_cli()
     }
 
-    /// Test-only: give this engine `n` permits of its own in place of the
-    /// process's [`REFRESH_CLI_MAX`], and return them, so a test holds
-    /// every one and reads how many are free. A second call replaces them
-    /// for every permit taken after it; a permit taken before goes back to
-    /// the semaphore it came from.
+    /// Test-only: give this engine `n` permits of its own instead of the
+    /// process's [`REFRESH_CLI_MAX`], and return them. A test can then hold all
+    /// of them, and read how many are free. A second call replaces them for
+    /// every permit taken after it. A permit taken before that goes back to the
+    /// semaphore it came from.
     ///
     /// [`REFRESH_CLI_MAX`]: crate::engine::live_credential::REFRESH_CLI_MAX
     #[cfg(any(test, feature = "test-support"))]
@@ -5621,7 +5700,7 @@ impl Engine {
         permits
     }
 
-    /// Test-only: the furthest phase of `addr`'s flights, if any is in the air.
+    /// Test-only: the furthest phase of `addr`'s flights, if any is running.
     #[cfg(any(test, feature = "test-support"))]
     pub fn credential_phase_for_test(
         &self,
@@ -5634,16 +5713,16 @@ impl Engine {
             .max_by_key(|p| *p as u8)
     }
 
-    /// Test-only: how many phase-B walks this engine ran (T24).
+    /// Test-only: how many walks of a source chain this engine ran.
     #[cfg(any(test, feature = "test-support"))]
     pub fn credential_walks_for_test(&self) -> usize {
         self.credential_walks
             .load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    /// Test-only: run `hook` inside every producer flight, after
-    /// `lock_target(P)` and before `execute(P)`, on the flight's engine and
-    /// owner state.
+    /// Test-only: run `hook` inside every producer flight, on the flight's
+    /// engine and owner state. It runs after the flight takes the producer's
+    /// execute lock and before the producer's `execute`.
     #[cfg(any(test, feature = "test-support"))]
     pub fn set_producer_flight_hook_for_test(&self, hook: ProducerFlightHook) {
         *self.producer_flight_hook.lock() = Some(hook);
@@ -5654,16 +5733,18 @@ impl Engine {
     }
 
     /// Start the store's sweep ([`CredentialStore::sweep`]) the first time
-    /// this engine reaches the disk tier, and return at once.
+    /// this engine uses the store, and return at once.
     ///
-    /// An entry nothing will ask for again (a key whose declaration changed,
-    /// or one a since-fixed chain wrote) would otherwise stay on disk until
-    /// `heph auth logout`. The sweep runs in a blocking task the build never
-    /// awaits, so it costs the run nothing, and it cannot deadlock: it takes
-    /// each key's acquisition lock with `try_write` and skips a key whose lock
-    /// is held, so it never waits on anything, while an acquisition that finds
-    /// a key's lock held by the sweep waits only for one entry's read and
-    /// removal. It holds the lock and the store's path, not the engine.
+    /// Without the sweep, an entry that nothing asks for again would stay on
+    /// disk until `heph auth logout`. An entry becomes one when its declaration
+    /// changes.
+    ///
+    /// The sweep runs in a blocking task that the build never awaits. It cannot
+    /// deadlock. It takes each key's acquisition lock with `try_write` and skips
+    /// a key whose lock is held, so it waits on nothing. An acquisition that
+    /// finds the sweep holding a key's lock waits only until one entry is read
+    /// and removed. The sweep holds the lock and the store's path, not the
+    /// engine.
     fn sweep_credential_store_once(&self) {
         self.credential_store_swept.call_once(|| {
             let store = self.credential_store();
@@ -5681,8 +5762,8 @@ impl Engine {
         });
     }
 
-    /// A source's env digest (D22), keyed with this home's secret: what a
-    /// resolution key folds in, so no key says anything about the values.
+    /// A source's env digest, keyed with this home's secret. A resolution key
+    /// holds this, so no key reveals anything about the values.
     pub(crate) fn keyed_env_digest(&self, digest: &str) -> String {
         use crate::engine::credential_env_key as k;
         let key = self
@@ -5691,13 +5772,15 @@ impl Engine {
         k::keyed_digest(key, digest)
     }
 
-    /// What a source passing host variables to its command (`pass_env`)
-    /// adds to its resolution key's parents: `pass-env:` and the digest of
-    /// the values it passes, keyed as an env digest is. So an entry filed
-    /// under one value (a profile, a config directory) is never served under
-    /// another, and set and unset differ. Unlike an env digest's material,
-    /// it is stored: the values select it, they are not it. `None` for a
-    /// source that passes none, whose key is what it always was.
+    /// What a source that passes host variables to its command (`pass_env`)
+    /// adds to the parents of its resolution key. It is `pass-env:` and the
+    /// digest of the values, keyed as an env digest is. So an entry stored under
+    /// one value (a profile, a config directory) is never served under another,
+    /// and an unset variable differs from a set one.
+    ///
+    /// Material read from the environment is not stored, but this material is:
+    /// the values only select it. `None` for a source that passes no variable,
+    /// which leaves its key unchanged.
     pub(crate) fn pass_env_parent(&self, source: &SourceDecl) -> Option<String> {
         source
             .pass_env_digest(host_env)
@@ -5706,9 +5789,8 @@ impl Engine {
 
     /// The cross-process acquisition lock for one resolution key.
     ///
-    /// Two concurrent `heph` invocations must not both drive an interactive
-    /// vendor CLI for the same credential — that is two browser windows and two
-    /// sessions where the user asked for one.
+    /// Two `heph` processes must not both run an interactive vendor CLI for the
+    /// same credential. The user would get two browser windows and two sessions.
     async fn credential_lock_guard(
         self: &Arc<Self>,
         key: &str,
@@ -5719,12 +5801,12 @@ impl Engine {
 
 /// The cross-process acquisition lock, keyed by resolution key.
 ///
-/// A [`KeyedFileLock`](crate::engine::keyed_file_lock::KeyedFileLock) taken only
-/// for write, over `<home>/lock/auth/<key>.auth.lock`: acquisition is never a
-/// shared operation, so the read half would buy nothing. Its whole job is to stop
-/// two concurrent `heph` invocations both driving an interactive vendor CLI for
-/// the same credential — which is two browser windows and two sessions where the
-/// user asked for one.
+/// It is a [`KeyedFileLock`](crate::engine::keyed_file_lock::KeyedFileLock) over
+/// `<home>/lock/auth/<key>.auth.lock`. It is only taken for write, because
+/// processes never share an acquisition.
+///
+/// It stops two `heph` processes from both running an interactive vendor CLI for
+/// the same credential. The user would get two browser windows and two sessions.
 pub struct CredentialLock(crate::engine::keyed_file_lock::KeyedFileLock);
 
 impl CredentialLock {
@@ -5736,41 +5818,26 @@ impl CredentialLock {
         ))
     }
 
-    /// Take the exclusive guard for `key`. Type-erased: this code only ever holds
-    /// and drops it.
+    /// Take the exclusive guard for `key`. Its type is erased, because callers
+    /// only hold it and drop it.
     pub async fn write(&self, key: &str) -> anyhow::Result<Box<dyn std::any::Any + Send>> {
-        // Deliberately not cancellable-scoped: an acquisition already in flight
-        // in another process is what this waits on, and abandoning the wait would
-        // just start a second one.
+        // No cancel reaches this token. The wait is for an acquisition that runs
+        // in another process, and giving up on it would only start a second
+        // one.
         let ct = hcore::hasync::StdCancellationToken::new();
         self.0.write(key.to_string(), &ct).await
     }
 
-    /// Take the exclusive guard for `key` if it is free; `None`, without
-    /// waiting, while an acquisition anywhere holds it. The store's sweep
-    /// takes this, so it never waits on a build.
+    /// Take the exclusive guard for `key` if it is free. While an acquisition in
+    /// any process holds it, this returns `None` without waiting. The store's
+    /// sweep uses this, so it never waits on a build.
     pub fn try_write(&self, key: &str) -> anyhow::Result<Option<Box<dyn std::any::Any + Send>>> {
         self.0.try_write(key.to_string())
     }
 }
 
-/// Where a helper presentation registers itself: the consumer run's
-/// teardown, which owns its helper socket, plus what a refresh and the cell
-/// lookup need.
-///
-/// **Why the socket answers from the source the host chose.** A helper runs
-/// inside the *target's* sandbox, where the environment is cleared, `PATH` is
-/// the sandbox's, and there is no `HOME` — so a helper that re-walked the chain
-/// would probe a different environment and could pick a *different source*,
-/// silently acquiring a different identity than the one the host chose. On a
-/// CI runner that is concretely: the host wins on
-/// the CI provider's identity-token source, the callback finds no OIDC endpoint in the sandbox,
-/// falls to `exec(cloud)`, and the build runs against whatever ambient identity
-/// the runner happened to have. So the helper resolves nothing: it asks the
-/// host, which answers from the material it presented and refreshes only from
-/// the *index of the winning source*.
-/// A credential whose rendering hands the target the helper: the run's
-/// process calls back into the helper socket, by running `command`.
+/// A credential whose rendering gives the helper to the target. The run's
+/// process calls back into the helper socket by running `command`.
 #[derive(Debug)]
 struct HelperUse {
     credential: Addr,
@@ -5779,25 +5846,26 @@ struct HelperUse {
     command: PathBuf,
 }
 
-/// One endpoint on this host a run's process has to reach, and what it
+/// One endpoint on this host that a run's process must reach, and what it
 /// serves ([`CredentialTeardown::client_endpoints`]).
 #[derive(Debug)]
 pub(crate) struct ClientNeed<'a> {
     pub(crate) credential: &'a Addr,
     pub(crate) component: &'a str,
     pub(crate) endpoint: hexecrunner::client::ClientEndpoint,
-    /// The presenter's remedy for a consumer that cannot reach it; empty
-    /// when it declared none.
+    /// The presenter's advice for a consumer that cannot reach it. Empty when
+    /// the presenter declared none.
     pub(crate) hint: &'a str,
 }
 
-/// Whether `rendered` hands the target the helper registered on the socket
-/// under `token`: a shim (which calls the helper), or the token in an
-/// environment value, a file's bytes or a merged section's entry. Every
-/// rendering that names the helper's argv (`${helper:args}`) carries the
-/// token; one that registers a helper and never names it (a web-identity
-/// token file, which calls nothing back) does not, and its run needs no route
-/// to the socket.
+/// Whether `rendered` gives the target the helper registered on the socket
+/// under `token`. It does with a shim (which calls the helper), or with the
+/// token in an environment value, a file's bytes or a merged section's entry.
+///
+/// Every rendering that names the helper's argv (`${helper:args}`) holds the
+/// token. A web-identity token file calls nothing back: it registers a helper
+/// but never names it, so it does not hold the token. Its run needs no route to
+/// the socket.
 fn hands_helper(rendered: &hplugin::credential::Rendered, token: &str) -> bool {
     if token.is_empty() {
         return !rendered.shims.is_empty();
@@ -5816,27 +5884,45 @@ fn hands_helper(rendered: &hplugin::credential::Rendered, token: &str) -> bool {
             .any(|(_, v)| v.contains(token))
 }
 
+/// Where a helper presentation registers itself: the teardown of the consumer's
+/// run, which owns its helper socket. It also holds what a refresh and the cell
+/// lookup need.
+///
+/// **Why the socket answers from the source that the host chose.** A helper runs
+/// inside the *target's* sandbox. The environment is cleared there, `PATH` is the
+/// sandbox's, and there is no `HOME`. A helper that walked the chain again would
+/// probe that environment, and could choose *another source* and silently acquire
+/// another identity.
+///
+/// For example, on a CI runner the host chooses the source of the CI provider's
+/// identity token. In the sandbox, the helper finds no OIDC endpoint and falls to
+/// `exec(cloud)`. The build then uses whatever identity the runner has.
+///
+/// So the helper resolves nothing and asks the host. The host answers from the
+/// material it presented, and refreshes only from the *index of the chosen
+/// source*.
 pub(crate) struct HelperSlot<'a> {
-    /// Who the presentation is for, which a refresh through the socket
-    /// answers to.
+    /// Who the presentation is for. This decides what stops a refresh through
+    /// the socket, and where it is recorded.
     pub(crate) owner: HelperOwner,
     pub(crate) teardown: &'a mut CredentialTeardown,
     /// The chain the material was acquired under, which names its cache cell.
     pub(crate) chain: &'a Chain,
-    /// The declaration the material was acquired from: a refresh re-runs
-    /// the chosen source as it declared it (R-I5).
+    /// The declaration that the material was acquired from. A refresh runs the
+    /// chosen source again as this declares it.
     pub(crate) def: &'a CredentialDef,
-    /// The consumer's live log, which refreshed material is scrubbed from
-    /// (`None` without log capture, or for a credential command, whose
-    /// output is material).
+    /// The consumer's live log, from which refreshed material is scrubbed.
+    /// `None` without log capture, or for a credential command, whose output is
+    /// material.
     pub(crate) log: Option<&'a Arc<crate::engine::run_log::RunLog>>,
-    /// Whether the presentation is a target's run, whose files are
-    /// rewritten before expiry when they qualify (R-I2). A credential
-    /// command's presentation lives only as long as the command: it keeps
-    /// nothing and renders no dummy.
+    /// Whether the presentation is for a target's run. The files of such a run
+    /// are rewritten before the material expires, when they qualify. A
+    /// credential command's presentation lasts only as long as the command, so
+    /// it keeps nothing and renders no dummy.
     pub(crate) rewritable: bool,
-    /// A target's run only: material expiring before this is checked for
-    /// environment variables holding it (R-I9). `None` checks nothing.
+    /// Set only for a target's run. When the material expires before this time,
+    /// the presentation is checked for environment variables that hold it.
+    /// `None` checks nothing.
     pub(crate) snapshot_by: Option<SystemTime>,
 }
 
@@ -5845,20 +5931,20 @@ pub(crate) struct HelperSlot<'a> {
 pub(crate) enum HelperOwner {
     /// A consumer's run: a refresh stops with its request.
     Consumer(Arc<RequestState>),
-    /// A command flight's own command, which holds no request (I-W1): a
-    /// refresh is recorded on the flight (A4) and stops only when its wait
-    /// is dropped, with the socket.
+    /// A command flight's own command, which holds no request. A refresh is
+    /// recorded on the flight. It stops only when its wait is dropped, together
+    /// with the socket.
     Flight(Arc<crate::engine::credential_flight::NestedAnswers>),
-    /// A sign-in's own command (`heph auth login`), run under its state's
-    /// lock: recorded as a flight's is, and never refreshed
-    /// ([`CannotRefresh::DuringSignIn`]).
+    /// A sign-in's own command (`heph auth login`), which runs under the lock of
+    /// its state. Its answers are recorded as a flight's are, and it never
+    /// refreshes ([`CannotRefresh::DuringSignIn`]).
     SignIn(Arc<crate::engine::credential_flight::NestedAnswers>),
 }
 
 /// The engine, as the helper socket sees it.
 ///
-/// It holds the engine weakly: a command flight's socket must not keep the
-/// engine alive (§10 A2).
+/// It holds the engine weakly, because the socket of a command flight must not
+/// keep the engine alive.
 struct EngineHelperHost {
     engine: std::sync::Weak<Engine>,
 }
@@ -5870,8 +5956,8 @@ impl EngineHelperHost {
             .ok_or_else(|| anyhow::anyhow!("the engine shut down"))
     }
 
-    /// The presenter on its own: the engine is let go before anything waits
-    /// on it.
+    /// The presenter alone, without the engine. The engine is released before
+    /// anything waits on the presenter.
     fn presenter(&self, component: &str) -> anyhow::Result<Arc<RegisteredPresenter>> {
         Ok(Arc::clone(self.engine()?.presenter(component)?))
     }
@@ -5915,77 +6001,82 @@ impl crate::engine::credential_listener::ListenerHost for EngineHelperHost {
     }
 }
 
-/// `heph __auth-helper` — the hidden subcommand a tool calls back into.
+/// `heph __auth-helper`, the hidden subcommand that a tool calls back into.
 ///
-/// Parsed before the argument parser, since its argv and stdin belong to the
-/// calling tool rather than to heph.
+/// It is handled before the argument parser, because its argv and stdin belong
+/// to the calling tool and not to heph.
 pub const AUTH_HELPER_SUBCOMMAND: &str = "__auth-helper";
 
 /// Deletes a run's presented credential files.
 ///
-/// Fires whatever the outcome. A failed target's sandbox can be kept for
-/// inspection (`--keep-failed-sandboxes`), and also lives on while its failure
-/// slot is filled; its log is what makes it useful, not the token.
+/// It deletes them whether the run succeeds or fails. The sandbox of a failed
+/// target may be kept (`--keep-failed-sandboxes`), and exists until its failure
+/// slot is filled. The log is useful there, and the token is not.
 ///
-/// It also owns the run's helper socket, when a credential is presented
-/// through a helper: the engine frame around the run holds this guard, so the
-/// socket closes and its file is unlinked when the run exits, is cancelled or
-/// is abandoned on a timeout (D26). Each listener a presenter declared
-/// (`credential_listener`) is held the same way, and closed with the socket.
+/// When a credential is presented through a helper, this also owns the run's
+/// helper socket. The engine holds this guard around the run. So the socket
+/// closes and its file is unlinked when the run exits, is cancelled or is
+/// abandoned on a timeout. This holds each listener that a presenter declared
+/// (`credential_listener`) in the same way, and closes it with the socket.
 ///
-/// When the run's files are rewritten before expiry, it also owns the run's
-/// [`RunFiles`]: teardown marks them closed, waits for a write in progress,
-/// then removes the directories, so a rewrite lands wholly before the
-/// removal or not at all (R-I1, R-I4).
+/// When the run's files are rewritten before expiry, this also owns the run's
+/// [`RunFiles`]. The teardown marks them closed, waits for a write in progress,
+/// then removes the directories. So a rewrite either completes before the
+/// removal, or writes nothing.
 ///
-/// The engine [`close`](Self::close)s it at the end of a run, in this order:
-/// the refresh-ahead task stops (its `stopped` event is the run's last),
-/// the socket closes, the live holds close, the files are closed, which
-/// drops the presenter call a rewrite is in, and then they are removed on
-/// the blocking pool, once a rewrite already writing has finished. No
-/// runtime worker waits for that one.
-/// Dropped without `close` (the run's future was abandoned), it does the
-/// same with the removal detached: it still happens, after the drop.
+/// The engine calls [`close`](Self::close) at the end of a run. It does this, in
+/// order:
+///
+/// 1. The refresh-ahead task stops. Its `stopped` event is the run's last.
+/// 2. The socket and the listeners close.
+/// 3. The live holds close.
+/// 4. The files are closed, which drops the presenter call that a rewrite waits
+///    on.
+/// 5. The files are removed on the blocking pool, after a rewrite that already
+///    writes has finished. No runtime worker waits for that rewrite.
+///
+/// A drop without `close` (the run's future was abandoned) does the same, but
+/// nothing waits for the removal, which happens after the drop.
 pub struct CredentialTeardown {
     dirs: Vec<PathBuf>,
     socket: Option<crate::engine::credential_socket::HelperSocket>,
-    /// One per credential presented through a presenter's listener: empty,
-    /// and so unallocated, for a run that has none. Closed with the socket.
+    /// One per credential presented through a presenter's listener. They close
+    /// with the socket. A run without one allocates nothing here.
     listeners: Vec<crate::engine::credential_listener::CredentialListener>,
-    /// One per credential whose rendering hands the target the helper
-    /// (`hands_helper`): what the run's runner is asked to reach. A helper
-    /// registered on the socket but named nowhere the target reads (a
-    /// web-identity token file) is not here. Empty, and so unallocated, for a run with
-    /// none.
+    /// One per credential whose rendering gives the helper to the target
+    /// (`hands_helper`). The run's runner must be able to reach these. A helper
+    /// that is on the socket but that nothing the target reads names (a
+    /// web-identity token file) is not here. A run without one allocates nothing
+    /// here.
     helper_uses: Vec<HelperUse>,
     files: Option<Arc<RunFiles>>,
-    /// The run's live holds, one per credential (R-D2), built on first use:
-    /// empty, and so unallocated, for a run that needs none (R-I14).
-    /// Closed at teardown, after the socket.
+    /// The run's live holds, one per credential, each built on first use. The
+    /// teardown closes them after the socket. A run that needs none allocates
+    /// nothing here.
     live: Vec<Arc<LiveCredential>>,
-    /// The run's refresh-ahead task, when a credential qualified (R-I14):
-    /// stopped first at teardown, before the files are closed (R-I1).
+    /// The run's refresh-ahead task, when a credential qualified. The teardown
+    /// stops it first, before it closes the files.
     refresher: Option<crate::engine::credential_refresh::RunRefresher>,
-    /// The per-address sandbox claim the run was presented under: a
-    /// removal that runs after the run (an abandoned one's) removes nothing
-    /// once a later run of the address has claimed the path. `None` for a
-    /// directory no other run reuses (an invocation's, a source command's).
+    /// The claim on the address's sandbox under which the run was presented.
+    /// The removal of an abandoned run's files may come late. It then removes
+    /// nothing if a later run of the address has claimed the path. `None` for a
+    /// directory that no other run reuses (an invocation's, a source command's).
     claim: Option<SandboxClaim>,
 }
 
-/// A per-address sandbox directory and the generation a run claimed it as
-/// (`sandbox_cleaner::generation`).
+/// The sandbox directory of an address, and the generation under which a run
+/// claimed it (`sandbox_cleaner::generation`).
 #[derive(Debug)]
 struct SandboxClaim {
     dir: PathBuf,
     generation: u64,
 }
 
-/// What tearing a run's credentials down leaves to the blocking pool:
-/// closing its rewritable files, then removing its directories.
+/// The part of a teardown that runs on the blocking pool. It closes the run's
+/// rewritable files, then removes its directories.
 ///
-/// Runs once, from [`finish`](Self::finish) or, when it is dropped unrun
-/// (a runtime shutting down drops a queued task), inline from its drop: a
+/// It runs once, from [`finish`](Self::finish). A runtime that shuts down may
+/// drop the queued task before that. The drop then does the work itself, so a
 /// removal is never skipped.
 struct FilesRemoval {
     dirs: Vec<PathBuf>,
@@ -5998,17 +6089,18 @@ impl FilesRemoval {
         self.dirs.is_empty() && self.files.is_none()
     }
 
-    /// Blocking: may wait on the files' mutex for a rewrite that is writing,
-    /// never for one whose presenter is asked.
+    /// This blocks. It may wait on the files' mutex for a rewrite that is
+    /// writing, but never for one that still waits on its presenter.
     fn finish(mut self) {
         self.run();
     }
 
     fn run(&mut self) {
-        // The files' mutex first: a rewrite writing under it finishes, and
-        // one that takes it after sees `closed` and writes nothing (R-I4).
-        // Released before the removal: nothing writes from here on, and the
-        // rewrite never creates a directory, so none comes back.
+        // This takes the files' mutex first. A rewrite that writes under the
+        // mutex finishes, and one that takes it later sees `closed` and writes
+        // nothing. The mutex is released before the removal. Nothing writes
+        // after that, and a rewrite never creates a directory, so no removed
+        // directory comes back.
         if let Some(files) = self.files.take() {
             files.close_blocking();
         }
@@ -6022,8 +6114,8 @@ impl FilesRemoval {
             }
             Ok(())
         };
-        // Lock order: the path's walk lock alone; the files' mutex is not
-        // held here, and no rewrite takes the walk lock.
+        // Lock order: this takes only the path's walk lock. The files' mutex is
+        // not held here, and no rewrite takes the walk lock.
         let removed = match self.claim.take() {
             Some(c) => crate::engine::sandbox_cleaner::generation::run_if_current(
                 &c.dir,
@@ -6044,7 +6136,7 @@ impl Drop for FilesRemoval {
 }
 
 impl CredentialTeardown {
-    /// A run with no credentials: allocates nothing (R-I14).
+    /// The teardown of a run with no credentials. It allocates nothing.
     pub(crate) fn none() -> Self {
         Self {
             dirs: Vec::new(),
@@ -6071,16 +6163,15 @@ impl CredentialTeardown {
         }
     }
 
-    /// Tear the run's credentials down and wait for its files to be
-    /// removed, the removal on the blocking pool. Dropping this future
-    /// mid-way does not stop the removal.
+    /// Tear down the run's credentials, and wait until its files are removed on
+    /// the blocking pool. Dropping this future does not stop the removal.
     pub(crate) async fn close(mut self) {
         let removal = self.stop();
         if removal.is_empty() {
             return;
         }
         match tokio::runtime::Handle::try_current() {
-            // A task of its own, so the removal outlives this future.
+            // The removal has a task of its own, so it outlives this future.
             Ok(handle) => {
                 let joined = handle
                     .spawn(hcore::blocking::run(move || removal.finish()))
@@ -6095,30 +6186,30 @@ impl CredentialTeardown {
         }
     }
 
-    /// Every step of teardown but the removal, which is returned: the
-    /// timer, the socket, the live holds, the files' presenter calls. None
-    /// of them waits on anything.
+    /// Every step of the teardown except the removal, which is returned. It
+    /// stops the refresh-ahead task, the socket, the live holds and the files'
+    /// presenter calls. No step waits on anything.
     fn stop(&mut self) -> FilesRemoval {
-        // The timer first: its `stopped` event is the run's last, and it
-        // starts no rewrite after (R-I1). A refresh in flight is the cell's;
-        // the run only stops waiting on it.
+        // The refresh-ahead task stops first. Its `stopped` event is the run's
+        // last, and it starts no rewrite after that. A running refresh belongs
+        // to the cell, so the run only stops waiting on it.
         if let Some(r) = self.refresher.take() {
             r.stop();
         }
-        // Then the socket and the listeners: no new request is answered
-        // once teardown begins (a listener refuses at once; its connections
-        // are aborted at their next poll, one answer already being written
-        // excepted).
+        // Then the socket and the listeners close, so no new request is answered
+        // once the teardown begins. A listener refuses at once. Its connections
+        // are aborted at their next poll, except one whose answer is being
+        // written.
         drop(self.socket.take());
         self.listeners.clear();
-        // Then the live holds: a refresh still in flight holds and scrubs
-        // plugin logs only (R-I16).
+        // Then the live holds close. After that, a refresh that still runs only
+        // keeps its material and scrubs the plugins' logs.
         for live in &self.live {
             live.close();
         }
-        // Then the files, before their removal is queued: this drops the
-        // presenter call a rewrite is in, and with it gives back the slot of
-        // the blocking pool the removal may need.
+        // Then the files close, before their removal is queued. This drops the
+        // presenter call that a rewrite waits on, which frees a slot of the
+        // blocking pool that the removal may need.
         if let Some(files) = &self.files {
             files.close();
         }
@@ -6129,8 +6220,8 @@ impl CredentialTeardown {
         }
     }
 
-    /// [`Self::none`], for `tests/teardown_alloc.rs`: the one test that
-    /// counts allocations needs its own binary and global allocator.
+    /// [`Self::none`], for `tests/teardown_alloc.rs`. That test counts
+    /// allocations, so it needs its own binary and global allocator.
     #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn none_for_tests() -> Self {
@@ -6154,8 +6245,8 @@ impl CredentialTeardown {
         self.refresher.is_some()
     }
 
-    /// `e`, the run's failure, with a hint per credential whose refresh
-    /// ahead failed and was not mended since (R-I8).
+    /// Add to `e`, the run's failure, one hint per credential whose refresh
+    /// ahead failed and has not succeeded since.
     pub(crate) fn with_refresh_hints(&self, e: anyhow::Error, now: SystemTime) -> anyhow::Error {
         let Some(r) = &self.refresher else {
             return e;
@@ -6168,8 +6259,8 @@ impl CredentialTeardown {
         e.context(hplugin::diagnostic::HintFrame(hints))
     }
 
-    /// Arm the run's refresh-ahead task over every live hold that kept
-    /// rewritable files: none, and no task, when nothing qualified (R-I14).
+    /// Start the run's refresh-ahead task for every live hold that kept
+    /// rewritable files. When nothing qualified, no task starts.
     fn arm(
         &mut self,
         rs: &Arc<RequestState>,
@@ -6194,8 +6285,8 @@ impl CredentialTeardown {
             crate::engine::credential_refresh::RunRefresher::arm(rs, consumer, held, timing);
     }
 
-    /// The run's live hold on `addr`, built from `make` on first use: the
-    /// socket and the run's timer share one per credential.
+    /// The run's live hold on `addr`, built with `make` on first use. The
+    /// socket, the listener and the refresh-ahead task share one per credential.
     fn live_credential(
         &mut self,
         addr: &Addr,
@@ -6209,8 +6300,8 @@ impl CredentialTeardown {
         live
     }
 
-    /// Hand each live hold whose credential kept rewritable files its index
-    /// in them, once the run's files are kept.
+    /// Give the run's files to each live hold whose credential kept rewritable
+    /// ones, with its index in them. Call this once the files are kept.
     fn attach_files(&self) {
         let Some(files) = &self.files else {
             return;
@@ -6225,19 +6316,19 @@ impl CredentialTeardown {
         }
     }
 
-    /// The run's rewritable files, created on first use: a run with no
-    /// qualifying file has none (R-I14).
+    /// The run's rewritable files, created on first use. A run with no
+    /// qualifying file has none.
     pub fn run_files(&mut self) -> &Arc<RunFiles> {
         self.files.get_or_insert_with(Arc::default)
     }
 
-    /// The run's rewritable files, when any of its credentials qualified
-    /// (R-I2): what a refresher is armed over. `None` arms nothing (R-I14).
+    /// The run's rewritable files, when any of its credentials qualified. The
+    /// refresh-ahead task works on these, and `None` starts no task.
     pub fn files(&self) -> Option<&Arc<RunFiles>> {
         self.files.as_ref()
     }
 
-    /// The run's helper socket, bound on first use: a run whose credentials
+    /// The run's helper socket, bound on first use. A run whose credentials
     /// present no helper opens none.
     fn helper_socket(
         &mut self,
@@ -6257,8 +6348,8 @@ impl CredentialTeardown {
             .ok_or_else(|| anyhow::anyhow!("the helper socket was not bound"))
     }
 
-    /// Open a listener for one credential's presentation, held until the
-    /// run's frame lets go; returns what the presenter is handed of it.
+    /// Open a listener for one credential's presentation, and return the handle
+    /// that the presenter gets. The listener stays open until this teardown.
     fn listen(
         &mut self,
         engine: &Arc<Engine>,
@@ -6272,7 +6363,7 @@ impl CredentialTeardown {
         )
     }
 
-    /// [`listen`](Self::listen), answered through `host`.
+    /// [`listen`](Self::listen), with `host` answering the requests.
     pub(crate) fn listen_with(
         &mut self,
         new: crate::engine::credential_listener::NewListener,
@@ -6284,11 +6375,11 @@ impl CredentialTeardown {
         Ok(handle)
     }
 
-    /// Every endpoint on this host a process in the run has to reach: each
-    /// listener, and the helper socket once per credential whose rendering
-    /// hands the target the helper. With the credential and the presenter
-    /// component each serves, and the presenter's remedy (empty for the
-    /// helper, which declares none).
+    /// Every endpoint on this host that a process in the run must reach. That is
+    /// each listener, and the helper socket once per credential whose rendering
+    /// gives the helper to the target. Each comes with the credential and the
+    /// presenter component that it serves, and with the presenter's advice. The
+    /// advice is empty for the helper, which declares none.
     pub(crate) fn client_endpoints(&self) -> Vec<ClientNeed<'_>> {
         let mut out = Vec::with_capacity(self.listeners.len() + self.helper_uses.len());
         for l in &self.listeners {
@@ -6315,12 +6406,12 @@ impl CredentialTeardown {
         out
     }
 
-    /// Claim a fresh, uniquely-named private directory under `root`, owned by
-    /// this guard.
+    /// Create a new private directory with a unique name under `root`. This
+    /// guard owns it.
     ///
-    /// Unique per call rather than keyed on anything: two acquisitions of the
-    /// same credential resolve to the same key, and a shared directory means one
-    /// teardown deletes files another subprocess is still reading.
+    /// The name is unique per call and holds no key. Two acquisitions of the
+    /// same credential resolve to the same key. With a shared directory, one
+    /// teardown would delete files that another subprocess still reads.
     fn add_under(&mut self, root: &Path) -> anyhow::Result<PathBuf> {
         use std::sync::atomic::{AtomicU64, Ordering};
         static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -6335,11 +6426,11 @@ impl CredentialTeardown {
     }
 }
 
-/// The teardown of a run that was not [`close`](CredentialTeardown::close)d:
-/// its future was abandoned, or a step before `close` failed. The same
-/// steps, with the removal detached onto the blocking pool when this runs
-/// on a runtime worker, and done inline anywhere else (a blocking job, no
-/// runtime).
+/// The teardown of a run without a call to
+/// [`close`](CredentialTeardown::close): its future was abandoned, or a step
+/// before `close` failed. The steps are the same. On a runtime worker, the
+/// removal goes to the blocking pool and nothing waits for it. Anywhere else (a
+/// blocking job, no runtime), it is done inline.
 impl Drop for CredentialTeardown {
     fn drop(&mut self) {
         let removal = self.stop();
@@ -6358,34 +6449,37 @@ impl Drop for CredentialTeardown {
 /// Why a presented file stays the snapshot the run started with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnapshotReason {
-    /// The rename over it was refused with `EBUSY`: a runner bind-mounted
-    /// this one file, so its reader holds the old inode (R-E3).
+    /// The rename over it was refused with `EBUSY`. A runner bind-mounted this
+    /// one file, so its reader holds the old inode.
     FilePinned,
 }
 
-/// One credential's part of a run's rewritable files (R-D9).
+/// One credential's part of a run's rewritable files.
 ///
-/// A credential that qualifies (R-I2) keeps its render inputs. One that does
-/// not is here only when it shares a merged document (a netrc, a cloud
-/// CLI's config) with one that does, and then keeps only its sections of that
-/// document, which the re-merge needs: never its presentation or its
-/// deferred values.
+/// A credential qualifies when a file of its presentation changes with its
+/// material and the material expires. It then keeps its render inputs. One that
+/// does not qualify is here only when it shares a merged document (a netrc, a
+/// cloud CLI's config) with one that does. It then keeps only its sections of
+/// that document, which the next merge needs. It never keeps its presentation or
+/// its deferred values.
 #[derive(Default)]
 pub struct CredentialFiles {
     /// The credential's address, as presented.
     pub credential: String,
-    /// The sections it contributed to the merged documents a rewrite
-    /// re-merges, by presenter component.
+    /// The sections it contributed to the merged documents that a rewrite
+    /// merges again, by presenter component.
     pub sections: Vec<(String, Vec<ConfigSection>)>,
-    /// What re-rendering it needs: `None` when it does not qualify. Shared,
-    /// so a rewrite reads it after letting the files' mutex go.
+    /// What a new render of it needs. `None` when it does not qualify. It is
+    /// shared, so a rewrite can read it after releasing the files' mutex.
     pub(crate) inputs: Option<Arc<RenderInputs>>,
-    /// The number of the rewrite its kept sections and files are from: 0
-    /// for its first presentation. A lower one lands nothing.
+    /// The number of the rewrite that its kept sections and files come from.
+    /// The first presentation is 0. A rewrite with a lower number writes
+    /// nothing.
     landed: u64,
 }
 
-/// Names only: a section's entries hold material (a netrc password).
+/// This prints only names, because the entries of a section hold material (a
+/// netrc password).
 impl std::fmt::Debug for CredentialFiles {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("CredentialFiles")
@@ -6400,29 +6494,29 @@ impl std::fmt::Debug for CredentialFiles {
 }
 
 impl CredentialFiles {
-    /// Whether it keeps what re-rendering it needs: it qualified (R-I2).
+    /// Whether it qualified, and so keeps what a new render needs.
     pub fn rewritable(&self) -> bool {
         self.inputs.is_some()
     }
 }
 
-/// What re-rendering a qualifying credential needs (R-I2): retained only for
-/// a credential with a file whose bytes move with its material.
+/// What a new render of a qualifying credential needs. It is kept only for a
+/// credential with a file whose bytes change with its material.
 pub(crate) struct RenderInputs {
-    /// The declaring package, as the presenters were handed it.
+    /// The declaring package, as the presenters got it.
     package: String,
     /// The credential's presentation directory.
     dir: PathBuf,
-    /// The deferred values its declaration names, as resolved at
-    /// presentation: a rewrite resolves nothing.
+    /// The deferred values that its declaration names, as resolved for the first
+    /// presentation. A rewrite resolves nothing.
     deferred: BTreeMap<String, String>,
     helper: Option<HelperCall>,
-    /// Only the calls something of which qualifies, in presentation order.
+    /// The calls that have a qualifying file or section, in presentation order.
     calls: Vec<RenderCall>,
 }
 
-/// Names only: deferred values and the helper's token are not secrets, but
-/// nothing here needs them shown either.
+/// This prints only names. Deferred values and the helper's token are not
+/// secrets, but nobody needs to see them here.
 impl std::fmt::Debug for RenderInputs {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RenderInputs")
@@ -6439,24 +6533,25 @@ impl std::fmt::Debug for RenderInputs {
     }
 }
 
-/// One presenter call of a qualifying credential, kept to re-render it.
+/// One presenter call of a qualifying credential, kept to render it again.
 pub(crate) struct RenderCall {
     presenter: Arc<RegisteredPresenter>,
     config: serde_json::Value,
-    /// The files earlier calls of the same presentation wrote, name → path:
-    /// with the new material's own files, its `PresentRequest::files`.
+    /// The files that earlier calls of the same presentation wrote, name →
+    /// path. These and the new material's own files are the
+    /// `PresentRequest::files` of a new render.
     earlier: BTreeMap<String, PathBuf>,
     /// Its qualifying files, name → path.
     files: Vec<(String, PathBuf)>,
     /// Whether its sections of a merged document qualify.
     sections: bool,
-    /// Its listener, when it has one: a re-render names the same one.
+    /// Its listener, when it has one. A new render names the same one.
     listener: Option<hplugin::credential::ListenerHandle>,
 }
 
-/// One merged document a rewrite re-merges: a presenter's merge of every
-/// contributing credential's sections, written into the consumer's
-/// directory.
+/// One merged document that a rewrite merges again. A presenter merges the
+/// sections of every contributing credential into it, and it is written into the
+/// consumer's directory.
 struct MergedDoc {
     presenter: Arc<RegisteredPresenter>,
     dir: PathBuf,
@@ -6467,9 +6562,9 @@ struct MergedDoc {
     files: Vec<(String, PathBuf)>,
 }
 
-/// A re-render a rewrite refused to write: the presenter failed, or no
-/// longer rendered a file it rendered at first. The old files stay
-/// (R-D3, `failed{render_failed}`).
+/// A new render that a rewrite refused to write. The presenter failed, or did
+/// not render a file that it rendered at first. The old files stay, and the
+/// refresh event is `failed{render_failed}`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderFailed {
     /// The credential's address.
@@ -6499,60 +6594,60 @@ impl std::error::Error for RenderFailed {}
 /// What a [`RunFiles`] write did.
 #[derive(Debug, PartialEq, Eq)]
 pub enum FilesWritten {
-    /// Teardown came first: nothing was updated or written (R-I4).
+    /// The teardown came first, so nothing was updated or written.
     Closed,
-    /// The files were renamed into place, one by one in path order (R-E2).
+    /// The files were renamed into place, one by one in path order.
     Written {
         /// The files replaced.
         replaced: Vec<PathBuf>,
-        /// Files this write found it cannot replace. Each is reported once
+        /// Files that this write found it cannot replace. Each is reported once
         /// and never rewritten again.
         snapshot_only: Vec<(PathBuf, SnapshotReason)>,
-        /// The run's exec runner keeps the files the target started with
-        /// (R-E3): what was replaced never reaches it.
+        /// The run's exec runner keeps the files that the target started with,
+        /// so the target never sees the replaced ones.
         runner_pins: bool,
     },
 }
 
-/// How long the presenters of one rewrite of a credential's files have to
-/// answer, all together. Past it the rewrite fails ([`RenderFailed`]) and
-/// the old files stay.
+/// How long all the presenters of one rewrite have to answer, together. After
+/// that, the rewrite fails ([`RenderFailed`]) and the old files stay.
 const RENDER_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// How often a rewrite merges its documents again because another
-/// credential's rewrite changed what they are merged from. Each time takes
-/// another rewrite that landed meanwhile, so nothing real comes near it: it
-/// is what ends two that keep changing under each other.
+/// How many times a rewrite merges its documents again because another
+/// credential's rewrite changed their sections. Each time needs another rewrite
+/// that completed during the merge, so a real run stays far below this. The limit
+/// ends two rewrites that keep changing each other's sections.
 const MERGE_ROUNDS: usize = 16;
 
 /// A run's presented files that are rewritten before their material expires,
-/// with what re-rendering them needs (R-D9).
+/// with what a new render of them needs.
 ///
-/// One per run, shared by every qualifying credential of it, so that two
-/// credentials of one consumer refreshing together cannot lose each other's
-/// netrc or cloud-config section: what a document was merged from is
-/// compared with what every contributor keeps, and the document written,
-/// under one hold of `state`'s mutex (R-I4). The presenters are asked before
-/// that, with no lock held, so a slow one holds up neither another
-/// credential's rewrite nor the run's teardown.
+/// A run has one, which all its qualifying credentials share. Two credentials of
+/// one consumer may refresh together, and neither may lose the other's section of
+/// a netrc or a cloud config. So one hold of `state`'s mutex covers two steps: it
+/// compares what a document was merged from with what every contributor keeps,
+/// and it writes the document. The presenters run before that, with no lock held.
+/// A slow one then delays neither another credential's rewrite nor the run's
+/// teardown.
 ///
-/// Lock order: `LiveCredential::adopting`, then `state`, which is a leaf.
-/// Under it there is only comparing sections and file IO: never a presenter,
-/// never an `.await`, and no other lock.
+/// Lock order: `LiveCredential::adopting`, then `state`, which comes last. Under
+/// `state` there is only the comparison of sections and file IO. There is never a
+/// presenter call, an `.await` or another lock.
 #[derive(Default)]
 pub struct RunFiles {
-    /// Cancelled when the run ends, without the mutex: it drops the
-    /// presenter call a rewrite is in, and no rewrite starts another. A
-    /// rewrite asks it again under the mutex before it writes, and teardown
-    /// takes the mutex once after cancelling it, so a write that began goes
-    /// first and none begins later (R-I4).
+    /// Cancelled when the run ends, without the mutex. The cancel drops the
+    /// presenter call that a rewrite waits on, and no rewrite starts another.
+    ///
+    /// A rewrite checks it again under the mutex before it writes. The teardown
+    /// cancels it and then takes the mutex once. So a write that began finishes
+    /// first, and none begins later.
     closed: hcore::hasync::StdCancellationToken,
     /// The last number given to a rewrite ([`rerender`](Self::rerender)).
     rewrites: std::sync::atomic::AtomicU64,
-    /// The documents rewrites re-merge, as first presented.
+    /// The documents that rewrites merge again, as first presented.
     merged: Vec<MergedDoc>,
-    /// The registry's reservations as the run was presented: a re-render is
-    /// held to the same checks as the first render.
+    /// The registry's reservations when the run was presented. A new render gets
+    /// the same checks as the first one.
     res: Reservations,
     state: parking_lot::Mutex<RunFilesState>,
 }
@@ -6560,24 +6655,24 @@ pub struct RunFiles {
 #[derive(Default)]
 struct RunFilesState {
     credentials: Vec<CredentialFiles>,
-    /// Every rewritable file's bytes as they are on disk: a rewrite writes
-    /// only a file whose bytes it changes (R-I2), and a file whose write
-    /// failed keeps its old bytes here, so the next rewrite tries it again.
+    /// The bytes of every rewritable file, as they are on disk. A rewrite writes
+    /// only a file whose bytes it changes. A file whose write failed keeps its
+    /// old bytes here, so the next rewrite tries it again.
     on_disk: BTreeMap<PathBuf, Vec<u8>>,
-    /// Indices into [`RunFiles::merged`] of the documents a failed write may have left
-    /// behind the sections kept in `credentials`: the next rewrite of a
-    /// contributor merges them again, whatever its own sections did.
+    /// Indices into [`RunFiles::merged`] of documents that may be older than the
+    /// sections in `credentials`, because a write failed. The next rewrite of a
+    /// contributor merges them again, even when its own sections did not change.
     unwritten: BTreeSet<usize>,
-    /// Files a rename was refused for: never rewritten again.
+    /// Files whose rename was refused. They are never rewritten again.
     pinned: std::collections::BTreeSet<PathBuf>,
-    /// The run's exec runner keeps the files the target started with
-    /// (R-E3, [`Engine::runner_pins_files`]). The files are still
-    /// rewritten, and each write says so.
+    /// The run's exec runner keeps the files that the target started with
+    /// ([`Engine::runner_pins_files`]). The files are still rewritten, and the
+    /// result of each write says so.
     runner_pins: bool,
     /// Called between a file's write and its rename.
     #[cfg(test)]
     before_rename: Option<BeforeRename>,
-    /// What stands for [`RENDER_BOUND`].
+    /// Replaces [`RENDER_BOUND`] when set.
     #[cfg(test)]
     render_bound: Option<std::time::Duration>,
 }
@@ -6599,21 +6694,22 @@ impl std::fmt::Debug for RunFiles {
 }
 
 impl RunFiles {
-    /// Whether teardown has closed the files: no write begins after, though
-    /// one already under the mutex still ends. Never waits, so the refresh
-    /// timer may ask it on a runtime worker.
+    /// Whether the teardown has closed the files. No write begins after that,
+    /// but one already under the mutex still finishes. This never waits, so the
+    /// refresh-ahead task may call it on a runtime worker.
     pub fn is_closed(&self) -> bool {
         hcore::hasync::Cancellable::is_cancelled(&self.closed)
     }
 
-    /// Let no rewrite begin to write, and drop the presenter call one is in.
-    /// Never waits.
+    /// Let no rewrite begin to write, and drop the presenter call that one waits
+    /// on. This never waits.
     fn close(&self) {
         self.closed.cancel();
     }
 
-    /// Blocking: [`close`](Self::close), then wait for a write in progress
-    /// (file IO only, no presenter) to land. Nothing is written after (R-I4).
+    /// [`close`](Self::close), then block until a write in progress finishes.
+    /// That write is only file IO, with no presenter. Nothing is written after
+    /// this.
     fn close_blocking(&self) {
         self.close();
         drop(self.state.lock());
@@ -6628,9 +6724,9 @@ impl RunFiles {
 
     /// [`write_blocking`](Self::write_blocking) on the blocking pool.
     ///
-    /// Dropping the future does not stop a write already started: it runs
-    /// to its end under the mutex, so teardown still sees it whole or not
-    /// at all.
+    /// Dropping the future does not stop a write that already started. The write
+    /// runs to its end under the mutex, so the teardown never sees a part of
+    /// it.
     pub async fn write<F>(self: &Arc<Self>, update: F) -> anyhow::Result<FilesWritten>
     where
         F: FnOnce(&mut [CredentialFiles]) -> anyhow::Result<Vec<(PathBuf, Vec<u8>)>>
@@ -6641,20 +6737,21 @@ impl RunFiles {
         hcore::blocking::run(move || this.write_blocking(update)).await
     }
 
-    /// Under the run's file mutex: unless teardown has closed the files,
-    /// let `update` change the kept parts and return the files to write,
-    /// then replace each in path order (R-I4, R-E2).
+    /// Write files under the mutex of the run's files, unless the teardown has
+    /// closed them. `update` changes the kept parts and returns the files to
+    /// write. Each is then replaced, in path order.
     ///
-    /// A file a rename refused with `EBUSY` is reported once as
-    /// [`SnapshotReason::FilePinned`] and skipped from then on. Any other
-    /// failure stops the write with an error: the files already renamed
-    /// stay, the rest keep their old bytes.
+    /// A file whose rename fails with `EBUSY` is reported once as
+    /// [`SnapshotReason::FilePinned`], and skipped after that. Any other failure
+    /// stops the write with an error. The files already renamed stay, and the
+    /// others keep their old bytes.
     pub fn write_blocking<F>(&self, update: F) -> anyhow::Result<FilesWritten>
     where
         F: FnOnce(&mut [CredentialFiles]) -> anyhow::Result<Vec<(PathBuf, Vec<u8>)>>,
     {
         let mut state = self.state.lock();
-        // Under the mutex, which teardown takes once after closing.
+        // Checked under the mutex, which the teardown takes once after it closes
+        // the files.
         if self.is_closed() {
             return Ok(FilesWritten::Closed);
         }
@@ -6662,8 +6759,8 @@ impl RunFiles {
         state.replace_all(files)
     }
 
-    /// Every credential that keeps its render inputs (R-I2), with its index
-    /// for [`rerender`](Self::rerender): what a refresher is armed for.
+    /// Every credential that keeps its render inputs, with its index for
+    /// [`rerender`](Self::rerender). The refresh-ahead task handles these.
     pub fn rewritable(&self) -> Vec<(usize, String)> {
         self.state
             .lock()
@@ -6675,10 +6772,10 @@ impl RunFiles {
             .collect()
     }
 
-    /// The names of the files rewriting credential `index` rewrites: its
-    /// qualifying files, then the merged documents it contributes
-    /// qualifying sections to, each once, in that order. What the refresh
-    /// event names (R-D12).
+    /// The names of the files that a rewrite of credential `index` replaces, for
+    /// the refresh event. First come its qualifying files, then the merged
+    /// documents to which it contributes qualifying sections. Each name is there
+    /// once.
     pub fn file_names(&self, index: usize) -> Vec<String> {
         let state = self.state.lock();
         let Some(inputs) = state.credentials.get(index).and_then(|c| c.inputs.as_ref()) else {
@@ -6710,10 +6807,10 @@ impl RunFiles {
 
     /// [`rerender_blocking`](Self::rerender_blocking) on the blocking pool.
     ///
-    /// Dropping the future does not stop a rewrite already started: the run
-    /// holds the new material by then, and its files must not fall behind
-    /// it. Rewrites are numbered here, in the order they are asked for, so
-    /// one that was left behind cannot undo a newer one.
+    /// Dropping the future does not stop a rewrite that already started. The run
+    /// holds the new material by then, and its files must not stay older than
+    /// it. Rewrites get their number here, in the order of the calls, so a late
+    /// one cannot undo a newer one.
     pub async fn rerender(
         self: &Arc<Self>,
         index: usize,
@@ -6724,26 +6821,27 @@ impl RunFiles {
         hcore::blocking::run(move || this.rerender_as(number, index, &material)).await
     }
 
-    /// Re-render credential `index` with `material` and rewrite whatever of
-    /// it changed (R-D9, R-I4): its qualifying files, and every merged
-    /// document its qualifying sections are part of, re-merged from the
-    /// sections every contributor keeps.
+    /// Render credential `index` again with `material`, and rewrite the files
+    /// that changed. These are its qualifying files, and every merged document
+    /// that holds its qualifying sections. Such a document is merged again from
+    /// the sections that every contributor keeps.
     ///
-    /// Everything is rendered before anything is written, so a presenter
-    /// that fails (or no longer renders a file) writes nothing and the old
-    /// files stay ([`RenderFailed`], R-D3). A file whose bytes did not
-    /// change is not touched (R-I2). Changed environment values and shims
-    /// are ignored: a running process's environment is fixed (R-E1).
+    /// Everything is rendered before anything is written. So when a presenter
+    /// fails, or does not render a file that it rendered at first, nothing is
+    /// written and the old files stay ([`RenderFailed`]). A file whose bytes did
+    /// not change is not touched. Changed environment values and shims are
+    /// ignored, because the environment of a running process is fixed.
     ///
-    /// A presenter is waited on in place, on this blocking thread, but never
-    /// under the mutex. So what a document was merged from may be outdated
-    /// by the time it is written: under the mutex the sections of every
-    /// contributor are compared with those merged, and a document that
-    /// differs is merged again, [`MERGE_ROUNDS`] times at most. All its
-    /// presenters together have [`RENDER_BOUND`] to answer. A run that ends
-    /// meanwhile drops the call it is in and starts no other
-    /// ([`FilesWritten::Closed`]); a newer rewrite of the same credential
-    /// that got there first leaves this one nothing to write.
+    /// This blocks its thread while it waits on a presenter, but never holds the
+    /// mutex then. So the sections that a document was merged from may be old
+    /// when it is written. Under the mutex, the sections of every contributor are
+    /// compared with the merged ones. A document that differs is merged again, at
+    /// most [`MERGE_ROUNDS`] times. All the presenters together have
+    /// [`RENDER_BOUND`] to answer.
+    ///
+    /// When the run ends during this, the current call is dropped and no other
+    /// starts ([`FilesWritten::Closed`]). When a newer rewrite of the same
+    /// credential finishes first, this one writes nothing.
     pub fn rerender_blocking(
         &self,
         index: usize,
@@ -6845,8 +6943,8 @@ impl RunFiles {
                     .iter()
                     .all(|(d, req)| merged.get(d).is_some_and(|m| m.from == *req))
                 {
-                    // The mutex is held from the comparison to the last
-                    // rename: nothing merged is outdated when it lands.
+                    // The mutex is held from the comparison to the last rename,
+                    // so every merged document is current when it is written.
                     let documents = wanted.iter().map(|(d, _)| *d).collect();
                     let mut writes = own;
                     for (d, _) in &wanted {
@@ -6856,9 +6954,10 @@ impl RunFiles {
                 }
                 wanted
             };
-            // The first merge, then `MERGE_ROUNDS` more. No presenter's
-            // failure: like a failed write, the files of the material held
-            // are written again after the floor.
+            // The first merge, then `MERGE_ROUNDS` more. This is not a
+            // `RenderFailed`, because no presenter failed. As after a failed
+            // write, the refresh-ahead task writes the files of the held
+            // material again after its minimum delay.
             anyhow::ensure!(
                 rounds <= MERGE_ROUNDS,
                 "rewrite credential {credential}: the documents it shares with this run's \
@@ -6892,9 +6991,9 @@ impl RunFiles {
         }
     }
 
-    /// Wait for a presenter's `answer`, holding no lock: `None` once the
-    /// run has ended, before or during the call, and `Some(None)` when it
-    /// was still pending at `deadline`. Both drop the call.
+    /// Wait for a presenter's `answer`, holding no lock. Returns `None` when the
+    /// run ended before or during the call, and `Some(None)` when the call was
+    /// still pending at `deadline`. Both drop the call.
     fn ask<T>(
         &self,
         deadline: std::time::Instant,
@@ -6913,10 +7012,10 @@ impl RunFiles {
         (!self.is_closed()).then_some(answer.flatten())
     }
 
-    /// Why rewrite `number` of credential `index` writes nothing, when it
-    /// is over: the run has ended, or newer material got there first.
-    /// `state` is [`Self::state`], locked: the answer holds until it is let
-    /// go.
+    /// The result of rewrite `number` of credential `index` when it must write
+    /// nothing: the run has ended, or newer material was written first. `None`
+    /// when the rewrite must go on. `state` is [`Self::state`], locked, and the
+    /// answer is valid until it is unlocked.
     fn over(&self, state: &RunFilesState, number: u64, index: usize) -> Option<FilesWritten> {
         if self.is_closed() {
             return Some(FilesWritten::Closed);
@@ -6926,9 +7025,10 @@ impl RunFiles {
     }
 
     /// The merged documents to write with credential `index`'s new
-    /// `sections`, and what each is merged from: its sections and every
-    /// other contributor's kept ones. A document it is in is to be written
-    /// when its sections of it moved, or when its last write failed.
+    /// `sections`, and what each is merged from: the new sections, and the kept
+    /// ones of every other contributor. A document that the credential is in must
+    /// be written when the credential's sections of it changed, or when the last
+    /// write of the document failed.
     fn documents(
         &self,
         state: &RunFilesState,
@@ -6979,10 +7079,10 @@ impl RunFiles {
         out
     }
 
-    /// Keep what rewriting a run's qualifying files needs (R-I2, R-D9), from
-    /// one consumer's presentation: each credential's qualifying calls,
-    /// the sections and the merges. `None` when nothing qualifies, so a run
-    /// that has nothing to rewrite keeps nothing (R-I14).
+    /// Keep what a rewrite of a run's qualifying files needs, from one consumer's
+    /// presentation: each credential's qualifying calls, the sections and the
+    /// merges. `None` when nothing qualifies, so a run that has nothing to
+    /// rewrite keeps nothing.
     fn keep(presented: Kept) -> Option<Self> {
         let Kept {
             mut credentials,
@@ -6991,8 +7091,8 @@ impl RunFiles {
             res,
             runner_pins,
         } = presented;
-        // A merged document is rewritten when some contributor's sections
-        // of it qualify; then every contributor's sections of it are kept.
+        // A merged document is rewritten when the sections of at least one
+        // contributor qualify. Every contributor's sections of it are then kept.
         let qualifies = |i: usize, component: &str| {
             credentials
                 .get(i)
@@ -7044,7 +7144,7 @@ impl RunFiles {
         }
         let dir = merge_dir.unwrap_or_default();
         for m in merged {
-            // Where `finish_presented_keeping` merged it.
+            // `finish_presented_keeping` merged it into this directory.
             let doc_dir = m.presenter.files_dir(&dir);
             let files = m
                 .files
@@ -7074,8 +7174,8 @@ impl RunFiles {
         })
     }
 
-    /// Call `hook` between each file's write and its rename. It runs under
-    /// the mutex; its error stands for the rename's.
+    /// Call `hook` between each file's write and its rename. It runs under the
+    /// mutex, and its error is used as the rename's.
     #[cfg(test)]
     pub(crate) fn set_before_rename(
         &self,
@@ -7084,7 +7184,7 @@ impl RunFiles {
         self.state.lock().before_rename = Some(Arc::new(hook));
     }
 
-    /// Give every later rewrite `bound` in place of [`RENDER_BOUND`].
+    /// Give every later rewrite `bound` instead of [`RENDER_BOUND`].
     #[cfg(test)]
     pub(crate) fn set_render_bound(&self, bound: std::time::Duration) {
         self.state.lock().render_bound = Some(bound);
@@ -7115,7 +7215,7 @@ impl RunFiles {
     }
 }
 
-/// One merged document a rewrite merged again, not written yet.
+/// One document that a rewrite merged again and has not written yet.
 struct Remerged {
     /// What it was merged from.
     from: MergeRequest,
@@ -7124,9 +7224,9 @@ struct Remerged {
 
 impl RunFilesState {
     /// Keep what rewrite `number` of credential `index` rendered, then write
-    /// what of it differs from the files on disk. What it rendered is kept
-    /// even when a write fails: the next rewrite tries those files again,
-    /// and an older one still lands nothing.
+    /// the files that differ from those on disk. What it rendered is kept
+    /// even when a write fails. The next rewrite then tries those files again,
+    /// and an older rewrite still writes nothing.
     fn land(
         &mut self,
         number: u64,
@@ -7166,9 +7266,9 @@ impl RunFilesState {
         }
     }
 
-    /// Replace each of `files` in path order (R-E2), skipping a pinned
-    /// one, and record the bytes of each written. A file a rename refused
-    /// with `EBUSY` is reported once and pinned.
+    /// Replace each of `files` in path order, except a pinned one, and record
+    /// the bytes of each file written. A file whose rename fails with `EBUSY`
+    /// is reported once and pinned.
     fn replace_all(&mut self, mut files: Vec<(PathBuf, Vec<u8>)>) -> anyhow::Result<FilesWritten> {
         use crate::engine::credential_store::{Replaced, replace_private_file_with};
         files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -7210,7 +7310,8 @@ struct Kept {
     merged: Vec<MergedOut>,
     /// Where the merges wrote, when anything merged.
     merge_dir: Option<PathBuf>,
-    /// The registry's reservations, a re-render's output is checked against.
+    /// The registry's reservations. The output of a new render is checked
+    /// against them.
     res: Reservations,
     /// The run's exec runner keeps the files the target started with.
     runner_pins: bool,
@@ -7231,7 +7332,7 @@ pub(crate) struct Qualifying {
 }
 
 /// One merge [`finish_presented`] ran: the presenter, the contributing
-/// credentials (indices into what it was handed), and the files it wrote.
+/// credentials (indices into its `presented` argument), and the files it wrote.
 struct MergedOut {
     component: String,
     presenter: Arc<RegisteredPresenter>,
@@ -7240,8 +7341,8 @@ struct MergedOut {
 }
 
 /// A source's own `env`, rendered for this workspace. Its command, its login
-/// and its in-sandbox refresh all take it from here, so the three cannot
-/// disagree about which config the CLI reads.
+/// and its refresh in the sandbox all take it from here, so all three make
+/// the CLI read the same config.
 pub(crate) fn source_env(
     source: &SourceDecl,
     root: &Path,
@@ -7254,11 +7355,11 @@ pub(crate) fn source_env(
 pub(crate) struct Presented {
     pub(crate) mount: CredentialMount,
     sections: Vec<(String, Vec<ConfigSection>)>,
-    /// What re-rendering it needs, when it qualifies (R-I2). Only a
-    /// target's presentation asks.
+    /// What a new render of it needs, when it qualifies. Only a target's
+    /// presentation asks for this.
     qualifying: Option<Qualifying>,
-    /// The environment variables whose values move with material expiring
-    /// within the run's snapshot window (R-I9); empty outside it.
+    /// The environment variables whose values change with the material, when
+    /// the material expires within the run's snapshot window. Otherwise empty.
     snapshot_env: BTreeSet<String>,
 }
 
@@ -7266,7 +7367,7 @@ pub(crate) struct Presented {
 /// run's files needs from the merge.
 struct Finished {
     mounts: Vec<CredentialMount>,
-    /// Each credential's sections, in the order it was handed them.
+    /// Each credential's sections, in the order of the `presented` argument.
     sections: Vec<Vec<(String, Vec<ConfigSection>)>>,
     merged: Vec<MergedOut>,
     /// Where the merges wrote, when anything merged.
@@ -7283,22 +7384,22 @@ fn presenter_role(component: &str) -> String {
     }
 }
 
-/// Finish one consumer's presentations: every presenter that rendered
-/// sections merges all of the consumer's into one document (one netrc, one
-/// cloud config), and every credential that contributed carries the
-/// environment the merge returned.
+/// Finish one consumer's presentations. Every presenter that rendered sections
+/// merges all of the consumer's sections into one document (one netrc, one
+/// cloud config). Every credential that contributed carries the environment
+/// that the merge returned.
 ///
-/// One document per consumer, because the variable naming it names one file:
-/// two credentials each pointing it at their own would both claim the
-/// variable, so a target could hold one such credential at most. Every
-/// contributing mount carries the same values, which the drivers' collision
-/// check accepts. A value already on a mount (its own `env`) must agree.
+/// There is one document per consumer, because the variable that names it
+/// names one file. If two credentials each pointed it at their own file, both
+/// would claim the variable, so a target could hold at most one such
+/// credential. Every contributing mount carries the same values, which the
+/// drivers' collision check accepts. A value already on a mount (its own
+/// `env`) must be equal.
 ///
-/// `dir` is asked for once, and only when some presenter has something to
-/// merge.
+/// `dir` is called once, and only when some presenter has something to merge.
 ///
-/// Each merge is written right after the wait for it, so a caller whose run
-/// can be stopped meanwhile awaits this through [`unless_cancelled`].
+/// Each merge is written right after the wait for it. So a caller whose run
+/// can be stopped during that wait awaits this through [`unless_cancelled`].
 async fn finish_presented(
     presenters: &PresenterRegistry,
     presented: Vec<Presented>,
@@ -7309,8 +7410,9 @@ async fn finish_presented(
         .mounts)
 }
 
-/// [`finish_presented`], also returning each credential's sections and each
-/// merge's presenter, contributors and bytes: what [`RunFiles::keep`] needs.
+/// Like [`finish_presented`], and also returns what [`RunFiles::keep`] needs:
+/// each credential's sections, and each merge's presenter, contributors and
+/// bytes.
 async fn finish_presented_keeping(
     presenters: &PresenterRegistry,
     presented: Vec<Presented>,
@@ -7400,27 +7502,23 @@ async fn finish_presented_keeping(
     })
 }
 
-/// The host variables an acquire subprocess is handed, and nothing else.
+/// The only host variables that an acquire subprocess gets.
 ///
-/// An explicit allowlist rather than an empty environment or the whole host's.
-/// Empty is what the first version did, and it does not work: `execve` with a
-/// cleared environ resolves a bare program name against `confstr(_CS_PATH)`, and
-/// every vendor CLI worth acquiring from (a cloud CLI, a secrets-store CLI) reads
-/// `$HOME` to find the session cache the probe just decided was there. Passing
-/// the whole host environment is the other extreme, and is how a source quietly
-/// picks up an ambient identity the declaration never mentioned — the accident
-/// the chain exists to prevent.
+/// They are enough to *find and run* a tool, and none of them names an
+/// identity. A source that needs more says so with `credentials`, which is
+/// presented on top of this.
 ///
-/// So: enough to *find and run* a tool, and nothing that names an identity. A
-/// source that needs more says so with `credentials`, which is presented on top
-/// of this.
+/// An empty environment does not work. `execve` with a cleared environment
+/// resolves a bare program name against `confstr(_CS_PATH)`. A cloud CLI or a
+/// secrets-store CLI also reads `$HOME` to find the session cache that the
+/// probe just found. The whole host environment is wrong too: a source could
+/// then use an identity of the host that the declaration never names.
 fn acquire_base_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
-    // `PATH` so the program can be found at all and can find its own libraries;
-    // `HOME` because every vendor CLI keeps its session under it, which is what
-    // the probe just decided was there; `TMPDIR` because some refuse to start
-    // without one; `LANG`/`LC_ALL` so a CLI that formats its output formats it
-    // the same way twice; `TERM` because one that finds none behaves better than
-    // one that guesses.
+    // - `PATH`: to find the program, and for the program to find its own tools.
+    // - `HOME`: every vendor CLI keeps its session under it.
+    // - `TMPDIR`: some CLIs refuse to start without one.
+    // - `LANG`, `LC_ALL`: a CLI then formats its output the same way each time.
+    // - `TERM`: a CLI then does not have to guess the terminal.
     const ALLOWED: &[&str] = &["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "TERM"];
     ALLOWED
         .iter()
@@ -7429,8 +7527,8 @@ fn acquire_base_env() -> Vec<(std::ffi::OsString, std::ffi::OsString)> {
 }
 
 /// A credential command's environment: `base`, then the kept sandbox's
-/// `transitive` env over it (what the tools hand down, as a target's tools
-/// would), then the source's own `env` over both. Each name appears once.
+/// `transitive` env over it (what the tools give their user, as for a
+/// target), then the source's own `env` over both. Each name appears once.
 fn layer_env(
     base: Vec<(std::ffi::OsString, std::ffi::OsString)>,
     sandbox: Option<&crate::engine::credential_sandbox::KeptSandbox>,
@@ -7450,8 +7548,8 @@ fn layer_env(
         .collect()
 }
 
-/// Put the kept sandbox's tools first on `env`'s `PATH`, keeping the rest of
-/// it as it was, in raw bytes.
+/// Put the kept sandbox's tools first on `env`'s `PATH`. The rest of `PATH`
+/// keeps its raw bytes.
 fn set_tools_path(
     env: &mut Vec<(std::ffi::OsString, std::ffi::OsString)>,
     sandbox: &crate::engine::credential_sandbox::KeptSandbox,
@@ -7465,20 +7563,21 @@ fn set_tools_path(
 
 /// The part of a source declaration that decides which material it yields.
 ///
-/// The **whole** declaration, not just its `kind`. Two `exec` sources running one
-/// command under different `when`s serialize their kinds identically, and keying
-/// on that alone would let a build under `when = "env:STAGING"` be served the
-/// entry a build under `when = "env:PROD"` wrote — which is a build acting as the
-/// wrong principal, the one thing this key exists to prevent.
+/// It is the **whole** declaration, not just its `kind`. Two `exec` sources that
+/// run one command under different `when`s serialize to the same kind. With a key
+/// on the kind alone, a build under `when = "env:STAGING"` could get the entry
+/// that a build under `when = "env:PROD"` wrote, and act as the wrong principal.
 ///
-/// An `exec` source's `env` is keyed **rendered** as well: `${workspace}` is
-/// the same text in every checkout, and two checkouts sharing one heph home
-/// whose commands read two different `TOOL_CONFIG`s must not share
-/// material. A source with no `env` keeps the bare declaration as its key, so
-/// its cached material outlives the field's introduction. What the command
-/// reads from those files is not keyed, as a CLI's `~/.tool/config` never was. A
-/// tools source's `run` is keyed rendered too, for the same reason, when
-/// rendering changes it.
+/// The key also holds an `exec` source's **rendered** `env`. `${workspace}` is
+/// the same text in every checkout, but two checkouts can share one heph home
+/// while their commands read two different `TOOL_CONFIG`s. They must not share
+/// material. A tools source's `run` is keyed rendered too, for the same reason,
+/// when rendering changes it.
+///
+/// A source with no `env` has the bare declaration as its key, so material that
+/// heph stored before the field existed stays valid. What the command reads from
+/// the files that `env` names is not keyed, and neither is a CLI's
+/// `~/.tool/config`.
 fn source_config_key(source: &SourceDecl, root: &Path) -> anyhow::Result<String> {
     let mut key = serde_json::to_string(source).context("serialize the source declaration")?;
     let env = source_env(source, root)?;
@@ -7493,18 +7592,23 @@ fn source_config_key(source: &SourceDecl, root: &Path) -> anyhow::Result<String>
     Ok(key)
 }
 
-/// [`source_config_key`] for a source whose target is a producer `P`: the
-/// declaration naming `P`, then `P`'s driver and definition hash.
+/// [`source_config_key`] for a source whose target is a producer: the
+/// declaration that names the producer, then the producer's driver and
+/// definition hash.
 ///
-/// `P`'s definition is to a producer what the command is to an `exec`
-/// source: edit it to fetch another role and the entry the old definition
-/// filed must not be served. Its **definition** hash, not its input hash:
-/// what `P` reads (its sources, its deps' outputs), and where it reads each,
-/// need not move it. An `exec` or `bash` def hash holds the names of
-/// the dep groups only. Both are [`producer_inputs_part`]'s, so the two parts
-/// are only sound together. A delegation keeps the
-/// bare declaration, and its key folds `delegate:<key>`, the delegated
-/// credential's own key, which covers its sources and its `env_digest`.
+/// A producer's definition is what the command is to an `exec` source. After an
+/// edit that makes it fetch another role, the entry stored under the old
+/// definition must not be served.
+///
+/// This is the **definition** hash, not the input hash. It need not change with
+/// what the producer reads (its sources, its deps' outputs) or with where it
+/// reads each: an `exec` or `bash` def hash holds only the names of the dep
+/// groups. [`producer_inputs_part`] covers both, so the two parts are only sound
+/// together.
+///
+/// A delegation keeps the bare declaration. Its key folds in `delegate:<key>`,
+/// the delegated credential's own key, which covers its sources and its
+/// `env_digest`.
 fn producer_config_key(mut config: String, driver: &str, def_hash: &[u8]) -> String {
     config.push_str("\nproducer:");
     config.push_str(driver);
@@ -7513,24 +7617,32 @@ fn producer_config_key(mut config: String, driver: &str, def_hash: &[u8]) -> Str
     config
 }
 
-/// [`source_config_key`], for the golden keys a test crate outside this one
-/// pins (the vendor plugins' functions and presets): a pinned key is only
-/// worth anything computed by the code the store keys with.
+/// [`source_config_key`], for the golden keys that a test crate outside this
+/// one pins (the vendor plugins' functions and presets). A pinned key proves
+/// something only when the code that keys the store computes it.
 #[cfg(any(test, feature = "test-support"))]
 pub fn source_config_key_for_tests(source: &SourceDecl, root: &Path) -> anyhow::Result<String> {
     source_config_key(source, root)
 }
 
-/// The store key of material a component source yields, and of a producer's
-/// whose closure uses no credential and that has no hashed input: the
-/// address, the source's configuration ([`source_config_key`]) and the keys
-/// of the chain it was acquired under, those of the credentials the source
-/// names last, in the order they were acquired, then the sign-in
-/// `generation` of a source that signs in itself, then the `pass_env` parent
-/// of a source passing host variables to its command
-/// ([`Engine::pass_env_parent`]). A source with neither (`None`, `None`)
-/// keys as it always did. What acquisition files it under and what
-/// [`Engine::store_key_prediction`] computes, so the two cannot drift.
+/// The store key of the material that a component source yields. It is also the
+/// key of a producer's material, when the producer has no hashed input and its
+/// closure uses no credential.
+///
+/// The key holds, in this order:
+///
+/// - the address;
+/// - the source's configuration ([`source_config_key`]);
+/// - the keys of the chain it was acquired under, in the order they were
+///   acquired. Those of the credentials that the source names come last;
+/// - the sign-in `generation` of a source that signs in itself;
+/// - the `pass_env` parent of a source that passes host variables to its
+///   command ([`Engine::pass_env_parent`]).
+///
+/// A source with neither of the last two (`None`, `None`) has the key that
+/// older versions of heph stored its material under. Acquisition and
+/// [`Engine::store_key_prediction`] both use this function, so their keys are
+/// the same.
 fn chain_key(
     addr: &Addr,
     config: &str,
@@ -7548,55 +7660,58 @@ fn chain_key(
     crate::engine::credential_store::resolution_key(&addr.format(), config, &parents)
 }
 
-/// What [`Engine::store_key_prediction`] can tell, with nothing acquired,
-/// built or run, of the store key a run acquiring a credential through one
-/// source files its material under.
+/// The store key under which a run would store the material of a credential
+/// acquired through one source, as far as [`Engine::store_key_prediction`] can
+/// tell. It acquires, builds and runs nothing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StoreKeyPrediction {
     /// The key. `parents` are the credentials the source names, in
-    /// declaration order: each one's key is folded in, computed as acquiring
-    /// it keys it, through the source its own chain walk chooses here.
+    /// declaration order. The key of each is folded in. It is computed as
+    /// an acquisition computes it, through the source that the parent's own
+    /// chain walk chooses here.
     ///
-    /// Exact unless one of them, or one up its chain, yields material derived
-    /// from host environment values (D22): acquiring it folds a digest of
-    /// those values into its key, which only acquiring it gives, and nothing
-    /// is then filed under this key.
+    /// The key is exact, with one exception: one of the parents, or a
+    /// credential up its chain, yields material derived from host environment
+    /// values. Its acquisition folds a digest of those values into its key,
+    /// and only the acquisition gives that digest. Nothing is then stored
+    /// under the key given here.
     Known { key: String, parents: Vec<Addr> },
     /// The store is neither read nor written for it: a credential it is
     /// derived from declares `persist = False`.
     NotStored,
-    /// Known only by acquiring, reading or running `parents`, which
-    /// `heph auth` status and explain never do: the target the source names
-    /// (a delegation or a producer, what its material is derived under is
-    /// known once the target is read or run), or each credential the source
-    /// names whose own key is unknown here (its chosen source is a target,
-    /// none of its sources applies, its walk failed, or it closes a loop).
+    /// The key is known only after `parents` are acquired, read or run, which
+    /// `heph auth` status and explain never do. `parents` is one of:
+    ///
+    /// - the target that the source names (a delegation or a producer). Only
+    ///   once it is read or run is it known what its material is derived from;
+    /// - each credential that the source names whose own key is unknown here:
+    ///   its chosen source is a target, none of its sources applies, its walk
+    ///   failed, or it closes a loop.
     Unknown { parents: Vec<Addr> },
 }
 
 /// What [`Engine::stored_hit`] finds in the credential store.
 #[derive(Debug)]
 pub enum StoreLookup {
-    /// The entry a run acquiring the credential through the source would be
-    /// handed instead of running it.
+    /// The entry that a run would use instead of running the source.
     Hit(crate::engine::credential_store::Hit),
-    /// Nothing a run would be handed: no usable entry under the key, and,
-    /// when the key depends on another credential, no usable entry for this
-    /// credential at all. Also a key the store is never read under
-    /// ([`StoreKeyPrediction::NotStored`]).
+    /// Nothing that a run would use. There is no usable entry under the key.
+    /// When the key depends on another credential, there is no usable entry
+    /// for this credential at all. This is also the answer when the store is
+    /// never read for it ([`StoreKeyPrediction::NotStored`]).
     Nothing,
     /// The store holds usable material for the credential, but not under the
-    /// key computed here, or the key could not be computed: it depends on
-    /// `parents` ([`StoreKeyPrediction`]), so whether a run would be handed
-    /// that material is known only by acquiring them.
+    /// key computed here, or the key could not be computed. The key depends on
+    /// `parents` ([`StoreKeyPrediction`]), so only acquiring them tells whether
+    /// a run would use that material.
     DependsOn { parents: Vec<Addr> },
 }
 
 impl Engine {
-    /// The store key a run's acquisition of `addr` through `source`, with
-    /// nothing up the chain (a credential a target names), files its
-    /// material under: for `heph auth status` and `explain`, which read the
-    /// store and acquire nothing. `None` unless the prediction is
+    /// The store key under which a run stores the material of `addr` acquired
+    /// through `source`, with nothing up the chain (a credential that a target
+    /// names). It is for `heph auth status` and `explain`, which read the store
+    /// and acquire nothing. `None` unless the prediction is
     /// [`StoreKeyPrediction::Known`].
     pub async fn stored_key(
         self: &Arc<Self>,
@@ -7610,24 +7725,29 @@ impl Engine {
         })
     }
 
-    /// [`stored_key`](Self::stored_key), saying why when it has no key.
+    /// Like [`stored_key`](Self::stored_key), but says why when there is no key.
     ///
-    /// Computed by what acquisition keys with ([`source_config_key`],
-    /// [`chain_key`]), so it moves when they do. A credential the source
-    /// names is keyed as acquiring it keys it: its declaration read, its
-    /// chain walked (probes only, as `status` and `explain` walk the
-    /// credential itself) and the chosen source's key computed the same way,
-    /// under the keys of those named before it. A source that signs in
-    /// itself, at any level, folds in its state's generation as a run reads
-    /// it, and one passing host variables to its command (`pass_env`), at
-    /// any level, what it passes from this environment
-    /// ([`pass_env_parent`](Self::pass_env_parent)). Nothing is acquired.
+    /// Acquisition computes its key with the same functions
+    /// ([`source_config_key`], [`chain_key`]). Nothing is acquired here.
     ///
-    /// Material a source derived from host environment values (D22) is never
-    /// stored, so this key finds nothing for it, as a run's store lookup
-    /// does not. The source itself signing in itself and signed out is the
-    /// run's [`AuthRequiredError`]; a credential it names that is is
-    /// [`StoreKeyPrediction::Unknown`].
+    /// - A credential that the source names has the key that its acquisition
+    ///   would give it. Its declaration is read and its chain is walked (probes
+    ///   only, as `status` and `explain` do for the credential itself). The key
+    ///   of the chosen source is computed the same way, under the keys of the
+    ///   credentials named before it.
+    /// - A source that signs in itself, at any level, folds in the generation of
+    ///   its state, as a run reads it.
+    /// - A source that passes host variables to its command (`pass_env`), at any
+    ///   level, folds in what it passes from this environment
+    ///   ([`pass_env_parent`](Self::pass_env_parent)).
+    ///
+    /// Material that a source derives from host environment values is never
+    /// stored. So this key finds nothing for it, and neither does a run's store
+    /// lookup.
+    ///
+    /// When `source` signs in itself and is signed out, this fails with the
+    /// run's [`AuthRequiredError`]. When that is true of a credential it names,
+    /// the answer is [`StoreKeyPrediction::Unknown`].
     pub async fn store_key_prediction(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -7664,8 +7784,8 @@ impl Engine {
         let mut memory_only = false;
         for cred in &source.credentials {
             let cred_addr = self.parse_credential_addr(cred, addr)?;
-            // Past an unknown key, those after it are acquired under a chain
-            // this cannot give either; each is still read, for `persist`.
+            // After an unknown key, the chain of the later ones is unknown too.
+            // Each is still read, for its `persist`.
             match self
                 .predict_credential_key(rs, &cred_addr, &visited, &keys)
                 .await
@@ -7680,8 +7800,8 @@ impl Engine {
             }
             parents.push(cred_addr);
         }
-        // What is derived from memory-only material is memory-only, whatever
-        // its key: a run reads no entry for it.
+        // What is derived from memory-only material is memory-only too,
+        // whatever its key. A run reads no entry for it.
         if memory_only {
             return Ok(StoreKeyPrediction::NotStored);
         }
@@ -7690,10 +7810,10 @@ impl Engine {
         }
         let config = source_config_key(source, &self.cfg.root)
             .with_context(|| format!("credential {addr} via {}", source.label()))?;
-        // A source that signs in itself keys under the generation a run reads
-        // (I-S7). Signed out is an `AuthRequiredError`: the caller's for the
-        // source it asked about, `Unknown` for a credential that one names
-        // (the loop above).
+        // A source that signs in itself has the generation that a run reads in
+        // its key. When it is signed out, this is an `AuthRequiredError`. The
+        // caller gets it for the source it asked about. For a credential that
+        // the source names, the loop above turns it into `Unknown`.
         let sign_in = self.source_sign_in(rs, source).await?;
         let generation = self
             .signed_in_generation(rs, addr, source, sign_in.as_ref())
@@ -7710,9 +7830,9 @@ impl Engine {
         })
     }
 
-    /// The key acquiring credential `addr` under a chain that visited
-    /// `visited` and holds `chain_keys` is handed: its declaration read and
-    /// its chain walked as a run's acquisition does, nothing acquired.
+    /// The key that an acquisition of credential `addr` would get, under a
+    /// chain that visited `visited` and holds `chain_keys`. This reads the
+    /// declaration and walks the chain as a run does, and acquires nothing.
     async fn predict_credential_key(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -7747,14 +7867,14 @@ impl Engine {
             .await
     }
 
-    /// The store entry a run acquiring `addr` through `source` would be
-    /// handed instead of running it, looked up under the key
-    /// [`store_key_prediction`](Self::store_key_prediction) gives, as a run
-    /// looks it up; or, when there is none there and the key depends on
-    /// another credential, whether the store holds this one's material under
-    /// some other key ([`StoreLookup::DependsOn`]). No entry is chosen by
-    /// address: one filed under another parent's key is never reported as
-    /// the one a run would be handed.
+    /// The store entry that a run would use for `addr` instead of running
+    /// `source`. It is looked up as a run does it, under the key that
+    /// [`store_key_prediction`](Self::store_key_prediction) gives.
+    ///
+    /// When there is none and the key depends on another credential, this says
+    /// whether the store holds material of `addr` under some other key
+    /// ([`StoreLookup::DependsOn`]). It never reports such an entry as the one
+    /// that a run would use.
     pub async fn stored_hit(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -7784,16 +7904,14 @@ impl Engine {
 }
 
 /// Where a run's presented credential files go: beside the workspace directory,
-/// never inside it. See the module docs — output collection walks the workspace
-/// directory and packs every regular file it finds.
+/// never inside it. Output collection walks the workspace directory and packs
+/// every regular file it finds.
 pub fn credential_dir(sandbox_dir: &Path) -> PathBuf {
     sandbox_dir.join(".heph").join("auth")
 }
 
-/// One path component per credential, from its *full* address.
-///
-/// The address rather than the name, so two credentials called `cloud` in different
-/// packages cannot collide.
+/// One path component per credential, from its *full* address. With the name
+/// alone, two credentials called `cloud` in different packages would collide.
 fn sanitize_addr(addr: &Addr) -> String {
     addr.format()
         .chars()
@@ -7807,32 +7925,31 @@ fn sanitize_addr(addr: &Addr) -> String {
         .collect()
 }
 
-/// Read a host environment variable, treating empty as unset.
+/// Read a host environment variable. An empty one counts as unset.
 ///
-/// Empty-as-unset because CI systems routinely export a variable with no value
-/// for a secret that was not configured, and treating that as "present" makes a
-/// probe pick a source that cannot possibly work.
+/// CI systems often export a variable with no value for a secret that is not
+/// configured. If that counted as set, a probe would pick a source that cannot
+/// work.
 fn host_env(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.is_empty())
 }
 
-/// A credential's declaration as a fetch reads it. Every fetch-time reader
-/// (the walk, the acquire, `heph auth`) goes through here, so they all see
-/// one chain; a source names its identity-token provider, so nothing about
-/// the host picks one.
+/// A credential's declaration as a fetch reads it. The walk, the acquire and
+/// `heph auth` all read it through here, so they see one chain. A source names
+/// its identity-token provider, so nothing about the host picks one.
 pub fn parse_for_fetch(spec: &hplugin::provider::TargetSpec) -> anyhow::Result<CredentialDef> {
     parse_declaration(spec)
 }
 
-/// How long a source's probe may take before it fails the walk (I8, O11,
-/// [`ProbeTimedOut`]). Long enough for a runner's first preparation in a
-/// request, short enough that a hung probe never stalls the chain.
+/// How long a source's probe may take before it fails the walk
+/// ([`ProbeTimedOut`]). This is enough for a runner's first preparation in a
+/// request, and it keeps a hung probe from blocking the chain.
 pub const PROBE_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
-/// A probe, bounded: one that does not answer within `bound` is a
-/// [`ProbeTimedOut`] naming the source and the bound, never a skip. Dropping
-/// the future stops a host-run command (its cancel token), not a blocking
-/// body (D25).
+/// Run a probe for at most `bound`. One that does not answer in time is a
+/// [`ProbeTimedOut`] that names the source and the bound, never a skip.
+/// Dropping the future stops a command that the host runs, through its cancel
+/// token. It does not stop blocking code in the probe.
 pub(crate) async fn bounded_probe(
     addr: &Addr,
     source: &SourceDecl,
@@ -7852,17 +7969,17 @@ pub(crate) async fn bounded_probe(
     }
 }
 
-/// A failed credential command's stderr, scrubbed of whatever its stdout
-/// holds, of `request`'s values and of the material this process holds, before
-/// the tail is kept (D35). A command names the token that lapsed, say, which
-/// heph got from it earlier.
+/// A failed credential command's stderr, scrubbed before its tail is kept. It
+/// loses every value that the command's stdout holds, `request`'s values and
+/// the material this process holds. A command can print a token that heph got
+/// from it earlier, for example to say that the token expired.
 ///
-/// The command failed, so its stdout was never made into material, and
-/// what it would have been is unknown: a mapping can fail on a document it
-/// half printed. So every value stdout holds is scrubbed: each string and
-/// number in it when it is JSON, else the whole text and each of its lines.
-/// A value under [`REDACT_MIN_LEN`](hplugin::driver::REDACT_MIN_LEN) is
-/// left, as everywhere.
+/// The command failed, so its stdout never became material, and heph cannot
+/// tell which part of it is secret. A command can fail after it printed half a
+/// document. So every value in stdout is scrubbed: each string and number when
+/// stdout is JSON, otherwise the whole text and each of its lines. A value
+/// shorter than [`REDACT_MIN_LEN`](hplugin::driver::REDACT_MIN_LEN) stays, as
+/// everywhere.
 fn scrubbed_stderr(
     stderr: &[u8],
     stdout: &[u8],
@@ -7894,9 +8011,9 @@ fn scrubbed_stderr(
     scrub.apply(&stderr).into_owned()
 }
 
-/// The host side of a source's context: the environment, the program lookup
-/// and `run_command` through the exec runner, with the source's nested
-/// credentials presented (D25).
+/// The host side of a source's context during its probe: the environment, the
+/// program lookup and the source's sign-in state. Its `run_command` always
+/// fails: a source runs its command in its flight ([`FlightSourceCtx`]).
 struct EngineSourceCtx<'a> {
     engine: &'a Arc<Engine>,
     rs: &'a Arc<RequestState>,
@@ -7905,20 +8022,21 @@ struct EngineSourceCtx<'a> {
     /// The runners the walk resolved: `resolves` adds the one it names, and
     /// `run_command` runs only under one of them.
     runners: &'a WalkRunners,
-    /// The source's sign-in, for a source that signs in itself: its state.
-    /// `None` keeps no state.
+    /// The sign-in of a source that signs in itself, which holds its state.
+    /// With `None`, the source keeps no state.
     sign_in: Option<&'a SourceSignIn>,
 }
 
-/// A source context's state calls, over the source's sign-in: the probe's
-/// context and a flight's answer them alike.
+/// A source context's state calls, over the source's sign-in. The context of a
+/// probe and that of a flight both use it, so they give the same answers.
 struct SourceStateAccess<'a> {
     source: &'a SourceDecl,
     sign_in: Option<&'a SourceSignIn>,
 }
 
 impl SourceStateAccess<'_> {
-    /// The state a state call names, or why there is none.
+    /// The source's state, or an error that says why there is none. `what` is
+    /// the call that needs it.
     fn state(&self, what: &str) -> anyhow::Result<crate::engine::credential_state::SignInState> {
         self.sign_in.map(|s| s.state.clone()).ok_or_else(|| {
             anyhow::anyhow!(
@@ -7946,9 +8064,9 @@ impl SourceStateAccess<'_> {
         hcore::blocking::run(move || state.remove(&rel)).await
     }
 
-    /// The stored answer only: a variable is read by `heph auth login`
-    /// alone (I-S5). Only in a scope the sign-in declares: the material
-    /// read from it is keyed on that scope's generation.
+    /// The stored answer only: `heph auth login` alone reads a variable. The
+    /// scope must be one that the sign-in declares, because the material is
+    /// keyed on the generations of the declared scopes.
     async fn choice(&self, id: &str, scope: &str) -> anyhow::Result<Option<String>> {
         let state = self.state("choice")?;
         if let Some(sign_in) = self.sign_in {
@@ -7987,10 +8105,10 @@ impl SourceContext for EngineSourceCtx<'_> {
     }
 
     /// With `tools` on the declaration, `program` is looked up only in the
-    /// staged tools, at the fetch: the probe asks whether every tool's def
-    /// resolves and builds none of them (I8). The host's PATH (or a runner's)
-    /// is never asked, so a host binary of the same name never makes the
-    /// source apply.
+    /// staged tools, when the source runs. The probe checks that the def of
+    /// every tool resolves, and builds none of them. It never looks at the
+    /// `PATH` of the host or of a runner, so a host binary of the same name
+    /// never makes the source apply.
     async fn resolves(
         &self,
         program: &str,
@@ -8036,39 +8154,40 @@ impl SourceContext for EngineSourceCtx<'_> {
     }
 }
 
-/// How many times a fetch goes round when a nested credential lapses between
-/// B and its flight, as the admission lapse rule does.
+/// How many times a fetch starts again when a nested credential lapses between
+/// the walk and the flight. A lapse during admission has the same limit.
 const LAPSE_ROUNDS: usize = 3;
 
-/// Test-only: what a producer flight runs before `execute(P)`.
+/// Test-only: what a producer flight runs before it executes the producer.
 #[cfg(any(test, feature = "test-support"))]
 pub type ProducerFlightHook = Arc<
     dyn Fn(Arc<Engine>, Arc<RequestState>) -> futures::future::BoxFuture<'static, ()> + Send + Sync,
 >;
 
-/// Past the source's own `timeout`, how long heph waits for a command to
-/// report its own timeout before it stops the source itself (D-W13).
+/// After the source's own `timeout`, how long heph waits for a command to
+/// report its own timeout before heph stops the source.
 const SOURCE_BOUND_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// heph's bound on one run of a source that runs no command of its own
-/// (D-W13): the source reports no timeout, so the engine sets one.
+/// The engine's bound on one run of a source that runs no command of its own.
+/// Such a source reports no timeout, so the engine sets one.
 const SOURCE_DEFAULT_BOUND: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
-/// Who started a flight: what it publishes to the cell with.
+/// Who started a flight. It decides how the flight publishes to the cell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Origin {
     Fetch,
     Refresh,
 }
 
-/// What phase B resolved for one credential under one chain: the source, its
-/// resolution key, and everything the source run needs, so phase C reaches no
-/// engine edge. It holds no material and no `EResult`.
+/// What the walk resolved for one credential under one chain: the source, its
+/// resolution key, and everything that the source run needs. So the flight
+/// needs no engine edge. This holds no material and no `EResult`.
 ///
-/// The material it produced keeps it ([`Acquired::kept`]), so a refresh
-/// re-runs it without walking; it lives as long as that material is held (a
-/// cell, a helper socket's entry). Nested credentials keep their own, so the
-/// resolutions form a DAG: a loop is refused before any resolution exists.
+/// The material it produced keeps it ([`Acquired::kept`]), so a refresh runs
+/// the source again without a walk. It lives as long as something holds that
+/// material (a cell, a helper socket's entry). Nested credentials keep their
+/// own resolutions. These form a DAG, because a loop is refused before any
+/// resolution exists.
 pub(crate) struct Resolution {
     def: Arc<CredentialDef>,
     index: usize,
@@ -8077,10 +8196,10 @@ pub(crate) struct Resolution {
     nested: Vec<NestedDecl>,
     runners: Arc<WalkRunners>,
     run: SourceRun,
-    /// What the material is derived under ([`Acquired::derived_from`]),
-    /// settled: walked in B with the parents the key folds.
+    /// What the material is derived from ([`Acquired::derived_from`]). It is
+    /// final: the walk found it with the parents that the key folds in.
     derived_from: Arc<[String]>,
-    /// `persist = False` on the credential or up what it is derived from
+    /// `persist = False` on the credential or on one it is derived from
     /// ([`Acquired::memory_only`]): the store is neither read nor written.
     memory_only: bool,
 }
@@ -8118,7 +8237,7 @@ impl Resolution {
     }
 }
 
-/// One of a source's own credentials, as B resolved it.
+/// One of a source's own credentials, as the walk resolved it.
 struct NestedDecl {
     addr: Addr,
     /// The chain it was acquired under.
@@ -8128,8 +8247,8 @@ struct NestedDecl {
     flight_key: String,
     /// The source it came from, in its own chain.
     index: usize,
-    /// The resolution that produced it, which a refresh of this source
-    /// starts the nested credential's own refresh from.
+    /// The resolution that produced it. A refresh of this source starts the
+    /// nested credential's own refresh from it.
     kept: Option<Arc<Resolution>>,
     def: Arc<CredentialDef>,
     deferred: BTreeMap<String, String>,
@@ -8142,15 +8261,15 @@ struct NestedDecl {
 /// [`Acquired::env_derived`].
 #[derive(Debug, Clone, Copy)]
 enum Derived {
-    /// From its source alone: env-derived only through its own
+    /// From its source alone. It is env-derived only through its own
     /// `env_digest`.
     Own,
     /// From a delegate whose material is env-derived, or a producer whose
     /// dependency closure used env-derived material.
     Env,
-    /// From a producer whose run held another identity of one of its
-    /// credentials than the key it is filed under names: not written, so
-    /// that key never serves it to a run holding the identity it names.
+    /// From a producer whose run held, for one of its credentials, another
+    /// identity than its key names. It is not written. Otherwise that key would
+    /// serve it to a run that holds the identity it names.
     Diverged,
 }
 
@@ -8158,22 +8277,22 @@ enum Derived {
 /// acquired them ([`Engine::producer_closure`]).
 #[derive(Debug, Default)]
 struct ProducerClosure {
-    /// A [`producer_credential_parent`] for each, by address: beside the
-    /// chain's keys in the producer's resolution key.
+    /// A [`producer_credential_parent`] for each, by address. They are in the
+    /// producer's resolution key, beside the chain's keys.
     parents: Vec<String>,
-    /// Whether any of them is env-derived (D22): the producer's material is
-    /// then env-derived too, and never written.
+    /// Whether any of them is env-derived. The producer's material is then
+    /// env-derived too, and never written.
     env_derived: bool,
-    /// Whether any of them is memory-only ([`Acquired::memory_only`]): the
+    /// Whether any of them is memory-only ([`Acquired::memory_only`]). The
     /// producer's material is then memory-only too.
     memory_only: bool,
-    /// Each of them and what each was derived under: forgetting any of them
-    /// forgets the producer's material.
+    /// Each of them and what each was derived from. When any of them is
+    /// forgotten, the producer's material is too.
     derived_from: Vec<String>,
-    /// The key each was acquired under, by address: the identity the
-    /// producer's key names, which its run is checked against. Which target
-    /// uses it, and how it is presented, are declarations: they cannot change
-    /// between the key and the run, so there is nothing to check of them.
+    /// The key each was acquired under, by address. This is the identity that
+    /// the producer's key names, and the producer's run is checked against it.
+    /// Which target uses it, and how it is presented, are declarations. They
+    /// cannot change between the key and the run, so they are not checked.
     keyed: BTreeMap<String, String>,
 }
 
@@ -8190,26 +8309,28 @@ pub(crate) struct ClosureCredential {
 struct CredentialUse {
     /// The target that names it.
     consumer: String,
-    /// Its index among the credentials that target names, which the run can
-    /// see: their `PATH` directories come in this order
+    /// Its index among the credentials that the target names. The run can see
+    /// it: their `PATH` directories come in this order
     /// ([`CredentialMount::path_prefix`]).
     position: usize,
-    /// The id the target's driver gave the input: what tells two credential
+    /// The id that the target's driver gave the input. It tells two credential
     /// options of one driver apart.
     origin_id: String,
 }
 
-/// The parent a producer's key folds for credential `cred`, acquired under
-/// `key`, which its dependency closure uses:
-/// `producer-credential:<addr>:<key>:<digest>`, the digest over how it is
-/// presented (`present`, as declared) and each of its `uses`.
+/// The parent that a producer's key folds in for credential `cred`, acquired
+/// under `key`, which its dependency closure uses:
+/// `producer-credential:<addr>:<key>:<digest>`. The digest covers how the
+/// credential is presented (`present`, as declared) and each of its `uses`.
 ///
-/// No def hash holds a target's `credentials`, so which target acts as which
-/// identity is bound here alone: without the uses, a producer and its dep
-/// trading credentials would keep the key and be served what the other
-/// arrangement minted. The uses are hashed sorted, so the order the walk met
-/// them in does not reach the key, and every field is length-prefixed, so no
-/// two lists of uses write the same bytes.
+/// No def hash holds a target's `credentials`, so only this says which target
+/// acts as which identity. Without the uses, a producer and its dep could swap
+/// credentials and keep the key. They would then get the material that the
+/// other arrangement produced.
+///
+/// The uses are hashed sorted, so the order in which the walk met them does not
+/// reach the key. Every field is length-prefixed, so no two lists of uses write
+/// the same bytes.
 fn producer_credential_parent(
     cred: &Addr,
     key: &str,
@@ -8242,19 +8363,19 @@ fn producer_credential_parent(
     )
 }
 
-/// What phase C runs.
+/// What the flight runs.
 enum SourceRun {
     /// A source component's `acquire`: a command flight.
     Component {
         kind: Arc<dyn CredentialSource>,
         config: serde_json::Value,
-        /// The source's sign-in, for a source that signs in itself: the
-        /// state its context reads and writes, and what it passes through.
+        /// The sign-in of a source that signs in itself: the state that its
+        /// context reads and writes, and the host variables it passes.
         sign_in: Option<Arc<SourceSignIn>>,
     },
-    /// Another credential's material. `delegate` is the key its material
-    /// carried when the walk resolved it, which the delegating credential's
-    /// key folds as `delegate:<key>`.
+    /// Another credential's material. `delegate` is the key that its material
+    /// had when the walk resolved it. The delegating credential's key folds it
+    /// in as `delegate:<key>`.
     Delegated {
         target: Addr,
         chain: Chain,
@@ -8262,11 +8383,14 @@ enum SourceRun {
         /// The delegate's material is memory-only ([`Acquired::memory_only`]).
         memory_only: bool,
     },
-    /// A producer target's outputs: a producer flight. `closure` is what
-    /// its dependency closure used, and `inputs` the `producer-inputs:<digest>`
-    /// of what its hashed inputs hold (none without any), which its key folds.
-    /// P's `hashin` is not here: phase C computes it only when the store has
-    /// nothing under the key, so a store hit runs none of P's uncached deps.
+    /// A producer target's outputs: a producer flight. The key folds in two
+    /// things: `closure`, the credentials that its dependency closure uses, and
+    /// `inputs`, the `producer-inputs:<digest>` of what its hashed inputs hold
+    /// (`None` when it has no hashed input).
+    ///
+    /// The producer's `hashin` is not here. The flight computes it only when
+    /// the store has nothing under the key, so a store hit runs none of the
+    /// producer's uncached deps.
     Producer {
         target: Addr,
         spec: Arc<crate::engine::spec::EngineTargetSpec>,
@@ -8276,10 +8400,10 @@ enum SourceRun {
     },
 }
 
-/// What a command flight holds of the engine: no `new_state`, no
-/// `result_addr`, no `RequestState` (I-W1). The engine itself is borrowed
-/// only for synchronous calls, so a flight never keeps it alive across an
-/// await, and the engine's drop cancels `token`.
+/// What a command flight holds of the engine. It has no `RequestState`, and it
+/// calls neither `new_state` nor `result_addr`. It borrows the engine itself
+/// only for synchronous calls, so a flight never keeps the engine alive across
+/// an await. The engine's drop cancels `token`.
 #[derive(Clone)]
 struct FlightEngine {
     engine: std::sync::Weak<Engine>,
@@ -8287,14 +8411,15 @@ struct FlightEngine {
     lock: Arc<CredentialLock>,
     home: PathBuf,
     root: PathBuf,
-    /// Every registered material kind (G3), for the source's
-    /// [`SourceContext::kinds`]: copied, as the engine is held weakly.
+    /// Every registered material kind, for the source's
+    /// [`SourceContext::kinds`]. It is a copy, because the engine is held
+    /// weakly.
     kinds: Arc<[hplugin::credential::source::MaterialKindDecl]>,
-    /// The engine's presenters: what the flight awaits of a presenter, it
-    /// awaits through these, never holding the engine.
+    /// The engine's presenters. The flight awaits a presenter through these, so
+    /// it does not hold the engine during the wait.
     presenters: Arc<PresenterRegistry>,
-    /// The engine's wall clock: material ages on it, not on the system's,
-    /// so a test that advances it lapses what a flight reads.
+    /// The engine's wall clock. The age of material is measured on it, not on
+    /// the system's clock, so a test can advance it to make material lapse.
     wall_clock: Arc<crate::engine::wall_clock::WallClock>,
 }
 
@@ -8326,45 +8451,49 @@ impl FlightEngine {
     }
 }
 
-/// Whether phase B keys a source that signs in itself under its state's
-/// generation ([`Engine::resolve_source_keyed`]).
+/// Whether the walk folds the generation of the state into the key of a source
+/// that signs in itself ([`Engine::resolve_source_keyed`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GenerationKey {
-    /// Read it (once per request, I-S7) and fold it in; signed out fails.
+    /// Read it, once per request, and fold it in. Fails when signed out.
     Read,
-    /// A sign-in's own commands: not read, not keyed.
+    /// For a sign-in's own commands: neither read nor in the key.
     NotRead,
 }
 
-/// A command flight: its own task, on its own token (§10 A2).
+/// A command flight: its own task, on its own token.
 struct CommandFlight {
     fe: FlightEngine,
     cell: Arc<CredentialCell>,
     addr: Addr,
     res: Arc<Resolution>,
-    /// The source's own credentials, as C took them.
+    /// The source's own credentials, as the flight got them.
     nested: Vec<Acquired>,
-    /// The refreshes of them its command asked for through its helper
-    /// socket, which a failure of the source is put down to (A4).
+    /// The refreshes of them that its command asked for through its helper
+    /// socket. When one gave no material and the source fails, the error
+    /// names that credential.
     answers: Arc<crate::engine::credential_flight::NestedAnswers>,
     origin: Origin,
-    /// The permit a top-level waiter moved in when it created the flight
-    /// (D-W10): held until the command exits, through any detach, or given
-    /// back before a wait on another process's lock and never taken again
-    /// (D-W11, A6). Taking one while holding the lock would make a permit
-    /// holder wait on a permit.
+    /// The permit that a top-level waiter moved in when it created the flight.
+    /// The flight keeps it until the command exits, even after a detach. It
+    /// gives it back before a wait on another process's lock, and never takes
+    /// one again. If it took one while it holds the lock, a lock holder would
+    /// wait for a permit.
     permit: parking_lot::Mutex<Option<tokio::sync::OwnedSemaphorePermit>>,
-    /// What its re-check under the lock may answer with: any usable
-    /// material for a fetch, only material fresher than what it replaces
-    /// for a top-level refresh.
+    /// What the second check, under the lock, may answer with. For a fetch it
+    /// is any usable material. For a top-level refresh it is only material
+    /// fresher than what the refresh replaces.
     want: StoreHit,
     seed: Seed,
 }
 
-/// What one source command runs with ([`Engine::run_flight_command`]): a
-/// command flight's, or a sign-in's, which runs under its state's lock with
-/// what it resolved and took before that lock, no flight-map entry and no
-/// permit (a sign-in is the person's, serialised by that lock).
+/// What one source command runs with ([`Engine::run_flight_command`]). The
+/// command belongs to a command flight or to a sign-in.
+///
+/// A sign-in's command runs under the lock of the sign-in's state, with what
+/// the sign-in resolved and acquired before it took that lock. It has no entry
+/// in the flight map and no permit: a person runs a sign-in, and that lock
+/// allows one at a time.
 #[derive(Clone, Copy)]
 struct CommandRun<'a> {
     fe: &'a FlightEngine,
@@ -8374,7 +8503,7 @@ struct CommandRun<'a> {
     nested: &'a [Acquired],
     /// The refreshes of them its command asks for through its helper socket.
     answers: &'a Arc<crate::engine::credential_flight::NestedAnswers>,
-    /// The command is a sign-in's: its helper socket refreshes nothing
+    /// The command is a sign-in's, so its helper socket refreshes nothing
     /// ([`CannotRefresh::DuringSignIn`]).
     sign_in: bool,
     /// Stops the command.
@@ -8382,9 +8511,9 @@ struct CommandRun<'a> {
 }
 
 impl CommandRun<'_> {
-    /// Whether `program` resolves for `source`'s command: on the host, or
-    /// under a runner B prepared (never one prepared here, which would be a
-    /// build inside a command).
+    /// Whether `program` resolves for `source`'s command, on the host or under
+    /// a runner that the walk prepared. This never prepares a runner itself,
+    /// because that would be a build inside a command.
     async fn resolves(
         &self,
         source: &SourceDecl,
@@ -8464,9 +8593,10 @@ impl CommandFlight {
             anyhow::bail!("credential {addr}: a command flight for a source that runs no command");
         };
 
-        // Before the lock, so no presenter is waited on under it. An error
-        // among them is `finish_acquired`'s to return. Its last waiter leaving
-        // ends the wait, as it ends the one for the lock.
+        // This is before the lock, so the flight waits for no presenter while
+        // it holds the lock. `finish_acquired` returns any error among them.
+        // The wait ends when the last waiter leaves, as the wait for the lock
+        // does.
         let accepted = tokio::select! {
             biased;
             () = hcore::hasync::Cancellable::cancelled(&self.seed.token) => {
@@ -8475,14 +8605,14 @@ impl CommandFlight {
             a = accepted_by_calls(&self.fe.presenters, &self.res.def, source) => a,
         };
 
-        // Cross-process lock, so two concurrent `heph` invocations do not both
-        // drive an interactive vendor CLI for the same credential.
+        // The cross-process lock: two concurrent `heph` invocations must not
+        // both run an interactive vendor CLI for the same credential.
         self.seed.phase.set(Phase::AwaitingOtherProcess);
         let _guard = match self.fe.lock.try_write(key)? {
             Some(g) => g,
-            // Another process holds it, for as long as its sign-in takes:
-            // wait without a permit (D-W11), so this flight's own waiters
-            // never wait on another process through one.
+            // Another process holds it, for as long as its sign-in takes. So
+            // wait without a permit. Otherwise whoever waits for a permit would
+            // wait for that process too.
             None => {
                 drop(self.permit.lock().take());
                 tokio::select! {
@@ -8494,16 +8624,17 @@ impl CommandFlight {
                 }
             }
         };
-        // Re-check under the lock: the process we waited for may have just
-        // written the entry. A refresh's flight is not answered by the
-        // material it replaces, which a refresh ahead finds still usable.
+        // Check again under the lock, because the process that held it may have
+        // just written the entry. The material that a refresh replaces does not
+        // answer the refresh's flight, although a refresh ahead of the expiry
+        // finds it still usable.
         let now = self.fe.wall_clock.now();
         if let Some(a) = self.cell.answer_under(now, key, self.want) {
             return Ok(a);
         }
-        // Memory-only material is never served from the store: an entry
-        // written before `persist = False` was declared (the option is not in
-        // the key) must not outlive that declaration.
+        // Memory-only material is never served from the store. `persist` is not
+        // in the key, so the store can hold an entry from before the
+        // declaration said `persist = False`. That entry must not be served.
         let hit = if self.res.memory_only {
             None
         } else {
@@ -8514,12 +8645,12 @@ impl CommandFlight {
             self.publish(&a);
             return Ok(a);
         }
-        // I-W6, R-I7, D37: a waiter that found no flight may have missed one
-        // that just failed (its waiters had not read the memory yet when it
-        // left the map, which it did only after recording its failure), or
-        // passed A before that failure was recorded: the remembered failure
-        // is the answer, no source runs again. A first fetch's flight too:
-        // a first fetch takes the memory, at A and here alike.
+        // A remembered failure is the answer, and the source does not run
+        // again. The waiter that created this flight may have missed a flight
+        // that just failed, or checked the cell before that failure was
+        // recorded. A flight records its failure before it leaves the map, so
+        // the failure is visible here. This holds for a first fetch too, which
+        // also reads the remembered failure when it checks the cell.
         if let Some(e) = self
             .cell
             .remembered_source_failure_under(addr, key.to_owned(), self.fe.store())
@@ -8537,9 +8668,10 @@ impl CommandFlight {
             }
         }
 
-        // Killed before it ran (its last waiter left before the task was
-        // first polled, or while it took the lock): no command, no publish.
-        // The waiters of a killed flight are gone or start again from A.
+        // The flight was killed before the source ran: its last waiter left
+        // before the task was first polled, or while it took the lock. So it
+        // runs no command and publishes nothing. The waiters of a killed flight
+        // are gone, or start again from the cell.
         if self.seed.token.is_cancelled() {
             return Err(FlightCancelled.into());
         }
@@ -8568,9 +8700,9 @@ impl CommandFlight {
                 .into())
             }
         };
-        // A4: the source failed while a credential it needs, asked for again
-        // by its command, had no material for it. Typed, so the failure
-        // names that credential rather than only the command's exit.
+        // The source failed, and a credential that its command asked for again
+        // had no material for it. The typed error names that credential, not
+        // only the command's exit.
         let got = got.map_err(|e| match self.answers.unmet() {
             Some((credential, answer)) => {
                 anyhow::Error::new(crate::engine::credential_flight::NestedNotMaterial {
@@ -8581,11 +8713,11 @@ impl CommandFlight {
             }
             None => e,
         });
-        // I-W6: what the D37 memory may keep is decided here, typed, where
-        // the flight still knows who started it and why it ended: only the
-        // source's own failure, in a flight a refresh started, and not a
-        // stop of the flight's own token (a waiter's cancel), unless that
-        // stop was heph's bound on the source (D-W13).
+        // This marks, as a type, the failures that `remembered_failure` may
+        // keep. Only here does the flight still know who started it and why it
+        // ended. Such a failure is the source's own, in a flight that a refresh
+        // started. A stop of the flight's own token (a waiter's cancel) does
+        // not count, unless the engine's bound on the source caused the stop.
         let own = self.origin == Origin::Refresh
             && (!self.seed.token.is_cancelled() || self.seed.token.timed_out());
         let material = match got.map_err(|e| {
@@ -8605,8 +8737,8 @@ impl CommandFlight {
             source_failed(e, addr, source, seen)
         })? {
             SourceAcquired::Material(m) => m,
-            // Typed, never text: the same refusal a stale session gets, so
-            // `heph auth login` is what the error offers.
+            // The same typed error as for a stale session, so it tells the user
+            // to run `heph auth login`.
             SourceAcquired::NeedsLogin { argv, reason } => {
                 return Err(AuthRequiredError {
                     addr: addr.clone(),
@@ -8634,9 +8766,9 @@ impl CommandFlight {
         Ok(acquired)
     }
 
-    /// Publish to the cell, whether or not a waiter is left (D-W12).
+    /// Publish to the cell, whether or not a waiter is left.
     fn publish(&self, acquired: &Acquired) {
-        // Either way only a later expiry replaces the cell's material (R-D6).
+        // In both cases, only a later expiry replaces the cell's material.
         match self.origin {
             Origin::Fetch => {
                 self.cell.set(acquired.clone());
@@ -8648,25 +8780,27 @@ impl CommandFlight {
     }
 }
 
-/// heph's bound on one source run (D-W13): a command-running source's own
-/// timeout plus a grace for it to report its own, or [`SOURCE_DEFAULT_BOUND`].
+/// The engine's bound on one source run. For a source that runs a command, it
+/// is the source's own timeout plus [`SOURCE_BOUND_GRACE`], which lets the
+/// command report its timeout first. Otherwise it is [`SOURCE_DEFAULT_BOUND`].
 fn source_bound(source: &SourceDecl) -> std::time::Duration {
     source.command_timeout().map_or(SOURCE_DEFAULT_BOUND, |t| {
         t.saturating_add(SOURCE_BOUND_GRACE)
     })
 }
 
-/// A source's context inside its command flight: the program lookup and
-/// `run_command` through a runner B prepared, and nothing else (I-W7).
+/// A source's context inside its command flight. The program lookup and
+/// `run_command` use only a runner that the walk prepared, so nothing here
+/// builds a target.
 struct FlightSourceCtx<'a> {
     flight: &'a CommandFlight,
     source: &'a SourceDecl,
-    /// The source's sign-in, for a source that signs in itself: its state
-    /// and what it passes through. `None` keeps no state.
+    /// The sign-in of a source that signs in itself: its state and the host
+    /// variables it passes. With `None`, the source keeps no state.
     sign_in: Option<&'a SourceSignIn>,
-    /// Set when a command of the source's own ran and failed
-    /// ([`CommandFailedError`]): what the flight reads, since the error a
-    /// source returns across the plugin seam carries no type.
+    /// Set when a command of the source ran and failed
+    /// ([`CommandFailedError`]). The flight reads this flag, because the error
+    /// that a source returns from a plugin has no type.
     command_failed: std::sync::atomic::AtomicBool,
 }
 
@@ -8705,8 +8839,8 @@ impl SourceContext for FlightSourceCtx<'_> {
     }
 
     async fn run_command(&self, mut req: CommandRequest) -> anyhow::Result<CommandOutput> {
-        // Transport settings the declaration passes through, under the
-        // command's own `env`; in no key.
+        // The host variables that the sign-in passes. The command's own `env`
+        // wins over them.
         if let Some(sign_in) = self.sign_in {
             sign_in::add_pass_env(&mut req.env, &sign_in.decl.pass_env, |name| {
                 std::env::var_os(name)
@@ -8744,14 +8878,14 @@ impl SourceContext for FlightSourceCtx<'_> {
     }
 }
 
-/// Wait on a flight, attached; leaving by the request's cancel is a cancel,
-/// leaving on `bound` is a detach (D-W12): the flight runs on and publishes,
-/// and this waiter answers [`CredentialLockBusy`].
+/// Wait on a flight, attached. When the request is cancelled, this waiter
+/// cancels its wait. When `bound` passes, it detaches and answers
+/// [`CredentialLockBusy`], and the flight continues and publishes.
 ///
-/// The wait holds nothing but the attachment. The phase it watches is a
-/// `watch` channel the flight writes without waiting, and the detach takes
-/// the flight map's lock for one update. So no bound can deadlock: it only
-/// ends a wait sooner.
+/// The wait holds only the attachment. The phase it watches is a `watch`
+/// channel that the flight writes without waiting, and the detach takes the
+/// flight map's lock for one update. So a bound cannot cause a deadlock. It
+/// only ends a wait sooner.
 async fn await_flight(
     token: &hcore::hasync::StdCancellationToken,
     attached: Attached,
@@ -8760,8 +8894,8 @@ async fn await_flight(
     addr: &Addr,
 ) -> anyhow::Result<Acquired> {
     let started = tokio::time::Instant::now();
-    // D33 measures only the time the flight is seen waiting on another
-    // process; the other bounds need no phase.
+    // `WaitBound::OtherProcess` counts only the time that the flight waits for
+    // another process. The other bounds need no phase.
     let mut phase = match bound {
         WaitBound::OtherProcess(_) => attached.phase().map(|p| p.watch()),
         WaitBound::None | WaitBound::Deadline(_) => None,
@@ -8825,25 +8959,30 @@ async fn await_flight(
 
 /// What a top-level waiter has before it creates a command flight.
 enum JoinOrPermit {
-    /// The flight on its key, joined: a join adds no run and takes no
+    /// It joined the flight on its key. A join adds no run and takes no
     /// permit.
     Joined(u64, crate::engine::credential_flight::FlightFuture),
-    /// A permit, to move into the flight it creates (D-W10).
+    /// A permit, to move into the flight it creates.
     Permit(tokio::sync::OwnedSemaphorePermit),
 }
 
-/// A top-level waiter's way to a command flight on `key` (D-W10): join the
-/// one in the air, else wait for a permit, holding nothing. A flight
-/// created on `key` while it waits (by an exempt waiter, or one that got a
-/// permit first) is joined, and the permit wait dropped (cq r5 3), rather
-/// than waited past for as long as other credentials' commands run.
+/// How a top-level waiter gets to a command flight on `key`. It joins the
+/// flight in the air, if there is one. Otherwise it waits for a permit and
+/// holds nothing during that wait.
 ///
-/// Cannot deadlock: the waiter holds nothing while it waits, and the
-/// creation wake-up only ends the wait early; a permit's wait is
-/// [`refresh_permit`]'s. A wake-up for another key's flight re-checks this
-/// key and waits again: at most one loop per flight created in the cell.
-/// The permit wait is one future across those loops, so a waiter keeps its
-/// place in the semaphore's queue; only the join check is redone.
+/// An exempt waiter, or one that got a permit first, can create a flight on
+/// `key` during the wait. This waiter then joins it and stops waiting for a
+/// permit. Otherwise it would wait for as long as the commands of other
+/// credentials run.
+///
+/// This cannot deadlock. The waiter holds nothing while it waits, and the wait
+/// for a permit ends ([`refresh_permit`]). The wake-up for a created flight only
+/// ends the wait early.
+///
+/// A wake-up for another key's flight checks this key again and waits again, so
+/// there is at most one loop per flight created in the cell. The wait for a
+/// permit is one future across those loops, so a waiter keeps its place in the
+/// semaphore's queue.
 async fn join_or_permit(
     cell: &CredentialCell,
     key: &str,
@@ -8855,8 +8994,8 @@ async fn join_or_permit(
     let permit = refresh_permit(permits, token, bound, addr);
     tokio::pin!(permit);
     loop {
-        // Registered before the check, so a flight created between the
-        // check and the wait still wakes this one.
+        // Registered before the check, so a flight created between the check
+        // and the wait still wakes this waiter.
         let created = cell.flights.created();
         tokio::pin!(created);
         created.as_mut().enable();
@@ -8872,11 +9011,13 @@ async fn join_or_permit(
 }
 
 /// A [`REFRESH_CLI_MAX`](crate::engine::live_credential::REFRESH_CLI_MAX)
-/// permit for a top-level waiter about to create a command flight
-/// ([`PermitClass`]), waited for while it holds nothing: no flight, no lock.
-/// Every holder is a flight whose wait is bounded without a permit (D-W10,
-/// D-W11), so this wait ends. Until `token` is cancelled, or for the cache
-/// client `bound`'s deadline, which covers its whole wait (D-W5).
+/// permit for a top-level waiter that is about to create a command flight
+/// ([`PermitClass`]). The waiter holds no flight and no lock during the wait.
+///
+/// The wait ends, because every holder is a flight whose command is bounded, and
+/// a flight gives its permit back before it waits for another process. The wait
+/// also ends when `token` is cancelled, or at the deadline of
+/// [`WaitBound::Deadline`], which covers the remote cache client's whole wait.
 async fn refresh_permit(
     permits: Arc<tokio::sync::Semaphore>,
     token: &hcore::hasync::StdCancellationToken,
@@ -8906,8 +9047,8 @@ async fn refresh_permit(
     }
 }
 
-/// A source's own `timeout`, which D33's bound never exceeds:
-/// [`SOURCE_DEFAULT_BOUND`] for a source that runs no command.
+/// A source's own `timeout`, or [`SOURCE_DEFAULT_BOUND`] for a source that runs
+/// no command. A [`WaitBound::OtherProcess`] is never longer than this.
 fn source_timeout(source: &SourceDecl) -> std::time::Duration {
     source.command_timeout().unwrap_or(SOURCE_DEFAULT_BOUND)
 }
@@ -8915,32 +9056,37 @@ fn source_timeout(source: &SourceDecl) -> std::time::Duration {
 impl Engine {
     /// Join or create the producer flight on `res`'s key.
     ///
-    /// It runs on its owner's state, on a task of its own (as a command
-    /// flight does, §10 A2); the owner leaving (cancelled, or its wait
-    /// dropped) cancels it, and its joiners start again from phase A, one of
-    /// them as the new owner (I-W5).
+    /// The flight runs on its owner's state, on its own task. When the owner
+    /// leaves (it is cancelled, or its wait is dropped), the flight is
+    /// cancelled. Its joiners then start again from the cell, and one of them
+    /// becomes the new owner.
     ///
-    /// Its own task, because P's run may hold its thread while its process
-    /// lives (exec's output park on macOS is a `block_in_place`). Polled by
-    /// a waiter, that waiter's poll would not return until P's process
-    /// exited: an aborted owner's abort would never land, so its leave never
-    /// ran and nothing ever stopped the process; a joiner polling it would
-    /// never see the flight's token either. A waiter now only awaits the
-    /// task's handle, and the owner's leave always runs.
+    /// It needs its own task, because the producer's run may hold its thread
+    /// for as long as its process lives: on macOS, the `exec` driver waits for
+    /// output in a `block_in_place`. If a waiter polled the run, that poll
+    /// would return only when the process exits. The abort of an owner would
+    /// then have no effect, so the owner would never leave and nothing would
+    /// stop the process. A joiner would not see the flight's token either. A
+    /// waiter only awaits the task's handle, so the owner can always leave.
     ///
-    /// The flight's token is also P's run's stop ([`ExecuteFlags::stop`]):
-    /// the run hears the owner leave directly, from the task that waits on
-    /// P's process, and kills it, whether or not the run ever yields.
+    /// The flight's token also stops the producer's run
+    /// ([`ExecuteFlags::stop`]). The task that waits on the producer's process
+    /// sees the token directly, and kills the process even when the run never
+    /// yields.
     ///
-    /// Its material is keyed (`res.key`) by the declaration naming P and P's
-    /// definition hash ([`producer_config_key`]), as an `exec` source's by
-    /// its command: edit P's definition and a new process fetches again. It
-    /// also folds the key of each credential P's dependency closure uses, and
-    /// which targets use it ([`Engine::producer_closure`]), so another
-    /// identity there, or the same ones held by other targets, keys apart,
-    /// and what P's hashed inputs hold (`producer-inputs:`), not P's
-    /// `hashin`: `hashin`, which the run needs, is computed by the caller on
-    /// a store miss only.
+    /// The key of the material (`res.key`) holds:
+    ///
+    /// - the declaration that names the producer, and the producer's definition
+    ///   hash ([`producer_config_key`]). After an edit of the definition, a new
+    ///   process fetches again, as for the command of an `exec` source;
+    /// - the key of each credential that the producer's dependency closure uses,
+    ///   and which targets use it ([`Engine::producer_closure`]). Another
+    ///   identity there gives another key, and so do the same identities held
+    ///   by other targets;
+    /// - what the producer's hashed inputs hold (`producer-inputs:`).
+    ///
+    /// The key does not hold the producer's `hashin`. The run needs `hashin`,
+    /// and the caller computes it only on a store miss.
     ///
     /// [`ExecuteFlags::stop`]: crate::engine::execute::ExecuteFlags::stop
     async fn join_producer_flight(
@@ -8968,8 +9114,8 @@ impl Engine {
                         SourceRun::Producer { target, .. } => target.clone(),
                         _ => addr.clone(),
                     };
-                    // A panic is every waiter's `FlightPanicked`, with
-                    // its message, as a command flight's is.
+                    // On a panic, every waiter gets a `FlightPanicked` with
+                    // its message, as for a command flight.
                     let run = std::panic::AssertUnwindSafe(
                         crate::engine::credential_flight::in_producer_flight(
                             &producer,
@@ -8983,14 +9129,14 @@ impl Engine {
                             Err(Arc::new(anyhow::Error::new(FlightCancelled)))
                         }
                         r = run => match r {
-                            // The owner left while P's run ended: its
-                            // request was cancelled (P's run hears that
-                            // token before the owner's wait does) or its
-                            // wait went. Whatever the run returned then,
-                            // a cancellation as a rule, is the owner's
-                            // own and not the joiners' failure: they take
-                            // over (I-W5). Decided from the tokens, both
-                            // set before a run they stopped can return.
+                            // The owner left while the producer's run
+                            // ended: its wait was dropped, or its request
+                            // was cancelled. The run can see that cancel
+                            // before the owner's wait does. The run's error,
+                            // usually a cancellation, is then the owner's
+                            // and not a failure for the joiners, who take
+                            // over. The tokens decide this: each is set
+                            // before a run that it stopped can return.
                             Ok(Err(_))
                                 if seed.token.is_cancelled()
                                     || crs.ctoken().is_cancelled() =>
@@ -9010,12 +9156,14 @@ impl Engine {
         );
         let owner = role == Role::Owner;
         let attached = Attached::new(Arc::clone(cell), res.key.clone(), id, owner);
-        // A producer flight has no detach (I-W5): nobody with a bound joins it.
+        // No waiter with a bound joins a producer flight, so nobody detaches
+        // from one.
         let wait = await_flight(crs.ctoken(), attached, done, WaitBound::None, addr);
         if role == Role::JoinedAnotherRequest {
-            // P runs on the owner's request, whose dependencies this one's
-            // graph does not have. For a flight of this request it does, and
-            // announcing would release lookups the flight does not need.
+            // The producer runs on the owner's request, and this request's graph
+            // does not have the dependencies of that one. It does have those of
+            // a flight of its own. To announce such a wait would release
+            // lookups that the flight does not need.
             self.announce_if_blocked(crs, addr, wait).await
         } else {
             wait.await
@@ -9032,19 +9180,20 @@ impl Engine {
     ) -> anyhow::Result<Acquired> {
         let source = res.source(addr)?;
         let key = res.key.as_str();
-        // Before the lock, so no presenter is waited on under it.
+        // This is before the lock, so nothing waits for a presenter under it.
         let accepted = accepted_by_calls(&self.presenters, &res.def, source).await;
-        // Another process may hold it through a run of P, whose dependencies
-        // no graph here has.
+        // Another process may hold the lock while it runs the producer. No
+        // graph in this process has the dependencies of that run.
         let _guard = self
             .announce_if_blocked(crs, addr, self.credential_lock_guard(key))
             .await
             .with_context(|| format!("lock credential {addr}"))?;
-        // Memory-only material is not served from the store, as C does not
-        // serve it: an entry written before `persist = False` was declared
-        // (the option is not in the key) must not outlive that declaration.
-        // `finish_acquired` neither promotes nor writes it, and marks it
-        // memory-only, so what is derived from it is too.
+        // Memory-only material is never served from the store, as in a command
+        // flight. `persist` is not in the key, so the store can hold an entry
+        // from before the declaration said `persist = False`. That entry must
+        // not be served. `finish_acquired` neither promotes nor writes such
+        // material. It marks it memory-only, so what is derived from it is
+        // memory-only too.
         if !res.memory_only
             && let Some(hit) = self.credential_store().get(key, self.wall_clock.now())
         {
@@ -9058,10 +9207,10 @@ impl Engine {
         let SourceRun::Producer { closure, .. } = &res.run else {
             anyhow::bail!("credential {addr}: a producer flight for a source with no producer");
         };
-        // What the run held, beside what the closure acquired for the key:
-        // forgetting what the run's credentials were derived from forgets
-        // this too. A run holding another identity than the key names minted
-        // what that key does not name.
+        // Add what the run held to what the closure acquired for the key. When
+        // something that the run's credentials were derived from is forgotten,
+        // this material is forgotten too. If the run held another identity than
+        // the key names, its material does not belong under that key.
         let mut diverged = false;
         let mut derived_from = res.derived_from.to_vec();
         for id in held {
@@ -9069,18 +9218,19 @@ impl Engine {
             derived_from.extend(id.derived_from.iter().cloned());
             derived_from.push(id.addr);
         }
-        // The deps' runs held theirs out of sight, from the same cells the
-        // closure was keyed from (`Chain::for_producer`: no parents). A cell
-        // that no longer holds the key it was keyed on was forgotten or
-        // filled again under another while they ran (a chain falling back
-        // after a lapse), and a dep may have run with that other identity.
+        // `held` does not show what the runs of the deps held. They took it from
+        // the same cells that the closure was keyed from
+        // (`Chain::for_producer`, with no parents). If a cell now holds another
+        // key or nothing, it was forgotten during those runs, or filled again
+        // under another key when a chain fell back after a lapse. A dep may
+        // then have run with that other identity.
         diverged |= closure.keyed.iter().any(|(cred, key)| {
             self.credential_cache
                 .peek(cred, &[])
                 .is_none_or(|now| now.key != *key)
         });
-        // Minted from env-derived material, it is env-derived too (D22): its
-        // key already moves with that material's, and it is not written.
+        // Material made from env-derived material is env-derived too. Its key
+        // already changes with the key of that material, and it is not written.
         let derived = if closure.env_derived {
             Derived::Env
         } else if diverged {
@@ -9126,8 +9276,8 @@ fn stored(
         env_derived: false,
         // A store hit is never memory-only.
         memory_only: false,
-        // What the entry recorded, and what this walk found: an entry
-        // re-read after a parent joined still names it.
+        // Both what the entry recorded and what this walk found. So a parent
+        // that was added after the entry was written is here too.
         derived_from: settled(
             kept.iter()
                 .flat_map(|r| r.derived_from.iter().cloned())
@@ -9138,8 +9288,8 @@ fn stored(
     }
 }
 
-/// A source run's failure, naming the credential and its source, unless it
-/// is a loop, whose path names each hop already.
+/// A source run's failure, with the credential and its source named. A loop
+/// stays as it is, because its path already names each hop.
 fn acquire_failed(e: anyhow::Error, addr: &Addr, source: &SourceDecl) -> anyhow::Error {
     source_failed(e, addr, source, SourceRunSeen::default())
 }
@@ -9147,13 +9297,13 @@ fn acquire_failed(e: anyhow::Error, addr: &Addr, source: &SourceDecl) -> anyhow:
 /// What a command flight saw of its source's run, beside the error.
 #[derive(Debug, Clone, Copy, Default)]
 struct SourceRunSeen {
-    /// I-W6's marker: the flight classified the failure as its source's
-    /// own, in a refresh.
+    /// The marker that [`remembered_failure`] reads: the failure is the
+    /// source's own, in a flight that a refresh started.
     remember: bool,
-    /// The source signs in itself: `heph auth login` repairs it.
+    /// The source signs in itself, so `heph auth login` repairs it.
     signs_in_itself: bool,
-    /// A command of the source's own ran and failed. Across the plugin seam
-    /// the source's error carries no type, so the chain alone would miss it.
+    /// A command of the source ran and failed. An error from a plugin's source
+    /// has no type, so the error chain alone would not show it.
     command_ran_and_failed: bool,
 }
 
@@ -9178,13 +9328,15 @@ fn source_failed(
     })
 }
 
-/// Whether the D37 memory keeps `e` for `credential` (I-W6): only when the
-/// command flight marked it as `credential`'s own source failing in a
-/// flight a refresh started. Found typed through the memo wrapper, as
-/// [`hcore::hmemoizer::find`] walks it; the outermost marker is the
-/// credential's own, so a nested credential's failure is not the outer
-/// one's. A cancel, a `Busy`, a first fetch, `InputsLapsed`,
-/// `NestedNotMaterial` and `RunnerNotResolved` carry no marker.
+/// Whether the cell remembers `e` as a failure of `credential`. It does so only
+/// when the command flight marked `e` as a failure of `credential`'s own
+/// source, in a flight that a refresh started.
+///
+/// The marker is found by type, through the memoizer's wrapper
+/// ([`hcore::hmemoizer::find`]). The outermost marker is the credential's own,
+/// so a nested credential's failure does not count as the outer one's. A
+/// cancel, a `Busy`, a first fetch, `InputsLapsed`, `NestedNotMaterial` and
+/// `RunnerNotResolved` have no marker.
 pub(crate) fn remembered_failure(e: &anyhow::Error, credential: &Addr) -> bool {
     hcore::hmemoizer::find::<AcquireFailed>(e).is_some_and(|f| f.remember && f.addr == *credential)
         || hcore::hmemoizer::find::<AuthRequiredError>(e)
@@ -9194,14 +9346,15 @@ pub(crate) fn remembered_failure(e: &anyhow::Error, credential: &Addr) -> bool {
 /// A flight task's handle, as the future every waiter of flight `id` on
 /// `key` awaits.
 ///
-/// The task builds its [`RemoveOnExit`] when first polled. A task the
-/// runtime dropped before that (it was shutting down) never did, so its
-/// entry is removed here, by the first waiter that polls this, and every
-/// waiter gets [`FlightCancelled`]: from phase A again, onto a new flight.
-/// Not built in the `create` closure and moved into the task instead: that
-/// closure runs under the flight map's lock, and a spawn onto a runtime
-/// that is shutting down drops the task's future on the spot, so the
-/// guard's `remove` would take that lock again on the same thread.
+/// The task builds its [`RemoveOnExit`] when it is first polled. A runtime that
+/// is shutting down can drop the task before that. The first waiter that polls
+/// this future then removes the map entry here. Every waiter gets
+/// [`FlightCancelled`], and starts again from the cell with a new flight.
+///
+/// The `create` closure must not build the guard and move it into the task. That
+/// closure runs under the flight map's lock, and a runtime that is shutting down
+/// drops a spawned future immediately. The guard's `remove` would then take the
+/// same lock again on the same thread.
 fn flight_future(
     handle: tokio::task::JoinHandle<FlightOutcome>,
     cell: Arc<CredentialCell>,
@@ -9223,13 +9376,13 @@ fn flight_future(
     .shared()
 }
 
-/// I-W6, R-I7: a command flight on `key` that ended with `out`, a failure
-/// it marked as `addr`'s own source failing in a flight a refresh started
-/// ([`remembered_failure`]), records it in `cell`'s memory against `key`'s
-/// entry stamp, **before** its map entry is removed: a refresh arriving
-/// after the flight finds either the flight or the memory, never neither,
-/// so the source does not run twice. A flight no waiter is left on (all
-/// detached) records it too.
+/// Record in `cell` the failure that a command flight on `key` ended with, if
+/// `out` is one that [`remembered_failure`] keeps for `addr`. It is recorded
+/// with the stamp of `key`'s store entry.
+///
+/// Call this **before** the flight's map entry is removed. A later refresh then
+/// finds the flight or the remembered failure, so the source does not run twice.
+/// A flight whose waiters all detached records its failure too.
 async fn remember_flight_failure(
     cell: &CredentialCell,
     addr: &Addr,
@@ -9247,7 +9400,7 @@ async fn remember_flight_failure(
         .remember(key, format!("{e:#}"), Some(Arc::clone(e)), stamp);
 }
 
-/// A refresh's end as [`Rerun`]: a typed [`RefreshCannot`] is `Cannot`, a
+/// A refresh's result as a [`Rerun`]. A [`RefreshCannot`] is `Cannot`, and a
 /// detach at its bound ([`CredentialLockBusy`]) is `Busy`.
 fn rerun_of(refreshed: anyhow::Result<Acquired>) -> anyhow::Result<Rerun> {
     match refreshed {
@@ -9264,19 +9417,19 @@ fn rerun_of(refreshed: anyhow::Result<Acquired>) -> anyhow::Result<Rerun> {
     }
 }
 
-/// A test's stand-in for a refresh's command flight: `fake` runs in a
-/// command flight on `key` in `cell`'s flight map, joined or created as
-/// [`Engine::rerun_without_engine`]'s is, as a top-level waiter: it joins
-/// the flight in the air with no permit, else takes a permit of `permits`
-/// (the process's when `None`) before it creates the flight and moves it
-/// in (D-W10's order, [`join_or_permit`]). The flight's token drops `fake`
-/// when its last waiter leaves by cancel (R-I1).
+/// A test's replacement for a refresh's command flight. `fake` runs in a
+/// command flight on `key` in `cell`'s flight map.
 ///
-/// Its body is [`CommandFlight::body`]'s where a refresh's sharing rests on
-/// it: it answers from the cell under `want` before `fake` runs, and
-/// publishes what `fake` brings before it leaves the map. Without them a
-/// refresh that missed a finished flight, which the real flight answers
-/// from the cell, ran `fake` a second time.
+/// The caller is a top-level waiter, as in [`Engine::rerun_without_engine`]. It
+/// joins the flight in the air with no permit ([`join_or_permit`]). Otherwise it
+/// takes a permit of `permits` (the process's when `None`), creates the flight
+/// and moves the permit into it. When the last waiter leaves by a cancel, the
+/// flight's token drops `fake`.
+///
+/// Like [`CommandFlight::body`], this answers from the cell under `want` before
+/// `fake` runs, and publishes the material before the flight leaves the map.
+/// Without these two steps, a refresh that missed a finished flight would run
+/// `fake` a second time.
 #[cfg(test)]
 pub(crate) async fn fake_flight(
     cell: &Arc<CredentialCell>,
@@ -9304,16 +9457,17 @@ pub(crate) async fn fake_flight(
                     key: own_key.clone(),
                     id: seed.id,
                 };
-                // Held until the fake ends, as a command flight's.
+                // Held until `fake` ends, as in a command flight.
                 let _permit = permit;
                 let fake = async {
-                    // As a refresh's command flight re-checks the cell
-                    // before its source: a flight that finished just before
-                    // this one was created published its material there.
+                    // As in a refresh's command flight, check the cell again
+                    // before the source runs. A flight that finished just
+                    // before this one was created published its material there.
                     if let Some(a) = cell.answer_under(SystemTime::now(), &own_key, want) {
                         return Ok(a);
                     }
-                    // As a refresh's command flight does before its source.
+                    // A refresh's command flight also does this before its
+                    // source runs.
                     if let Some(e) = cell
                         .remembered_source_failure_under(&addr, own_key.clone(), Arc::clone(&store))
                         .await
@@ -9321,8 +9475,8 @@ pub(crate) async fn fake_flight(
                         return Err(e);
                     }
                     match fake().await {
-                        // Published before the flight leaves the map, as
-                        // a refresh's command flight does (D-W12).
+                        // Published before the flight leaves the map, as in a
+                        // refresh's command flight.
                         Ok(Rerun::Acquired(a)) => {
                             cell.publish(a.clone());
                             Ok(a)
@@ -9367,9 +9521,9 @@ fn panic_payload_message(payload: &(dyn std::any::Any + Send)) -> String {
 
 /// Resolve an address written in a credential declaration.
 ///
-/// Relative to the *declaring credential's* package, not the consumer's:
-/// a chain is written once and read from everywhere, so what `:secrets` means
-/// must not depend on who asked.
+/// It is relative to the package of the *declaring credential*, not of the
+/// consumer. Many consumers read one chain, so the meaning of `:secrets` must
+/// not depend on which one asks.
 fn parse_credential_addr(raw: &str, from: &Addr) -> anyhow::Result<Addr> {
     hmodel::htaddr::parse_addr_with_base(raw, &from.package)
         .with_context(|| format!("credential {from} names {raw:?}"))
@@ -9383,12 +9537,13 @@ fn helper_command() -> anyhow::Result<PathBuf> {
 
 /// Take a producer target's outputs into the credential store.
 ///
-/// One convention, not configuration: an output group named `credential` is read
-/// as JSON and its top-level keys become fields; every other group becomes a named
-/// file. An inline `exec` source needs a `fields` map instead, and the asymmetry is
-/// deliberate — a target's `run` can pipe through `jq` and shape its own output,
-/// so it does not need one; a vendor's stdout is whatever the vendor decided, so
-/// it does.
+/// This is a fixed convention, with nothing to configure. An output group named
+/// `credential` is read as JSON, and its top-level keys become fields. Every
+/// other group becomes a named file.
+///
+/// An inline `exec` source needs a `fields` map instead, because the vendor
+/// decides what its command prints. A target does not need one: its `run` can
+/// change its own output, for example with `jq`.
 fn read_producer_outputs(
     artifacts: &[crate::engine::driver::outputartifact::OutputArtifact],
     store: CredentialStore,
@@ -9397,9 +9552,9 @@ fn read_producer_outputs(
     use crate::engine::driver::outputartifact::Type;
     use hcore::hartifactcontent::{Content as _, WalkEntryKind};
 
-    // Staged, not durable: whether these bytes may outlive this process is not
-    // known until the material's expiry is, which is only after every group has
-    // been read.
+    // The files are staged, not durable. Whether they may outlive this process
+    // depends on the material's expiry, which is known only after every group
+    // has been read.
     store.sweep_dead_staged();
     store
         .ensure_root()
@@ -9422,8 +9577,9 @@ fn read_producer_outputs(
                     .with_context(|| format!("read credential output `{}`", artifact.group))?;
             }
         }
-        // Same escape as a presented file name, and the same fix: the group name
-        // becomes one path component under the credential store.
+        // The group name becomes one path component under the credential store.
+        // Without this check it could point outside the store, as a presented
+        // file name could.
         hbuiltins::plugincredential::present::validate_file_name(&artifact.group)
             .with_context(|| format!("credential source output group `{}`", artifact.group))?;
         if artifact.group == CREDENTIAL_OUTPUT_GROUP {
@@ -9469,8 +9625,8 @@ fn material_from_json_object(text: &str) -> anyhow::Result<Material> {
     })?;
     let mut fields = BTreeMap::new();
     for (k, v) in obj {
-        // Expiry, by whichever of the two names the tool used. Not a field: it is
-        // metadata about the material rather than part of it.
+        // The expiry, under either of the two names that tools use. It says
+        // something about the material and is not part of it, so it is no field.
         if k == "expires_at" || k == "expires_in" {
             continue;
         }
@@ -9478,9 +9634,9 @@ fn material_from_json_object(text: &str) -> anyhow::Result<Material> {
             serde_json::Value::String(s) => s.clone(),
             serde_json::Value::Number(n) => n.to_string(),
             serde_json::Value::Bool(b) => b.to_string(),
-            // Nested structure is not a credential field. Silently flattening or
-            // JSON-encoding it would hand a tool something that looks like a
-            // token and is not.
+            // A nested value is not a credential field. If it were flattened or
+            // encoded as JSON, a tool would get something that looks like a
+            // token and is not one.
             _ => continue,
         };
         fields.insert(k.clone(), s);
@@ -9500,9 +9656,9 @@ fn material_from_json_object(text: &str) -> anyhow::Result<Material> {
 }
 
 /// Every presentation a credential could use: each source's override, and the
-/// credential's own. Which one wins is not known until acquisition, and a
-/// collision that only appears on a laptop is worse than one that appears
-/// everywhere.
+/// credential's own. Which one applies is known only after acquisition. A check
+/// of all of them reports a collision on every machine, not only on the one
+/// where that source is chosen.
 fn every_presentation(rc: &ResolvedCredential) -> impl Iterator<Item = &Presentation> {
     rc.def
         .sources
@@ -9511,10 +9667,10 @@ fn every_presentation(rc: &ResolvedCredential) -> impl Iterator<Item = &Presenta
         .chain(rc.def.present.as_ref())
 }
 
-/// What each presenter call of one source's presentation reads, in call
-/// order and up to the first that fails: a check of them meets that failure
-/// where it would have asked. The outer error is a presentation with no calls
-/// to ask.
+/// What each presenter call of one source's presentation reads, in call order.
+/// The list ends with the first call that fails, so a check that goes through
+/// it gets that failure at the same place. The outer error means that the
+/// presentation's calls could not be listed.
 type AcceptedByCalls = anyhow::Result<
     Vec<(
         String,
@@ -9544,14 +9700,14 @@ async fn accepted_by_calls(
     Ok(out)
 }
 
-/// Two credentials on one target presenting the same thing: one environment
-/// variable, or what the claim rules refuse ([`check_consumer`]: one claim
-/// of one presenter, or an identity in the environment beside a presentation
-/// through the presenter that reads it).
+/// Reject two credentials on one target that present the same thing. That is one
+/// environment variable, or what the claim rules refuse ([`check_consumer`]):
+/// one claim of one presenter, or an identity in the environment beside a
+/// presentation through the presenter that reads it.
 ///
-/// Rejected rather than resolved: silently winning either way leaves one of the
-/// two identities inoperative with nothing to see, and "which credential am I
-/// actually using?" is the question this whole feature exists to answer.
+/// This is an error, because if one of them won, the other identity would have
+/// no effect and nothing would say so. The user must always be able to tell
+/// which credential a target uses.
 async fn check_presentation_collisions(
     presenters: &PresenterRegistry,
     consumer: &Addr,
@@ -9575,8 +9731,8 @@ async fn check_presentation_collisions(
         }
     }
 
-    // What presenters' per-consumer documents cannot share, as each
-    // presenter claims it.
+    // What two credentials cannot share in a presenter's document for one
+    // consumer, as each presenter claims it.
     let mut creds = Vec::with_capacity(resolved.len());
     for rc in resolved {
         let addr = rc.addr.format();
@@ -9601,9 +9757,9 @@ mod tests {
         when.unmet(&host_env, &[])
     }
 
-    /// R-D6: a publish replaces the cell's material only with a later expiry,
-    /// so a slower fetch finishing with an older token cannot un-publish a
-    /// refresh.
+    /// A publish replaces the cell's material only with a later expiry.
+    /// Otherwise a slower fetch that ends with an older token would replace the
+    /// material of a refresh.
     #[test]
     fn cell_set_is_monotonic() {
         let acquired = |token: &str, expires_at: Option<u64>| Acquired {
@@ -9685,11 +9841,10 @@ mod tests {
         }
     }
 
-    /// I8: a probe that never answers within the bound fails the walk with a
-    /// typed error naming the source and the bound. It is not a hang, and not
-    /// a skip: the `env` source after it, which applies here, is never
-    /// chosen. On tokio's paused clock, so the bound passes without a real
-    /// wait.
+    /// A probe that does not answer within the bound fails the walk with a
+    /// typed error that names the source and the bound. It does not hang, and
+    /// it is not a skip: the `env` source after it applies here, but is never
+    /// chosen. Tokio's paused clock makes the bound pass without a real wait.
     #[tokio::test(start_paused = true)]
     async fn a_hung_probe_fails_the_walk_naming_its_source_and_bound() {
         use super::keys_golden::{call, list, map, s};
@@ -9736,8 +9891,8 @@ mod tests {
         assert!(msg.contains("exec(acme)"), "{msg}");
     }
 
-    /// A component whose probe applies without asking `resolves`, and whose
-    /// acquire runs a command under a runner nobody named before.
+    /// A component whose probe applies without a call to `resolves`, and whose
+    /// acquire runs a command under a runner that nothing named before.
     struct UnprobedRunner;
 
     #[async_trait::async_trait]
@@ -9775,9 +9930,10 @@ mod tests {
         }
     }
 
-    /// A source's command runs only under a runner its walk resolved: one
-    /// first named at acquire is refused, typed, rather than built inside the
-    /// command, off the credential's graph and under its timeout.
+    /// A source's command runs only under a runner that its walk resolved. A
+    /// runner first named at acquire is refused with a typed error. Otherwise
+    /// it would be built inside the command, outside the credential's graph and
+    /// under the command's timeout.
     #[tokio::test]
     async fn a_command_under_a_runner_the_walk_did_not_resolve_is_refused() {
         use super::keys_golden::{call, list, map, s};
@@ -9825,9 +9981,9 @@ mod tests {
     use hbuiltins::plugincredential::presenters::NETRC_MERGED_NAME;
     use hplugin::driver::Deferred;
 
-    /// I6: a runtime read's edge has a credential's flags (`hashed: false,
-    /// runtime: false`) but not its annotation, so the predicate — and every
-    /// presentation path behind it — leaves it alone.
+    /// A runtime read's edge has the flags of a credential (`hashed: false,
+    /// runtime: false`) but not its annotation. So `is_credential_input` is
+    /// false for it, and nothing presents it as a credential.
     #[test]
     fn a_runtime_read_edge_is_not_a_credential() {
         let pkg = hmodel::htpkg::PkgBuf::from("p");
@@ -9844,7 +10000,7 @@ mod tests {
         );
         assert!(!is_credential_input(&edges[0]));
 
-        // The control: a real credential reference of the same producer is one.
+        // A real credential reference to the same producer is one.
         let cred = hdriver_support::credential::inputs(&["//infra:version".to_string()], &pkg)
             .expect("credential inputs");
         assert!(is_credential_input(&cred[0]));
@@ -9856,7 +10012,8 @@ mod tests {
         const HELD: &str = "HELD-BY-THE-REQUEST-88";
         let request = crate::engine::failure_record::Scrub::new([HELD.to_owned()]);
         let stderr = format!("got {TOKEN}\nand {HELD}\n");
-        // JSON on stdout, the field the mapping wanted or not.
+        // JSON on stdout, whether or not the token is in a field that the
+        // mapping reads.
         for stdout in [
             format!(r#"{{"t":"{TOKEN}"}}"#),
             format!(r#"{{"nested":{{"list":["{TOKEN}"]}}}}"#),
@@ -9872,8 +10029,9 @@ mod tests {
         }
     }
 
-    /// A command says which token has lapsed: one that heph got from it before, and that is neither
-    /// on its stdout nor handed to it. Blanked before the tail is cut, which could halve it.
+    /// A command can print a token that has lapsed. heph got that token from it earlier, so it is
+    /// neither on the command's stdout nor among the values given to it. It is scrubbed before the
+    /// tail is cut, because the cut could leave half of it.
     #[test]
     fn a_fetch_stderr_is_scrubbed_of_what_heph_got_before() {
         const LAPSED: &str = "LAPSED-TOKEN-SECRET-99";
@@ -9960,10 +10118,10 @@ mod tests {
         assert_eq!(left, ["//auth:ab", "//auth:ab\u{1f}p"]);
     }
 
-    /// The process tier drops what was derived under a forgotten credential,
-    /// directly or through another, whatever its own parent keys; a cell
-    /// derived under another credential, or under a near-miss address, and a
-    /// cell still fetching (nothing derived yet), are kept.
+    /// The process cache drops what was derived from a forgotten credential,
+    /// directly or through another one, whatever its own parent keys. It keeps
+    /// a cell derived from another credential, even one with a similar address,
+    /// and a cell that is still fetching, which has derived nothing yet.
     #[test]
     fn forgetting_a_credential_drops_the_cells_derived_under_it() {
         let cache = CredentialCache::default();
@@ -9999,8 +10157,8 @@ mod tests {
 
     #[test]
     fn a_presented_file_lands_beside_the_workspace_and_never_inside_it() {
-        // The whole reason for this path: output collection is rooted at the
-        // workspace directory and packs every regular file it walks.
+        // Output collection starts at the workspace directory and packs every
+        // regular file it finds there, so a token inside it would be packed.
         let sandbox = Path::new("/s/__target_x");
         let dir = credential_dir(sandbox);
         assert_eq!(dir, Path::new("/s/__target_x/.heph/auth"));
@@ -10083,7 +10241,7 @@ mod tests {
         assert!(format!("{err:#}").contains("shadow"), "{err:#}");
     }
 
-    /// A credential presenting `var` through its `env`, and nothing else.
+    /// A credential that presents only `var`, through its `env`.
     fn env_credential(name: &str, var: &str) -> ResolvedCredential {
         ResolvedCredential {
             addr: Addr::new(
@@ -10104,8 +10262,7 @@ mod tests {
         }
     }
 
-    /// The auth plugin's presenters alone, which the collision tests present
-    /// through.
+    /// Only the auth plugin's presenters, for the collision tests.
     fn builtin_presenters() -> PresenterRegistry {
         PresenterRegistry::with_plugins([(
             "auth",
@@ -10114,8 +10271,8 @@ mod tests {
         .expect("register the auth presenters")
     }
 
-    /// Finish through the auth plugin's presenters, whose netrc merge these
-    /// tests exercise (each vendor plugin tests its own merge's document).
+    /// Finish with the auth plugin's presenters. These tests cover its netrc
+    /// merge. Each vendor plugin tests the document of its own merge.
     fn finish(
         presented: Vec<Presented>,
         dir: impl FnOnce() -> anyhow::Result<PathBuf>,
@@ -10123,10 +10280,10 @@ mod tests {
         hcore::blocking::block_on(finish_presented(&builtin_presenters(), presented, dir))
     }
 
-    /// The consumer's one merged document: written private, and every mount
-    /// that contributed a section, and only those, carries the environment
-    /// the merge returned. No section, no document and no directory asked
-    /// for.
+    /// The consumer's one merged document is written as a private file. Only the
+    /// mounts that contributed a section carry the environment that the merge
+    /// returned. Without a section, there is no document and `dir` is not
+    /// called.
     #[test]
     fn a_merged_document_reaches_every_contributor_and_no_other() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -10170,13 +10327,13 @@ mod tests {
         assert!(!forge.contains_key(NETRC_ENV), "not a netrc credential");
         assert_eq!(forge.get("CI_TOKEN").map(String::as_str), Some("t"));
 
-        // No credential, no file and no directory asked for.
+        // Without a credential, there is no file and `dir` is not called.
         let mounts = finish(vec![], || anyhow::bail!("must not be asked")).expect("none");
         assert!(mounts.is_empty());
     }
 
-    /// Credentials with no section come back exactly as they went in, and
-    /// no directory is asked for.
+    /// Credentials with no section are returned unchanged, and `dir` is not
+    /// called.
     #[test]
     fn credentials_with_no_section_are_returned_unchanged() {
         let mount = |name: &str, var: &str| CredentialMount {
@@ -10238,9 +10395,10 @@ mod tests {
         }
     }
 
-    /// 6a: every netrc credential of a target lands in one netrc, in machine
-    /// order, each mount's `NETRC` pointing at it and its own file kept; one
-    /// machine in two credentials is refused naming both.
+    /// Every netrc credential of a target is in one netrc, in machine order.
+    /// Each mount's `NETRC` points at that file, and each mount keeps its own
+    /// file. One machine in two credentials is refused, and the error names
+    /// both.
     #[test]
     fn every_netrc_credential_of_a_target_lands_in_one_netrc() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -10281,9 +10439,9 @@ mod tests {
         );
     }
 
-    /// 6a: on the declarations, one netrc machine in two credentials is
-    /// refused, and so is a hand-written `NETRC` beside a merged netrc; two
-    /// netrc credentials for two machines are not.
+    /// The check of the declarations refuses one netrc machine in two
+    /// credentials, and a `NETRC` set by hand beside a merged netrc. It accepts
+    /// two netrc credentials for two machines.
     #[test]
     fn netrc_collisions_are_refused_on_the_declarations() {
         let consumer = Addr::new(
@@ -10328,8 +10486,8 @@ mod tests {
         );
     }
 
-    /// A variable a merge sets, already on the mount: the same value is no
-    /// conflict, a different one is refused rather than overwritten.
+    /// A merge can set a variable that is already on the mount. The same value
+    /// is accepted. A different one is refused, not overwritten.
     #[test]
     fn a_merged_variable_already_on_the_mount_must_agree() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -10360,9 +10518,9 @@ mod tests {
         );
     }
 
-    /// An `exec` source's `env` is keyed rendered, so two checkouts sharing
-    /// one heph home never share material through `${workspace}`; a source
-    /// without one keeps the bare declaration as its key.
+    /// The key holds an `exec` source's rendered `env`, so two checkouts that
+    /// share one heph home never share material through `${workspace}`. A source
+    /// without `env` has the bare declaration as its key.
     #[test]
     fn a_source_key_holds_its_rendered_env() {
         let exec = |env: BTreeMap<String, String>| SourceDecl {
@@ -10417,11 +10575,12 @@ mod tests {
         }
     }
 
-    /// The unit half of `tools_do_not_move_the_resolution_key` (D8, E1): the
-    /// tools a source declares are part of the declaration, so adding or
-    /// changing them is another key; a source without tools keys byte for byte
-    /// as it did before `tools` existed, so its stored material survives the
-    /// upgrade. (What the tools *contain* never reaches the key: crates/e2e.)
+    /// The tools that a source declares are part of the declaration, so to add
+    /// or change one gives another key. The key of a source without tools is
+    /// the same, byte for byte, as in versions of heph without `tools`, so the
+    /// material they stored stays valid. The test of the same name in
+    /// `crates/e2e` proves that the *content* of the tools never reaches the
+    /// key.
     #[test]
     fn tools_do_not_move_the_resolution_key() {
         let exec = |tools: &[&str]| SourceDecl {
@@ -10468,8 +10627,9 @@ mod tests {
 
     #[test]
     fn an_empty_variable_reads_as_unset() {
-        // CI systems export an empty variable for a secret that was not
-        // configured; treating that as present picks a source that cannot work.
+        // CI systems export an empty variable for a secret that is not
+        // configured. If that counted as set, a probe would pick a source that
+        // cannot work.
         // SAFETY: single-threaded test, and the variable is unique to it.
         unsafe { std::env::set_var("HEPH_TEST_EMPTY_CRED", "") };
         assert!(host_env("HEPH_TEST_EMPTY_CRED").is_none());
@@ -10477,10 +10637,10 @@ mod tests {
         unsafe { std::env::remove_var("HEPH_TEST_EMPTY_CRED") };
     }
 
-    /// A rendering hands the target the helper when it writes a shim, or
-    /// carries the socket token anywhere the target reads it; one that
-    /// registered a helper and names it nowhere (a web-identity token file) does
-    /// not, nor does a near miss of the token.
+    /// A rendering gives the helper to the target when it writes a shim, or has
+    /// the socket token anywhere the target reads it. A rendering that registers
+    /// a helper and names it nowhere (a web-identity token file) does not, and
+    /// neither does one with a string that is only similar to the token.
     #[test]
     fn a_rendering_hands_the_helper_only_when_it_carries_the_token() {
         use hplugin::credential::{ConfigSection, Rendered};

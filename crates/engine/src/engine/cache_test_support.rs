@@ -1,10 +1,13 @@
 //! Shared fixtures for the cache-eviction tests (`gc`, `clean`).
 //!
-//! Both modules delete cache revisions, so both need the same three things: an
-//! engine over a throwaway cache, a way to plant a revision with a *controlled*
-//! `created_at` (real writes stamp wall-clock time, which recency assertions
-//! cannot depend on), and a way to ask whether one is still there. Kept here so
-//! the two suites cannot drift into disagreeing about what a cache revision is.
+//! Both modules delete cache revisions, so both need the same three things:
+//!
+//! - an engine over a temporary cache;
+//! - a way to write a revision with a *controlled* `created_at`, because real
+//!   writes stamp wall-clock time, which recency assertions cannot depend on;
+//! - a way to ask whether a revision is still there.
+//!
+//! They are shared so that both suites agree on what a cache revision is.
 
 use crate::engine::local_cache::{
     MANIFEST_CURRENT, MANIFEST_V3_VERSION, MANIFESTS, Manifest, ManifestArtifact,
@@ -19,8 +22,8 @@ use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::sync::Arc;
 
-/// An engine rooted in a fresh tempdir. The `TempDir` is returned, not dropped —
-/// hold it for the test's lifetime or the cache disappears underneath it.
+/// An engine rooted in a fresh tempdir. The caller must hold the returned
+/// `TempDir` for the whole test: dropping it deletes the cache.
 pub(crate) fn test_engine() -> (Arc<Engine>, tempfile::TempDir) {
     let dir = tempfile::tempdir().expect("tempdir");
     let _rt = crate::engine::test_rt_enter();
@@ -43,9 +46,8 @@ pub(crate) fn addr_in(pkg: &str, name: &str) -> Addr {
 }
 
 /// Write a cache revision with a controlled `created_at` and artifact set, so
-/// recency ordering is deterministic. Written under [`MANIFEST_V2`], the name
-/// every revision this version writes has — and the one the post-write barrier
-/// waits on.
+/// recency ordering is deterministic. The manifest is written under
+/// [`MANIFEST_CURRENT`], the name that every new revision has.
 pub(crate) fn write_revision(
     engine: &Engine,
     addr: &Addr,
@@ -95,8 +97,8 @@ pub(crate) fn write_revision(
     );
 }
 
-/// Whether the revision still has a manifest, under either name: GC must
-/// delete both for a revision to count as gone.
+/// Whether the revision still has a manifest under any name in [`MANIFESTS`].
+/// GC must delete all of them for a revision to count as gone.
 pub(crate) fn present(engine: &Engine, addr: &Addr, hashin: &str) -> bool {
     MANIFESTS.iter().any(|name| {
         engine
@@ -106,7 +108,7 @@ pub(crate) fn present(engine: &Engine, addr: &Addr, hashin: &str) -> bool {
     })
 }
 
-/// Take `addr`'s target lock — as a build of it would — blocking until free.
+/// Take `addr`'s target lock, as a build of it does. Waits until it is free.
 pub(crate) async fn wlock(engine: &Engine, addr: &Addr) -> TargetGuard {
     engine
         .result_lock()

@@ -31,7 +31,7 @@ pub(crate) enum KeyedFileLock {
 }
 
 /// Path of a key's lock file. One definition, so the file `new` locks and the
-/// file [`holder_pid`](KeyedFileLock::holder_pid) probes cannot drift apart.
+/// file [`holder_pid`](KeyedFileLock::holder_pid) probes are always the same.
 fn lock_path(dir: &Path, key: &str, suffix: &str) -> PathBuf {
     dir.join(format!("{key}{suffix}"))
 }
@@ -106,9 +106,9 @@ impl KeyedFileLock {
     /// Another process holding `key` through
     /// [`write_stamped`](Self::write_stamped) right now, when one can be named.
     ///
-    /// Best-effort by nature, and in exactly the two ways the result lock's
-    /// probe is: it is a snapshot (the holder may release the instant after),
-    /// and a pid is a hint for a human, never something the engine acts on.
+    /// Best-effort, as the result lock's probe is. It is a snapshot: the holder
+    /// may release right after. The pid is a hint for a human, and the engine
+    /// never acts on it.
     ///
     /// `None` for a key held by *readers*: `flock(2)` shared holders are not
     /// stamped and `FLock::is_path_held` reports them as unheld.
@@ -118,22 +118,22 @@ impl KeyedFileLock {
                 let path = lock_path(dir, key, suffix);
                 match hlock::hlock::FLock::is_path_held(&path) {
                     // Our own pid means this build is serialized against itself.
-                    // Reporting "held by pid <us>" would send the reader hunting
-                    // a rogue process, so say nothing and let the renderer fall
-                    // back to naming the access mode.
+                    // "held by pid <us>" would make the reader look for another
+                    // process, so return nothing: the renderer then names the
+                    // access mode.
                     Ok(true) => crate::engine::result_lock::read_pid(&path)
                         .filter(|pid| *pid != std::process::id()),
                     Ok(false) => None,
                     Err(err) => {
-                        // Without this the diagnostic path is itself
-                        // undiagnosable — same reasoning as the result lock's.
+                        // Without this, nothing says why the holder has no
+                        // name.
                         tracing::debug!(error = %err, key, suffix, "probing lock liveness");
                         None
                     }
                 }
             }
-            // In-process only, so the holder is always this process and naming
-            // it would tell a reader nothing they did not already know.
+            // In-process only: the holder is always this process, so its pid
+            // tells the reader nothing.
             Self::Mem(_) => None,
         }
     }
@@ -142,13 +142,12 @@ impl KeyedFileLock {
 /// Stamp this process's pid into a held lock file, so a blocked waiter in
 /// another process can name the holder.
 ///
-/// Written through the held guard's already-open file description, and
-/// newline-framed for the same reason the result lock frames its own: a shorter
-/// pid written over a longer stale one would otherwise leave `<new><stale tail>`
-/// — all digits, perfectly parseable, naming a process that is nobody. See
-/// `result_lock::read_pid`, which is the reader for both.
+/// Written through the held guard's already-open file description. The newline
+/// ends the pid, as in the result lock's file. Without it, a shorter pid written
+/// over a longer stale one leaves `<new><stale tail>`: all digits, so it parses,
+/// but it names the wrong process. `result_lock::read_pid` reads both.
 ///
-/// Best-effort: a failed stamp costs a waiter the holder's name and nothing else.
+/// Best-effort: if the stamp fails, a waiter only loses the holder's name.
 fn stamp_pid(guard: &FWriteGuard) {
     if let Err(err) = guard.write_contents(format!("{}\n", std::process::id()).as_bytes()) {
         tracing::debug!(error = %err, "could not stamp pid into lock file");
@@ -160,8 +159,8 @@ mod tests {
     use super::*;
     use hcore::hasync::StdCancellationToken;
 
-    /// The scratch and credential locks keep the lock file names they had: a
-    /// rename would let a new and an old `heph` take "the same" lock on two
+    /// The names of the scratch and credential lock files must not change.
+    /// After a rename, a new and an old `heph` would take the same lock on two
     /// different files. Checked while held: an exclusive release unlinks the
     /// file.
     #[tokio::test]

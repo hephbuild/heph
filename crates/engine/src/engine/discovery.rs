@@ -1,13 +1,19 @@
 //! Keep-going discovery: what a selector walk could not resolve, and why.
 //!
-//! A selector walk ([`Engine::query`](crate::engine::Engine::query)) meets six
-//! places where resolving a candidate can fail: a provider's package listing, a
-//! package's probe, a provider's `list` for a package, and the spec or def of a
-//! candidate the matcher cannot decide from its address — plus the spec of a
-//! matched candidate in `query_spec`. Under [`Discovery::Complete`] the first
-//! such failure ends the walk. Under [`Discovery::KeepGoing`] the walk records it
-//! in a [`Gaps`] sink and carries on, so the command acts on everything that did
-//! resolve and then reports the selection as incomplete.
+//! A selector walk ([`Engine::query`](crate::engine::Engine::query)) can fail to
+//! resolve a candidate in six places:
+//!
+//! - a provider's package listing;
+//! - a package's probe;
+//! - a provider's `list` for a package;
+//! - the spec of a candidate the matcher cannot decide from its address;
+//! - the def of such a candidate;
+//! - the spec of a matched candidate, in `query_spec`.
+//!
+//! Under [`Discovery::Complete`] the first such failure ends the walk. Under
+//! [`Discovery::KeepGoing`] the walk records it in a [`Gaps`] sink and carries on.
+//! The command then acts on everything that did resolve, and reports the
+//! selection as incomplete.
 //!
 //! Users see one noun for this, "incomplete selection". "Gap" is the code's word.
 
@@ -24,11 +30,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// What a selector walk does with a candidate it cannot resolve.
 ///
 /// [`Engine::query`](crate::engine::Engine::query) and `query_spec` take it as a
-/// plain argument with no default: a truncated set is harmless to `heph run`
-/// and corrupting to `heph tool gen-gitignore`, so every caller states which it
-/// is. The `Default` exists only so `ResultOptions` keeps one, and it is
-/// [`Complete`](Self::Complete) — an API caller that never asked for keep-going
-/// must not get a silently partial batch.
+/// plain argument with no default, so every caller states which it is. A partial
+/// set is harmless to `heph run`, but it corrupts what `heph tool gen-gitignore`
+/// writes. The `Default` exists only because `ResultOptions` has one. It is
+/// [`Complete`](Self::Complete): an API caller that did not ask for keep-going
+/// must not get a partial batch without being told.
 #[derive(Debug, Clone, Default)]
 pub enum Discovery {
     /// Fail the walk on the first candidate that cannot be resolved. For walks
@@ -38,10 +44,10 @@ pub enum Discovery {
     Complete,
     /// Skip it, record it in the sink, and carry on.
     ///
-    /// The sink rides in the argument rather than on the request because some
-    /// commands walk on a private request that is dropped before they finish
-    /// (`tool clean`, `tool scratch`): skips recorded there would vanish, and the
-    /// command would exit 0 on a partial set.
+    /// The sink is in the argument, not on the request, because some commands
+    /// (`tool clean`, `tool scratch`) walk on a private request that is dropped
+    /// before they finish. Skips recorded there would be lost, and the command
+    /// would exit 0 on a partial set.
     KeepGoing(Arc<Gaps>),
 }
 
@@ -49,9 +55,9 @@ impl Discovery {
     /// [`KeepGoing`](Self::KeepGoing) into `gaps`, unless the command was asked
     /// to stop at the first failure.
     ///
-    /// `--fail-fast` is decided here, at the call site, and never read from the
-    /// request: `Engine::new_state()` defaults to `fail_fast = true`, so coupling
-    /// the two would switch keep-going off for every command that uses it.
+    /// The caller passes `--fail-fast` here. It is never read from the request:
+    /// `Engine::new_state()` defaults to `fail_fast = true`, which would switch
+    /// keep-going off for every command that uses it.
     pub fn keep_going_unless(fail_fast: bool, gaps: &Arc<Gaps>) -> Self {
         if fail_fast {
             Self::Complete
@@ -108,8 +114,8 @@ impl Stage {
         }
     }
 
-    /// What went wrong at this stage, in words a user knows — `as_str` is the
-    /// machine key and stays internal vocabulary. Reads after
+    /// What went wrong at this stage, in words a user knows. `as_str` is the
+    /// machine key, not text for users. The phrase reads after
     /// [`noun`](Self::noun) for either count: "3 targets could not be loaded".
     pub fn phrase(self) -> &'static str {
         match self {
@@ -122,8 +128,8 @@ impl Stage {
     }
 }
 
-/// How many example scopes a group keeps. The smallest ones, so the report is
-/// the same on every run whatever order the walk completed in.
+/// How many example scopes a group keeps. It keeps the smallest ones, so the
+/// report is the same on every run, whatever order the walk completed in.
 pub const EXAMPLES_PER_GROUP: usize = 5;
 
 /// What one skip lost: a provider's whole package listing, one package, or
@@ -151,15 +157,16 @@ impl std::fmt::Display for GapScope {
 /// Everything a keep-going walk skipped, aggregated as it is recorded.
 ///
 /// What it renders is bounded: one group per (stage, provider) holding an
-/// exact count and the [`EXAMPLES_PER_GROUP`] smallest examples, each with the
-/// failure record a box would draw for it. The dedup set is one small key per
-/// skipped scope — linear in what was skipped, tens of bytes each — and no
-/// error object is kept, because every Go candidate in a workspace can be
-/// skipped at once: a record is built only for a skip that is kept as an
-/// example.
+/// exact count and the [`EXAMPLES_PER_GROUP`] smallest examples. Each example
+/// has the failure record that a failure box would draw for it.
 ///
-/// One sink may serve several walks — `heph validate` runs three on one request
-/// — and a scope skipped by more than one of them counts once.
+/// Every candidate in a workspace can be skipped at once, so a skip must cost
+/// little memory. The dedup set holds one key of tens of bytes per skipped
+/// scope. No error object is kept, and a record is built only for a skip that is
+/// kept as an example.
+///
+/// One sink may serve several walks: `heph validate` runs three on one request.
+/// A scope skipped by more than one of them counts once.
 ///
 /// A [`retaining`](Self::retaining) sink also keeps every skip's error, for
 /// a walk that must fail on any skip and report each one.
@@ -167,8 +174,8 @@ impl std::fmt::Display for GapScope {
 pub struct Gaps {
     selector: String,
     inner: Mutex<GapsInner>,
-    /// The command matched no target at all (STAGE-04), as the command that
-    /// knows says through [`note_nothing_matched`](Self::note_nothing_matched).
+    /// The command matched no target at all. The command sets it through
+    /// [`note_nothing_matched`](Self::note_nothing_matched).
     nothing_matched: AtomicBool,
 }
 
@@ -184,8 +191,9 @@ struct GapsInner {
 #[derive(Debug, Default)]
 struct Group {
     count: usize,
-    /// Keyed by the scope's text, which is only the order examples are
-    /// kept and shown in: the smallest, whatever order the walk met them.
+    /// Keyed by the scope's text. The key only sets which examples are kept
+    /// (the smallest) and the order they are shown in, whatever order the walk
+    /// met them in.
     examples: BTreeMap<String, GapExample>,
 }
 
@@ -226,9 +234,9 @@ impl Gaps {
         })
     }
 
-    /// The errors a [`retaining`](Self::retaining) sink kept, one per
-    /// skipped scope, in (stage, provider, scope) order whatever order the
-    /// walk met them in; taken out of the sink. Empty for any other sink.
+    /// Takes out of the sink the errors that a [`retaining`](Self::retaining)
+    /// sink kept, one per skipped scope. They are in (stage, provider, scope)
+    /// order, whatever order the walk met them in. Empty for any other sink.
     pub fn take_errors(&self) -> Vec<anyhow::Error> {
         self.inner
             .lock()
@@ -238,10 +246,10 @@ impl Gaps {
             .unwrap_or_default()
     }
 
-    /// The command acted on no target: the report says nothing ran, rather
-    /// than that the targets that matched were still processed. Only a
-    /// command that runs what it matched says this; a query's empty answer
-    /// is an answer.
+    /// Notes that the command acted on no target. The report then says that
+    /// nothing ran, not that the targets that matched were still processed.
+    /// Only a command that runs what it matched calls this: for a query, an
+    /// empty answer is a valid answer.
     pub fn note_nothing_matched(&self) {
         self.nothing_matched.store(true, Ordering::Relaxed);
     }
@@ -254,17 +262,17 @@ impl Gaps {
         self.inner.lock().seen.is_empty()
     }
 
-    /// Record one skipped scope — a provider's listing, a package or an addr
-    /// — at `stage`, met on `rs`.
+    /// Record one skipped scope (a provider's listing, a package or an addr)
+    /// at `stage`, met on `rs`.
     ///
     /// `provider` may be empty when the failure carries no provider (the
     /// report then names only the stage).
     ///
-    /// The count is exact; a skip kept as an example gets the record a box
-    /// would draw for it ([`gap_record`](crate::engine::result::gap_record)),
-    /// built outside the lock: compacting reads the chain and the request's
-    /// scrubs and suggestions, and every walk of the request records here.
-    /// A [`retaining`](Self::retaining) sink keeps `err` too; any other
+    /// The count is exact. A skip kept as an example gets the record a failure
+    /// box would draw for it ([`gap_record`](crate::engine::result::gap_record)).
+    /// The record is built outside the lock: compacting reads the chain and the
+    /// request's scrubs and suggestions, and every walk of the request records
+    /// here. A [`retaining`](Self::retaining) sink keeps `err` too; any other
     /// drops it.
     pub fn record(
         &self,
@@ -284,9 +292,9 @@ impl Gaps {
             {
                 return;
             }
-            // The full error, once per skip: a skip past the examples has no
-            // record, so this is where the rest lives. Formatted only when
-            // debug is on.
+            // The full error, once per skip: a skip that is not kept as an
+            // example has no record, so its error is only here. Formatted only
+            // when debug is on.
             tracing::debug!(
                 stage = stage.as_str(),
                 provider,
@@ -340,10 +348,10 @@ impl Gaps {
     }
 
     /// Withdraw every skip of `scope` at `stage`, whichever provider recorded
-    /// it: the scope turned out to be accounted for. A keep-going run whose
-    /// selection names only addresses blames the source file a named package
-    /// could not be probed through (U2), and every target the selection could
-    /// have found there then has its record.
+    /// it, because another record already reports the scope. This happens in a
+    /// keep-going run whose selection names only addresses, when a source file
+    /// makes the probe of a named package fail. The run blames that file, so
+    /// every target the selection could have found there has its record.
     pub fn withdraw(&self, stage: Stage, scope: &GapScope) {
         let mut inner = self.inner.lock();
         let gone: Vec<(Stage, String, GapScope)> = inner
@@ -369,9 +377,8 @@ impl Gaps {
         }
     }
 
-    /// A kept example as [`record`](Self::record) would keep it, from a
-    /// record built elsewhere: a test's way to put a report in front of a
-    /// renderer without a request.
+    /// Keeps an example as [`record`](Self::record) would, from a record built
+    /// elsewhere. It lets a test give a renderer a report without a request.
     #[cfg(any(test, feature = "test-support"))]
     pub fn record_example(
         &self,
@@ -475,9 +482,10 @@ pub struct GapGroup {
     pub examples: Vec<GapExample>,
 }
 
-/// One skipped scope a report shows, with why: the record a failure box
-/// would draw for the error that skipped it, blamed, compacted and scrubbed
-/// as a box's is, so a renderer draws it with the box's own rows.
+/// One skipped scope that a report shows, with the reason. The record is the one
+/// a failure box would draw for the error that skipped it. It is blamed,
+/// compacted and scrubbed in the same way, so a renderer draws it with the rows
+/// of a box.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GapExample {
     pub scope: GapScope,
@@ -490,9 +498,9 @@ pub struct GapExample {
 
 /// True when `err` is the walk being cancelled rather than a candidate failing.
 ///
-/// The request token first, then the one cancel rule
-/// ([`is_cancelled`](crate::engine::error::is_cancelled): every member a
-/// cancel). A cancellation is never a gap — it ends the walk.
+/// Checks the request token first, then the error with
+/// [`is_cancelled`](crate::engine::error::is_cancelled), which needs every member
+/// to be a cancel. A cancellation is never a gap: it ends the walk.
 pub(crate) fn is_cancellation(rs: &RequestState, err: &anyhow::Error) -> bool {
     rs.ctoken().is_cancelled() || crate::engine::error::is_cancelled(err)
 }
@@ -501,17 +509,17 @@ pub(crate) fn is_cancellation(rs: &RequestState, err: &anyhow::Error) -> bool {
 /// walk can group its skips by provider.
 ///
 /// A plugin flattens a host error to a string at the cdylib boundary, so the
-/// failing *target* behind a provider's error is not recoverable here — but the
-/// engine always knows which provider's `get` or `probe` it was calling, and
-/// says so with this.
+/// failing *target* behind a provider's error cannot be found here. The engine
+/// always knows which provider's `get` or `probe` it was calling, and records it
+/// with this type.
 #[derive(Debug)]
 pub struct InProvider {
     pub provider: String,
     /// The frame's message, e.g. ``resolving target `//a:b` ``.
     pub what: String,
     /// The target a `get` was resolving, which `what` names; `None` for a
-    /// package probe. A failure record of that target drops the frame: its
-    /// header names the address already (STAGE-01).
+    /// package probe. A failure record of that target drops the frame, because
+    /// its header names the address already.
     pub target: Option<Addr>,
 }
 
@@ -524,15 +532,16 @@ impl std::fmt::Display for InProvider {
 impl std::error::Error for InProvider {}
 
 /// Context: a package walk was scanning `package` when a file failed to
-/// evaluate. Not necessarily the broken file's package: a file the provider
-/// read for it (e.g. one a BUILD file loads, or a parent package's) can live
-/// anywhere. What a failed
-/// selection's record is entered through (a requested target of this
-/// package), so the walk need not guess it from the file's directory.
+/// evaluate. The broken file may be in another package: the provider can read a
+/// file from anywhere for this one (e.g. one a BUILD file loads, or a parent
+/// package's). The record of a failed selection uses `package` to find the
+/// requested target that led to the file, so nothing guesses it from the file's
+/// directory.
 ///
-/// Data riding the chain, like [`FileEvalFailed`](crate::engine::error::FileEvalFailed):
-/// its `Display` is empty and it is [`nest`](hcore::hmemoizer::nest)ed, so
-/// the error reads as before.
+/// It only carries data along the chain, like
+/// [`FileEvalFailed`](crate::engine::error::FileEvalFailed): its `Display` is
+/// empty and it is [`nest`](hcore::hmemoizer::nest)ed, so the text of the error
+/// does not change.
 #[derive(Debug)]
 pub(crate) struct WalkedPackage {
     pub package: PkgBuf,
@@ -602,8 +611,8 @@ mod tests {
         assert_eq!(report.groups[0].count, 2);
     }
 
-    /// A withdrawn scope leaves the count, the examples and, once its group
-    /// is empty, the group; other stages of the same scope stay.
+    /// A withdrawn scope is removed from the count and the examples. Its group is
+    /// removed once it is empty. Other stages of the same scope stay.
     #[test]
     fn withdraw_removes_one_scope_at_one_stage() {
         let gaps = Gaps::new("//d:t1 + //d:t2");

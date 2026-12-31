@@ -10,10 +10,10 @@
 //!   on a file asset. A missing file or a directory inside an archive asset
 //!   fails when the consuming target is staged: the asset may not be fetched
 //!   before then.
-//! - **A `local` asset's file** is read in place when its target runs, every
-//!   run (never cached, I21): looked up byte for byte in each directory's
-//!   listing on its path, every such listing held to the tree rules, and
-//!   hashed like an `@heph/fs:file`.
+//! - **A `local` asset's file** is read in place on every run of its target,
+//!   and never cached. Each segment of its path is looked up byte for byte in
+//!   its directory's listing, and every such listing must follow the tree
+//!   rules. The file is hashed like an `@heph/fs:file`.
 //! - **Config** holds the plugin name and the path, never an absolute path or
 //!   a digest (pinned by `asset_target_config_golden`); the driver resolves the
 //!   asset through the plugin's loaded manifest.
@@ -79,12 +79,12 @@ pub(crate) fn out_path(plugin: &str, path: &PluginPath) -> String {
     format!("__heph/plugin/{plugin}/{}", path.as_str())
 }
 
-/// A stored (`url`) asset file's hashout: where the file lands bound to what
-/// the manifest pins (I21). Built like [`hwalk::fs_entry_hashout`]: a domain
+/// A stored (`url`) asset file's hashout. It binds where the file lands to what
+/// the manifest pins. Built like [`hwalk::fs_entry_hashout`]: a domain
 /// tag, the out\_path (plugin, asset and relpath), NUL, then the hex digest of
 /// the variant's store-key preimage (encoding, executable, checksum, the
-/// decoders' unpack versions). Never the url, and never the downloaded
-/// bytes: a consumer's key is computed with no download, a moved mirror
+/// decoders' unpack versions). It never holds the url or the downloaded
+/// bytes. So a consumer's key is computed with no download, a moved mirror
 /// keeps it, and a downstream cache hit fetches nothing.
 ///
 /// Frozen: pinned by `asset_hashout_pinned`.
@@ -109,7 +109,8 @@ struct StoredFile {
     entry: String,
     out_path: String,
     hashout: String,
-    /// From the manifest read the hashout came from (I21 a).
+    /// From the same read of the manifest as the hashout, so the staged bytes
+    /// are the ones the hashout names.
     variant: Variant,
     lazy: Lazy,
     store: Store,
@@ -182,10 +183,10 @@ impl HContent for StoredFile {
     }
 
     /// The fetch, unless done: once per engine for the variant, shared with
-    /// every other consumer. Then the file is looked up in the entry's
-    /// recorded list, byte for byte, never on the filesystem, and must be a
-    /// regular file (I21 c). Every failure happens here, before the
-    /// consumer's run (I21 e).
+    /// every other consumer. Then the file is looked up byte for byte in the
+    /// entry's recorded list, and must be a regular file. The filesystem is
+    /// not asked, because APFS is case-insensitive. Every failure happens
+    /// here, before the consumer's run, so nothing is cached.
     fn pending(&self) -> Option<BoxFuture<'static, anyhow::Result<()>>> {
         if self.held.get().is_some() {
             return None;
@@ -210,9 +211,9 @@ impl HContent for StoredFile {
 }
 
 /// What the engine keeps of a loaded manifest plugin to resolve its files:
-/// the manifest as read at load (I21 a: the one read both the hashout and the
-/// staging come from), the base its relative urls resolve against, and the
-/// platform whose variants are selected.
+/// the manifest as read at load, the base its relative urls resolve against,
+/// and the platform whose variants are selected. The hashout and the staging
+/// both come from this one read of the manifest.
 #[derive(Debug)]
 pub(crate) struct LoadedPlugin {
     pub manifest: Manifest,
@@ -227,8 +228,8 @@ pub(crate) struct PluginFiles {
     plugins: RwLock<HashMap<String, Arc<LoadedPlugin>>>,
     /// The plugin store the load used, where lazy assets are fetched to.
     store: OnceLock<Store>,
-    /// This engine's lazy fetches, holding each fetched asset until the
-    /// engine ends (I5).
+    /// This engine's lazy fetches. They hold each fetched asset until the
+    /// engine ends, so no `gc` removes it while a run uses it.
     fetches: Arc<AssetFetches>,
     /// The engine's requests, which hear of a download a plugin asked for.
     requests: crate::engine::request_state::RequestRegistry,
@@ -289,10 +290,10 @@ impl PluginFiles {
         self.plugins.read().ok()?.get(name).cloned()
     }
 
-    /// Every file or directory a change to which changes what a loaded
-    /// manifest plugin is: each `path:` manifest's file and each of its
-    /// `local` variants (every platform's), resolved. A `url:` manifest is
-    /// immutable and names nothing. Sorted, deduped.
+    /// The files and directories that define the loaded manifest plugins, so
+    /// that a change to one changes the plugin: each `path:` manifest's file
+    /// and each of its `local` variants (every platform's), resolved. A `url:`
+    /// manifest is immutable and adds no path. Sorted, without duplicates.
     pub(crate) fn local_paths(&self) -> Vec<std::path::PathBuf> {
         use crate::engine::plugin_manifest::VariantSource;
         let Ok(plugins) = self.plugins.read() else {
@@ -452,9 +453,9 @@ enum Plan {
     Local(LocalFile),
 }
 
-/// A file of a `local` asset, used in place: read, checked and hashed on
-/// every run of its target, never cached (I21), so an author's edit shows on
-/// the next run.
+/// A file of a `local` asset, used in place. It is read, checked and hashed on
+/// every run of its target and never cached, so an author's edit takes effect
+/// on the next run.
 struct LocalFile {
     plugin: String,
     path: PluginPath,
@@ -499,10 +500,10 @@ impl LocalFile {
 }
 
 /// The on-disk file `path` names in a `local` asset at `root`, and its exec
-/// bit. The asset's kind (file or directory) is checked against the path,
-/// then each relpath segment is looked up in its directory's listing, byte
-/// for byte (APFS is case-insensitive, so a stat would let `Build.sh` reach
-/// `build.sh`), and every listing on the way is held to the tree rules: a
+/// bit. The asset's kind (file or directory) is checked against the path.
+/// Then each relpath segment is looked up byte for byte in its directory's
+/// listing: APFS is case-insensitive, so a stat would let `Build.sh` reach
+/// `build.sh`. Every listing on the way must follow the tree rules, so a
 /// collision in a parent is caught as well as one in the leaf. Nothing on
 /// the path may be a symlink.
 fn local_file(
@@ -767,8 +768,8 @@ impl hplugin::driver::Driver for Driver {
             .files
             .resolve(plugin, path)
             .with_context(|| format!("no plugin named {plugin:?} is loaded from a manifest"))??;
-        // The def hash is the config alone (I6): the plugin-derived identity
-        // is the artifact's hashout, which every consumer's key folds in.
+        // The def hash is the config alone. What the plugin ships is in the
+        // artifact's hashout, which every consumer's key holds.
         let mut h = xxhash_rust::xxh3::Xxh3::new();
         h.update(b"plugin_file\0");
         h.update(plugin.as_bytes());
@@ -791,8 +792,8 @@ impl hplugin::driver::Driver for Driver {
                     }],
                 }],
                 hash: format!("{:x}", h.digest()).into_bytes(),
-                // Not in `hash` above: a declaration moves no key. The run
-                // is a view, like `fs`: a url asset's fetch is awaited
+                // Not in `hash` above: resources reach no key. The run costs
+                // almost nothing, like `fs`: a url asset's fetch is awaited
                 // before admission, under the store's download gate, and a
                 // local asset's run reads one file. The target is synthetic,
                 // so nothing declares a cost and the advertised 0 holds.

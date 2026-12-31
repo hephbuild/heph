@@ -1,5 +1,5 @@
-//! Which `plugins:` entry an error of a load belongs to, for whoever shows it
-//! at the entry ([`PluginsNotLoaded`]).
+//! Which `plugins:` entry an error of a load belongs to, so that a caller can
+//! show it at the entry ([`PluginsNotLoaded`]).
 
 use std::path::{Path, PathBuf};
 
@@ -10,13 +10,13 @@ use super::manifest::{ManifestOrigin, VariantSource, parse_manifest, url};
 use super::resolve_path;
 use crate::engine::config_yaml::{PluginIdentifier, PluginSpec};
 
-/// The error is that of the entry at this place among the config's `plugins:`:
-/// a context with no text.
+/// Marks an error as that of the entry at this place among the config's
+/// `plugins:`. It is an error context with no text.
 #[derive(Debug)]
 pub(crate) struct EntryFailed(pub(crate) usize);
 
 impl EntryFailed {
-    /// `e`, which reads as before and is known to be the entry's.
+    /// `e` with the same text, marked as the entry's.
     pub(crate) fn mark(self, e: anyhow::Error) -> anyhow::Error {
         hmemoizer::nest(e.context(self))
     }
@@ -30,8 +30,8 @@ impl std::fmt::Display for EntryFailed {
 
 impl std::error::Error for EntryFailed {}
 
-/// The error of a load of `plugins`, saying which entries failed and what to
-/// watch for a change that mends it.
+/// The error of a load of `plugins`. It says which entries failed, and which
+/// files to watch for a change that fixes them.
 pub(crate) fn of_entries(e: anyhow::Error, plugins: &[PluginSpec], root: &Path) -> anyhow::Error {
     let mut entries = Vec::new();
     let _end = hmemoizer::walk::<std::convert::Infallible>(&e, &mut |frame| {

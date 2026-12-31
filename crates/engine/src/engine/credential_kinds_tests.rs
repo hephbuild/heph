@@ -1,6 +1,5 @@
-//! The parse-time kind check (I14), table T-K: each source's yield, known
-//! from its declaration, against what every presenter call of its
-//! presentation reads.
+//! The kind check at parse time. It compares what each source yields, which its
+//! declaration says, with what every presenter call of its presentation reads.
 //!
 //! The rows here present through `auth`'s own template. The rows that present
 //! through a vendor plugin's presenter (a cloud, a forge, a registry) are
@@ -58,7 +57,7 @@ fn check(engine: &Engine, sources: Vec<Value>, present: Value) -> anyhow::Result
     hcore::blocking::block_on(engine.check_declared_kinds(&spec.addr, &def))
 }
 
-/// T-K, every row the parse-time check answers through the template.
+/// Every row that the check at parse time answers through the template.
 #[test]
 fn kind_matching() {
     use Verdict::{Accepted, Refused};
@@ -97,7 +96,7 @@ fn kind_matching() {
             env_present("${token}"),
             Refused(1, "exec(sh)", vec!["token"]),
         ),
-        // D4: a declared kind, checked by name.
+        // A declared kind, checked by name.
         (
             "a raw exec declared bearer, to ${token}",
             vec![call("exec", vec![list(&["sh"])], &[("kind", s("bearer"))])],

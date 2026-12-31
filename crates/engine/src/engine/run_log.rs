@@ -3,34 +3,34 @@
 //! A captured run's driver writes its output to the [`RunLogWriter`]s it is
 //! handed as `RunRequest.stdout` / `stderr`. Each chunk is scrubbed of the
 //! run's credential secrets ([`hdriver_support::redact`]) and appended to a
-//! live file, `<home>/runs/<engine-id>/<n>.log`, opened `O_APPEND` and written
-//! with `write(2)`: the file is the buffer, so a writer never waits on anyone
-//! reading it. The writers tee into whatever sinks the caller had in those
-//! slots (the TUI, `--raw`), never replacing them.
+//! live file, `<home>/runs/<engine-id>/<n>.log`. The file is opened `O_APPEND`
+//! and written with `write(2)`. It is the buffer, so a writer never waits for
+//! a reader. The writers also copy the output to the sinks the caller had in
+//! those slots (the TUI, `--raw`).
 //!
 //! When the run ends the engine [`finalize`](RunLog::finalize)s the log, which
-//! flushes both streams' held-back bytes and takes the file: anything written
-//! afterwards (an abandoned plugin's drain thread) is counted and discarded,
-//! and never blocks. The file then becomes the cache entry's `Log` artifact on
-//! success, or is copied into the failure slot through its open descriptor on
-//! failure, and is unlinked once that copy is in place ([`LiveGuard`]).
+//! flushes both streams' held-back bytes and takes the file. A later write (by
+//! an abandoned plugin's drain thread) is counted and discarded, and never
+//! blocks. On success, the file becomes the cache entry's `Log` artifact. On
+//! failure, it is copied into the failure slot through its open descriptor. It
+//! is unlinked once that copy is in place ([`LiveGuard`]).
 //!
 //! **Diagnostics only.** Nothing about a log, a [`RunLog`] or a `runs/` path
 //! reaches a cache key, a def hash, a sandbox, or a target's env, argv or
-//! files; the `Log` artifact type stays filtered out of every output hash.
+//! files. The `Log` artifact type stays filtered out of every output hash.
 //!
-//! **Lazy.** A run's `<n>.log`, and `runs/<engine-id>/` with it, is created
-//! by the first byte the run writes: a run that writes nothing (an `fs` copy,
-//! a quiet tool) creates no file and unlinks none, and a warm all-hit build
-//! never touches `runs/`. A file that cannot be created is the log's sticky
+//! **Lazy.** The first byte a run writes creates its `<n>.log`, and
+//! `runs/<engine-id>/` with it. A run that writes nothing (an `fs` copy, a
+//! quiet tool) creates no file and unlinks none, and a warm all-hit build
+//! never touches `runs/`. A failure to create the file is the log's sticky
 //! error, as a failed write is.
 //!
 //! **Liveness.** `runs/<engine-id>/` holds a `lock` file locked for the
-//! engine's life: another heph's [`sweep`] removes a directory whose lock is
+//! engine's life. Another heph's [`sweep`] removes a directory whose lock is
 //! free, never one whose lock is held. The engine removes its own directory
-//! when it is dropped. `heph tool gc`, `heph tool clean` and every engine's start run
-//! the sweep, so a killed heph's directory (a `cache = false` success's
-//! retained live file with it) is removed by the next heph to look.
+//! when it is dropped. `heph tool gc`, `heph tool clean` and every engine's
+//! start run the sweep. So the next heph removes a killed heph's directory,
+//! with the live files that `cache = false` successes retained in it.
 
 use hcore::session_record::{RunLogAnnouncer, RunLogRecord};
 use hdriver_support::redact::{MaterialHistory, Needles, Redactor};
@@ -52,14 +52,14 @@ pub(crate) const LOCK_FILE: &str = "lock";
 pub(crate) const NEW_PREFIX: &str = ".new-";
 /// The prefix a swept `runs/<engine-id>/` is renamed to before it is deleted.
 pub(crate) const TOMB_PREFIX: &str = ".tomb-";
-/// How old a `.new-` or tomb directory is before a sweep takes it as a
-/// crashed heph's leftover. A live one exists for a rename's length.
+/// How old a `.new-` or tomb directory is before a sweep treats it as left
+/// over from a crashed heph. A live one exists only briefly, around a rename.
 const STALE_AFTER: Duration = Duration::from_secs(10 * 60);
 
-/// Most values one run's log keeps after a refresh took them out of its
-/// set, for scrubbing a log the run returns ([`RunLog::import`]). Past it
-/// the oldest goes: a run refreshing every few minutes for a day does not
-/// grow without bound.
+/// The most values one run's log keeps after a refresh took them out of its
+/// set, to scrub a log the run returns ([`RunLog::import`]). Past it the
+/// oldest is dropped, so a run that refreshes every few minutes for a day
+/// does not grow without bound.
 const RETIRED_MAX: usize = 64;
 
 /// One engine's run logs, under `<home>/runs/<id>/`.
@@ -76,24 +76,24 @@ pub(crate) struct RunLogs {
 
 /// This engine's runs whose live file was created, one per address (the
 /// newest run's). An entry is added when the run's first byte creates its
-/// file, and removed when the file is unlinked; a `cache = false` success's
-/// retained file keeps its entry. Read by the log API only.
+/// file, and removed when the file is unlinked. The retained file of a
+/// `cache = false` success keeps its entry. Only the log API reads this.
 #[derive(Debug, Default)]
 pub(crate) struct LiveRuns {
     runs: Mutex<std::collections::HashMap<hmodel::htaddr::Addr, LiveRun>>,
-    /// The one retained file per address: retaining a newer run's file
+    /// The one retained file per address. Retaining a newer run's file
     /// unlinks the previous one, so a `cache = false` target run N times in
     /// one engine (a watch loop, a server) keeps one file, not N.
     retained: Mutex<std::collections::HashMap<hmodel::htaddr::Addr, PathBuf>>,
-    /// This engine's runs going on, one per address (the newest run's),
-    /// from the moment their log is made, before any byte, to their
-    /// guard's drop: how the log API tells a quiet run of this engine from
-    /// one that has not run, with no session. In memory only: a run that
-    /// writes nothing still touches no file.
+    /// This engine's runs in progress, one per address (the newest run's).
+    /// An entry lasts from the creation of the log, before any byte, to the
+    /// drop of its guard. Without a session, this is how the log API tells a
+    /// quiet run of this engine from a target that has not run. It is in
+    /// memory only, so a run that writes nothing still touches no file.
     started: Mutex<std::collections::HashMap<hmodel::htaddr::Addr, StartedRun>>,
 }
 
-/// One run of this engine going on, its file created or not.
+/// One run of this engine in progress, whether or not its file exists.
 #[derive(Debug, Clone)]
 pub(crate) struct StartedRun {
     /// Gone once the run is over and nothing holds its log.
@@ -101,7 +101,7 @@ pub(crate) struct StartedRun {
     pub(crate) hashin: String,
     /// When its log was made, in milliseconds since the epoch.
     pub(crate) at_unix_ms: u64,
-    /// Its driver does not stream its log: it returns it as the run ends.
+    /// Its driver does not stream its log, but returns it as the run ends.
     pub(crate) not_streamed: bool,
 }
 
@@ -145,8 +145,8 @@ impl LiveRuns {
         self.started.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// `addr`'s newest run going on in this engine, if its log is not yet
-    /// final, written to or not.
+    /// `addr`'s newest run in progress in this engine, if its log is not yet
+    /// final. The run may have written nothing.
     pub(crate) fn started(&self, addr: &hmodel::htaddr::Addr) -> Option<StartedRun> {
         self.started_map()
             .get(addr)
@@ -183,7 +183,7 @@ enum Made {
     Not,
     /// Made, and the lock file held for its life.
     Yes(File),
-    /// The engine removed it: a late first write creates nothing.
+    /// The engine removed it, so a late first write creates nothing.
     Removed,
 }
 
@@ -201,9 +201,9 @@ impl RunsDir {
         }
     }
 
-    /// Set up `runs/<id>/` atomically: built under a `.new-` name with its
-    /// lock already held, then renamed into place, so a sweep never sees the
-    /// directory without its lock. Returns the held lock file.
+    /// Set up `runs/<id>/` atomically. It is built under a `.new-` name with
+    /// its lock already held, then renamed into place, so a sweep never sees
+    /// the directory without its lock. Returns the held lock file.
     fn make(&self) -> io::Result<File> {
         std::fs::create_dir_all(&self.runs)?;
         let tmp = self
@@ -264,9 +264,9 @@ impl RunLogs {
         move || sweep(&dir.runs, Some(&dir.id))
     }
 
-    /// Start the session-start sweep on `rt`'s blocking pool, never waited
-    /// for by a build: ended hephs' directories go without the first build
-    /// step paying for it.
+    /// Start the sweep of this engine's start on `rt`'s blocking pool. No
+    /// build waits for it, so the first build step does not pay for removing
+    /// the directories of ended hephs.
     pub(crate) fn start_sweep(&self, rt: &tokio::runtime::Handle) {
         let handle = rt.spawn_blocking(self.sweeper());
         *self
@@ -275,8 +275,8 @@ impl RunLogs {
             .unwrap_or_else(PoisonError::into_inner) = Some(handle);
     }
 
-    /// Wait for the start sweep; how many directories it removed (0 when it
-    /// was already awaited).
+    /// Wait for the start sweep. Returns how many directories it removed, or
+    /// 0 when it was already awaited.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) async fn start_sweep_done(&self) -> usize {
         let handle = self
@@ -314,12 +314,12 @@ impl RunLogs {
     }
 
     /// A new live log for `addr`'s run at `hashin`, and the guard that
-    /// unlinks it. Touches no file: the log's first byte creates it, and
+    /// unlinks it. Touches no file. The log's first byte creates the file and
     /// announces it as `runs/<id>/<n>.log` (relative to the home) when an
-    /// announcer is set. Allocates nothing for the announcement otherwise.
+    /// announcer is set. Without one, nothing is allocated for it.
     ///
-    /// `streams_log`: whether the run's driver streams its log. One that
-    /// does not writes it only as the run ends, and until a byte arrives
+    /// `streams_log` says whether the run's driver streams its log. A driver
+    /// that does not writes it only as the run ends. Until a byte arrives,
     /// the log API says so instead of "no output yet".
     pub(crate) fn create_for_driver(
         &self,
@@ -381,11 +381,11 @@ impl Drop for RunLogs {
     }
 }
 
-/// Remove every `<runs>/<id>/` whose lock is free or missing (a killed heph's,
-/// or one whose removal was cut short), except `own`, and every `.new-` or
-/// tomb directory older than [`STALE_AFTER`]. A directory whose lock is held
-/// is never touched. Best-effort: a failure is logged and the sweep goes on.
-/// Returns how many directories it removed.
+/// Remove every `<runs>/<id>/` whose lock is free or missing, except `own`.
+/// Such a directory is a killed heph's, or its removal was interrupted. Also
+/// remove every `.new-` or tomb directory older than [`STALE_AFTER`]. A
+/// directory whose lock is held is never touched. A failure is logged and the
+/// sweep goes on. Returns how many directories it removed.
 pub(crate) fn sweep(runs: &Path, own: Option<&str>) -> usize {
     let Ok(entries) = std::fs::read_dir(runs) else {
         return 0;
@@ -436,8 +436,8 @@ fn sweep_one(runs: &Path, dir: &Path, name: &[u8]) -> io::Result<bool> {
         .open(dir.join(LOCK_FILE))
     {
         Ok(lock) => Some(lock),
-        // The lock file is made before the directory gets its name, so one
-        // without it is a removal cut short.
+        // The lock file is made before the directory gets its name, so a
+        // directory without it is one whose removal was interrupted.
         Err(e) if e.kind() == io::ErrorKind::NotFound => None,
         Err(e) => return Err(e),
     };
@@ -448,8 +448,8 @@ fn sweep_one(runs: &Path, dir: &Path, name: &[u8]) -> io::Result<bool> {
             Err(std::fs::TryLockError::Error(e)) => return Err(e),
         }
     }
-    // Renamed first, so a half-deleted directory never sits under a live
-    // name: a crash mid-delete leaves a tomb the next sweep removes.
+    // Renamed first, so a half-deleted directory never has a live name. A
+    // crash during the delete leaves a tomb, which a later sweep removes.
     let tomb = runs.join(format!(
         "{TOMB_PREFIX}{}-{}",
         String::from_utf8_lossy(name),
@@ -468,16 +468,16 @@ fn is_stale(dir: &Path, now: SystemTime) -> bool {
         .is_ok_and(|t| now.duration_since(t).is_ok_and(|age| age >= STALE_AFTER))
 }
 
-/// Which of a run's streams a chunk came from. Each has its own redaction
-/// carry: one buffer for both would splice them together.
+/// Which of a run's streams a chunk came from. Each stream has its own buffer
+/// of held-back bytes. One buffer for both would mix their bytes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Stream {
     Stdout,
     Stderr,
 }
 
-/// How a chunk reaches the live file. A seam, so a test can inject `ENOSPC`
-/// (macOS has no `/dev/full`).
+/// How a chunk reaches the live file. A test replaces it to inject `ENOSPC`,
+/// because macOS has no `/dev/full`.
 type WriteFn = fn(&mut File, &[u8]) -> io::Result<()>;
 
 fn write_file(file: &mut File, bytes: &[u8]) -> io::Result<()> {
@@ -493,9 +493,9 @@ pub(crate) struct RunLog {
     /// (Acquire) before its final read to EOF.
     ended: AtomicBool,
     /// Set (Release) when an imported log was renamed over the live path,
-    /// before `ended`: a follower that saw `ended` reads it to tell that the
-    /// file it holds is one whole log, streamed or imported, and must not be
-    /// continued in the entry.
+    /// before `ended`. A follower that saw `ended` reads it. When it is set,
+    /// the file the follower holds is one whole log, streamed or imported,
+    /// and the follower must not continue it in the cache entry.
     replaced: AtomicBool,
     /// Bytes written after the log was finalized, and dropped.
     discarded: AtomicU64,
@@ -508,26 +508,27 @@ struct State {
     /// Whether the file was ever created, so the guard unlinks only a file
     /// that exists.
     created: bool,
-    /// The guard dropped: the live path is unlinked, or about to be, and an
+    /// The guard dropped. The live path is unlinked, or about to be, so an
     /// import still running must not rename a file back over it.
     abandoned: bool,
     needles: Option<Arc<Needles>>,
-    /// Which of `needles` are which credential's: those the run was handed
-    /// at spawn ([`RunLog::hold_spawn`]), then each refresh's
+    /// Which credential each of `needles` belongs to: those the run was
+    /// handed at spawn ([`RunLog::hold_spawn`]), then those of each refresh
     /// ([`RunLog::add_needles`]).
     history: MaterialHistory,
     /// The values refreshes took out of `needles`, newest last, at most
-    /// [`RETIRED_MAX`]: a log the run returns at its end may hold one it
+    /// [`RETIRED_MAX`]. A log the run returns at its end may hold one it
     /// printed earlier, so [`RunLog::import`] scrubs them too.
     retired: VecDeque<Arc<str>>,
     out: Option<Redactor>,
     err: Option<Redactor>,
-    /// The first error creating or writing the live file. Kept, because
-    /// neither a plugin's tee nor the cdylib relay reports a write error: the
+    /// The first error creating or writing the live file. It is kept because
+    /// neither a plugin's tee nor the cdylib relay reports a write error. The
     /// engine fails the run with it once the driver returned `Ok`.
     error: Option<io::Error>,
     write: WriteFn,
-    /// Sent when the file is created, then gone: one record per run.
+    /// Taken and sent when the file is created, so there is one record per
+    /// run.
     announce: Option<Announce>,
 }
 
@@ -537,7 +538,7 @@ struct Announce {
     record: RunLogRecord,
 }
 
-/// Where the live file is in its life.
+/// The state of the live file.
 enum Live {
     /// No byte written yet: no file.
     Unopened,
@@ -613,7 +614,7 @@ impl RunLog {
         }
     }
 
-    /// Take the run out of [`LiveRuns`]' runs going on, unless a newer run
+    /// Take the run out of [`LiveRuns`]' runs in progress, unless a newer run
     /// of the addr replaced it there.
     fn unregister_started(&self) {
         let Some(reg) = &self.registration else {
@@ -657,8 +658,8 @@ impl RunLog {
         self.ended.load(Ordering::Acquire)
     }
 
-    /// Whether an imported log replaced the streamed one. Read after
-    /// [`Self::ended`]: stored before it.
+    /// Whether an imported log replaced the streamed one. Read it after
+    /// [`Self::ended`], because it is stored before that flag.
     pub(crate) fn replaced(&self) -> bool {
         self.replaced.load(Ordering::Acquire)
     }
@@ -677,13 +678,16 @@ impl RunLog {
         st.needles = needles;
     }
 
-    /// Say which of the spawn-time set ([`Self::set_needles`]) are which
-    /// credential's: `held`, by resolution key, is each credential the run
-    /// was handed. A refresh then takes a value out only once nothing holds
-    /// it: a credential that never refreshes (an environment variable's
-    /// snapshot) keeps its value scrubbed when another one, handed the same
-    /// value, refreshes past it. A spawn value no `held` names is held for
-    /// the run's life. After [`Self::set_needles`], before the first refresh.
+    /// Say which credential each value of the spawn-time set
+    /// ([`Self::set_needles`]) belongs to. `held` lists each credential the
+    /// run was handed, by resolution key.
+    ///
+    /// A refresh then takes a value out only once no credential holds it. A
+    /// credential that never refreshes (an environment variable's snapshot)
+    /// keeps its value scrubbed when another one, handed the same value,
+    /// refreshes past it. A spawn value that `held` does not name is held for
+    /// the run's life. Call this after [`Self::set_needles`], before the
+    /// first refresh.
     pub(crate) fn hold_spawn<'a, V>(&self, held: impl IntoIterator<Item = (&'a str, V)>)
     where
         V: IntoIterator<Item = &'a str>,
@@ -703,16 +707,15 @@ impl RunLog {
         }
     }
 
-    /// Also scrub `new`, the material that replaced `held` for the credential
-    /// resolved under `key` mid-run, from the next byte on, and stop
-    /// scrubbing the values of its material [`KEPT_MATERIALS`] refreshes old
-    /// (R-I11, R-E7).
+    /// Also scrub `new` from the next byte on: the material that replaced
+    /// `held` during the run for the credential resolved under `key`. Stop
+    /// scrubbing the values of its material [`KEPT_MATERIALS`] refreshes old.
     ///
-    /// The new set is swapped in under the state mutex, so a chunk is
-    /// scrubbed whole by one set or the other, and each stream's held-back
-    /// tail is kept: a secret the target was printing across the swap is
-    /// scanned again with the new set ([`Redactor::set_needles`]). An import
-    /// that starts after this scrubs with the new set too.
+    /// The new set is swapped in under the state mutex, so one set or the
+    /// other scrubs a whole chunk. Each stream's held-back tail is kept, so a
+    /// secret the target was printing across the swap is scanned again with
+    /// the new set ([`Redactor::set_needles`]). An import that starts after
+    /// this scrubs with the new set too.
     ///
     /// [`KEPT_MATERIALS`]: hdriver_support::redact::KEPT_MATERIALS
     pub(crate) fn add_needles<'a>(
@@ -740,9 +743,9 @@ impl RunLog {
                 }
             }
         }
-        // `None` only when every value left, which a refresh that adds its
-        // own cannot do; the redactors keep their last set (and their
-        // tails) rather than drop held-back bytes.
+        // `None` only when every value left the set, which cannot happen on a
+        // refresh that adds its own. The redactors then keep their last set
+        // and their tails, so no held-back byte is dropped.
         st.needles = needles;
         for v in rotated.removed {
             if st.retired.len() == RETIRED_MAX {
@@ -759,7 +762,7 @@ impl RunLog {
     }
 
     /// Append one chunk of `stream`, scrubbed. What reached the file is added
-    /// to `forward` when given, for the sink the writer tees into.
+    /// to `forward` when given, for the writer's inner sink.
     fn write_chunk(&self, stream: Stream, chunk: &[u8], forward: Option<&mut Vec<u8>>) {
         let mut st = self.state();
         let st = &mut *st;
@@ -788,9 +791,9 @@ impl RunLog {
     }
 
     /// End `stream`: append the bytes its redactor held back as a possible
-    /// secret's start, and add them to `forward` when given, so the sink the
-    /// writer tees into ends where the file does. Nothing once the log is
-    /// finalized: [`Self::take_file`] flushed the tail into the file then.
+    /// secret's start. They are added to `forward` when given, so the
+    /// writer's inner sink ends where the file does. Does nothing once the
+    /// log is finalized, because [`Self::take_file`] flushed the tail.
     fn finish_stream(&self, stream: Stream, forward: Option<&mut Vec<u8>>) {
         let mut st = self.state();
         let st = &mut *st;
@@ -824,9 +827,9 @@ impl RunLog {
             .open(&self.path)
     }
 
-    /// Append `bytes`, creating the file on the first of them. Blocking, as
-    /// the `write(2)` itself is: one `open` (and one `mkdir`, for the
-    /// engine's first log) per run that writes anything. Creating the file
+    /// Append `bytes`, creating the file on the first of them. This blocks, as
+    /// the `write(2)` itself does. A run that writes anything costs one
+    /// `open`, and the engine's first log one `mkdir`. Creating the file
     /// announces it (one channel send), before its first byte is written.
     fn append(&self, st: &mut State, bytes: &[u8]) -> io::Result<()> {
         if let Live::Unopened = st.file {
@@ -850,9 +853,9 @@ impl RunLog {
         file
     }
 
-    /// Set `ended`: the file a follower holds has its last byte. After an
-    /// import, so a follower never takes the streamed file for finished while
-    /// the imported one is being renamed over it.
+    /// Set `ended`: the file a follower holds has its last byte. Call it after
+    /// any import. Otherwise a follower could take the streamed file as
+    /// finished while the imported one is being renamed over it.
     pub(crate) fn mark_ended(&self) {
         self.ended.store(true, Ordering::Release);
     }
@@ -882,25 +885,27 @@ impl RunLog {
         }
     }
 
-    /// The first error creating or writing the live file, taken.
+    /// Take the first error creating or writing the live file.
     pub(crate) fn take_error(&self) -> Option<io::Error> {
         self.state().error.take()
     }
 
     /// Replace the closed live file with the log the run returned as an
-    /// artifact at its end, scrubbed: the returned file is complete, so it
-    /// wins over whatever the driver streamed. It is written whole into a sibling `<n>.log.import`, then
-    /// renamed over the live path, so the path, and a follower's open file,
-    /// is one whole log at every moment: the streamed one or the imported
-    /// one, never the streamed head continued by the imported rest.
+    /// artifact at its end, scrubbed. The returned file is complete, so it
+    /// wins over what the driver streamed, even when it is empty.
     ///
-    /// A refused or unreadable source imports nothing, and a failure part
-    /// way keeps the streamed bytes: the sibling is removed. An empty
-    /// returned log over a streamed one still wins. `file` is `None` when the
-    /// run streamed nothing; a returned log with any bytes then creates it,
-    /// and a file that cannot be created is the log's sticky error. Once
-    /// replaced, `file` is the imported file. Between [`Self::take_file`] and
-    /// [`Self::mark_ended`].
+    /// The log is written whole into a sibling `<n>.log.import`, then renamed
+    /// over the live path. So the path, and a follower's open file, is always
+    /// one whole log. It is the streamed one or the imported one, never the
+    /// start of one and the rest of the other.
+    ///
+    /// A refused or unreadable source imports nothing. A failure part way
+    /// removes the sibling and keeps the streamed bytes.
+    ///
+    /// `file` is `None` when the run streamed nothing. A returned log with any
+    /// bytes then creates it, and a failure to create it is the log's sticky
+    /// error. Once replaced, `file` is the imported file. Call this between
+    /// [`Self::take_file`] and [`Self::mark_ended`].
     pub(crate) fn import(
         &self,
         file: &mut Option<File>,
@@ -955,9 +960,9 @@ impl RunLog {
             // Nothing streamed and nothing returned: still no file.
             return Imported::Replaced;
         };
-        // Under the lock, against the guard: either it dropped first and
-        // unlinked the live path, and nothing is renamed back over it, or the
-        // rename lands first and the guard sees `created` and unlinks it.
+        // The lock orders this against the guard's drop. If the guard dropped
+        // first, nothing is renamed over the live path it unlinks. If the
+        // rename comes first, the guard sees `created` and unlinks the file.
         let mut st = self.state();
         if st.abandoned {
             drop(st);
@@ -983,7 +988,7 @@ impl RunLog {
         PathBuf::from(path)
     }
 
-    /// Test seam: how chunks reach the live file.
+    /// Replace how chunks reach the live file.
     #[cfg(test)]
     fn set_write(&self, write: WriteFn) {
         self.state().write = write;
@@ -995,13 +1000,13 @@ struct ImportFile<'a> {
     log: &'a RunLog,
     path: PathBuf,
     file: Option<File>,
-    /// The run streamed nothing: failing to create this file is the log's
-    /// sticky error, as failing to create the live file is.
+    /// The run streamed nothing. A failure to create this file is then the
+    /// log's sticky error, as a failure to create the live file is.
     sticky: bool,
 }
 
 impl ImportFile<'_> {
-    /// The file, created (and `runs/<id>/` with it) unless it is.
+    /// The file. The first call creates it, and `runs/<id>/` with it.
     fn file(&mut self) -> io::Result<&mut File> {
         if self.file.is_none() {
             let created = self.log.dir.ensure().and_then(|()| {
@@ -1075,8 +1080,8 @@ pub(crate) enum Returned {
 #[derive(Debug)]
 pub(crate) enum Imported {
     Replaced,
-    /// Outside the sandbox, a symlink, not a regular file, or unreadable:
-    /// "log unavailable", and nothing imported.
+    /// The returned log is outside the sandbox, a symlink, not a regular
+    /// file, or unreadable. Nothing is imported: "log unavailable".
     Unavailable,
     /// Reading or writing failed part way: the streamed bytes are kept.
     Failed(io::Error),
@@ -1089,8 +1094,9 @@ pub(crate) enum Imported {
 /// `roots`; `None` if it lies outside. The error is `path`'s own
 /// canonicalization failing (`NotFound` for a missing file).
 ///
-/// The check canonicalizes `path` itself rather than trusting the caller to
-/// have: a lexical `root/../elsewhere` starts with `root` component-wise.
+/// The check canonicalizes `path` itself and does not trust the caller to
+/// have done it, because the components of `root/../elsewhere` start with
+/// those of `root`.
 /// Each root is canonicalized too, so a root reached through a symlink (`/tmp`
 /// on macOS) still contains its files. A root that cannot be canonicalized
 /// contains nothing.
@@ -1116,13 +1122,15 @@ fn open_contained(path: &Path, roots: &[PathBuf]) -> io::Result<Option<File>> {
         tracing::debug!(path = %path.display(), "a returned log outside the sandbox; not read");
         return Ok(None);
     };
-    // No-follow, so a file swapped for a link after the check is refused;
-    // non-blocking, so one swapped for a FIFO is opened without waiting for a
-    // writer, then refused below (the flag changes nothing for a regular
-    // file's reads). A directory above it swapped for a link between the
-    // check and the open is not caught: the sandbox is the run's own tree,
-    // and its run has returned, so only the plugin that wrote the log could
-    // race it, and it could have written the bytes it wanted read instead.
+    // `O_NOFOLLOW` refuses a file swapped for a link after the check. With
+    // `O_NONBLOCK`, a file swapped for a FIFO is opened without waiting for a
+    // writer, then refused below. That flag changes nothing for reads of a
+    // regular file.
+    //
+    // A parent directory swapped for a link between the check and the open is
+    // not caught. The sandbox is the run's own tree and the run has returned,
+    // so only the plugin that wrote the log could do that. It gains nothing:
+    // it could have written the same bytes into the log.
     let file = std::fs::OpenOptions::new()
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
@@ -1162,9 +1170,9 @@ impl Drop for LiveGuard {
     fn drop(&mut self) {
         drop(self.log.finalize());
         self.log.unregister_started();
-        // Finalized, and marked abandoned under the lock an import renames
-        // under: no later write or import creates the file, so `created` is
-        // final.
+        // The log is finalized, and `abandoned` is set under the lock that an
+        // import holds for its rename. So no later write or import creates
+        // the file, and `created` is final.
         let created = {
             let mut st = self.log.state();
             st.abandoned = true;
@@ -1199,7 +1207,7 @@ pub(crate) fn fail_on_write_error<T>(log: &RunLog, run: anyhow::Result<T>) -> an
     match (run, log.take_error()) {
         (Ok(_), Some(e)) => Err(anyhow::Error::new(e)
             .context(format!("writing the run's log {}", log.path().display()))),
-        // The run's own error wins, but the log is still incomplete: say so.
+        // The run's own error wins, but the log is incomplete, so warn.
         (Err(run), Some(e)) => {
             tracing::warn!(
                 path = %log.path().display(),
@@ -1212,13 +1220,12 @@ pub(crate) fn fail_on_write_error<T>(log: &RunLog, run: anyhow::Result<T>) -> an
     }
 }
 
-/// One stream's writer: scrubs, appends to the live file, and tees into the
-/// sink that was in its slot.
+/// One stream's writer. It scrubs each chunk, appends it to the live file, and
+/// copies it to the inner sink, which is the one that was in its slot.
 ///
-/// A chunk always reaches the live file before anything is reported: an
-/// error from the inner sink is returned only once the chunk is on disk, so a
-/// caller that drops the chunk on error loses it from the sink, never from
-/// the log. The inner sink's backpressure holds the *next* chunk back, so at
+/// An error from the inner sink is returned only once the chunk is in the live
+/// file. So a caller that drops the chunk on error loses it from the sink,
+/// never from the log. A slow inner sink holds back the *next* chunk, so at
 /// most one chunk waits for it.
 pub(crate) struct RunLogWriter<'io> {
     log: Arc<RunLog>,
@@ -1244,12 +1251,14 @@ impl<'io> RunLogWriter<'io> {
         }
     }
 
-    /// End this stream once the run returned: its redactor's held-back tail
+    /// End this stream once the run returned. Its redactor's held-back tail
     /// goes to the file and the inner sink, which is then flushed. Without
-    /// it a stream ending in a secret's prefix (`s3cr`) reaches the file at
-    /// finalize but never the sink. A sink error is not the run's, and is
-    /// dropped: the log has the bytes. Not for an abandoned run, whose
-    /// plugin may still write.
+    /// this, the end of a stream that ends in a secret's prefix (`s3cr`)
+    /// reaches the file at finalize but never the sink.
+    ///
+    /// A sink error is not the run's, and the log has the bytes, so it is
+    /// dropped. Do not call this for an abandoned run, whose plugin may still
+    /// write.
     pub(crate) async fn finish(&mut self) {
         let forward = self.inner.is_some().then_some(&mut self.pending);
         self.log.finish_stream(self.stream, forward);
@@ -1259,7 +1268,7 @@ impl<'io> RunLogWriter<'io> {
     }
 
     /// Push the pending bytes into the inner sink. On an error they are
-    /// dropped: the sink refused them, the log has them.
+    /// dropped, because the sink refused them and the log has them.
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         let Some(inner) = self.inner.as_deref_mut() else {
             self.pending.clear();
@@ -1304,7 +1313,7 @@ impl tokio::io::AsyncWrite for RunLogWriter<'_> {
         let pushed = match drained {
             Ok(()) => match this.poll_drain(cx) {
                 Poll::Ready(r) => r,
-                // Taken on the next write or flush.
+                // The next write or flush sends the rest.
                 Poll::Pending => Ok(()),
             },
             Err(e) => Err(e),
@@ -1321,7 +1330,7 @@ impl tokio::io::AsyncWrite for RunLogWriter<'_> {
         }
     }
 
-    /// Flushes only: the inner sink is the caller's, not this run's to close.
+    /// Flushes only, because the inner sink belongs to the caller.
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         self.poll_flush(cx)
     }
@@ -1359,9 +1368,9 @@ mod tests {
         Err(io::Error::from_raw_os_error(libc::ENOSPC))
     }
 
-    /// The containment check both sandbox readers share: on the canonical
-    /// path, by path component, through a symlinked root, and never through a
-    /// root that is not there.
+    /// Both sandbox readers share this containment check. It compares the
+    /// components of canonical paths, accepts a symlinked root, and finds
+    /// nothing inside a root that does not exist.
     #[test]
     fn inside_roots_compares_canonical_components() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1494,8 +1503,8 @@ mod tests {
         drop(guard);
         assert!(!path.exists(), "the guard unlinks the live file");
 
-        // ENOSPC through the write seam: kept, and it fails a run that
-        // returned Ok — never hangs, never reported by the writer.
+        // The log keeps an ENOSPC, which fails a run that returned `Ok`. The
+        // writer does not report it and does not hang.
         let (log, _guard) = logs.create();
         log.set_write(enospc);
         let mut w = RunLogWriter::new(Arc::clone(&log), Stream::Stdout, None);
@@ -1561,10 +1570,10 @@ mod tests {
         }
 
         // As a stream's last bytes, a prefix of the secret is held back until
-        // finalize, which flushes it rather than dropping it. Every end goes
-        // through `finalize`: the run's end, a cancellation or an abandoned
-        // run (the engine, or the guard of a dropped run), and ENOSPC (the
-        // sticky error is read only after it).
+        // `finalize`, which writes it. Every end goes through `finalize`. The
+        // engine, or the guard of a dropped run, calls it at the run's end, on
+        // a cancellation and for an abandoned run. After an ENOSPC, the sticky
+        // error is read only after it.
         let (log, _guard) = logs.create();
         log.set_needles(needles());
         log.write_chunk(Stream::Stdout, b"ends with s3cr3t", None);
@@ -1594,8 +1603,8 @@ mod tests {
         let file = log.finalize().expect("finalize writes the held-back bytes");
         assert_eq!(read_all(&file).expect("read"), b"s3cr");
 
-        // An imported log, file or inline, is scrubbed the same way; into a
-        // run that streamed nothing, it creates the file.
+        // An imported log, file or inline, is scrubbed the same way. For a run
+        // that streamed nothing, it creates the file.
         let (log, _guard) = logs.create();
         log.set_needles(needles());
         let mut file = log.finalize();
@@ -1610,9 +1619,9 @@ mod tests {
         assert_eq!(read_all(&file).expect("read"), b"inline [redacted]");
     }
 
-    /// A stream that ends in what could be a secret's start holds it back;
-    /// the writer's `finish` sends it to the sink as well as the file, so
-    /// the terminal does not lose a stream's last bytes that the log keeps.
+    /// A stream that ends in what could be a secret's start holds it back.
+    /// The writer's `finish` sends it to the sink as well as the file.
+    /// Without this, the terminal loses last bytes that the log keeps.
     #[tokio::test]
     async fn writer_finish_forwards_the_held_back_tail() {
         let (_home, logs) = logs();
@@ -1640,11 +1649,11 @@ mod tests {
         );
     }
 
-    /// R-I11: a refresh swaps the set mid-run. The old token the target was
-    /// printing across the swap is still caught (the held-back tail is kept
-    /// and scanned with the new set), the new one is scrubbed from the next
-    /// byte, on the file and on the tee, and an import after the swap uses
-    /// the new set.
+    /// A refresh swaps the set during the run. The old token the target was
+    /// printing across the swap is still scrubbed, because the held-back tail
+    /// is kept and scanned with the new set. The new token is scrubbed from
+    /// the next byte, in the file and in the sink. An import after the swap
+    /// uses the new set.
     #[tokio::test]
     async fn add_needles_keeps_the_held_back_tail() {
         const OLD: &str = "old-s3cr3t-T0KEN-value";
@@ -1699,10 +1708,10 @@ mod tests {
         );
     }
 
-    /// Past [`KEPT_MATERIALS`] materials a credential's oldest leaves the
-    /// log's set, the material it held at spawn included; another
-    /// credential's values and the spawn-time values of no refreshed
-    /// credential stay.
+    /// Past [`KEPT_MATERIALS`] materials, a credential's oldest leaves the
+    /// log's set, even the one it held at spawn. The values of another
+    /// credential stay, and so do spawn-time values that belong to no
+    /// refreshed credential.
     #[test]
     fn add_needles_keeps_the_current_material_and_the_four_before_it() {
         use hdriver_support::redact::KEPT_MATERIALS;
@@ -1746,10 +1755,10 @@ mod tests {
             .collect()
     }
 
-    /// HE2: two credentials handed the same value at spawn, one an
-    /// environment variable's snapshot that never refreshes; the other
-    /// refreshes six times. The value stays scrubbed, since the first still
-    /// holds it; a spawn value no credential names stays too.
+    /// Two credentials are handed the same value at spawn. One is an
+    /// environment variable's snapshot and never refreshes. The other
+    /// refreshes six times. The value stays scrubbed, because the first still
+    /// holds it. A spawn value that no credential names stays too.
     #[test]
     fn a_spawn_value_another_credential_holds_stays_scrubbed_past_six_refreshes() {
         let (_home, logs) = logs();
@@ -1770,8 +1779,8 @@ mod tests {
         );
     }
 
-    /// HE1: a log the run returns is scrubbed of the values refreshes took
-    /// out of the live set as well, the newest [`RETIRED_MAX`] of them.
+    /// A log the run returns is also scrubbed of the newest [`RETIRED_MAX`]
+    /// values that refreshes took out of the live set.
     #[test]
     fn an_import_scrubs_what_a_refresh_retired() {
         let (_home, logs) = logs();
@@ -1794,8 +1803,8 @@ mod tests {
         let (log, _guard) = logs.create();
         log.set_needles(Needles::new([t0]));
         log.hold_spawn([("file", [t0])]);
-        // The fifth refresh retires t0, each later one the next token: one
-        // retired past the bound.
+        // The fifth refresh retires t0, and each later one the next token, so
+        // this retires one value more than the bound.
         let n = RETIRED_MAX + hdriver_support::redact::KEPT_MATERIALS;
         let tokens = refresh(&log, "file", t0, n);
         let mut file = log.take_file();
@@ -1817,7 +1826,7 @@ mod tests {
     }
 
     /// A live file is announced once, by the byte that creates it, as its
-    /// path relative to the home; a run that writes nothing announces
+    /// path relative to the home. A run that writes nothing announces
     /// nothing.
     #[test]
     fn run_log_is_announced_by_its_first_byte() {
@@ -1861,8 +1870,8 @@ mod tests {
             "a run that writes no byte creates no file"
         );
 
-        // A refused import into it creates nothing either; an empty inline
-        // one neither.
+        // A refused import into it, or an empty inline one, creates nothing
+        // either.
         let (log, _guard) = logs.create();
         let mut file = log.finalize();
         let refused = log.import(
@@ -1960,8 +1969,8 @@ mod tests {
         assert!(!log.import_path().exists(), "renamed into place");
     }
 
-    /// The import is renamed over the live path whole: the streamed file a
-    /// follower holds keeps the streamed bytes, never a mix; an empty
+    /// The import is renamed over the live path whole, so the streamed file a
+    /// follower holds keeps the streamed bytes, never a mix. An empty
     /// returned log still wins.
     #[test]
     fn import_replaces_the_live_file_whole() {
@@ -1986,8 +1995,8 @@ mod tests {
     }
 
     /// A `cache = false` target run twice in one engine keeps one retained
-    /// file: the newer run's, which the log API finds; another addr's
-    /// retained file is untouched.
+    /// file: the newer run's, which the log API finds. The retained file of
+    /// another addr is untouched.
     #[test]
     fn retaining_a_newer_run_unlinks_the_previous_retained_file() {
         let (_home, logs) = logs();
@@ -2014,8 +2023,8 @@ mod tests {
         );
     }
 
-    /// A run dropped while its log is imported: the guard unlinked the live
-    /// file, and the import leaves neither it nor its sibling behind.
+    /// When a run is dropped while its log is imported, the guard unlinks the
+    /// live file, and the import leaves neither it nor its sibling behind.
     #[test]
     fn an_abandoned_import_leaves_no_file() {
         let (_home, logs) = logs();
@@ -2051,9 +2060,10 @@ mod tests {
         drop(logs);
         assert!(!dir.exists(), "the engine removes its own directory");
         // `flock` belongs to the open file description, and a `fork` copies
-        // every fd: another test's spawn on another thread holds the engine's
-        // lock until its child execs. So wait for the lock rather than try it,
-        // bounded so a lock the engine never lets go fails instead of hanging.
+        // every fd. So another test's spawn on another thread holds the
+        // engine's lock until its child execs. Wait for the lock instead of
+        // trying it once. The wait is bounded, so a lock the engine never
+        // releases fails the test instead of hanging it.
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             // A gone receiver already failed the test.
@@ -2064,8 +2074,8 @@ mod tests {
             matches!(freed, Ok(Ok(_))),
             "the engine lets its lock go: {freed:?}"
         );
-        // A run that outlives the engine writes its first byte: nothing is
-        // made again, and the log keeps the error.
+        // When a run that outlives the engine writes its first byte, nothing
+        // is made again, and the log keeps the error.
         late.write_chunk(Stream::Stdout, b"late", None);
         assert!(!dir.exists(), "a removed directory is not made again");
         assert!(late.take_error().is_some());

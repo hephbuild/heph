@@ -1,15 +1,15 @@
-//! A run's rewritable credential files (R-D9) and its teardown: atomic
-//! replacement under the run's file mutex, `EBUSY` as a pinned snapshot, and
-//! a teardown that a write lands wholly before or not at all (R-I4).
+//! A run's rewritable credential files and its teardown: atomic replacement
+//! under the run's file mutex, and `EBUSY` as a pinned snapshot. A write either
+//! completes before the teardown or does not happen at all.
 
 use super::*;
 use crate::engine::credential_store::{ensure_private_dir, write_private_file};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-// `CredentialTeardown::none` allocating nothing (R-I14) is tested in
-// `crates/engine/tests/teardown_alloc.rs`: the counting global allocator it
-// needs gets a test binary of its own.
+// `crates/engine/tests/teardown_alloc.rs` tests that `CredentialTeardown::none`
+// allocates nothing. It needs a counting global allocator, so it is a test
+// binary of its own.
 
 #[test]
 fn rename_ebusy_becomes_snapshot_only_file_pinned() {

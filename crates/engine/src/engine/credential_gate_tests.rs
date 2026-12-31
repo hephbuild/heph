@@ -1,6 +1,6 @@
-//! A run that ends, or is dropped, while a presenter is still answering:
-//! what it leaves behind. The presenter is held at a gate the test opens, so
-//! each test picks the moment.
+//! What a run leaves behind when it ends, or is dropped, while a presenter is
+//! still answering. The presenter waits at a gate that the test opens, so each
+//! test picks the moment.
 
 use super::rewrite_tests::{FIXTURE_PLUGIN, cred, file_of, held, templated, token};
 use super::*;
@@ -13,7 +13,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use tokio::sync::watch;
 
-/// Longer than anything here takes; only a hang reaches it.
+/// Longer than anything here takes. Only a hang reaches it.
 pub(super) const BOUND: Duration = Duration::from_secs(30);
 
 /// The call that waits: a presenter's, or a source's
@@ -31,7 +31,7 @@ pub(super) enum At {
 
 pub(super) struct Gate {
     pub(super) at: At,
-    /// Panics once let through.
+    /// Panics once the gate lets it through.
     panics: bool,
     entered: watch::Sender<usize>,
     open: watch::Sender<bool>,
@@ -63,7 +63,7 @@ impl Gate {
         self.entered.send_modify(|n| *n += 1);
         drop(self.open.subscribe().wait_for(|open| *open).await);
         if self.panics {
-            // Never at its first poll, even through an open gate.
+            // It never panics at its first poll, even when the gate is open.
             tokio::task::yield_now().await;
             panic!("the gate's panic");
         }
@@ -180,8 +180,8 @@ fn gated_cred() -> ResolvedCredential {
 
 type Presenting = tokio::task::JoinHandle<anyhow::Result<CredentialTeardown>>;
 
-/// A run presenting a templated credential, whose file lands at once, then
-/// the gated one, on a task of its own.
+/// A run, on its own task, that presents a templated credential, whose file is
+/// written at once, and then the gated one.
 struct Run {
     rs: Arc<RequestState>,
     /// The run's credential directory.
@@ -225,8 +225,8 @@ fn run(gate: &Arc<Gate>) -> Run {
     }
 }
 
-/// Wait for `dir` to go (an abandoned run's removal is detached), then see
-/// that nothing puts it back.
+/// Wait until `dir` is removed, then check that nothing creates it again. The
+/// wait is needed because the removal of an abandoned run is detached.
 async fn gone(dir: &Path) {
     tokio::time::timeout(BOUND, async {
         while dir.exists() {
@@ -239,8 +239,9 @@ async fn gone(dir: &Path) {
     assert!(!dir.exists(), "nothing is written after the removal");
 }
 
-/// Cancelled while the presenter waits, which then answers: its answer is
-/// not used, no document is written, and the files already written go.
+/// The run is cancelled while the presenter waits, and then the presenter
+/// answers. Its answer is not used, no document is written, and the files
+/// already written are removed.
 #[tokio::test]
 async fn a_run_cancelled_while_a_presenter_waits_keeps_nothing() {
     for at in [At::Present, At::Merge] {
@@ -249,7 +250,7 @@ async fn a_run_cancelled_while_a_presenter_waits_keeps_nothing() {
         gate.reached(1).await;
         assert!(file_of(&run.root, "first", "token").exists());
         run.rs.ctoken().cancel();
-        // Too late: the run is asked first.
+        // Too late: the cancellation is checked before the answer.
         gate.set_open(true);
         let ended = tokio::time::timeout(BOUND, run.task)
             .await
@@ -262,8 +263,8 @@ async fn a_run_cancelled_while_a_presenter_waits_keeps_nothing() {
     }
 }
 
-/// Dropped while the presenter waits: the call is dropped with it, and the
-/// teardown the run owned removes what was written.
+/// The presentation is dropped while the presenter waits. The presenter's call
+/// is dropped with it, and the run's teardown removes what was written.
 #[tokio::test]
 async fn a_presentation_dropped_while_a_presenter_waits_keeps_nothing() {
     for at in [At::Present, At::Merge] {
@@ -279,8 +280,8 @@ async fn a_presentation_dropped_while_a_presenter_waits_keeps_nothing() {
     }
 }
 
-/// A panic after the presenter was pending fails the presentation, naming
-/// the presenter and carrying no material, and the task goes on.
+/// A panic after the presenter was pending fails the presentation. The error
+/// names the presenter and carries no material, and the task continues.
 #[tokio::test]
 async fn a_presenter_that_panics_after_waiting_fails_the_presentation() {
     for at in [At::Present, At::Merge] {
@@ -296,8 +297,8 @@ async fn a_presenter_that_panics_after_waiting_fails_the_presentation() {
     }
 }
 
-/// A credential command's nested credential is presented holding no engine,
-/// stops with the command's token, and leaves no file under the store.
+/// Presenting a credential command's nested credential holds no engine, stops
+/// with the command's token, and leaves no file under the store.
 #[tokio::test]
 async fn a_command_stopped_while_a_presenter_waits_holds_no_engine_and_no_file() {
     for at in [At::Present, At::Merge] {

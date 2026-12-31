@@ -1,8 +1,11 @@
-//! The sign-in state against real directories: digests stay inside the
-//! root, a source's paths are checked and walked without links, files are
-//! capped and written atomically, host-owned files refuse an unknown
-//! format, the choice policy answers in its order with a fake terminal, and
-//! logout removes states under their locks.
+//! The sign-in state against real directories:
+//!
+//! - Digests stay inside the root.
+//! - A source's paths are checked and walked without links.
+//! - Files are capped and written atomically.
+//! - Host-owned files refuse an unknown format.
+//! - The choice policy answers in its order, with a fake terminal.
+//! - Logout removes states under their locks.
 
 use super::*;
 use hcore::hasync::StdCancellationToken;
@@ -150,8 +153,8 @@ fn state_rel_paths_refused() {
 }
 
 /// The sign-in state root carries Time Machine's exclusion once a state under
-/// it is written, the bytes `tmutil addexclusion` writes, and a root already
-/// there unmarked is marked when it is next opened.
+/// it is written: the bytes `tmutil addexclusion` writes. A root that exists
+/// without the mark is marked when it is next opened.
 #[cfg(target_os = "macos")]
 #[test]
 fn state_root_is_excluded_from_time_machine() {
@@ -167,9 +170,9 @@ fn state_root_is_excluded_from_time_machine() {
     assert_eq!(read().as_deref(), Some(&tmutil[..]));
 }
 
-/// A write tags the root with a standard `CACHEDIR.TAG` (both OSes), keeps
-/// a tag already there, replaces one without the signature, never fails on
-/// one it cannot write, and a logout neither counts nor removes it.
+/// A write tags the root with a standard `CACHEDIR.TAG` (both OSes). It keeps
+/// a tag already there, replaces one without the signature, and never fails
+/// on one it cannot write. A logout neither counts nor removes the tag.
 #[tokio::test]
 async fn state_root_carries_a_cachedir_tag() {
     let (home, state) = fresh();
@@ -211,8 +214,8 @@ async fn state_root_carries_a_cachedir_tag() {
     std::fs::remove_dir(&tag).unwrap();
     state.write("meta", b"{}").unwrap();
 
-    // A temporary a crashed write left is swept by logout; the tag stays,
-    // and is no state.
+    // Logout removes a temporary file that a crashed write left. The tag
+    // stays, and is not counted as a state.
     let stray = state.root().join(".heph-tmp-0123456789abcdef");
     std::fs::write(&stray, b"x").unwrap();
     let ct = StdCancellationToken::new();
@@ -312,7 +315,7 @@ fn state_remove_subtree_no_follow() {
     assert!(!state.dir().join("f").exists());
     state.remove("f").unwrap();
     state.remove("no/such").unwrap();
-    // A link at the end goes itself; its target stays.
+    // A link at the end is removed itself; its target stays.
     std::os::unix::fs::symlink(&outside, state.dir().join("l")).unwrap();
     state.remove("l").unwrap();
     assert!(std::fs::symlink_metadata(state.dir().join("l")).is_err());
@@ -367,7 +370,7 @@ fn state_format_unknown_refused() {
     assert_eq!(meta.parts, parts(&["https://x", "1"]));
 }
 
-/// `ChoiceFrom` as a heph from before `Other` has it: it reads no other word.
+/// `ChoiceFrom` in an older heph, without `Other`: it reads no other word.
 #[derive(Debug, PartialEq, Eq, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum FirstChoiceFrom {
@@ -378,8 +381,8 @@ enum FirstChoiceFrom {
     Prompt,
 }
 
-/// The files keep format 1, so a heph from before `ChoiceFrom::Other` reads
-/// them too: each word that is written is one of its own.
+/// The files have format 1, so an older heph without `ChoiceFrom::Other`
+/// reads them too. Each word that is written must be one it knows.
 #[test]
 fn an_older_heph_reads_every_choice_origin_that_is_written() {
     let (_home, state) = fresh();
@@ -422,8 +425,8 @@ fn an_older_heph_reads_every_choice_origin_that_is_written() {
     }
 }
 
-/// A newer heph's word for an origin refuses neither the choice nor the
-/// report: the session stays usable.
+/// An origin word that only a newer heph knows does not make the choice or
+/// the report unreadable: the session stays usable.
 #[test]
 fn an_unknown_choice_origin_is_read() {
     let (_home, state) = fresh();
@@ -493,8 +496,9 @@ fn generation_read_error_is_error() {
     assert_eq!(state.generation().unwrap(), None);
 }
 
-/// I3: a login moves its own scopes and, only when asked, the session's;
-/// the other scopes' generations survive it, and a session bump keeps them.
+/// A login moves the generations of its own scopes and, only when asked, the
+/// session's. It keeps the other scopes' generations, and so does a bump of
+/// the session.
 #[test]
 fn bump_moves_only_what_it_names() {
     let (_home, state) = fresh();
@@ -529,7 +533,7 @@ fn bump_moves_only_what_it_names() {
     assert_eq!(g4.scopes, g3.scopes, "a session bump keeps the scopes'");
 }
 
-/// I3: a `generation` file written before scopes were kept reads as "no
+/// A `generation` file from an older heph has no scopes. It reads as "no
 /// scope moved yet", with its session generation intact.
 #[test]
 fn generation_without_scopes_reads() {
@@ -1137,8 +1141,8 @@ async fn logout_does_not_follow_symlinked_root() {
     std::fs::create_dir_all(root.parent().unwrap()).unwrap();
     std::os::unix::fs::symlink(&elsewhere, &root).unwrap();
     let ct = StdCancellationToken::new();
-    // Refused, naming the link and its target: never "signed out of 0"
-    // over the sessions still in the target.
+    // Refused, naming the link and its target. It must not say "signed out of
+    // 0" while sessions still exist in the target.
     let e = logout_states(&root, &locks_for(home.path()), |_| {}, &ct)
         .await
         .unwrap_err();
@@ -1180,7 +1184,7 @@ async fn logout_read_only_subtree() {
     set_mode(&state.dir().join("home"), 0o555);
     let other = SignInState::new(state.root(), "c", &parts(&["q"])).unwrap();
     other.write("x", b"x").unwrap();
-    // What an interrupted logout left is swept too.
+    // What an interrupted logout left is removed too.
     std::fs::create_dir_all(state.root().join(".gone-0123/d")).unwrap();
     set_mode(&state.root().join(".gone-0123/d"), 0o555);
     let ct = StdCancellationToken::new();
@@ -1523,9 +1527,9 @@ async fn lock_upgrades_nothing_current_or_newer() {
     drop(guard);
 }
 
-/// I3 × I4: the migration runner works on the file's JSON, so a step that
-/// knows nothing of the scopes' generations carries them forward, and the
-/// lock-time upgrade of a current state leaves them as they were.
+/// The migration runner works on the file's JSON, so a step that knows
+/// nothing of the scopes' generations still keeps them. The upgrade that runs
+/// when the lock is taken leaves them unchanged in a current state.
 #[tokio::test]
 async fn migrations_keep_scope_generations() {
     let (home, state) = fresh();

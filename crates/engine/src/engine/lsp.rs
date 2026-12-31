@@ -1,9 +1,9 @@
 //! The engine as the BUILD-file LSP sees it: [`hplugin::lsp::LspEngine`].
 //!
-//! A wrapper rather than an impl on [`Engine`] because listing goes through
-//! the engine's own discovery, [`Engine::query`] and [`Engine::packages`],
-//! and the first of those takes `self: Arc<Self>` while the trait hands out
-//! `&self`. The wrapper holds the `Arc`.
+//! It is a wrapper that holds an `Arc`, not an impl on [`Engine`]. Listing goes
+//! through the engine's own discovery, [`Engine::query`] and
+//! [`Engine::packages`]. The first takes `self: Arc<Self>`, while the trait
+//! hands out `&self`.
 
 use crate::engine::{Discovery, Engine, FileTargets, FileTargetsRefused, FileView, Gaps};
 use anyhow::Context as _;
@@ -61,9 +61,9 @@ impl hplugin::lsp::LspEngine for EngineLsp {
         self.engine.builtin_options(name)
     }
 
-    /// The package walk `heph query` runs, on a request of its own so every
-    /// call sees the workspace as it is now, narrowed to the directory the
-    /// prefix names (`tools/he` walks under `tools`).
+    /// The package walk that `heph query` runs, narrowed to the directory the
+    /// prefix names (`tools/he` walks under `tools`). It runs on a request of
+    /// its own, so every call sees the workspace as it is at that moment.
     fn list_packages(&self, prefix: &str) -> anyhow::Result<Vec<String>> {
         let dir = prefix.rsplit_once('/').map_or("", |(dir, _)| dir);
         let m = Matcher::PackagePrefix(PkgBuf::from(dir));
@@ -77,16 +77,18 @@ impl hplugin::lsp::LspEngine for EngineLsp {
     }
 
     /// `heph query //<package>:` on a request of its own, keeping only the
-    /// targets that resolve: a provider's listing is a candidate set (go lists
-    /// `build` for every variant and `test` in every package, and `get`
-    /// declines what `go list` rules out), and every site this feeds presents
-    /// a name as a real target. So each candidate's spec is resolved
-    /// ([`Engine::query_existing`]); one that does not exist is dropped.
+    /// targets that resolve.
+    ///
+    /// A provider's listing is a set of candidates: go lists `build` for every
+    /// variant and `test` in every package, and `get` declines what `go list`
+    /// rules out. Every site this feeds presents a name as a real target. So
+    /// each candidate's spec is resolved ([`Engine::query_existing`]), and one
+    /// that does not exist is dropped.
     ///
     /// A provider that cannot list the package, or a candidate whose `get`
-    /// fails, is skipped, not fatal, as in shell completion: the other
-    /// targets are still worth offering. The skips are logged, since they are
-    /// the only explanation for a short list.
+    /// fails, is skipped, as in shell completion: the other targets are still
+    /// worth offering. The skips are logged, since they are the only
+    /// explanation for a short list.
     fn list_targets(&self, package: &str) -> anyhow::Result<Vec<String>> {
         Ok(self
             .list_targets_meta(package)?
@@ -96,8 +98,8 @@ impl hplugin::lsp::LspEngine for EngineLsp {
     }
 
     /// [`Self::list_targets`], each target with the meta of the spec the
-    /// listing resolved (the same request, so the spec is not resolved
-    /// again).
+    /// listing resolved. It is the same request, so the spec is not resolved
+    /// again.
     fn list_targets_meta(&self, package: &str) -> anyhow::Result<Vec<ListedTarget>> {
         let m = Matcher::Package(PkgBuf::from(package));
         let gaps = Gaps::new(format!("//{package}"));
@@ -183,7 +185,7 @@ impl hplugin::lsp::LspEngine for EngineLsp {
 
 /// `heph inspect file --json` and `heph/fileTargets`: [`FileTargets`] through
 /// [`FileView`], the one rendering, so the CLI and the editor return the same
-/// document for the same bytes (I8).
+/// document for the same bytes.
 pub fn file_targets_json(found: &FileTargets) -> serde_json::Result<serde_json::Value> {
     serde_json::to_value(FileView::from(found))
 }

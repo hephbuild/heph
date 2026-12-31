@@ -2,8 +2,9 @@
 
 use super::*;
 
-/// Runs any plugin, and is one of these hosts, by their full names. The first is
-/// a builtin's, `top.s`. The plugin of another brings it as it loads.
+/// Runs any plugin, and is one of these hosts, given by their full names. The
+/// first is a builtin's, `top.s`. Each other host comes with its plugin when that
+/// loads.
 struct Host(Arc<[&'static str]>);
 
 impl PluginHost for Host {
@@ -127,7 +128,7 @@ fn a_local_host_turns_remote_writes_off() {
             Some(format!("{mid_off}{after}")),
         ),
         ("drivers", RELEASED, RELEASED, KEEPS, None),
-        // The word of one plugin is not that of another.
+        // The opt-in of one plugin does not cover another.
         (
             "drivers",
             KEEPS,
@@ -169,9 +170,10 @@ fn a_local_host_turns_remote_writes_off() {
     }
 }
 
-/// A plugin can read any asset of its own while it runs, so one `local` asset
-/// beside released code counts as the code does: of a plugin with drivers, with
-/// runners or with a host. Not where this platform takes a released one.
+/// A plugin can read any asset of its own while it runs. So one `local` asset
+/// beside released code counts as local code does, for a plugin with drivers,
+/// with runners or with a host. An asset does not count where this platform
+/// selects a released variant of it.
 #[test]
 fn any_local_asset_turns_remote_writes_off() {
     let beside = |more: serde_json::Value| json!({"lib": [{"url": "https://h/lib", "checksum": SUM}], "more": more});

@@ -53,8 +53,9 @@ fn told(rx: &mut UnboundedReceiver<BuildEvent>) -> Vec<String> {
         .collect()
 }
 
-/// However many writes a download makes, its progress is told at most every
-/// 250 ms, and with where it is then; a download over sooner tells none.
+/// However many writes a download makes, its progress is reported at most every
+/// 250 ms, with the bytes written by then. A download that ends sooner reports
+/// no progress.
 #[tokio::test]
 async fn progress_is_bounded() {
     let fx = fx();

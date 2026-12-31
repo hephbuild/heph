@@ -1,24 +1,24 @@
-//! [`LocalCacheTmp`] — a mem-only [`LocalCache`] for `tmp`/uncacheable revisions.
+//! [`LocalCacheTmp`]: a mem-only [`LocalCache`] for `tmp`/uncacheable revisions.
 //!
-//! Uncacheable targets (and `--shell` runs) still copy their outputs into a
-//! cache so the artifacts survive sandbox teardown, but they use a unique
-//! `{hashin}_{nanos}` key that is never read back across runs. Routing those
-//! writes through the durable SQLite cache means a WAL `INSERT` + commit per
-//! throwaway entry — measured at ~10% of CPU on a fully-cached run.
+//! Uncacheable targets (and `--shell` runs) copy their outputs into a cache, so
+//! that the artifacts outlive the sandbox. They use a unique `{hashin}_{nanos}`
+//! key that no other run reads. In the durable SQLite cache, each such entry
+//! would cost a WAL `INSERT` and a commit: about 10% of the CPU of a run where
+//! everything else is cached.
 //!
-//! This store keeps each such entry in a plain in-memory map instead, bounded by
-//! two limits from `tmp_cache` config:
+//! This store keeps each such entry in an in-memory map instead, within two
+//! limits from the `tmp_cache` config:
 //! - `per_entry_bytes`: an entry larger than this spills to the durable cache.
-//! - `capacity_bytes`: once the in-memory total would exceed this, further
-//!   entries spill to the durable cache (admission control, not eviction).
+//! - `capacity_bytes`: an entry that would take the in-memory total over this
+//!   spills to the durable cache. Nothing is evicted to make room.
 //!
-//! Spilled entries are served via durable fallthrough, so a reader never misses.
-//! Unlike the LRU [`LocalCacheMem`](super::local_cache_mem::LocalCacheMem) tier,
-//! admitted entries are never evicted — a tmp entry must stay readable until the
-//! parent target that consumes it runs, which can be arbitrarily later in the
-//! same request. The map lives for the process lifetime; tmp keys are unique per
-//! run, so it grows by at most one entry per uncacheable target (within the
-//! capacity budget) and is reclaimed when the process exits.
+//! Reads of a spilled entry go to the durable cache, so a reader never misses.
+//! An admitted entry is never evicted, unlike in the
+//! [`LocalCacheMem`](super::local_cache_mem::LocalCacheMem) tier. It must stay
+//! readable until the parent target that consumes it runs, which can be much
+//! later in the same request. The map lives as long as the process. Tmp keys are
+//! unique per run, so each run of an uncacheable target adds a revision, within
+//! the capacity budget.
 
 use crate::engine::local_cache::{EntryWriter, Existence, LocalCache, SizedReader, TargetStream};
 use anyhow::{Context, Result};
@@ -32,9 +32,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 type Key = (String, String, String);
 
-/// Shared in-memory state: the entry map plus the running byte total, shared
-/// between the cache and every outstanding writer (so a writer can admit/publish
-/// on drop).
+/// The entry map and its byte total. The cache shares it with every open writer,
+/// so that a writer can admit its entry on commit.
 struct Store {
     map: RwLock<FxHashMap<Key, Arc<[u8]>>>,
     /// Bytes currently held in `map`. Reserved before insert, released on delete.
@@ -68,7 +67,7 @@ impl Store {
 }
 
 pub struct LocalCacheTmp {
-    /// Spill target for over-cap / over-budget entries and the read fallthrough.
+    /// Takes the entries over a limit, and answers for every entry not in memory.
     durable: Arc<dyn LocalCache>,
     store: Arc<Store>,
 }
@@ -103,25 +102,25 @@ impl LocalCacheTmp {
             .collect()
     }
 
-    /// Spill every entry of revision `(addr, hashin)` this tier holds in memory
-    /// to the durable cache — the path an entry over a limit takes — manifest
-    /// last, once the rest has landed, so a reader that finds it finds the
+    /// Spill every entry of revision `(addr, hashin)` that this tier holds in
+    /// memory to the durable cache, as for an entry over a limit. The manifest
+    /// goes last, once the rest has landed, so a reader that finds it finds the
     /// rest. A revision with nothing in memory (it spilled already, or it is
-    /// not a tmp revision) is left alone. Each entry stays readable throughout,
-    /// and after an error: none leaves the map before all have landed.
+    /// not a tmp revision) is left alone. Each entry stays readable during the
+    /// spill and after an error: none leaves the map before all have landed.
     ///
     /// Callers hold `addr`'s gateway when [`is_resident`](Self::is_resident).
     /// Parks the thread on the cache's write queue: call it from a blocking job.
     ///
-    /// What the approval gate calls on a notice input, so another process can
-    /// read it ([`crate::engine::approval`]). The key is unchanged, so the
-    /// spilled revision is never a cache hit; like any spilled tmp revision it
+    /// The approval gate calls this on a notice input, so that another process
+    /// can read it ([`crate::engine::approval`]). The key is unchanged, so the
+    /// spilled revision is never a cache hit. Like any spilled tmp revision, it
     /// stays until `heph gc` trims the target or `heph clean` drops it.
     /// Returns how many entries moved.
     pub(crate) fn persist_revision(&self, addr: &Addr, hashin: &str) -> Result<usize> {
         let addr_key = addr.format();
         let names = self.resident_names(&addr_key, hashin);
-        // The manifest is a revision's commit record: last.
+        // A reader takes a manifest to mean that the revision is complete.
         let (manifests, blobs): (Vec<&String>, Vec<&String>) = names
             .iter()
             .partition(|n| crate::engine::local_cache::is_manifest_name(n));
@@ -161,8 +160,8 @@ impl LocalCacheTmp {
     }
 }
 
-/// Write `bytes` as entry `(addr, hashin, name)` of `durable`: an entry over
-/// a limit, at commit or on [`LocalCacheTmp::persist_revision`].
+/// Write `bytes` as entry `(addr, hashin, name)` of `durable`. Used for an entry
+/// over the capacity at commit, and by [`LocalCacheTmp::persist_revision`].
 fn spill(
     durable: &Arc<dyn LocalCache>,
     addr: &Addr,
@@ -189,7 +188,7 @@ impl LocalCache for LocalCacheTmp {
                 bytes: Some(buf),
             });
         }
-        // Spilled entry — served from the durable cache.
+        // A spilled entry is in the durable cache.
         self.durable.reader(addr, hashin, name)
     }
 
@@ -201,8 +200,8 @@ impl LocalCache for LocalCacheTmp {
 
     fn writer(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Box<dyn EntryWriter>> {
         let key = Self::key(addr, hashin, name);
-        // Drop any stale value before the write lands (tmp keys are unique, so
-        // this is belt-and-suspenders for repeated writes of the same key).
+        // Drop any stale value before the write lands. Tmp keys are unique, so
+        // there is one only if the same key is written twice.
         if let Some(v) = self.store.map.write().remove(&key) {
             self.store.used.fetch_sub(v.len() as u64, Ordering::Relaxed);
         }
@@ -218,12 +217,11 @@ impl LocalCache for LocalCacheTmp {
         }))
     }
 
-    /// Declines. This tier's whole point is to keep a throwaway entry in memory
-    /// and out of the durable store, and a file cannot be admitted to a map of
-    /// `Arc<[u8]>` without reading it — which is the copy adoption exists to
-    /// avoid. Forwarding to `durable` for the entries big enough to spill would
-    /// work, but it would put the admit/spill decision in a second place, free to
-    /// drift from [`TmpWriter`]'s. Uncacheable revisions keep the copy.
+    /// Always declines, so an uncacheable revision is copied. This tier keeps its
+    /// entries in memory, and a file must be read to get there, which is the copy
+    /// that adoption avoids. Forwarding the entries big enough to spill to
+    /// `durable` would work. But the decision to admit or spill would then be in
+    /// two places, here and in [`TmpWriter`], and the two could come to differ.
     fn adopt_file(
         &self,
         _addr: &Addr,
@@ -248,19 +246,19 @@ impl LocalCache for LocalCacheTmp {
 
     fn existence(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Existence> {
         let key = Self::key(addr, hashin, name);
-        // An admitted tmp entry is committed the moment `TmpWriter` inserts it —
-        // no queue behind it, so answer straight away.
+        // An admitted entry is committed when `TmpWriter` inserts it. It has no
+        // write queue.
         if self.store.map.read().contains_key(&key) {
             return Ok(Existence::Committed(true));
         }
-        // Spilled entries live in the durable cache and inherit its write queue.
+        // A spilled entry goes through the durable cache's write queue.
         self.durable.existence(addr, hashin, name)
     }
 
     fn exists_committed(&self, addr: &Addr, hashin: &str, name: &str) -> Result<bool> {
         let key = Self::key(addr, hashin, name);
-        // Mirrors `exists`. Unlike the mem tier this map has no eviction, so an
-        // admitted entry stays readable from here for the process's life.
+        // Like `exists`. This map has no eviction, unlike the mem tier, so an
+        // admitted entry stays readable from here until it is deleted or persisted.
         if self.store.map.read().contains_key(&key) {
             return Ok(true);
         }
@@ -297,8 +295,8 @@ impl LocalCache for LocalCacheTmp {
     }
 
     fn list_targets(&self) -> Result<TargetStream> {
-        // tmp entries are ephemeral and must not be enumerated for GC; only the
-        // durable cache holds collectable revisions.
+        // GC must not see the entries in memory: it collects only the revisions
+        // of the durable cache.
         self.durable.list_targets()
     }
 
@@ -313,24 +311,19 @@ impl LocalCache for LocalCacheTmp {
         Ok(names)
     }
 
-    /// An admitted entry lives only in `map` — there is no file anywhere, so
-    /// `None` is the answer, not a gap to fill with an invented temp file.
-    /// Anything else spilled, and the durable cache decides. Residency is checked
-    /// for the same reason every read path here checks it, but to a different
-    /// end: the tier-local answer is negative, so a hit means "no file, and don't
-    /// ask" rather than "here it is" — saving a `stat` on a path that by
-    /// construction does not exist.
+    /// An admitted entry lives only in `map` and has no file, so the answer is
+    /// `None`. The durable cache answers for a spilled one. Checking the map first
+    /// saves a `stat` on a path that cannot exist.
     ///
-    /// **Lifetime exemption.** [`Content::file_path`]'s contract says the path
-    /// stays valid while the artifact is alive because a cache read guard rides
-    /// on it. That does not hold here: `build_eresult` attaches no
-    /// `GuardedArtifact` on the uncacheable path (`guard: None`), so a spilled
-    /// tmp entry hands out a durable path with *no lock held on its addr*. Its
-    /// revision is enumerable, so a concurrent `heph gc` can reclaim the blob
-    /// while the path is in flight. The consumer then gets `ENOENT` — a hard
-    /// error, not wrong bytes, and the same exposure `reader` already had. Do not
-    /// build a consumer that holds a tmp path across an await on the assumption
-    /// the guarded contract covers it.
+    /// **The path can become invalid.** The contract of [`Content::file_path`]
+    /// says that the path stays valid while the artifact is alive, because the
+    /// artifact holds a cache read guard. That does not hold here: `build_eresult`
+    /// attaches no `GuardedArtifact` for an uncacheable target (`guard: None`), so
+    /// *no lock is held on the addr* of a spilled tmp entry. GC lists its
+    /// revision, so a concurrent `heph gc` can delete the blob while a consumer
+    /// has the path. The consumer then gets `ENOENT`, an error and not wrong
+    /// bytes. `reader` has the same limit. Do not write a consumer that holds a
+    /// tmp path across an await and relies on the guard.
     ///
     /// [`Content::file_path`]: hcore::hartifactcontent::Content::file_path
     fn file_path(&self, addr: &Addr, hashin: &str, name: &str) -> Option<std::path::PathBuf> {
@@ -344,9 +337,9 @@ impl LocalCache for LocalCacheTmp {
 
 /// Writer that buffers in memory and publishes on commit. It spills to the
 /// durable cache when the stream exceeds the per-entry cap, or (on commit) when
-/// admitting the buffered entry would exceed the capacity budget. Dropped
-/// without commit, the buffer is discarded — and a spilled stream's durable
-/// writer discards with it, so an abandoned write never lands anywhere.
+/// admitting the buffered entry would exceed the capacity budget. When it is
+/// dropped without a commit, the buffer is discarded, and the durable writer of a
+/// spilled stream discards its bytes too. So an abandoned write never lands.
 struct TmpWriter {
     key: Key,
     addr: Addr,
@@ -396,8 +389,8 @@ impl io::Write for TmpWriter {
 
 impl EntryWriter for TmpWriter {
     fn commit(mut self: Box<Self>) -> Result<()> {
-        // A spilled stream's bytes live in the durable writer; committing it is
-        // committing the entry.
+        // The durable writer has all the bytes of a spilled stream, so committing
+        // it commits the entry.
         if let Some(w) = self.spilled.take() {
             return w
                 .commit()
@@ -420,17 +413,14 @@ impl EntryWriter for TmpWriter {
     }
 }
 
-// No Drop impl: dropped without commit, the buffer is simply discarded, and a
-// spilled stream's durable writer discards its own staging on drop too.
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::engine::local_cache::NotFoundError;
     use std::io::{Read, Write};
 
-    /// Durable backend stand-in that records every write so tests can assert a
-    /// tmp write did (or did not) reach durable storage.
+    /// A durable backend that records every write, so that a test can check
+    /// whether a tmp write reached durable storage.
     #[derive(Default)]
     struct RecordingCache {
         store: Arc<RwLock<FxHashMap<Key, Arc<[u8]>>>>,
@@ -485,7 +475,7 @@ mod tests {
             let key = (addr.format(), hashin.to_string(), name.to_string());
             Ok(self.store.read().contains_key(&key))
         }
-        // In-memory map, committed the instant the writer drops.
+        // A commit writes to the map at once, so there is no queue.
         fn existence(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Existence> {
             Ok(Existence::Committed(self.exists(addr, hashin, name)?))
         }
@@ -504,10 +494,9 @@ mod tests {
             let names = g.keys().filter(|k| k.0 == addr && k.1 == hashin);
             Ok(names.map(|k| k.2.clone()).collect())
         }
-        /// Answers a path for *any* key, whether or not it holds it. Deliberately
-        /// unlike a real backend: it makes the tmp tier's residency
-        /// short-circuit observable, since delegating would visibly return
-        /// `Some` for a mem-resident entry.
+        /// Answers a path for *any* key, also one it does not hold, unlike a real
+        /// backend. If the tmp tier delegated for an entry in memory, a test would
+        /// see `Some`.
         fn file_path(&self, _a: &Addr, _h: &str, name: &str) -> Option<std::path::PathBuf> {
             self.file_path_calls
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -543,9 +532,9 @@ mod tests {
             .contains_key(&(a.format(), h.to_string(), n.to_string()))
     }
 
-    /// A durable write lost without an error, as in a batch the sqlite writer
-    /// failed to commit, fails the persist: every entry is still served from
-    /// memory, no manifest names a blob that is not there, and trying again
+    /// A durable write can be lost without an error, as in a batch that the sqlite
+    /// writer failed to commit. The persist then fails. Every entry is still served
+    /// from memory, no manifest names a blob that is not there, and trying again
     /// stores the whole revision.
     #[test]
     fn a_revision_whose_write_is_lost_stays_in_memory() {
@@ -607,16 +596,14 @@ mod tests {
         assert!(durable.store.read().is_empty());
     }
 
-    /// An admitted entry lives only in the map — there is no file anywhere, so
-    /// `None` is its true answer, not a gap to be filled with an invented temp
-    /// file. A spilled one is an ordinary durable blob and must expose the
-    /// durable backend's path, or an uncacheable target's artifacts never take
-    /// the direct-open path however large they are.
+    /// An admitted entry lives only in the map and has no file, so its answer is
+    /// `None`. A spilled one is an ordinary durable blob and must give the durable
+    /// backend's path. Without this, a consumer never opens an artifact of an
+    /// uncacheable target directly, however large it is.
     ///
-    /// The durable double answers `Some` for *every* key, including ones it does
-    /// not hold. That is what makes the mem-resident half discriminating: against
-    /// a real backend (which has no file for a mem-resident key either) the
-    /// assertion would hold whether or not the residency short-circuit existed.
+    /// The durable double answers `Some` for *every* key, also for one it does not
+    /// hold. A real backend has no file for an entry in memory either, so with one
+    /// the first assertion would pass even if this tier always delegated.
     #[test]
     fn file_path_answers_only_for_spilled_entries() {
         let durable = Arc::new(RecordingCache::default());
@@ -669,7 +656,7 @@ mod tests {
         let tmp = LocalCacheTmp::new(durable.clone(), 1024, 16);
         let a = addr();
 
-        // First 10-byte entry fits the 16-byte budget → mem.
+        // The first 10-byte entry fits the 16-byte budget and stays in memory.
         write_all(&tmp, &a, "h_a", "out", &[1u8; 10]);
         assert!(
             tmp.store
@@ -679,7 +666,7 @@ mod tests {
         );
         assert!(!durable_has(&durable, &a, "h_a", "out"));
 
-        // Second 10-byte entry would exceed 16 → spills to durable.
+        // The second would exceed it and spills to durable.
         write_all(&tmp, &a, "h_b", "out", &[2u8; 10]);
         assert!(
             !tmp.store
@@ -706,7 +693,7 @@ mod tests {
         tmp.delete(&a, "h_a", "out").unwrap();
         assert!(!tmp.exists(&a, "h_a", "out").unwrap());
 
-        // A new 10-byte entry now fits in mem again (budget was reclaimed).
+        // So a new 10-byte entry fits in memory.
         write_all(&tmp, &a, "h_c", "out", &[3u8; 10]);
         assert!(
             tmp.store

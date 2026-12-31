@@ -1,15 +1,15 @@
-//! Realizing (H3): running every target of a hashed closure whose dependents
-//! are keyed on its `hashin`, before what was keyed over it runs or hands out
-//! files.
+//! Realizing a target: some targets have dependents that are keyed on their
+//! `hashin`. The engine runs every such target of a hashed closure before
+//! what was keyed over it runs or hands out files.
 //!
-//! A cached dependent is found without such a target ever having run on this
-//! machine, and its files may only work where it has (a binary linked against
-//! a `/nix/store` path). [`ResultMeta::realize`](crate::engine::meta::ResultMeta)
-//! says which targets those are. Nothing is compared afterwards: no key here
-//! holds their output.
+//! A cached dependent can be found when such a target never ran on this
+//! machine. The files of the dependent may only work where it has run, such as
+//! a binary linked against a `/nix/store` path.
+//! [`ResultMeta::realize`](crate::engine::meta::ResultMeta) says which targets
+//! those are. Nothing is compared afterwards: no key here holds their output.
 //!
-//! Never while holding the gateway of the target whose closure it is, or a read
-//! of its revision (I3).
+//! Never realize while holding the gateway of the target whose closure it is,
+//! or a read lock of its revision.
 
 use crate::engine::driver::TargetAddr;
 use crate::engine::driver::targetdef::DependentsKey;
@@ -30,10 +30,11 @@ use std::sync::{Arc, OnceLock};
 /// `cache.key_on = "inputs"`): until then every question costs one atomic load.
 ///
 /// No `"inputs"` target of a closure can be missed. `Engine::inner_meta` is
-/// the one place a key is made, and it records what the target adds before it
-/// returns, so before that target's `mem_meta` cell completes. It asks
-/// [`of_inputs`](Self::of_inputs) once it holds the key of every hashed input,
-/// and each of those keys was read from the input's own `mem_meta` cell on
+/// the one place a key is made. It records what the target adds before it
+/// returns, so before that target's `mem_meta` cell completes.
+///
+/// It asks [`of_inputs`](Self::of_inputs) once it holds the key of every hashed
+/// input. Each of those keys was read from the input's own `mem_meta` cell on
 /// this same request data (`dep_key`, directly or through `result_addr`). So
 /// each input's record happened before the question, and by induction on the
 /// graph it holds everything below that input. A target with no record
@@ -50,13 +51,14 @@ struct Sets {
 }
 
 impl RealizeSets {
-    /// Whether no target of this request is an `"inputs"` one, or was keyed
-    /// over one, among those keyed so far.
+    /// Whether, among the targets this request has keyed so far, none is an
+    /// `"inputs"` target or was keyed over one.
     pub(crate) fn is_empty(&self) -> bool {
         self.0.get().is_none()
     }
 
-    /// The set of a target with these expanded inputs, each hashed one keyed.
+    /// The set of a target with these expanded inputs. Every hashed input must
+    /// already have its key.
     pub(crate) fn of_inputs(&self, inputs: &ExpandedInputs) -> Arc<[Addr]> {
         let Some(sets) = self.0.get() else {
             return Arc::default();
@@ -141,7 +143,7 @@ impl Engine {
     /// Run, or find in the local cache, every target of `set` this request has
     /// not realized yet. Each fails under its own address, so it is the one
     /// blamed. A hash-only request runs nothing: a target that is not cached
-    /// is its usual `HashUnknownError`.
+    /// fails with the usual `HashUnknownError`.
     ///
     /// Resolved on `rs`, whose parent is the target that needs them: they are
     /// in its hashed closure, so the edges close no cycle.
@@ -158,8 +160,8 @@ impl Engine {
         let runs = todo.into_iter().map(|addr| {
             let (engine, rs, opts) = (Arc::clone(self), Arc::clone(rs), &opts);
             async move {
-                // The one place that says why it runs: what needs it can be
-                // far above it, over targets that were all cached.
+                // The one place that says why it runs. The target that needs it
+                // can be far above it, over targets that were all cached.
                 tracing::debug!(
                     addr = %addr,
                     needed_by = rs.parent().map(tracing::field::display),
@@ -179,14 +181,15 @@ impl Engine {
     }
 
     /// [`result_for`](Self::result_for) `r`, once every target it was keyed
-    /// over without running has run here: for a caller that uses what it is
-    /// handed even when that is support files alone.
+    /// over without running has run here. It is for a caller that uses what it
+    /// is handed even when that is support files alone.
     /// [`result_addr`](Self::result_addr) realizes the set of a target that
-    /// hands out outputs (H3), but takes a read that finds none for a request
-    /// for hashes.
+    /// hands out outputs. It treats a read that finds no output as a request
+    /// for hashes, and realizes nothing for it.
     ///
-    /// `r` can be a group, whose result merges its members': outputs in it do
-    /// not say that a member with support files alone was realized.
+    /// `r` can be a group, whose result merges the results of its members. So
+    /// outputs in it do not say that a member with support files alone was
+    /// realized.
     pub(crate) async fn result_realized(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -203,17 +206,18 @@ impl Engine {
         if !rs.unrealized(&set) {
             return Ok(result);
         }
-        // No read of it held while others build. If a `clean` or a GC removes
-        // its entry meanwhile, the second read fails with
-        // `RevisionChangedError`: rare, and the next run works.
+        // Hold no read lock of it while other targets build. If a `clean` or a
+        // GC removes its entry meanwhile, the second read fails with
+        // `RevisionChangedError`. That is rare, and the next run works.
         drop(result);
         self.realize(rs, &set).await?;
         Arc::clone(self).result_for(Arc::clone(rs), r, &opts).await
     }
 
     /// The targets to realize before what `r` stages is used. A group is read
-    /// through the members `r` selects, never through its own key: that needs
-    /// every member's, so one `r` leaves out could fail it.
+    /// through the members `r` selects, never through its own key. That key
+    /// needs the key of every member, so a member that `r` leaves out could
+    /// fail it.
     async fn staged_realize_set(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -239,9 +243,9 @@ impl Engine {
     }
 
     /// [`refuse_unhashed_runner_env`](Self::refuse_unhashed_runner_env) for a
-    /// target about to be realized, blamed on it. Its run asks too, but a
-    /// local hit has none, and the entry can be older than the target's
-    /// `"inputs"`.
+    /// target about to be realized, blamed on it. A run of the target makes the
+    /// same check, but a local hit does not run it, and the cache entry can be
+    /// older than the target's `"inputs"` setting.
     async fn refuse_realizing(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -255,7 +259,8 @@ impl Engine {
         if !names_a_runner(&def.target_def) {
             return Ok(());
         }
-        // The edge `result_addr` is about to commit, then its state.
+        // The same edge that `result_addr` is about to commit, then the same
+        // state.
         rs.track_build(addr).map_err(anyhow::Error::new)?;
         let own = rs.for_build(addr.clone(), self.has_credentialed_cache());
         match self.refuse_unhashed_runner_env(&own, &def.target_def).await {
@@ -312,9 +317,9 @@ mod tests {
         Ok(Arc::new(engine))
     }
 
-    /// What dependents read of an "inputs" target is made once per request:
-    /// its entries, and the sets they inherit, equal ones being one
-    /// allocation. A target over none of them records nothing.
+    /// What dependents read of an "inputs" target is made once per request: its
+    /// entries, and the sets they inherit. Equal sets are one allocation. A
+    /// target that is over no "inputs" target records nothing.
     #[tokio::test(flavor = "multi_thread")]
     async fn dependents_share_what_they_are_keyed_on() -> anyhow::Result<()> {
         let home = hcore::fsutil::tempdir()?;
@@ -368,7 +373,7 @@ mod tests {
         Ok(())
     }
 
-    /// H3: a cached target of support files alone, asked for with no output,
+    /// A cached target of support files alone, asked for with no output,
     /// realizes nothing until its bytes turn out to be gone. It is then built
     /// again, and what it was keyed over runs first.
     #[tokio::test(flavor = "multi_thread")]
@@ -397,7 +402,7 @@ mod tests {
                 run.await.map(drop)
             })
         };
-        // Drops the files of `name`'s entry, and with `whole` the entry.
+        // Drops the files of `name`'s entry, and with `whole` its manifest too.
         let lose = |name: &str, whole: bool| {
             let addr = hmodel::htaddr::parse_addr(&format!("//pkg:{name}"));
             enclose!((engine) async move {
@@ -425,7 +430,7 @@ mod tests {
         resolve("s").await?;
         assert!(path.exists(), "`s` was built without `hp`");
 
-        // A provider reads what it asked for, support files alone included.
+        // A provider reads what it asked for, even support files alone.
         lose("hp", true).await?;
         std::fs::remove_file(&path)?;
         let asked = crate::engine::result::EngineProviderExecutor::new(
@@ -489,9 +494,9 @@ mod tests {
         }
     }
 
-    /// I3: the consumer's locks are free while the "inputs" target it was
-    /// keyed over runs for it, whether the consumer is about to run on a miss
-    /// or runs whatever the cache holds.
+    /// The consumer's locks are free while the "inputs" target it was keyed
+    /// over runs for it. That holds when the consumer is about to run on a
+    /// miss, and when it runs whatever the cache holds.
     #[tokio::test(flavor = "multi_thread")]
     async fn realizing_leaves_the_consumers_locks_free() -> anyhow::Result<()> {
         for (case, cached, force) in [

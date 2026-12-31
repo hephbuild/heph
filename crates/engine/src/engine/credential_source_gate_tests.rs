@@ -1,5 +1,5 @@
-//! A source's calls inside heph: what a panic and a cancel do to each. The
-//! source is held at a gate the test opens, so each test picks the moment.
+//! What a panic and a cancel do to each call of a source inside heph. The
+//! source waits at a gate that the test opens, so each test picks the moment.
 
 use super::gate_tests::{At, BOUND, Gate};
 use super::keys_golden::{map, s};
@@ -14,12 +14,12 @@ use hplugin::credential::source::{
 };
 use std::time::Duration;
 
-/// How soon a cancelled run has to end: well under [`PROBE_BOUND`], which
-/// would end a wait on its own.
+/// How soon a cancelled run has to end. It is well under [`PROBE_BOUND`],
+/// because that bound ends a wait without any cancel.
 const CANCEL_BOUND: Duration = Duration::from_secs(10);
 
 /// `acme.held`: a source that signs in itself and waits at its gate in one
-/// of its calls. Its sign-in writes nothing: a generation is all it leaves.
+/// of its calls. Its sign-in writes nothing, so it leaves only a generation.
 struct Held(Arc<Gate>);
 
 impl Held {
@@ -197,7 +197,7 @@ impl Harness {
         self.def.sources.first().expect("the held source")
     }
 
-    /// What a command of the source's ends with: `sh` running `script`,
+    /// The result of a command of the source: `sh` runs `script`, and is
     /// stopped by `token` or at `timeout`.
     async fn command(
         &self,
@@ -246,8 +246,8 @@ impl Harness {
             .expect("the command ends")
     }
 
-    /// The engine's question that reaches the call the gate is in, put by
-    /// the run `rs`.
+    /// Make the engine, for the run `rs`, do what reaches the call that the
+    /// gate is in.
     fn ask(&self, rs: &Arc<RequestState>) -> tokio::task::JoinHandle<anyhow::Result<()>> {
         let (engine, rs, addr, def, at) = (
             Arc::clone(&self.engine),
@@ -278,8 +278,9 @@ impl Harness {
     }
 }
 
-/// A panic after the call was pending is that call's error, naming the
-/// source. A probe's is a skip, as any probe's error is.
+/// When a source panics after its call was pending, the call fails with an
+/// error that names the source. In a probe it is a skip, as any probe's error
+/// is.
 #[tokio::test]
 async fn a_source_that_panics_after_waiting_fails_the_call() {
     let named = "credential source `acme.held` panicked";
@@ -313,8 +314,8 @@ async fn a_source_that_panics_after_waiting_fails_the_call() {
         .expect_err("the status panicked");
     assert!(format!("{err:#}").contains(named), "{err:#}");
 
-    // A sign-in that panics gives its state's lock back: the next one,
-    // forced past the re-check, is not kept waiting.
+    // A sign-in that panics releases its state's lock, so the next one does
+    // not wait. That one is forced, so that it skips the re-check.
     let h = Harness::new(At::Login, true);
     h.gate.set_open(true);
     for reauth in [false, true] {
@@ -323,15 +324,15 @@ async fn a_source_that_panics_after_waiting_fails_the_call() {
     }
 }
 
-/// Cancelled while a source is still answering: the run ends there, the call
-/// is dropped with it, and nothing asks again, not even for a later question
-/// of the same run.
+/// When a run is cancelled while a source still answers, the run ends there
+/// and the call is dropped. Nothing asks the source again, not even a later
+/// question of the same run.
 #[tokio::test]
 async fn a_cancelled_run_stops_waiting_for_a_source() {
     for at in [At::Yields, At::SignIn, At::Probe, At::Status] {
         let h = Harness::new(at, false);
         if matches!(at, At::Probe | At::Status) {
-            // Neither is asked of a source that is signed out.
+            // A source that is signed out gets neither call.
             h.gate.set_open(true);
             h.login(false).await.expect("signed in");
             h.gate.set_open(false);
@@ -358,9 +359,10 @@ async fn a_cancelled_run_stops_waiting_for_a_source() {
     }
 }
 
-/// A command that heph stops because its run is cancelled is a cancel, by
-/// type: a login ended by Ctrl-C exits 130 because of it. One that outlasts
-/// its own time, or fails by itself, stays a failure.
+/// When heph stops a command because its run is cancelled, the error has the
+/// type of a cancel. A login ended by Ctrl-C exits 130 because of that. A
+/// command that exceeds its own time limit, or fails by itself, stays a
+/// failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_command_stopped_by_a_cancel_is_a_cancel() {
     let h = Harness::new(At::Merge, false);
@@ -397,10 +399,10 @@ async fn a_command_stopped_by_a_cancel_is_a_cancel() {
     }
 }
 
-/// The user's Ctrl-C reaches a sign-in's command as it reaches heph, and may
-/// end it before heph has cancelled anything. That is the login cancelled, as
-/// with a command that has the terminal. Outside a sign-in it is an exit like
-/// any other: the run's own token says whether it was cancelled.
+/// The user's Ctrl-C reaches both a sign-in's command and heph, and may end
+/// the command before heph has cancelled anything. That is a cancelled login,
+/// as with a command that has the terminal. Outside a sign-in it is an exit
+/// like any other: the run's own token says whether it was cancelled.
 #[tokio::test]
 async fn a_sign_ins_command_ended_by_ctrl_c_is_a_cancel() {
     // Where the tests are a shell's background job, SIGINT is ignored, and a command inherits that.
@@ -419,9 +421,9 @@ async fn a_sign_ins_command_ended_by_ctrl_c_is_a_cancel() {
     }
 }
 
-/// Two runs that want one source's sign-in at once ask it once. When the one
-/// that asked is cancelled, the other one asks, and its answer is what
-/// everybody reads from then on, a cancelled run too.
+/// Two runs that want one source's sign-in at the same time ask it once. When
+/// the run that asked is cancelled, the other one asks. Every later reader
+/// gets its answer, a cancelled run too.
 #[tokio::test]
 async fn concurrent_runs_ask_for_a_sign_in_once() {
     let h = Harness::new(At::SignIn, false);

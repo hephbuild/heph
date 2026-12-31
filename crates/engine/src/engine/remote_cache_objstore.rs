@@ -1,17 +1,16 @@
 //! Builds the `cache-objstore` kit's [`ObjStoreBackend`] for a cache URI on
-//! one of core's own schemes: `http(s)://`, `memory://`, `file://`. Every
-//! other scheme is a plugin backend's (D16), and core holds no cloud store's
-//! code.
+//! one of core's own schemes: `http(s)://`, `memory://`, `file://`. A plugin
+//! backend serves every other scheme, and core holds no code for a cloud store.
 //!
 //! `http(s)://` goes through object_store's HTTP builder, so it carries
-//! [`retry_config()`] directly; `file`/`memory` go through
+//! [`retry_config()`] directly. `file` and `memory` go through
 //! `object_store::parse_url_opts`, which dispatches on the scheme. The HTTP
-//! client's settings are read from the process environment, or, when heph's
-//! own `HEPH_CACHE_<NAME>_*` / `HEPH_HTTP_*` namespace holds any, from that
-//! alone; see [`SchemeEnv`].
+//! client's settings are read from the process environment. When heph's own
+//! `HEPH_CACHE_<NAME>_*` / `HEPH_HTTP_*` namespace holds any, they are read from
+//! that alone (see [`SchemeEnv`]).
 //!
-//! The transfers, their stall bounds and the typing of a refused credential are
-//! the kit's; see `cache_objstore`.
+//! The kit owns the transfers, their stall bounds and the typed error of a
+//! refused credential (see `cache_objstore`).
 
 use crate::engine::cache_backend_registry::CORE_SCHEMES;
 use crate::engine::cache_credential::CacheCredentialCell;
@@ -28,34 +27,33 @@ use url::Url;
 
 /// Env-var prefix that scopes an `http(s)://` cache's client settings to heph.
 ///
-/// The ambient environment is not heph's to claim: it is shared with every
-/// other tool on the machine *and* with the targets heph builds. The suffix is
+/// The prefix is needed because heph shares the ambient environment with every
+/// other tool on the machine, and with the targets that it builds. The suffix is
 /// the client's own setting name (`HEPH_HTTP_PROXY_URL` for `PROXY_URL`). A
 /// plugin backend reads a namespace of its own, which it declares.
 ///
-/// A kind is not always specific enough, so each cache also has a namespace of
-/// its own, [`cache_env_prefix`], which outranks this one.
+/// Two caches of one kind can need different settings. So each cache also has a
+/// namespace of its own, [`cache_env_prefix`], which outranks this one.
 const HTTP_ENV_PREFIX: &str = "HEPH_HTTP_";
 /// Namespace under which each individual cache gets its own prefix.
 const CACHE_ENV_PREFIX: &str = "HEPH_CACHE_";
 
-/// The env-var prefix carrying one named cache's settings:
-/// `HEPH_CACHE_<NAME>_`, the cache's own name from `caches:` uppercased with
-/// every character outside `[A-Za-z0-9]` replaced by `_` — a shell variable
-/// cannot spell the rest, and a cache named `build-cache` should not be
-/// unreachable for it.
+/// The env-var prefix of one named cache's settings: `HEPH_CACHE_<NAME>_`.
+/// `<NAME>` is the cache's own name from `caches:`, uppercased, with every
+/// character outside `[A-Za-z0-9]` replaced by `_`. A shell variable cannot
+/// spell the other characters, so without this nobody could set a variable for
+/// a cache named `build-cache`.
 ///
-/// This is what lets two caches of the same kind hold different credentials:
+/// With it, two caches of the same kind can hold different credentials:
 /// `caches: { edge: …, corp: … }` reads `HEPH_CACHE_EDGE_ACCESS_KEY_ID` and
-/// `HEPH_CACHE_CORP_ACCESS_KEY_ID`. No config field selects it — the name in
-/// `caches:` already identifies the cache, and a second place to write it down
-/// is a second place for it to be wrong. A plugin backend gets it in its
-/// `OpenRequest`.
+/// `HEPH_CACHE_CORP_ACCESS_KEY_ID`. No config field selects the prefix, because
+/// the name in `caches:` already identifies the cache. A plugin backend gets the
+/// prefix in its `OpenRequest`.
 ///
-/// Because the mapping is not injective (`a-b` and `a_b` collide),
+/// Two names can give one prefix (`a-b` and `a_b`). So
 /// [`RemoteCacheSet::new`](crate::engine::RemoteCacheSet::new) rejects a config
-/// whose caches share a prefix rather than letting one silently answer for the
-/// other.
+/// whose caches share a prefix. Otherwise one cache would silently use the
+/// settings of the other.
 pub fn cache_env_prefix(name: &str) -> String {
     let mut prefix = String::with_capacity(CACHE_ENV_PREFIX.len() + name.len() + 1);
     prefix.push_str(CACHE_ENV_PREFIX);
@@ -76,16 +74,16 @@ pub struct StoreOptions<'a> {
     /// `caches.<name>.endpoint`: a plugin backend's setting. Core's own
     /// schemes take none, and refuse it rather than ignore it.
     pub endpoint: Option<&'a str>,
-    /// `caches.<name>.region`: as `endpoint`.
+    /// `caches.<name>.region`: the same rule as `endpoint`.
     pub region: Option<&'a str>,
-    /// This cache's own env-var namespace, `HEPH_CACHE_<NAME>_` — see
-    /// [`cache_env_prefix`], which builds it, and [`SchemeEnv`], which ranks it
-    /// above the per-kind namespace and the ambient environment.
+    /// This cache's own env-var namespace, `HEPH_CACHE_<NAME>_`.
+    /// [`cache_env_prefix`] builds it, and [`SchemeEnv`] ranks it above the
+    /// per-kind namespace and the ambient environment.
     pub cache_env_prefix: Option<&'a str>,
     /// The cache's credential (`caches.<name>.credential`). When set, it is the
-    /// only identity the store signs with: http(s) sets `Authorization` from
-    /// it on every request, and no `HEPH_*` or ambient variable supplies a
-    /// credential.
+    /// only identity the store signs with. An `http(s)` store sets
+    /// `Authorization` from it on every request, and no `HEPH_*` or ambient
+    /// variable supplies a credential.
     pub credential: Option<&'a Arc<CacheCredentialCell>>,
     /// Lift object_store's plaintext-HTTP block on an `http://` cache, as
     /// `HEPH_HTTP_ALLOW_HTTP=true` does. Only an engine built for tests sets
@@ -94,10 +92,10 @@ pub struct StoreOptions<'a> {
 }
 
 impl StoreOptions<'_> {
-    /// Reject endpoint/region on a store that has no notion of them. Silently
-    /// dropping them would leave a cache pointed at the wrong host with nothing
-    /// in the output saying so; failing at startup names the field and the URI.
-    /// `uri` is the cache's as an error may quote it.
+    /// Reject `endpoint` and `region` on a store that takes neither. If they were
+    /// silently dropped, a cache would point at the wrong host and no output
+    /// would say so. The error at startup names the field and the URI. `uri` is
+    /// the cache's URI in the form an error may quote.
     fn reject_endpoint(&self, uri: &str) -> anyhow::Result<()> {
         let field = match (self.endpoint, self.region) {
             (Some(_), _) => "endpoint",
@@ -111,8 +109,7 @@ impl StoreOptions<'_> {
     }
 
     /// The namespaces this store reads, most specific first: this one cache,
-    /// then every cache of this kind. See [`SchemeEnv`] for what "most specific
-    /// first" buys.
+    /// then every cache of this kind. [`SchemeEnv`] says what the order does.
     fn prefixes<'p>(&'p self, scheme_prefix: &'p str) -> Vec<&'p str> {
         self.cache_env_prefix
             .into_iter()
@@ -121,13 +118,13 @@ impl StoreOptions<'_> {
     }
 }
 
-/// Build a backend from a cache URI. Pure/synchronous — constructs the
-/// client only; no network or credential validation happens here (the first
-/// real request surfaces auth errors).
+/// Build a backend from a cache URI. This only constructs the client: it uses no
+/// network and does not validate credentials. The first real request reports an
+/// auth error.
 ///
-/// `max_concurrency` caps in-flight requests to this store via
-/// [`ObjStoreBackend::new`]'s request bound, so a wide build fan-out can't
-/// open thousands of simultaneous connections.
+/// `max_concurrency` limits the requests in flight to this store, through the
+/// request bound of [`ObjStoreBackend::new`]. Without it, a wide build could open
+/// thousands of connections at once.
 pub fn from_uri(
     uri: &str,
     max_concurrency: usize,
@@ -141,8 +138,8 @@ pub fn from_uri(
     )
 }
 
-/// The pairs of `vars` that are UTF-8, the rest dropped: no setting a store
-/// reads is spelled outside UTF-8, and `std::env::vars` would panic on one.
+/// The pairs of `vars` that are UTF-8. The others are dropped: no setting that a
+/// store reads needs one, and `std::env::vars` would panic on one.
 pub(crate) fn utf8_env(
     vars: impl IntoIterator<Item = (std::ffi::OsString, std::ffi::OsString)>,
 ) -> impl Iterator<Item = (String, String)> {
@@ -150,9 +147,9 @@ pub(crate) fn utf8_env(
         .filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?)))
 }
 
-/// [`from_uri`] with the environment passed in, so the namespace rules of
-/// [`SchemeEnv`] are testable without mutating — and racing on — the process
-/// environment.
+/// [`from_uri`] with the environment passed in. So a test of the namespace rules
+/// of [`SchemeEnv`] does not change the process environment, which other tests
+/// read at the same time.
 pub(super) fn from_uri_with_env(
     uri: &str,
     max_concurrency: usize,
@@ -160,9 +157,9 @@ pub(super) fn from_uri_with_env(
     env: impl IntoIterator<Item = (String, String)>,
 ) -> anyhow::Result<ObjStoreBackend> {
     // The URI may hold a password, so no error quotes the whole of it. The
-    // client library quotes in its own errors whatever URL it is given (each
-    // request's too), so it gets one with nothing to hide: it reads no query,
-    // and sends no user part as a login.
+    // client library quotes the URL it is given in its own errors, and in those
+    // of each request. So it gets a URL without the user part and the query.
+    // Nothing is lost: it reads no query, and sends no user part as a login.
     let mut url = Url::parse(uri)
         .context("parse the remote cache's uri (not shown: it may hold a password)")?;
     let shown = shown_cache_uri(uri);
@@ -184,11 +181,11 @@ pub(super) fn from_uri_with_env(
              `.` or `..`, or has a character that an object's name cannot have"
         )
     })?;
-    // Dispatched on the URI's own scheme, not on `ObjectStoreScheme::parse`,
-    // which also classifies a cloud store's host behind `https://`: whether
-    // such a host is a plain HTTP cache is for the backend that claims it to
-    // say (the registry refuses it before this is called), and a host no
-    // backend claims is plain HTTP.
+    // Dispatch on the URI's own scheme, not on `ObjectStoreScheme::parse`, which
+    // also classifies a cloud store's host behind `https://`. The backend that
+    // claims such a host decides whether it is a plain HTTP cache, and the
+    // registry refuses it before this is called. A host no backend claims is
+    // plain HTTP.
     let (store, path): (Box<dyn ObjectStore>, ObjPath) = match url.scheme() {
         "http" | "https" => {
             let HttpPlan {
@@ -200,8 +197,8 @@ pub(super) fn from_uri_with_env(
                 .with_url(base)
                 .with_client_options(client)
                 .with_retry(retry);
-            // object_store's HTTP store signs nothing: with a credential
-            // the client sets `Authorization` on each request itself.
+            // object_store's HTTP store signs nothing. So with a credential,
+            // the client sets `Authorization` on each request.
             let builder = match opts_override.credential {
                 Some(cell) => builder.with_http_connector(CellHttpConnector {
                     inner: object_store::client::ReqwestConnector::default(),
@@ -214,8 +211,8 @@ pub(super) fn from_uri_with_env(
                 .with_context(|| format!("build HTTP store for {shown}"))?;
             (Box::new(store), path)
         }
-        // `file`/`memory`: no network client, no retry semantics — and no
-        // credentials, so no `HEPH_*` namespace to carve out either.
+        // `file` and `memory` have no network client, no retries and no
+        // credentials, so they have no `HEPH_*` namespace either.
         scheme => {
             anyhow::ensure!(
                 !url.has_host(),
@@ -226,13 +223,13 @@ pub(super) fn from_uri_with_env(
                 .with_context(|| format!("open remote cache store for {shown}"))?
         }
     };
-    // Read bytes are counted by the host for every backend (`watch_growth`),
-    // so this one counts none of its own.
+    // The host counts the bytes read for every backend (`watch_growth`), so this
+    // one does not count them.
     Ok(ObjStoreBackend::new(store, path, max_concurrency))
 }
 
-/// What an `http(s)://` cache's store is built from, typed so a test reads
-/// what reaches the builder.
+/// What an `http(s)://` cache's store is built from. It is a type so that a test
+/// can read what reaches the builder.
 #[derive(Debug)]
 struct HttpPlan {
     /// The URI up to its path.
@@ -255,8 +252,9 @@ impl HttpPlan {
         if opts_override.allow_http {
             opts.push(("allow_http".to_owned(), "true".to_owned()));
         }
-        // Order is precedence: a later key overwrites an earlier one. A key
-        // the client does not know was already refused, or is ambient noise.
+        // Order is precedence: a later key overwrites an earlier one. A scoped
+        // key the client does not know was already refused, so one found here
+        // comes from the ambient environment and is ignored.
         let client = opts
             .into_iter()
             .fold(ClientOptions::new(), |client, (key, value)| {
@@ -395,9 +393,9 @@ mod tests {
         }
     }
 
-    /// The same once the cache is open: the store holds none of it to tell,
-    /// and the client library quotes each request's URL in its errors. The
-    /// user part never was a login: the client sends none for it.
+    /// The same rule once the cache is open. The client library quotes each
+    /// request's URL in its errors, so the store must not hold the user part,
+    /// the password or the query. The client sends no login for the user part.
     #[tokio::test]
     async fn no_error_of_a_request_holds_the_uris_user_password_or_query() {
         use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -451,8 +449,9 @@ mod tests {
         assert!(!holds, "the store's debug output");
     }
 
-    /// endpoint/region on a scheme with no notion of them — silently pointing
-    /// somewhere the config does not say — fail at startup, naming the field.
+    /// `endpoint` or `region` on a scheme that takes neither fails at startup,
+    /// and the error names the field. Otherwise the cache would silently point
+    /// somewhere the config does not say.
     #[test]
     fn endpoint_or_region_on_a_core_scheme_is_rejected() {
         for uri in ["https://example.com/prefix", "memory:///repo-a"] {
@@ -483,9 +482,9 @@ mod tests {
         }
     }
 
-    /// Core classifies no host: whether a cloud store's host behind
-    /// `https://` is refused is for the backend that claims it to say, and
-    /// the registry asks before this is called. Here, any host is plain HTTP.
+    /// Core classifies no host. The backend that claims a cloud store's host
+    /// decides whether it is refused behind `https://`, and the registry asks it
+    /// before this is called. Here, any host is plain HTTP.
     #[test]
     fn a_host_no_backend_claims_is_plain_http() {
         for uri in [
@@ -497,7 +496,7 @@ mod tests {
         }
     }
 
-    /// A scheme core does not serve is a plugin's, and says so.
+    /// For a scheme core does not serve, the error says that a plugin serves it.
     #[test]
     fn a_plugin_scheme_points_at_the_plugins() {
         let err = from_uri("blob://bucket/repo", 10, &StoreOptions::default())
@@ -506,9 +505,9 @@ mod tests {
         assert!(format!("{err:#}").contains("`plugins:`"), "{err:#}");
     }
 
-    /// An address that does not open is named without its password or query,
-    /// and one that does not parse isn't named: a `#` in its password would
-    /// leave no way to tell where the password ends.
+    /// An error names an address that does not open without its password or
+    /// query. It does not name an address that does not parse: with a `#` in the
+    /// password, nothing tells where the password ends.
     #[test]
     fn a_refused_address_hides_its_secrets() {
         for (uri, region, says) in [
@@ -532,8 +531,9 @@ mod tests {
         }
     }
 
-    /// A cloud store's own host that object_store does not recognize behind
-    /// `https://` was a plain HTTP cache in N-1 too: still served, not refused.
+    /// Older hephs serve a cloud store's own host behind `https://` as a plain
+    /// HTTP cache when object_store does not recognize it. So a config may use
+    /// one, and it is served, not refused.
     #[test]
     fn an_unrecognized_cloud_store_host_behind_https_stays_an_http_cache() {
         from_uri(
@@ -561,8 +561,8 @@ mod tests {
         );
     }
 
-    /// The process environment reaches a store with its non-UTF-8 pairs
-    /// dropped, where `std::env::vars` would have panicked.
+    /// The process environment reaches a store without its non-UTF-8 pairs.
+    /// `std::env::vars` would panic on them.
     #[cfg(unix)]
     #[test]
     fn a_non_utf8_variable_is_dropped_not_a_panic() {
@@ -601,9 +601,9 @@ mod tests {
         assert!(format!("{err:#}").contains("HEPH_HTTP_NOPE"), "{err:#}");
     }
 
-    /// A shell variable can only spell `[A-Za-z0-9_]`, so every other character
-    /// in a cache name has to flatten to `_` — otherwise a cache named
-    /// `build-cache` would have a namespace nobody can set.
+    /// The name of a shell variable only holds `[A-Za-z0-9_]`, so every other
+    /// character of a cache name becomes `_`. Otherwise nobody could set a
+    /// variable for a cache named `build-cache`.
     #[test]
     fn cache_env_prefix_flattens_a_name_to_something_a_shell_can_spell() {
         assert_eq!(cache_env_prefix("eu2"), "HEPH_CACHE_EU2_");

@@ -49,12 +49,12 @@ impl Engine {
         addr: &Addr,
     ) -> anyhow::Result<ResultMeta> {
         crate::engine::credential_flight::debug_assert_no_producer_flight("meta", addr);
-        // Called with `addr` as the parent from `inner_result_addr`, which
-        // already tracked it. Called from anywhere else (`inspect hashin`, a
-        // fixpoint check), it enters the graph here, as `result_addr` does:
-        // tracked, and parent of what it resolves. Without that the walk
-        // under it records no edge, so a cycle back to `addr` waits on this
-        // very cell instead of failing (GRAPH-06).
+        // `inner_result_addr` calls this with `addr` as the parent, and has
+        // already tracked it. Any other caller (`inspect hashin`, a fixpoint
+        // check) enters the graph here, as in `result_addr`: `addr` is
+        // tracked, and is the parent of what it resolves. Without that the
+        // walk under it records no edge, so a cycle back to `addr` waits on
+        // this same cell forever instead of failing.
         let rs = if rs.parent() == Some(addr) {
             rs
         } else {
@@ -100,8 +100,8 @@ impl Engine {
         rs: Arc<RequestState>,
         addr: &Addr,
     ) -> anyhow::Result<ResultMeta> {
-        // _no_track: meta is invoked from inner_result_addr after parent was
-        // already set to addr — tracked get_def would record addr→addr.
+        // Not the tracked `get_def`: the parent is already `addr` here, so it
+        // would record an edge from `addr` to itself.
         let def = Arc::clone(&self).get_def_no_track(rs.clone(), addr).await?;
         // `inputs_result_meta` expands under `def.target_def.addr`; it must be
         // the addr this meta is for.
@@ -147,17 +147,17 @@ impl Engine {
         })
     }
 
-    /// The cache key ([`KEY_FORMAT_NAME`], D4): the format's name, `-` and 16
-    /// hex digits. Every store files a result under this text, so one that
+    /// The cache key: the format's name ([`KEY_FORMAT_NAME`]), `-` and 16 hex
+    /// digits. Every store files a result under this text, so one that
     /// another format made is never found, whatever its hash.
     ///
-    /// What it hashes is [`write_key`]'s. A dep's addr is not in there, but
-    /// for a tool's package and the producer of an input in the source map:
-    /// under `HEPH_DEBUG_HASH` each record is noted in the trace with the dep,
-    /// its selection and every keyed entry (a note hashes nothing), so a diff
-    /// of two traces says which dep, group and kind moved. What a dep's
-    /// entries are made of is for that note too: the key holds the entries
-    /// alone.
+    /// [`write_key`] says what it hashes. A dep's addr is not in there, except
+    /// for a tool's package and the producer of an input in the source map.
+    ///
+    /// Under `HEPH_DEBUG_HASH` the trace notes each record with the dep, its
+    /// selection and every keyed entry. So a diff of two traces says which
+    /// dep, group and kind moved. A note hashes nothing. What a dep's entries
+    /// are made of is only for that note: the key holds the entries alone.
     pub(crate) fn hashin<'a>(
         &self,
         def: &ExtendedTargetDef,
@@ -175,10 +175,10 @@ impl Engine {
     /// the order the hashed inputs appear in them.
     ///
     /// An expansion that failed is never hashed: this fails with its errors.
-    /// It first builds the hashed inputs that resolved (D1.f), so their own
-    /// failures are found and their successes cached, as they would have been
-    /// had the broken input not been there. Runtime-only inputs that resolved
-    /// stay unbuilt: nothing would consume them.
+    /// It first builds the hashed inputs that resolved. So their own failures
+    /// are found and their successes cached, as without the broken input.
+    /// Runtime-only inputs that resolved stay unbuilt: nothing would consume
+    /// them.
     async fn inputs_result_meta(
         self: Arc<Self>,
         rc: Arc<RequestState>,
@@ -197,10 +197,9 @@ impl Engine {
                         .filter(|(_, idx)| declared.inputs.get(*idx).is_some_and(|i| i.hashed))
                         .map(|(def, _)| &*def.target_def)
                         .collect();
-                    // Each one's failure is its own scope's to record; the
-                    // expansion's errors are what this target fails with. As
-                    // for a whole expansion, one keyed on its `hashin` is not
-                    // run.
+                    // Each input's own scope records its failure; this target
+                    // fails with the expansion's errors. As for a whole
+                    // expansion, an input keyed on its `hashin` is not run.
                     let _built: Vec<anyhow::Result<DepKey>> = futures::future::join_all(
                         hashed
                             .into_iter()
@@ -230,10 +229,12 @@ impl Engine {
     }
 
     /// What `dep` contributes to its consumers' keys, the one answer every
-    /// key path reads: the hashes of its real output, or, for a dep whose
-    /// dependents are keyed on its `hashin`, [`derived_entries`], whether or
-    /// not it ran here (H2). Both are memoized per request, so staging's D7
-    /// check reads the very entries the key did.
+    /// key path reads. It is the hashes of the dep's real output. For a dep
+    /// whose dependents are keyed on its `hashin`, it is [`derived_entries`],
+    /// whether or not the dep ran here.
+    ///
+    /// Both are memoized per request, so the check at staging
+    /// ([`check_staged_within_key`]) reads the same entries as the key.
     pub(crate) async fn dep_key(
         self: Arc<Self>,
         rc: Arc<RequestState>,
@@ -268,11 +269,11 @@ impl Engine {
     }
 }
 
-/// Writes what a target's key is the hash of, part by part, as the table in
-/// `docs/CACHE_KEYS.md` has it: `parts` is what it holds of the target itself,
-/// `deps` are the hashed inputs, `later` the facts that the format did not
-/// know when it was made. It is given no def: what is in a key is in
-/// [`KeyParts`], which `heph inspect hashin --inputs` shows whole.
+/// Writes what a target's key is the hash of, part by part, in the order of
+/// the table in `docs/CACHE_KEYS.md`. `parts` is what the key holds of the
+/// target itself, `deps` are the hashed inputs, and `later` the facts that the
+/// format did not know when it was made. It is given no def: what is in a key
+/// is in [`KeyParts`], which `heph inspect hashin --inputs` shows whole.
 ///
 /// The records are sorted bytewise, so the inputs' order never reaches the
 /// key; they are a multiset, so a dep listed twice contributes twice. All of
@@ -339,18 +340,21 @@ fn write_key<'a, H: Hasher>(
     Ok(())
 }
 
-/// The key entries standing in for the output of `def`, whose `hashin` is
-/// `hashin` (H1, H6): one per output group and one for its support files, on
-/// `os` and `arch`.
+/// The key entries that replace the output of `def`, whose `hashin` is
+/// `hashin`: one per output group and one for its support files, on `os` and
+/// `arch`.
 ///
-/// The support entry is always there: whether a run makes support files is
-/// unknown without one. The paths an entry stands for are in `hashin`. The
-/// package is not, and a run sees it in `$PWD`, so two targets with one
-/// `hashin` can make different files; an entry of the target itself lies under
-/// its address. The name is not folded here, but a renamed target still
-/// re-keys its dependents when its driver hashes the address into the def, as
-/// `hashin` holds that. The `hashin:` prefix keeps an entry apart from every
-/// hash of content, which is bare hex.
+/// The support entry is always there: without a run, it is unknown whether the
+/// target makes support files. The paths an entry stands for are in `hashin`.
+/// The package is not, and a run sees it in `$PWD`, so two targets with one
+/// `hashin` can make different files. That is why an entry holds the package;
+/// the target's own cache entry is stored under its address and does not need
+/// it.
+///
+/// The name is not in an entry. A renamed target still re-keys its dependents
+/// when its driver hashes the address into the def, since `hashin` holds that.
+/// The `hashin:` prefix keeps an entry apart from every hash of content, which
+/// is bare hex.
 pub(crate) fn derived_entries(
     hashin: &str,
     def: &TargetDef,
@@ -375,9 +379,9 @@ pub(crate) fn derived_entries(
         .collect()
 }
 
-/// The [`OutputMatcher`] a consumer reads a dep referenced as `r` with (D2):
-/// the one group it names, or every group when it names none. The read side
-/// of [`selects`]: what it matches is what the key record holds.
+/// The [`OutputMatcher`] a consumer reads a dep referenced as `r` with: the
+/// one group it names, or every group when it names none. It must match the
+/// same groups as [`selects`], which decides what the key record holds.
 pub(crate) fn matcher_for(r: &TargetAddr) -> OutputMatcher {
     match &r.output {
         Some(g) => OutputMatcher::Exact(vec![g.clone()]),
@@ -392,14 +396,13 @@ pub(crate) fn selects(r: &TargetAddr, group: &str) -> bool {
 }
 
 /// The entries of a dep's `meta` that the key record of an input referencing
-/// it as `r` holds (D2): every [`MetaKind::Support`] entry, whatever `r`
-/// selected (K5), and every [`MetaKind::Output`] entry of a group it
-/// [`selects`]. A selection with no group keys every Output entry, without
-/// reading the dep's def.
+/// it as `r` holds: every [`MetaKind::Support`] entry, whatever `r` selected,
+/// and every [`MetaKind::Output`] entry of a group it [`selects`]. A selection
+/// with no group keys every Output entry, without reading the dep's def.
 ///
-/// Fails, naming the dep, when `meta` holds an [`MetaKind::Opaque`] entry: a
+/// Fails, naming the dep, when `meta` holds an [`MetaKind::Opaque`] entry. A
 /// hashout whose group and type are unknown cannot be keyed by group, and one
-/// reaching a key is a bug, not data.
+/// that reaches a key is a bug in heph.
 pub(crate) fn keyed_entries<'a>(
     r: &'a TargetAddr,
     meta: &'a [ArtifactMeta],
@@ -431,15 +434,15 @@ pub(crate) struct StagedHashouts<'a> {
     pub support: Vec<String>,
 }
 
-/// D7: every artifact a run stages from a hashed input, referenced as `r`,
-/// is among that input's [`keyed_entries`] of the dep's `meta`: K1's backstop
-/// on the staging path. An Output artifact matches an entry by hashout and by
-/// a group the staging selected, a support file by hashout.
+/// Checks that every artifact a run stages from a hashed input, referenced as
+/// `r`, is among that input's [`keyed_entries`] of the dep's `meta`. An Output
+/// artifact matches an entry by hashout and by a group the staging selected, a
+/// support file by hashout.
 ///
-/// A violation is a heph bug, never a user error: it names the consumer, the
-/// dep, the group and the artifact, and fails the target in every build
-/// profile (O1), since a run reading what its key does not hold is a silently
-/// wrong cache entry.
+/// A run that reads what its key does not hold makes a cache entry that is
+/// silently wrong. So a violation fails the target in every build profile. It
+/// is a heph bug, never a user error, and the message names the consumer, the
+/// dep, the group and the artifact.
 pub(crate) fn check_staged_within_key(
     consumer: &Addr,
     r: &TargetAddr,
@@ -448,8 +451,8 @@ pub(crate) fn check_staged_within_key(
 ) -> anyhow::Result<()> {
     let keyed: std::collections::HashSet<(MetaKind, &str, &str)> = keyed_entries(r, meta)?
         .map(|m| {
-            // Support entries are keyed whatever their group (K5): probe them
-            // by hashout alone.
+            // Support entries are keyed whatever their group, so they are
+            // looked up by hashout alone.
             let group = if m.kind == MetaKind::Support {
                 ""
             } else {
@@ -492,9 +495,9 @@ pub(crate) fn check_staged_within_key(
     Ok(())
 }
 
-/// D7 for a dep keyed on its `hashin` (H4): its entries hold no hash of
-/// content to compare, so every group staged is one the key record holds.
-/// Its support files are keyed whatever was selected (K5).
+/// [`check_staged_within_key`] for a dep keyed on its `hashin`. Its entries
+/// hold no hash of content to compare, so this checks that the key record holds
+/// every group staged. Its support files are keyed whatever was selected.
 pub(crate) fn check_staged_groups_within_key(
     consumer: &Addr,
     r: &TargetAddr,
@@ -558,16 +561,16 @@ pub(crate) struct StagedKeyTexts {
 }
 
 /// `input`'s key record over its dep's `meta`, as a `hashin` holds it
-/// ([`put_record`]), for a key made elsewhere that must tell apart what a
-/// `hashin` does: the credential key of a producer. The record alone: a
-/// [`LaterPart`] about an input is not in it.
+/// ([`put_record`]). It is for the credential key of a producer, which is made
+/// elsewhere and must tell apart what a `hashin` does. A [`LaterPart`] about
+/// an input is not in it.
 pub(crate) fn key_record(input: &Input, meta: &[ArtifactMeta]) -> anyhow::Result<Vec<u8>> {
     let mut buf = Vec::new();
     put_record(&mut buf, &mut RecordScratch::default(), input, meta)?;
     Ok(buf)
 }
 
-/// The `HEPH_DEBUG_HASH` note of `input`'s record: its [`KeyRecord`] (D8),
+/// The `HEPH_DEBUG_HASH` note of `input`'s record, from its [`KeyRecord`]:
 /// which dep, how it was selected, each keyed entry's kind, group and
 /// hashout, and each group left out.
 fn describe_record(input: &Input, keyed_on: DependentsKey, meta: &[ArtifactMeta]) -> String {
@@ -877,9 +880,9 @@ mod tests {
         assert!(!renamed(("note", "true")));
     }
 
-    /// Who declared a merged transitive is the engine's record beside the
-    /// def, never part of the key: a def that recorded merges keys as the
-    /// same def without the record (the golden digest above).
+    /// The engine records beside the def who declared a merged transitive, and
+    /// that record is never part of the key. A def with it has the same key as
+    /// the def without it.
     #[test]
     fn hashin_ignores_who_declared_a_merged_transitive() {
         use crate::engine::driver::TargetAddr;
@@ -1170,8 +1173,8 @@ mod tests {
         format!("{:x}", h.finish())
     }
 
-    /// Every key moves once (K6): no k2 key equals the k1 key of the same
-    /// target, so an old and a new heph never share a revision.
+    /// No key equals the k1 key of the same target, so this heph and one that
+    /// writes k1 keys never share a revision.
     #[test]
     fn k2_key_differs_from_k1() {
         let (engine, _dir) = test_engine();
@@ -1184,7 +1187,7 @@ mod tests {
             let k1 = k1_key(&def, &deps);
             assert_ne!(hashin_of(&engine, &def, &deps), k1);
         }
-        // The k1 writer above is faithful: it reproduces the last k1 golden.
+        // A recorded k1 key: it proves that the k1 writer above is right.
         assert_eq!(
             k1_key(&def, &[dep(&["ccc", "aaa"]), dep(&["bbb"])]),
             "49fb4d47cf278c4f"
@@ -1275,11 +1278,12 @@ mod tests {
         );
     }
 
-    /// D7: staging within the key passes; staging an artifact the input's
-    /// record does not hold — an unselected group, a hashout the dep never
-    /// recorded, an unrecorded support file — fails the target with an error
-    /// naming the consumer, the dep, the group and the artifact, as a heph bug.
-    /// A plain error, not a `debug_assert!`: it holds in release too (O1).
+    /// Staging within the key passes. Staging an artifact that the input's
+    /// record does not hold fails the target: an unselected group, a hashout
+    /// the dep never recorded, an unrecorded support file. The error names the
+    /// consumer, the dep, the group and the artifact, and says it is a heph
+    /// bug. It is a plain error, not a `debug_assert!`, so it holds in release
+    /// too.
     #[test]
     fn staging_beyond_key_fails_target() {
         let consumer = Addr::new(PkgBuf::from("c"), "t".to_string(), BTreeMap::new());
@@ -1325,9 +1329,9 @@ mod tests {
             .expect_err("an opaque entry cannot be keyed");
     }
 
-    /// H4: the same of a dep keyed on its `hashin`, whose entries are no
-    /// hashes of content: a group with no entry of its own fails the target,
-    /// whether the dep never declared it or the reference left it out.
+    /// The entries of a dep keyed on its `hashin` are not hashes of content. A
+    /// staged group with no entry of its own fails the target, whether the dep
+    /// never declared it or the reference left it out.
     #[test]
     fn staging_a_group_beyond_the_derived_entries_fails_target() {
         let consumer = Addr::new(PkgBuf::from("c"), "t".to_string(), BTreeMap::new());

@@ -1,7 +1,7 @@
 //! The engine's two checks on the host paths a run declares
-//! (`hplugin::driver::HostPath`): when the entry is written ([`checked_for_entry`],
-//! I6 and I8) and on every local hit ([`liveness`], I3 and I4). Neither reaches
-//! any hash (I1).
+//! (`hplugin::driver::HostPath`): when the entry is written
+//! ([`checked_for_entry`]) and on every local hit ([`liveness`]). Neither
+//! reaches any hash.
 
 use anyhow::Context;
 use hmodel::htaddr::Addr;
@@ -20,15 +20,16 @@ pub(crate) enum Liveness {
 /// The list a run declared, as the entry stores it, or the error that fails
 /// the run before anything is written.
 ///
-/// - A target with `cache.remote` on may declare none (I6, Decision 14): its
-///   entry would be uploaded, and another machine has no such path. This reads
-///   the target's own parse-time flag, never whether a remote is configured,
-///   so a target fails the same way on a laptop and on CI.
+/// - A target with `cache.remote` on may declare none: its entry would be
+///   uploaded, and another machine has no such path. This reads the target's
+///   own parse-time flag, never whether a remote is configured, so a target
+///   fails the same way on a laptop and on CI.
 /// - The list is deduplicated, sorted and capped at
-///   [`MAX_HOST_PATHS`](hplugin::driver::MAX_HOST_PATHS) (I8). Each path's
-///   shape was checked when it was constructed.
-/// - Every path exists now (I8), checked off the async worker: a mistyped path
-///   would otherwise make the entry stale on every run.
+///   [`MAX_HOST_PATHS`](hplugin::driver::MAX_HOST_PATHS). Each path's shape
+///   was checked when it was constructed.
+/// - Every path must exist when the entry is written. Otherwise a mistyped
+///   path would make the entry stale on every run. The check runs off the
+///   async worker.
 ///
 /// The caller skips this for a run that writes no durable entry (caching off,
 /// a shell): the list is ignored there.
@@ -72,7 +73,7 @@ pub(crate) async fn checked_for_entry(
 
 /// Whether every one of `paths` still exists: one `stat` each, which follows
 /// symlinks, so a dangling link is gone. Runs inside the manifest read's
-/// blocking job, never on a tokio worker (I4).
+/// blocking job, never on a tokio worker.
 ///
 /// `ENOENT` and `ENOTDIR` are gone. Any other error (`EACCES`, `EIO`) fails the
 /// target rather than calling the entry stale: a path the engine cannot stat

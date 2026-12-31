@@ -3,48 +3,47 @@
 //!
 //! # Premise
 //!
-//! Every acquirer is a spawned task the runtime always polls, and cancellation
-//! is an abort whose drop leaves the queue. A future nobody polls and nobody
-//! drops does not exist in the engine (task-backed memoizers dissolved it; see
-//! the history below), so a grant is never assigned to a waiter that will
-//! neither take it nor give it back.
+//! Every acquirer is a spawned task that the runtime always polls, and
+//! cancellation is an abort whose drop leaves the queue. The engine has no
+//! future that nobody polls and nobody drops. So a grant is never assigned to
+//! a waiter that will neither take it nor give it back.
 //!
-//! History: under the poll-cell memoizer, futures parked in abandoned cells
-//! were routine, and a fair queue would hand a released permit to exactly such
-//! a waiter — spent, held by nobody, unrecoverable. A wedged build measured 99
-//! queued waiters, 21 of them in abandoned chains, against a pool of 12.
+//! Without this, a queue in arrival order hands a released permit to an
+//! abandoned waiter. That permit is spent, nobody holds it, and it never comes
+//! back. One such stuck build had 99 queued waiters, 21 of them abandoned,
+//! against a pool of 12.
 //!
 //! # Shape
 //!
 //! Pools are named (`cpu` in micro-CPUs, `memory` in bytes, custom pools a
-//! count) and a request may name several; a grant is **atomic** across them,
+//! count) and a request may name several. A grant is **atomic** across them,
 //! so a target never holds its cpu while it waits for memory. tokio's
 //! `acquire_many` cannot grant across semaphores atomically, which is why this
 //! is not a set of semaphores.
 //!
-//! A request for more than a
-//! pool's capacity is clamped to the capacity (it then runs alone in that
-//! pool) and the grant says so ([`Reservation::clamped`]). A request naming a
-//! pool whose capacity is 0 is an error, never a wait: such a pool exists so
-//! a run can set it ([`AcquireError::ZeroCapacity`]). A pool with no capacity
-//! at all ([`Limit::Unbounded`]: a custom pool declared without a value,
-//! `memory` when the host could not be read) always fits: what is granted from
-//! it is counted, never waited for.
+//! A request for more than a pool's capacity is clamped to the capacity (it
+//! then runs alone in that pool) and the grant says so
+//! ([`Reservation::clamped`]). A request naming a pool whose capacity is 0 is
+//! an error, never a wait: such a pool exists so a run can set it
+//! ([`AcquireError::ZeroCapacity`]). A pool can also have no capacity at all
+//! ([`Limit::Unbounded`]: a custom pool declared without a value, or `memory`
+//! when the host could not be read). A request always fits in it: what is
+//! granted from it is counted, never waited for.
 //!
-//! A request that needs nothing of a bounded pool — 0 of every pool (`cpu: 0`
-//! and nothing else), or non-zero amounts of unbounded pools only — is granted
-//! at once and never queues: it always fits, so making it wait would only
-//! delay it. Nothing caps how many such grants are live; a
-//! zero-cost target is limited by the runtime and the OS alone. Its unbounded
-//! amounts are still counted as held, for the snapshot.
+//! A request can need nothing of a bounded pool: 0 of every pool (`cpu: 0`
+//! and nothing else), or non-zero amounts of unbounded pools only. It is
+//! granted at once and never queues: it always fits, so a wait would only
+//! delay it. Nothing caps how many such grants are live: only the runtime and
+//! the OS limit a zero-cost target. Its unbounded amounts are still counted as
+//! held, for the snapshot.
 //!
 //! # Who is admitted
 //!
-//! Strict FIFO stopped every run behind the oldest waiter, so capacity sat
-//! idle whenever that waiter did not fit: a cpu-only run behind one waiting
-//! for a `sandbox` slot, three free cpu behind one that needs four. Admission
-//! keeps the machine busy instead, at a cost per event that does not grow
-//! with the queue.
+//! Admission is not strict FIFO. Strict FIFO stops every run behind the oldest
+//! waiter, so capacity is idle whenever that waiter does not fit. Examples: a
+//! cpu-only run behind one that waits for a `sandbox` slot, or three free cpu
+//! behind one that needs four. Admission keeps the machine busy instead, at a
+//! cost per event that does not grow with the queue.
 //!
 //! The amounts a request takes, after clamping, are its *shape*; the waiters
 //! of one shape are a *class*, in arrival order. The oldest waiter is the
@@ -85,20 +84,23 @@
 //! - **Nothing persistent.** Grant order reaches no hash, no run and no
 //!   format: it only changes which runs execute together.
 //!
-//! The walk runs only when something could let a waiter fit: not after a
-//! release whose slot went to its own shape with the head unchanged (that
-//! waiter takes at least what came back, so nothing is freer than before),
-//! not after a release that frees nothing bounded, not when a waiter behind
-//! the head leaves. It tests one waiter per class, never one per waiter, and
-//! at most [`WALK_CAP`] classes per event; classes it did not reach are
-//! tested by the events that follow, of any kind, until each waiting class
-//! was tested once. With more classes than that waiting, one that fits can
-//! wait a few events.
+//! The walk runs only when something could let a waiter fit. It does not run:
+//!
+//! - after a release whose slot went to its own shape with the head unchanged
+//!   (that waiter takes at least what came back, so nothing is freer than
+//!   before);
+//! - after a release that frees nothing bounded;
+//! - when a waiter behind the head leaves.
+//!
+//! It tests one waiter per class, never one per waiter, and at most
+//! [`WALK_CAP`] classes per event. The events that follow, of any kind, test
+//! the classes it did not reach, until each waiting class was tested once. With
+//! more classes than that waiting, one that fits can wait a few events.
 //!
 //! A grant that was split ([`Reservation::split_off`]: a managed run's cpu
 //! and its `sandbox` slot) is released in parts. Each part is offered to the
 //! shape the whole was admitted as. That waiter needs the other part too, so
-//! unlike an unsplit hand-off it is tested for fit; it still takes at least
+//! unlike an unsplit hand-off it is tested for fit. It still takes at least
 //! what came back.
 //!
 //! # The grant and Drop contract
@@ -106,10 +108,10 @@
 //! - A grant is a [`Reservation`] built on the release side and sent through
 //!   a `oneshot`, so a waiter dropped after its grant was sent drops the
 //!   unobserved grant, which returns itself.
-//! - **Every** mutation of the pool's free amounts or queue ends with whatever
-//!   it made grantable granted: a release, an arrival, and a waiter's drop (a
-//!   cancelled head admits whoever its protection held back, without waiting
-//!   for the next release).
+//! - **Every** change to the pool's free amounts or queue grants whatever it
+//!   made grantable before it ends: a release, an arrival, and a waiter's drop.
+//!   A cancelled head admits the waiters its protection held back, without
+//!   waiting for the next release.
 //! - The mutex is never held across an await, and an armed `Reservation` is
 //!   never dropped under it: a grant is counted as held only once its `send`
 //!   succeeded, and a `send` that fails hands it back, which is disarmed.
@@ -118,33 +120,36 @@
 //! - Removal from the queue is by key, not a scan.
 //! - A grant can be split ([`Reservation::split_off`]); each half returns its
 //!   own amounts when it drops. A release is synchronous (the mutex and a
-//!   `oneshot` send) and needs no runtime, so a half dropped on a plain OS
-//!   thread — the reclaim lane's — wakes a queued tokio waiter like any other
-//!   release.
+//!   `oneshot` send) and needs no runtime. So a half dropped on a plain OS
+//!   thread, such as the reclaim lane's, wakes a queued tokio waiter like any
+//!   other release.
 //!
 //! # The `sandbox` pool
 //!
-//! Admission bounds what *runs*; a finished run's sandbox is removed later,
-//! fire-and-forget, on the reclaim lane (`sandbox_cleaner`). A build of many
-//! short targets (thousands of sandboxed `go list` runs in a cold Go
-//! `validate`) finishes sandboxes faster than they are removed, and nothing
-//! bounded that backlog: it filled a disk. So the engine adds `sandbox: 1` to
-//! every managed-driver run's request ([`ResourcePool::acquire_with`]),
-//! admitted atomically with its cpu, and splits that part off the grant: the
-//! cpu returns when the run ends, the sandbox only once the reclaim lane has
-//! removed the directory. Live plus pending-removal sandboxes number at most
-//! the pool's capacity ([`SANDBOXES_PER_CPU`] per CPU by default).
+//! Admission bounds what *runs*. A finished run's sandbox is removed later, on
+//! the reclaim lane (`sandbox_cleaner`), and the run does not wait for it. A
+//! build of many short targets (thousands of sandboxed `go list` runs in a cold
+//! Go `validate`) finishes sandboxes faster than they are removed. Without a
+//! bound, that backlog fills the disk.
 //!
-//! It is the engine's ([`is_engine_owned`]): no target declares it or reads it
-//! with `${resource:sandbox}`, and like every pool nothing about it reaches a
-//! hash, argv, env or file. A `cpu: 0` managed run needs something of a
-//! bounded pool now, so it queues like any other: that is the point (it is
-//! exactly the run that piled sandboxes up). Outside the bound: cache hits,
-//! non-managed drivers and invocation sandboxes take none, and a failed run's
-//! sandbox kept by `--keep-failed-sandboxes` gives its slot back at once (one
-//! tree per failed addr, removed by that addr's next run). A failed run's
-//! sandbox that is not kept holds its slot until its removal returns, as a
-//! passing run's does.
+//! So the engine adds `sandbox: 1` to every managed-driver run's request
+//! ([`ResourcePool::acquire_with`]), admitted atomically with its cpu, and
+//! splits that part off the grant. The cpu returns when the run ends, the
+//! sandbox only once the reclaim lane has removed the directory. Live plus
+//! pending-removal sandboxes number at most the pool's capacity
+//! ([`SANDBOXES_PER_CPU`] per CPU by default).
+//!
+//! The pool is the engine's ([`is_engine_owned`]): no target declares it or
+//! reads it with `${resource:sandbox}`, and like every pool nothing about it
+//! reaches a hash, argv, env or file. A `cpu: 0` managed run needs its
+//! `sandbox` slot, so it queues like any other. That is deliberate: such runs
+//! are the ones that pile sandboxes up.
+//!
+//! Some sandboxes are outside the bound. Cache hits, non-managed drivers and
+//! invocation sandboxes take no slot. A failed run's sandbox kept by
+//! `--keep-failed-sandboxes` gives its slot back at once (one tree per failed
+//! addr, removed by that addr's next run). A failed run's sandbox that is not
+//! kept holds its slot until its removal returns, as a passing run's does.
 
 use hcore::capacity::{PoolSpec, Unit};
 use hplugin::driver::{Demand, Resources};
@@ -221,11 +226,11 @@ pub struct ResourcePool {
     /// is held, before the change it announces (`ResourcePool::change`), or
     /// after `removals` moves. A reader that loads it (`Acquire`) and then
     /// takes the lock is ordered after the changer's lock acquisition, so it
-    /// waits for that change to finish and sees it: no change is ever
-    /// announced before it can be observed, on a weakly ordered CPU (aarch64)
-    /// as on x86_64. A change landing between the load and the lock is seen
-    /// early and announced again on the next read: at worst one redundant
-    /// sample. Never read by admission.
+    /// waits for that change to finish and sees it. So no change is announced
+    /// before it can be observed, on a weakly ordered CPU (aarch64) as on
+    /// x86_64. A change that lands between the load and the lock is seen early
+    /// and announced again on the next read: at worst one redundant sample.
+    /// Admission never reads this.
     generation: AtomicU64,
 }
 
@@ -497,9 +502,9 @@ pub fn is_engine_owned(pool: &str) -> bool {
 ///
 /// The pool needs every capacity at construction, and the `memory` default is
 /// a host read (cgroup files on Linux, a sysctl on macOS) that a `heph query`
-/// should never pay for. So everything that needs no host read — the `cpu`
-/// capacity, the set of pool names — is resolved at `Engine::new`, and the pool
-/// itself on the first admission.
+/// should never pay for. So `Engine::new` resolves what needs no host read
+/// (the `cpu` capacity, the set of pool names), and the first admission builds
+/// the pool itself.
 #[derive(Debug)]
 pub struct EnginePools {
     specs: BTreeMap<PoolName, PoolSpec>,
@@ -622,8 +627,9 @@ type Shape = Arc<[(usize, u64)]>;
 /// protected.
 const PATIENCE: u64 = 16;
 
-/// And never by more than this many times the pool's capacity, so a request
-/// for a whole pool waits about four pool-lengths, not sixteen.
+/// A head is never overtaken by more than this many times the pool's capacity.
+/// So a request for a whole pool is overtaken by about four times the pool, not
+/// sixteen.
 const PATIENCE_POOLS: u64 = 4;
 
 /// How many classes one event's walk tests at most. What it leaves untested,
@@ -738,8 +744,8 @@ impl Head {
     }
 
     /// The admission rule, for a request of `need`: the waiter `seq`, or an
-    /// arrival that is not queued (`None`). The one place it is written:
-    /// an arrival, an offer and a waiter's report all ask here.
+    /// arrival that is not queued (`None`). The rule is written only here: an
+    /// arrival, an offer and a waiter's report all call this.
     ///
     /// It must fit. The head is then granted; anything else is granted when
     /// it leaves room for the head, charged when it does not and the head is
@@ -1094,9 +1100,9 @@ impl ResourcePool {
         Offer::Granted
     }
 
-    /// Steps 2 and 3 of the rule, after something changed that could let a
-    /// waiter fit: capacity came back, or the head left. Grants the head
-    /// while it fits, then starts a pass over the other classes.
+    /// Runs after something changed that could let a waiter fit: capacity came
+    /// back, or the head left. Grants the head while it fits, then starts a
+    /// pass over the other classes.
     fn walk(self: &Arc<Self>, st: &mut State) {
         while let Some(class) = st.head_class() {
             if self.offer(st, class, Admitted::Head) == Offer::Refused {
@@ -1460,8 +1466,8 @@ impl Reservation {
 
     /// Hold this grant for a sandbox removal: counted in
     /// [`ResourcePool::removals_pending`] from now until the returned guard
-    /// drops, which uncounts it and then releases the grant, so a waiter the
-    /// release admits never sees its own wait's cause still counted.
+    /// drops. The guard ends the count first and then releases the grant, so a
+    /// waiter that the release admits never sees this removal still counted.
     pub fn into_removal(self) -> PendingRemoval {
         self.pool.removals.fetch_add(1, Ordering::AcqRel);
         self.pool.generation.fetch_add(1, Ordering::Release);
@@ -1479,8 +1485,8 @@ pub struct PendingRemoval {
 
 impl Drop for PendingRemoval {
     fn drop(&mut self) {
-        // Before the field drops, which is the release (and moves the
-        // generation again, under the lock).
+        // This runs before the field drops. The field's drop is the release,
+        // and moves the generation again, under the lock.
         let pool = &self.reservation.pool;
         pool.removals.fetch_sub(1, Ordering::AcqRel);
         pool.generation.fetch_add(1, Ordering::Release);
@@ -2003,11 +2009,11 @@ mod tests {
         assert_eq!(free(&p, "cpu"), CPU);
     }
 
-    /// With task-backed memoizers, cancellation is abort-based and teardown is
-    /// asynchronous: the reservation comes back when the runtime drops the
-    /// aborted chain. So the assertions are eventual (bounded), plus the
-    /// property that matters to a user — a live caller is served while the
-    /// abandoned chain drains.
+    /// A memoizer cancels its task by an abort, and teardown is asynchronous:
+    /// the reservation comes back when the runtime drops the aborted chain. So
+    /// the assertions wait for it, up to a bound. The test also checks what
+    /// matters to a user: a live caller is served while the abandoned chain
+    /// drains.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_abandoned_task_memoized_chain_returns_its_reservation() {
         use hcore::hmemoizer::Memoizer;
@@ -2345,9 +2351,9 @@ mod tests {
         }
     }
 
-    /// The resources on the def of a target of each driver the spec names
-    /// (`exec`, `template`, `fs`, `relocate`), parsed by the real in-tree drivers
-    /// with `resources` set to `declared`.
+    /// The resources on the def of a target of each of the drivers `exec`,
+    /// `template`, `fs` and `relocate`, parsed by the real in-tree drivers with
+    /// `resources` set to `declared`.
     async fn driver_defs(declared: Option<hcore::htvalue::Value>) -> Vec<(&'static str, Demand)> {
         use hcore::htvalue::Value;
         use hdriver_support::driver_managed::ManagedDriver as _;
@@ -2389,7 +2395,7 @@ mod tests {
         .collect()
     }
 
-    /// D3: a def that says nothing reserves 1 cpu (exec, template), except
+    /// A def that says nothing reserves 1 cpu (exec, template), except
     /// `fs` and `relocate`, which advertise cpu 0 and so reserve nothing.
     #[tokio::test]
     async fn a_def_without_resources_costs_one_cpu() {
@@ -2427,7 +2433,7 @@ mod tests {
         assert!(granted(&mut head).is_some());
     }
 
-    /// D3, D5: a declared `cpu` replaces every driver's default, and `cpu: 0`
+    /// A declared `cpu` replaces every driver's default, and `cpu: 0`
     /// is granted at once, reserving nothing from `cpu`.
     #[tokio::test]
     async fn declared_resources_override_the_default() {
@@ -2791,7 +2797,7 @@ mod tests {
         );
     }
 
-    // ---- Step 3: a waiter that fits passes the head -----------------------
+    // ---- A waiter that fits passes the head -------------------------------
 
     #[test]
     fn a_run_needing_another_pool_passes_a_waiting_head() {
@@ -2863,7 +2869,7 @@ mod tests {
         assert_eq!(free(&p, "cpu"), CPU);
     }
 
-    // ---- Step 1: hand-off -------------------------------------------------
+    // ---- Hand-off ---------------------------------------------------------
 
     #[test]
     fn a_release_goes_to_the_next_waiter_of_its_shape() {
@@ -3560,14 +3566,17 @@ mod tests {
     /// has left, up to 64. Class `i` is shape `i`; class 0 is the head's.
     #[test]
     fn a_walk_refuses_at_most_64_shapes() {
-        // Per event below. With 100 classes: the release tests 1..=64, the
-        // arrival the 35 left (65..=99), which ends the pass; the head change
-        // starts one (2..=65), the cancellation of class 99 ends it (66..=98
-        // and the arrival's class 100), the passing arrival finds no pass to
-        // continue, and its release starts another. With 1000, every event
-        // has 64 left. The counts are exact on purpose: they pin the cap and
-        // where a pass ends, so a change to batching that moves them changes
-        // what an event may cost.
+        // One count per event below. With 100 classes:
+        // - the release tests 1..=64;
+        // - the arrival tests the 35 left (65..=99), which ends the pass;
+        // - the head change starts a pass (2..=65);
+        // - the cancellation of class 99 ends it (66..=98 and the arrival's
+        //   class 100);
+        // - the passing arrival finds no pass to continue;
+        // - its release starts another.
+        // With 1000, every event has 64 left. The counts are exact on
+        // purpose: they pin the cap and where a pass ends, so a change to
+        // batching that moves them changes what an event may cost.
         for (shapes, expected) in [(100, [64, 35, 64, 34, 0, 64]), (1000, [64; 6])] {
             let p = pool(&[("cpu", 8 * CPU)]);
             let _stays = now(&p, &cpus(7));
@@ -4186,7 +4195,7 @@ mod tests {
         }
 
         /// Note every waiter that was granted, oldest first, and check that
-        /// none started ahead of an older waiter of its shape (I4).
+        /// none started ahead of an older waiter of its shape.
         fn observe(&mut self) {
             for i in 0..self.slots.len() {
                 let (older, rest) = self.slots.split_at_mut(i);
@@ -4243,7 +4252,8 @@ mod tests {
             let was = self.drained.take();
             if let Some((head, snap)) = head.zip(snap.head) {
                 for o in &snap.overtaken {
-                    // I1: its limit plus one grant, the widest there is.
+                    // A head is overtaken by at most its limit plus one grant.
+                    // `widest` is the largest grant there is.
                     let idx = self.pool.index(o.pool.as_str()).unwrap();
                     let widest = self
                         .resolved
@@ -4254,7 +4264,7 @@ mod tests {
                     assert!(o.by < o.limit + widest, "{o:?} is past its limit");
                 }
                 if let Some((_, debts)) = was.filter(|&(request, _)| request == head) {
-                    assert_eq!(debts, snap.overtaken, "I2: a protected head is passed");
+                    assert_eq!(debts, snap.overtaken, "a protected head is passed");
                 }
                 if snap.draining() {
                     self.drained = Some((head, snap.overtaken));
@@ -4413,10 +4423,12 @@ mod tests {
     /// depend on the requests alone: not on class ids, nor on what the shape
     /// map held before. The same script, on a fresh lane and on one where
     /// other shapes (and its own, in reverse) queued and left first, grants
-    /// the same requests the same way. Past the cap a walk takes classes by
-    /// id from its cursor, so which class it reaches first follows the
-    /// lane's history: the same arrivals and completions still give the same
-    /// starts, from the same lane.
+    /// the same requests the same way.
+    ///
+    /// Past the cap a walk takes classes by id from its cursor, so which class
+    /// it reaches first depends on the earlier events of the lane. The same
+    /// arrivals and completions still give the same starts, from the same
+    /// lane.
     #[test]
     fn grants_are_deterministic() {
         let run = |history: bool| {

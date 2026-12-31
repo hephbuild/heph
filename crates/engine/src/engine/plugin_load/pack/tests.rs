@@ -93,11 +93,12 @@ fn pack_names_the_platform_whose_file_is_missing() {
     assert!(!root.join("dist").exists(), "nothing written");
 }
 
-/// The window reaches over a whole file, which the level alone does not do,
-/// and heph's decoder takes the largest one.
+/// The window covers a whole file, which the level alone does not ensure, and
+/// heph's decoder accepts the largest window.
 #[test]
 fn heph_decodes_the_window_that_pack_compresses_with() {
-    // Nothing in it repeats, but for all of it 10 MiB on: too far for the level.
+    // The block has no repeats inside it. The file repeats the whole block 10 MiB
+    // later, which is too far for the window of the level.
     let mut state = 1u64;
     let mut random = || {
         state ^= state << 13;
@@ -122,7 +123,7 @@ fn heph_decodes_the_window_that_pack_compresses_with() {
         "the second block is not matched: {}",
         packed.len()
     );
-    // As the plugin store does it.
+    // Decodes as the plugin store does.
     let decoded = |packed: &[u8]| {
         let [from, to] = ["packed", "decoded"].map(|name| root.join(name));
         std::fs::write(&from, packed).expect("write");
@@ -150,8 +151,8 @@ fn heph_decodes_the_window_that_pack_compresses_with() {
     assert_eq!(decoded(&encoder.finish().expect("finish")), b"small");
 }
 
-/// A symlink, or two names one case-insensitive filesystem holds as one
-/// file, in a `local` directory fails `pack`, and nothing is written.
+/// `pack` fails on a `local` directory with a symlink, or with two names that
+/// are one file on a case-insensitive filesystem. Nothing is written.
 #[test]
 fn plugin_pack_refuses_tree_rules() {
     let (_dir, root) = dev(r#"{"src": [{"local": "src"}]}"#);
@@ -182,8 +183,8 @@ fn plugin_pack_refuses_tree_rules() {
     assert!(!root.join("dist").exists(), "nothing written");
 }
 
-/// A packed directory parses back with every file checksummed, `entries`
-/// as written, and leaves the manifest and the output out of a `.` tree.
+/// The manifest of a packed directory parses back with every file checksummed
+/// and `entries` as written. A `.` tree has neither the manifest nor the output.
 #[test]
 fn pack_publishes_dot_without_manifest_or_output() {
     let (_dir, root) = dev(r#"{"src": [{"local": "."}]}"#);
@@ -245,7 +246,7 @@ fn pack_publishes_dot_without_manifest_or_output() {
     assert_eq!(entries, ["src/functions.star"]);
 }
 
-/// The header of a library that no heph runs on: of 64 bits, for Linux on
+/// The header of a library for a machine that no heph runs on: 64-bit Linux on
 /// RISC-V.
 const ELSEWHERE: &[u8] = b"\x7fELF\x02\x01\x01\0\0\0\0\0\0\0\0\0\x03\0\xf3\0";
 
@@ -262,12 +263,13 @@ fn native(root: &Path, library: &[u8], host: &Value, variants: &Value) -> PathBu
     path
 }
 
-/// Where the library is not for this machine, what the manifest says of it is
-/// published, with a warning. Nothing said is refused.
+/// When the library is not for this machine, `pack` publishes the `requires`
+/// that the manifest has, with a warning. A manifest without one is refused.
 #[test]
 fn pack_does_not_check_a_library_it_cannot_open() {
     let this = Platform::host();
-    // In the order of a manifest that was read, which is what the error lists.
+    // In platform order, as a parsed manifest has them and as the error lists
+    // them.
     let platforms = [("darwin", "arm64"), ("linux", "amd64"), ("linux", "arm64")];
     let others: Vec<_> = platforms
         .iter()
@@ -332,9 +334,9 @@ fn pack_does_not_check_a_library_it_cannot_open() {
     }
 }
 
-/// A native plugin's library at a url is refused, also when only another
-/// platform's is and when the manifest says what it requires: `pack` publishes
-/// no library that it was not given.
+/// A native plugin's library at a url is refused, because `pack` publishes no
+/// library that it was not given. That holds when only the library of another
+/// platform is at a url, and when the manifest says what the library requires.
 #[test]
 fn pack_refuses_a_url_for_a_library() {
     let this = Platform::host();
@@ -372,8 +374,8 @@ fn pack_refuses_a_url_for_a_library() {
     }
 }
 
-/// Only a manifest from disk may leave out the `requires` of `core.native`, and
-/// of no other host.
+/// Only a manifest from disk may leave out a `requires`, and only that of
+/// `core.native`.
 #[test]
 fn a_manifest_from_disk_may_leave_requires_to_the_library() {
     let dir = hcore::fsutil::tempdir().expect("tempdir");
@@ -401,9 +403,9 @@ fn a_manifest_from_disk_may_leave_requires_to_the_library() {
     }
 }
 
-/// `pack` publishes no `requires` that no heph loads: the version string of
-/// the interface before the protocol is refused where the library cannot say
-/// better.
+/// `pack` refuses a `requires` that no heph loads when it cannot read the right
+/// one from the library. The version string from before the plugin protocol is
+/// such a `requires`.
 #[test]
 fn pack_refuses_a_version_as_requires() {
     let dir = hcore::fsutil::tempdir().expect("tempdir");
@@ -425,8 +427,8 @@ fn pack_refuses_a_version_as_requires() {
     }
 }
 
-/// A file that is no library anywhere is not published, whatever the manifest
-/// says of it.
+/// A file that is not a library on any platform is not published, whatever the
+/// manifest says of it.
 #[test]
 fn pack_refuses_what_is_no_library() {
     let dir = hcore::fsutil::tempdir().expect("tempdir");
@@ -521,7 +523,7 @@ fn pack_refuses_unknown_entry_kind() {
     assert!(!opts.out.exists(), "nothing written");
 }
 
-/// `list` and `check` show it, and the author wrote it for the release.
+/// `list` and `check` show the description, so the published manifest needs it.
 #[test]
 fn pack_keeps_the_description() {
     let (_dir, root) = dev(r#"{"src": [{"local": "src"}]}"#);
@@ -536,8 +538,8 @@ fn pack_keeps_the_description() {
 }
 
 /// An asset at an absolute `https` url is published as written, `executable`
-/// included, beside the packed `local` ones; also when only some of its
-/// platforms are at a url.
+/// included, beside the packed `local` ones. That holds too when only some of
+/// its platforms are at a url.
 #[test]
 fn pack_keeps_absolute_urls() {
     let sum = format!("sha256:{}", "a".repeat(64));

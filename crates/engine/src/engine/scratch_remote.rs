@@ -1,46 +1,44 @@
 //! The remote scratch lineage: publishing a cache and picking one up.
 //!
-//! This is what makes scratch worth anything in CI, where every runner starts
-//! cold. A slot's contents are published as immutable snapshots under
-//! `scratch/v1/<slot>/<scope>/<gen>.<hash>.tar.gz`, and a cold runner picks the
-//! newest one for its branch — falling back to the branch it forked from.
+//! In CI every runner starts cold, so a scratch is useful there only with a
+//! remote. A slot's contents are published as immutable snapshots under
+//! `scratch/v1/<slot>/<scope>/<gen>.<hash>.tar.gz`. A cold runner picks the
+//! newest one for its branch, or else one of the branch it forked from.
 //!
 //! # Why "latest" is not a pointer
 //!
-//! The tempting design is a mutable `HEAD` object naming the newest snapshot. It
-//! is wrong here twice over, and the first reason is the one that matters:
+//! A mutable `HEAD` object that names the newest snapshot would be wrong, for two
+//! reasons:
 //!
-//! **One cache serves many branches at once.** A remote holds a live lineage for
-//! `master`, one for each open PR, one for each long-running branch — all
-//! advancing concurrently and all legitimately different. There is no single
-//! "latest" for a pointer to name. A pointer *per* branch models that and creates
-//! two new problems: an unbounded set of mutable objects, and no way to relate the
-//! heads that a cross-branch restore has to compare.
+//! **One cache serves many branches at once.** A remote holds a lineage for
+//! `master`, one for each open PR and one for each long-running branch. All of
+//! them advance concurrently, so no single snapshot is the latest. A pointer
+//! *per* branch creates two new problems: an unbounded set of mutable objects,
+//! and no way to relate the heads that a cross-branch restore has to compare.
 //!
-//! **And the store could not maintain one safely anyway.** A cache backend
-//! can get, put, check and list objects — no compare-and-swap
-//! and no delete. So even for a single branch, two jobs finishing together race,
-//! and the *loser* can be the one that finishes last: a job that started from an
-//! older cache would overwrite the pointer with older content. "Latest" would mean
-//! "written most recently", which is not the same as "descended from the most
-//! work".
+//! **The store cannot maintain a pointer safely.** A cache backend can get, put,
+//! check and list objects, but has no compare-and-swap and no delete. Even for a
+//! single branch, two jobs that finish together race. The last one to finish may
+//! have started from an older cache, and would overwrite the pointer with older
+//! content.
 //!
-//! So entries are **immutable and ordering is carried in the key**. Resolution is
-//! a prefix list and a max: no mutation, no coordination, correct under concurrent
-//! writers, and it extends to many branches by listing more than one prefix.
+//! So entries are **immutable, and the key carries the order**. Resolution lists
+//! a prefix and takes the maximum. That needs no mutation and no coordination, is
+//! correct under concurrent writers, and covers many branches by listing more
+//! than one prefix.
 //!
 //! # Generations, not timestamps
 //!
 //! A snapshot records the generation it descends from, and a publish is
-//! `parent + 1`. That is deliberately not a clock. A slow runner that picked up
-//! generation 5 an hour ago and finishes now publishes 6, which correctly *loses*
-//! to a chain that has since reached 12 — a timestamp would have that backwards,
-//! and clock skew across runners makes it worse. Generations need no clock and no
-//! coordinator, only the parent each writer already picked up.
+//! `parent + 1`. Suppose a slow runner picked up generation 5 an hour ago and
+//! finishes now. It publishes 6, which correctly *loses* to a chain that has
+//! since reached 12. By timestamp it would win, and clock skew between runners
+//! would add more errors. A generation needs only the parent that each writer
+//! already picked up.
 //!
-//! Generations advance at **publish** time, not build time, which makes the model
-//! exactly git's: the local directory is a working tree, its meta records the
-//! parent it was last seeded from, and `heph tool scratch push` is the commit.
+//! Generations advance at **publish** time, not at build time, as in git. The
+//! local directory is a working tree, its meta records the parent it was last
+//! seeded from, and `heph tool scratch push` is the commit.
 
 use crate::engine::Engine;
 use crate::engine::cache_credential::{CacheNeed, CacheOff};
@@ -54,19 +52,19 @@ use hcore::hasync::StdCancellationToken;
 use std::path::Path;
 use std::sync::Arc;
 
-/// Key-layout version. Bumping it makes every older entry invisible rather than
-/// misread, which is the right failure for a cache.
+/// Key-layout version. After a bump, older entries are not found, instead of
+/// being misread.
 const KEY_PREFIX: &str = "scratch/v1";
 
-/// Payload-format version, independent of the key layout above: one covers where
-/// entries live, the other what is inside them.
+/// Payload-format version: what is inside an entry. The key layout above covers
+/// where entries live.
 pub(crate) const SNAPSHOT_FORMAT: u32 = 1;
 
 /// What a published snapshot is, beside its bytes.
 ///
-/// Small (a few hundred bytes) and fetched on its own, so resolving a head costs
-/// one list plus one tiny GET and never pulls a tarball to find out it is the
-/// wrong one.
+/// Small (a few hundred bytes) and fetched on its own. Resolving a head lists the
+/// lineage and reads its metas, and never downloads a tarball only to find that
+/// it is the wrong one.
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct SnapshotMeta {
     pub format: u32,
@@ -74,8 +72,8 @@ pub struct SnapshotMeta {
     pub scope: String,
     /// How far along that lineage.
     pub generation: u64,
-    /// Lineage the entry descended from — the same scope in the ordinary case, a
-    /// different one on the first publish after a branch fork.
+    /// Lineage the entry descended from. Usually the same scope, but a different
+    /// one on the first publish after a branch fork.
     pub parent_scope: String,
     /// Generation within `parent_scope` this descended from.
     pub parent_generation: u64,
@@ -86,17 +84,16 @@ pub struct SnapshotMeta {
     /// Free-form producer id (`--producer`, typically a CI run id).
     pub producer: String,
     /// Hash of the packed bytes. Recorded locally so a re-publish of unchanged
-    /// contents can be skipped — the archive is deterministic (entries are
-    /// sorted), so identical contents hash identically. Empty only in the
+    /// contents can be skipped. The archive is deterministic (entries are
+    /// sorted), so identical contents have the same hash. Empty only in the
     /// local record of a publish that missed a cache, which no contents match.
     pub content_hash: String,
     /// Absolute path the snapshot was produced at.
     ///
-    /// Recorded because a cache whose entries embed absolute paths — Go's action
-    /// IDs are the standing example — restores fine at a different path and is
-    /// then *inert*: present, and useless. That is the worst failure mode
-    /// available here, because it looks like a hit. Naming both paths in a log
-    /// line is what makes it diagnosable instead of mysterious.
+    /// Some caches embed absolute paths in their entries, for example Go's action
+    /// IDs. Such a cache restores without an error at a different path, but is
+    /// then useless, which looks like a hit. With this field, a log line can name
+    /// both paths.
     pub produced_at: String,
 }
 
@@ -118,11 +115,9 @@ fn scope_prefix(slot: &str, scope: &str) -> String {
 
 /// Order two entries in one lineage, best first.
 ///
-/// `(generation, bytes, stem)` descending. Generation is the real order; `bytes`
-/// breaks a same-generation fork — two runners both publishing `parent + 1` — by
-/// preferring the fuller cache, which among two equally-derived ones has more
-/// warm entries and is the better inheritance. `stem` last makes the order total,
-/// so every reader converges on the same head instead of oscillating.
+/// `(generation, bytes, stem)` descending. Two runners can both publish
+/// `parent + 1`. `bytes` then prefers the fuller cache, which has more warm
+/// entries. `stem` makes the order total, so every reader picks the same head.
 fn better(a: &RemoteHead, b: &RemoteHead) -> std::cmp::Ordering {
     b.meta
         .generation
@@ -133,8 +128,8 @@ fn better(a: &RemoteHead, b: &RemoteHead) -> std::cmp::Ordering {
 
 /// A writer that hashes and counts everything written through it.
 ///
-/// What lets [`pack`] stream the archive out while still knowing its content
-/// hash: the digest of the streamed bytes is the digest of the whole archive.
+/// With it, [`pack`] can stream the archive out and still know its content hash:
+/// the digest of the streamed bytes is the digest of the whole archive.
 struct Digesting<W> {
     inner: W,
     hasher: xxhash_rust::xxh3::Xxh3,
@@ -172,12 +167,11 @@ impl<W: std::io::Write> std::io::Write for Digesting<W> {
     }
 }
 
-/// Pack a directory tree into a gzipped tar written to `out`: the digesting
-/// writer it was written through, and the uncompressed size.
+/// Pack a directory tree into a gzipped tar written to `out`. Returns the
+/// digesting writer it was written through, and the uncompressed size.
 ///
-/// Symlinks are archived as symlinks rather than followed, so a slot that has
-/// acquired a link out of the tree does not publish whatever it points at to
-/// every machine that picks the snapshot up.
+/// Symlinks are archived as symlinks. Following a link out of the tree would
+/// publish whatever it points at to every machine that pulls the snapshot.
 fn pack<W: std::io::Write>(dir: &Path, out: W) -> anyhow::Result<(Digesting<W>, u64)> {
     let mut bytes = 0u64;
     let enc = flate2::write::GzEncoder::new(Digesting::new(out), flate2::Compression::default());
@@ -203,8 +197,8 @@ struct Packed {
 
 /// A writer that fails once `ctoken` is cancelled.
 ///
-/// Packing runs as a blocking job, which outlives the future that awaits it:
-/// without this a Ctrl-C would hold the process until the archive is whole.
+/// Packing runs as a blocking job, which outlives the future that awaits it.
+/// Without this, a Ctrl-C holds the process until the archive is whole.
 struct StopOnCancel<W> {
     inner: W,
     ctoken: StdCancellationToken,
@@ -225,7 +219,7 @@ impl<W: std::io::Write> std::io::Write for StopOnCancel<W> {
 }
 
 /// Pack `dir` into a temp blob under `tmp_dir` (the engine's `remote-tmp`),
-/// hashing the archive on the way out. Fails soon after `ctoken` is cancelled.
+/// hashing the archive as it is written. Fails soon after `ctoken` is cancelled.
 fn pack_to_temp(
     dir: &Path,
     tmp_dir: &Path,
@@ -261,17 +255,17 @@ fn pack_to_temp(
     })
 }
 
-/// Download `key` from `source` and unpack it into `dir`: the bytes
-/// downloaded.
+/// Download `key` from `source` and unpack it into `dir`. Returns the number of
+/// bytes downloaded.
 ///
 /// The archive goes to a temp blob under `tmp_dir` (the engine's `remote-tmp`)
 /// first and is unpacked only once the download completed, so a transfer that
 /// dies part way leaves `dir` exactly as it was.
 ///
-/// Under `remote-tmp` rather than beside `dir`, because a process killed
-/// mid-transfer leaves a whole compressed cache behind, and only that
-/// directory is swept by age. Its filesystem does not matter: the archive is
-/// read from where it landed, never renamed into `dir`.
+/// A process killed during a transfer leaves a compressed cache behind. Only
+/// `remote-tmp` is swept by age, so the blob goes there and not beside `dir`.
+/// Its filesystem does not matter: the archive is read from where it is, never
+/// renamed into `dir`.
 async fn pull_snapshot(
     source: &ScratchSource<'_>,
     key: &str,
@@ -300,9 +294,9 @@ async fn pull_snapshot(
 
 /// Recursively append `dir`'s contents to `tar` under `rel`.
 ///
-/// Hand-rolled rather than pulling in a directory walker: this needs symlinks
-/// archived *as symlinks* and everything that is not a file, dir or symlink
-/// skipped, which is a per-entry decision either way.
+/// A directory walker crate would not help. Symlinks are archived *as symlinks*,
+/// and everything that is not a file, dir or symlink is skipped, so each entry
+/// needs a decision anyway.
 fn append_dir<W: std::io::Write>(
     tar: &mut tar::Builder<W>,
     dir: &Path,
@@ -312,9 +306,9 @@ fn append_dir<W: std::io::Write>(
     let mut entries: Vec<_> = std::fs::read_dir(dir)
         .with_context(|| format!("read scratch dir {dir:?}"))?
         .collect::<Result<_, _>>()?;
-    // Sorted, so the same tree always produces the same archive — and therefore
-    // the same content hash, which is what makes a re-publish of unchanged
-    // contents recognizable rather than a fresh blob every time.
+    // Sorted, so the same tree always produces the same archive and the same
+    // content hash. Otherwise a re-publish of unchanged contents would upload a
+    // new blob every time.
     entries.sort_by_key(std::fs::DirEntry::file_name);
 
     for entry in entries {
@@ -323,7 +317,7 @@ fn append_dir<W: std::io::Write>(
         let ft = entry.file_type()?;
         if ft.is_symlink() {
             // Checked first: a symlink to a directory reports as a directory
-            // under `metadata`, and following it is exactly what must not happen.
+            // under `metadata`, and it must not be followed.
             let target = std::fs::read_link(&path)?;
             let mut header = tar::Header::new_gnu();
             header.set_entry_type(tar::EntryType::Symlink);
@@ -358,16 +352,15 @@ fn unpack(archive: impl std::io::Read, dir: &Path) -> anyhow::Result<()> {
 impl Engine {
     /// The best head available for `slot`, trying `scope` then each fallback.
     ///
-    /// First lineage with anything wins, then the best entry within it — mirroring
-    /// GitHub Actions' `key`-then-`restore-keys` precedence, so the behaviour is
-    /// one a CI author already knows. Generations are compared **only within a
-    /// scope**: `feat` at generation 40 is not "ahead of" `master` at 12, and
-    /// asking would be a category error.
+    /// The first lineage with anything wins, then the best entry within it. This
+    /// is the precedence of GitHub Actions' `key` and `restore-keys`, which a CI
+    /// author already knows. Generations are compared **only within a scope**:
+    /// `feat` at generation 40 is not ahead of `master` at 12.
     ///
-    /// Looks only in caches already on: a build calls this under its write
-    /// lock, where no credential may be fetched. It fetched at its pre-lock
-    /// point ([`Self::wants_remote_scratch`]); a command fetches first, with
-    /// [`Self::fetch_cache_credentials`].
+    /// Looks only in caches that are already on. A build calls this under its
+    /// write lock, where no credential may be fetched, so it fetches them before
+    /// it takes the lock ([`Self::wants_remote_scratch`]). A command fetches
+    /// first, with [`Self::fetch_cache_credentials`].
     pub async fn scratch_remote_head(
         &self,
         slot: &str,
@@ -388,11 +381,10 @@ impl Engine {
 
     /// Every candidate scope that would be consulted, with the head found in it.
     ///
-    /// The resolution in [`scratch_remote_head`](Self::scratch_remote_head) stops
-    /// at the first scope with anything, which is right for resolving and useless
-    /// for explaining. This returns the whole walk so a person can see *why* a
-    /// build started cold: which lineages were looked at, in what order, and what
-    /// each held.
+    /// [`scratch_remote_head`](Self::scratch_remote_head) stops at the first scope
+    /// with anything. This returns the whole walk, so a person can see *why* a
+    /// build started cold: which lineages exist, in what order they are tried,
+    /// and what each holds.
     pub async fn scratch_remote_trace(
         &self,
         slot: &str,
@@ -426,17 +418,19 @@ impl Engine {
     /// Publish `dir` as the next generation of `scope`'s lineage.
     ///
     /// Writes into `scope` and **never** into a fallback, even the one the
-    /// directory was seeded from. That is the isolation: a PR job cannot advance
-    /// the lineage its base builds from.
+    /// directory was seeded from. So a PR job cannot advance the lineage its base
+    /// builds from.
     ///
     /// Fetches the credential of each writable cache that names one: a push
-    /// runs no target, so nothing before it did. A cache whose credential or
-    /// upload fails makes the push an error naming it, after the snapshot went
-    /// to the caches that work. While some cache lacks the snapshot, one that
-    /// has it is recorded locally with no content hash, before the next upload
-    /// starts, so a push dropped midway leaves the record too: the next push is
-    /// a new generation, so it wins over this one, and is never taken for
-    /// unchanged, so it goes to every cache again.
+    /// runs no target, so nothing before it did. When the credential or the
+    /// upload of a cache fails, the snapshot still goes to the caches that work,
+    /// and the push then returns an error that names the failed cache.
+    ///
+    /// After each successful upload, before the next one starts, the snapshot is
+    /// recorded locally. The record has no content hash while some cache lacks
+    /// the snapshot. So after a push that failed in part or stopped midway, the
+    /// next push is a new generation, which wins over this one. It is also never
+    /// taken for unchanged, so it goes to every cache again.
     pub async fn scratch_push(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -459,7 +453,8 @@ impl Engine {
         let tmp_dir = self.remote_tmp_dir().await?.to_path_buf();
         let ctoken = rs.ctoken().clone();
         let packed = hcore::blocking::run(move || pack_to_temp(&d, &tmp_dir, ctoken)).await;
-        // However the packing ended: what it failed with is the stop itself.
+        // Checked before the packing's result: after a cancel, its error is only
+        // the cancellation.
         if rs.ctoken().is_cancelled() {
             return Err(hplugin::error::CancelledError.into());
         }
@@ -470,9 +465,9 @@ impl Engine {
             bytes,
         } = packed?;
 
-        // `parent + 1` within this scope. A first publish — or one whose parent
-        // came from another lineage — starts this scope at 0, because a
-        // generation only means anything relative to the lineage it is in.
+        // `parent + 1` within this scope. A first publish, or one whose parent
+        // came from another lineage, starts this scope at 0, because a
+        // generation has a meaning only within its lineage.
         let generation = match parent {
             Some(p) if p.scope == scope => p.generation + 1,
             _ => 0,
@@ -491,8 +486,7 @@ impl Engine {
         };
 
         // Nothing to publish: this lineage already holds exactly these bytes.
-        // Skipping keeps a no-op CI run from adding a generation that says
-        // nothing, which would otherwise make the chain grow with every build.
+        // Without this, every CI run that changes nothing adds a generation.
         if parent.is_some_and(|p| p.content_hash == hash && p.scope == scope) {
             return Ok((parent.map(|p| p.generation).unwrap_or(0), 0));
         }
@@ -512,9 +506,8 @@ impl Engine {
         let mut missed: Vec<anyhow::Error> = off.iter().map(|o| anyhow::anyhow!("{o}")).collect();
         let mut published: Vec<String> = Vec::with_capacity(backends.len());
         for (name, backend) in &backends {
-            // Payload first, meta last. A reader only ever discovers an entry via
-            // its meta, so a half-finished publish is invisible rather than a
-            // head pointing at bytes that are not there yet.
+            // Payload first, meta last. A reader finds an entry only through its
+            // meta, so it never sees a publish whose bytes are not all there.
             let upload = async {
                 backend
                     .put_from_file(&format!("{stem}.tar.gz"), archive.path())
@@ -529,15 +522,17 @@ impl Engine {
                 Ok(()) => {
                     published.push(format!("`{name}`"));
                     // Recorded locally so the next publish knows its parent, and
-                    // so an unchanged re-publish is recognized above. Before the
-                    // next upload, which may be stopped and never return.
+                    // so an unchanged re-publish is recognized above. Written
+                    // before the next upload, which may be stopped and never
+                    // return.
                     let everywhere = off.is_empty() && published.len() == backends.len();
                     let record = if everywhere { &meta } else { &partial };
                     write_local_meta(&self.home, slot, scope, record);
                 }
                 Err(err) => missed.push(err),
             }
-            // Whatever the upload ended with: a stop is not the cache's failure.
+            // Checked whatever the upload returned: a cancel is not a failure of
+            // the cache.
             if rs.ctoken().is_cancelled() {
                 return Err(hplugin::error::CancelledError.into());
             }
@@ -545,7 +540,7 @@ impl Engine {
 
         let err = match missed.len() {
             0 => return Ok((generation, blob_len)),
-            // Alone, it keeps its chain.
+            // A single error keeps its context chain.
             1 => missed.remove(0),
             _ => {
                 let all: Vec<String> = missed.iter().map(|e| format!("{e:#}")).collect();
@@ -578,15 +573,14 @@ async fn best_in_scope(
 
 /// `.meta` reads in flight at once while walking one lineage.
 ///
-/// A lineage is never pruned, so its entry count grows with every publish; one
-/// read at a time made a cold resolve cost a round trip per generation.
+/// A lineage is never pruned, so its entry count grows with every publish. With
+/// one read at a time, a cold resolve waits one round trip per generation.
 const META_READ_CONCURRENCY: usize = 8;
 
 /// Every readable head in one lineage of one cache.
 ///
-/// A meta that will not decode, or one from a format this build does not know, is
-/// skipped rather than failing the listing: it is a cache, and one bad entry must
-/// not make the rest unreachable.
+/// A meta that does not decode, or one from a format this build does not know, is
+/// skipped. One bad entry must not make the others unreachable.
 async fn heads_in(source: &ScratchSource<'_>, slot: &str, scope: &str) -> Vec<RemoteHead> {
     let prefix = scope_prefix(slot, scope);
     let Ok(names) = source.list_names(&prefix).await else {
@@ -605,8 +599,8 @@ async fn heads_in(source: &ScratchSource<'_>, slot: &str, scope: &str) -> Vec<Re
     // Collected before streaming: a closure in the stream's type makes the
     // future not `Send` to the engine's `async_recursion` callers.
     let reads: Vec<_> = stems.map(|stem| read_head(source, stem)).collect();
-    // `buffered`, so the heads come out in listing order, as they did when the
-    // metas were read one at a time.
+    // `buffered`, so the heads come out in listing order: of equally good heads,
+    // the first one wins.
     let heads: Vec<Option<RemoteHead>> = futures::stream::iter(reads)
         .buffered(META_READ_CONCURRENCY)
         .collect()
@@ -691,9 +685,9 @@ mod tests {
         assert!(better(&a, &b).is_lt(), "generation beats size");
     }
 
-    /// A same-generation fork — two runners both publishing `parent + 1` — is
-    /// expected, not an error. The tie-break only has to be deterministic so every
-    /// reader converges; preferring the fuller cache makes it a useful choice too.
+    /// Two runners that both publish `parent + 1` are expected, not an error. The
+    /// choice must be deterministic, so that every reader picks the same head.
+    /// The fuller cache is also the more useful one.
     #[test]
     fn a_same_generation_fork_prefers_the_fuller_cache() {
         let a = head("a", meta("m", 12, 900));
@@ -726,9 +720,8 @@ mod tests {
     fn a_branch_name_stays_one_key_component() {
         let p = scope_prefix("slot", "feature/x");
         assert_eq!(p, "scratch/v1/slot/feature_x/");
-        // The point: `feature/x` must not become two components, or it would
-        // collide with a branch literally called `x` under `feature`, and a
-        // prefix list for one would sweep up the other.
+        // As two components, `feature/x` would sit under the prefix of a branch
+        // called `feature`, and a listing of `feature` would include it.
         assert!(!p.contains("feature/x"), "{p}");
         assert_eq!(
             scope_prefix("slot", "feature/x").matches('/').count(),
@@ -753,8 +746,8 @@ mod tests {
             std::fs::read(dst.join("sub").join("f")).expect("read"),
             b"contents"
         );
-        // A link must arrive as a link — following it on the way out would publish
-        // whatever it points at to every machine that picks the snapshot up.
+        // A link must arrive as a link. Following it while packing would publish
+        // whatever it points at to every machine that pulls the snapshot.
         let md = std::fs::symlink_metadata(dst.join("link")).expect("stat");
         assert!(md.file_type().is_symlink());
         assert_eq!(
@@ -764,14 +757,14 @@ mod tests {
     }
 
     /// The hash of the streamed archive is the hash of the whole archive, so a
-    /// snapshot's key and meta are what hashing it in memory gave.
+    /// snapshot's key and meta are the same as if it were hashed in memory.
     #[test]
     fn the_streamed_digest_is_the_digest_of_the_whole_archive() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let src = tmp.path().join("lineage").join("head");
         std::fs::create_dir_all(src.join("sub")).expect("mkdir");
         for i in 0..64 {
-            // Enough incompressible-ish content to span many writes.
+            // Enough content that compresses badly to span many writes.
             let body: Vec<u8> = (0..4096u32).map(|b| (b * 31 + i) as u8).collect();
             std::fs::write(src.join("sub").join(format!("f{i}")), body).expect("write");
         }
@@ -880,9 +873,9 @@ mod tests {
     }
 
     /// A heph killed between packing a snapshot and finishing its upload never
-    /// drops the guard, and leaves a whole compressed cache behind. It lands
-    /// under `remote-tmp`, where the age-gated sweep reclaims it like any blob
-    /// temp; beside the lineage dir, nothing ever would.
+    /// drops the guard, and leaves a whole compressed cache behind. The file is
+    /// under `remote-tmp`, where the sweep by age deletes it like any other temp
+    /// blob. Beside the lineage dir, nothing would delete it.
     #[test]
     fn an_abandoned_snapshot_temp_is_reclaimed_by_the_remote_tmp_sweep() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1106,9 +1099,9 @@ mod tests {
         );
         let sources = set.scratch_sources().await;
         let dir = tmp.path().join("lineage").join("head");
-        // A tree of its own, unrelated to `dir`'s: the archive is unpacked from
-        // where it landed and never renamed into `dir`, so `remote-tmp` may be
-        // on another filesystem than the scratch store.
+        // Not in the tree of `dir`: the archive is unpacked from where it is and
+        // never renamed into `dir`, so `remote-tmp` may be on another filesystem
+        // than the scratch store.
         let remote_tmp = tempfile::tempdir().expect("remote-tmp");
 
         let n = pull_snapshot(&sources[0], "k.tar.gz", &dir, remote_tmp.path())

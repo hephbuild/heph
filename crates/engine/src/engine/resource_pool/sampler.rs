@@ -1,23 +1,25 @@
 //! The per-request `PoolUsage` sampler.
 //!
-//! Nothing is sent from inside the pool: a release runs in a
-//! [`Reservation`](super::Reservation)'s drop under the pool's lock, and the
-//! pool is engine-wide while events belong to a request. Instead every change
-//! moves [`ResourcePool::generation`], and a request that has admitted
-//! something samples it on a [`TICK`]: when it moved since the last send, one
-//! [`snapshot`](ResourcePool::snapshot) becomes one `PoolUsage` per bounded
-//! pool. The request's last sample is taken when it ends
-//! ([`PoolSampler::finish`]), so the last change after a quiet spell is never
-//! lost, and a request that admitted nothing never starts a sampler at all.
+//! Nothing is sent from inside the pool. A release runs in the drop of a
+//! [`Reservation`](super::Reservation), under the pool's lock. And the pool is
+//! engine-wide, while events belong to a request.
+//!
+//! Instead every change moves [`ResourcePool::generation`], and a request that
+//! has admitted something samples it on a [`TICK`]. When it moved since the
+//! last send, one [`snapshot`](ResourcePool::snapshot) becomes one `PoolUsage`
+//! per bounded pool. The request takes its last sample when it ends
+//! ([`PoolSampler::finish`]), so its last change is never lost. A request that
+//! admitted nothing never starts a sampler.
+//!
 //! A run's `sandbox` slot outlives the request until its sandbox is removed in
-//! the background, so a request that ends with removals pending keeps its
+//! the background. So a request that ends with removals pending keeps its
 //! stream open while they return their slots ([`PoolSampler::trail`]),
 //! bounded by [`REMOVALS_WAIT`].
 //!
-//! What it costs the pool: one atomic increment per locked change, and a
-//! snapshot (one lock, one pass over the pools; the waiting counts are kept
-//! as waiters join and leave, so it does not grow with the queue) at
-//! most once per tick per request. Admission never reads the generation.
+//! The pool pays one atomic increment per locked change, and at most one
+//! snapshot per tick per request. A snapshot is one lock and one pass over the
+//! pools. It does not grow with the queue, because the waiting counts are kept
+//! as waiters join and leave. Admission never reads the generation.
 
 use super::{Limit, ResourcePool};
 use crate::engine::event::BuildEventKind;
@@ -127,8 +129,9 @@ impl PoolSampler {
         self.sample()
     }
 
-    /// After [`finish`](Self::finish), while `removals` — the request's
-    /// removals still holding a `sandbox` slot — is above zero: hand `send`
+    /// Report the slots that sandbox removals return after
+    /// [`finish`](Self::finish). `removals` counts the request's removals that
+    /// still hold a `sandbox` slot. While it is above zero, this hands `send`
     /// what changed every [`TICK`], and once more when it drains, for at most
     /// `bound`. A removal still pending at the bound leaves its slot reported
     /// held, which is what the pool holds.
@@ -202,11 +205,10 @@ mod tests {
         })
     }
 
-    /// Spec test `pool_usage_sampler_coalesces_and_trails`: a burst inside
-    /// one tick is one event per bounded pool carrying the state after it; a
-    /// last release with nothing after it arrives on the next tick; the
-    /// request's end sends one more only if something changed since; and no
-    /// event leaves while the pool's lock is held.
+    /// A burst inside one tick is one event per bounded pool, with the state
+    /// after the burst. A last release with nothing after it arrives on the
+    /// next tick. The request's end sends one more only if something changed
+    /// since. No event leaves while the pool's lock is held.
     #[tokio::test(start_paused = true)]
     async fn pool_usage_sampler_coalesces_and_trails() {
         let pool = pool();
@@ -295,8 +297,8 @@ mod tests {
         slot.into_removal()
     }
 
-    /// The request ended with a removal pending: its last reports follow the
-    /// removal, and the one after it returns shows the slot free; the wait
+    /// The request ended with a removal pending. Its last reports follow the
+    /// removal, and the one after it returns shows the slot free. The wait
     /// ends with the drain, not at the bound.
     #[tokio::test(start_paused = true)]
     async fn trail_reports_the_slot_a_removal_returns() {

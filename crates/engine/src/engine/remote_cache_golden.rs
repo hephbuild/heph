@@ -1,22 +1,21 @@
-//! Golden bytes for the remote cache, captured from N-1 — the stage-3 tip,
-//! 04424474a — **before** the cache backends move behind the plugin seam.
+//! Golden bytes for the remote cache, captured from an older heph. N-1 is that
+//! heph, commit `04424474a`: the cache backends are not plugins there.
 //!
 //! What a remote cache holds is shared between heph versions: an N-1 and an N
 //! heph read and write one bucket. So the object keys, the manifest's bytes and
-//! the objects a put writes must not move when the code producing them does.
-//! Every expected value here was printed by the N-1 code and pasted in; none of
-//! it may be regenerated from newer code. A diff here is a format change, not
-//! a fixture to refresh.
+//! the objects a put writes must not change when the code that produces them
+//! does. The N-1 code printed every N-1 value here. Never regenerate one from
+//! newer code. A diff here is a format change, not a fixture to refresh.
 //!
-//! An upload has since moved to digest-named blobs, which N-1 reads as opaque
-//! names ([`an_upload_writes_digest_named_blobs_and_a_v2_manifest`] pins them). The
-//! N-1 fixtures stay as they are: they are what older hephs still write.
+//! An upload names its blobs by digest, and N-1 reads those as opaque names.
+//! [`an_upload_writes_digest_named_blobs_and_a_v2_manifest`] pins them. The N-1
+//! fixtures stay as they are, because older hephs still write them.
 //!
-//! The fixture revision is consistent the way a real one is (each blob's
-//! decoded size is the manifest's, the manifest names the target and `hashin`
-//! it is stored under, one blob is empty), so the checks core adds on what a
-//! backend returns must still accept what N-1 wrote:
-//! [`n_minus_1_objects_read_back`] pulls it through them into a local cache.
+//! The fixture revision is consistent, as a real one is. Each blob's decoded
+//! size is the manifest's, and the manifest names the target and `hashin` it is
+//! stored under. One blob is empty. So the checks that core makes on what a
+//! backend returns must accept what N-1 wrote: [`n_minus_1_objects_read_back`]
+//! pulls it through them into a local cache.
 //!
 //! The per-scheme object paths are computed with no network: building a store
 //! client opens no connection.
@@ -155,7 +154,7 @@ const KEYS: &[KeyRow] = &[
 /// A 200-byte target name: truncated to the 96-byte cap, then hashed.
 const LONG_NAME_KEY: &str = "p/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa--ac2bd404bce6c995/h/x";
 
-/// The spec's N-1↔N golden test (D23): keys here, manifest bytes in
+/// N computes the same object keys as N-1. The manifest's bytes are checked in
 /// [`manifest_bytes_are_byte_identical_across_versions`].
 #[test]
 fn object_keys_and_manifests_are_byte_identical_across_versions() {
@@ -183,9 +182,9 @@ fn object_keys_and_manifests_are_byte_identical_across_versions() {
     );
 }
 
-/// The remote name of the manifest, and of a blob whichever local name it is
-/// uploaded from: one this heph built, one it mirrored, one an older heph
-/// named. The digest of `hello` is the C `libblake3`'s.
+/// The remote name of the manifest, and of a blob whatever its local name is:
+/// one this heph built, one it mirrored, or one an older heph named. The digest
+/// of `hello` comes from the C `libblake3`.
 #[test]
 fn object_names_are_byte_identical_across_versions() {
     use crate::engine::cache_codec::entry_name;
@@ -215,9 +214,9 @@ fn object_names_are_byte_identical_across_versions() {
     }
 }
 
-/// `hello` as N-1's zstd writer stored it (`cache_codec` at 04424474a, its
-/// test `encode`): one checksummed frame, then the seek table's skippable
-/// frame. The remote keeps blobs verbatim, so this is the object's bytes.
+/// `hello` as N-1's zstd writer stored it (the test `encode` of `cache_codec` at
+/// commit `04424474a`): one checksummed frame, then the skippable frame of the
+/// seek table. The remote keeps blobs verbatim, so these are the object's bytes.
 const OUT_ZST: &str =
     "28b52ffd240529000068656c6c6fa36d9f885e2a4d181100000012000000050000000100000000b1ea928f";
 
@@ -312,8 +311,8 @@ fn manifest_bytes_are_byte_identical_across_versions() {
     assert_eq!(out, b"hello");
 }
 
-/// The digest of each fixture blob's stored bytes, by entry name, from the C
-/// `libblake3`: another implementation than the one the upload uses.
+/// The digest of each fixture blob's stored bytes, by entry name. They come from
+/// the C `libblake3`, which is not the implementation the upload uses.
 const BLOB_DIGESTS: &[(&str, &str)] = &[
     (
         "log.raw",
@@ -398,10 +397,10 @@ async fn an_upload_writes_digest_named_blobs_and_a_v2_manifest() {
     }
 }
 
-/// The per-scheme object path of a key: the URI's path is the prefix, the key
-/// joins under it. `(uri, path of the manifest key)`. Core's schemes only; a
-/// plugin's are pinned through its crate in `crates/e2e`
-/// (`cache_object_paths`).
+/// The per-scheme object path of a key: the URI's path is the prefix, and the
+/// key joins under it. Each row is `(uri, path of the manifest key)`. These are
+/// core's schemes only. The schemes of a plugin are pinned through its crate in
+/// `crates/e2e` (`cache_object_paths`).
 const SCHEME_PATHS: &[(&str, &str)] = &[
     (
         "http://localhost:8080/cache/repo",
@@ -521,10 +520,10 @@ async fn a_put_to_a_memory_cache_writes_n_minus_1_objects() {
     assert_eq!(got, want_objects());
 }
 
-/// `objects`, placed in a `file://` cache as N-1 laid them out, pulled
-/// through [`Engine::pull_remote_blobs`] into a fresh local cache: the path a
-/// remote hit takes, D31's size checks included. Returns whether every blob
-/// was served, the engine, and the revision's blobs.
+/// Places `objects` in a `file://` cache as N-1 laid them out, and pulls them
+/// through [`Engine::pull_remote_blobs`] into a fresh local cache. That is the
+/// path a remote hit takes, with the checks of each blob's size. Returns whether
+/// every blob was served, the engine, and the revision's blobs.
 async fn pull_n_minus_1_revision(
     dir: &Path,
     objects: &[(&str, Vec<u8>)],
@@ -578,11 +577,11 @@ async fn pull_n_minus_1_revision(
     (served, engine, local)
 }
 
-/// N-1's objects, placed in a `file://` cache as N-1 wrote them, are a hit:
-/// the manifest decodes, every blob is present, passes the checks a pull
-/// makes (D31: the zstd blob's seek table, each blob's decoded size against
-/// the manifest) and is committed to the local cache byte for byte, the empty
-/// one included.
+/// N-1's objects, placed in a `file://` cache as N-1 wrote them, are a hit. The
+/// manifest decodes, and every blob is present. Each blob passes the checks a
+/// pull makes: the seek table of a zstd blob, and the decoded size against the
+/// manifest. Each blob, even the empty one, is then committed to the local cache
+/// byte for byte.
 #[tokio::test]
 async fn n_minus_1_objects_read_back() {
     use std::io::Read;
@@ -593,7 +592,8 @@ async fn n_minus_1_objects_read_back() {
     let addr = mk_addr("p", "t", &[]);
     for blob in &local {
         let name = blob.local_name();
-        // A plain name an older heph may overwrite is no identity here.
+        // An older heph may overwrite a plain name, so a pull never stores a
+        // blob under one.
         assert!(
             matches!(LocalName::parse(name), LocalName::Generation { .. }),
             "{name}"

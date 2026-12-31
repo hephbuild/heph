@@ -1,25 +1,25 @@
 //! A target's declared `params`, applied to its spec after `get`.
 //!
-//! The host carries this for every provider (I4): a BUILD file, a cdylib and
-//! an in-process provider all hand back `${param:<name>}` in their config and
-//! never substitute it themselves. Two steps:
+//! The host does this for every provider. A BUILD file, a cdylib and an
+//! in-process provider all return `${param:<name>}` in their config and never
+//! substitute it themselves. There are two steps:
 //!
-//! - **The address's args**, on every target, must each be a declared param,
+//! - **The address's args**, on every target. Each must be a declared param,
 //!   one of the provider's address args ([`Provider::address_args`]: plugin-go's
-//!   `os`, fs's `f`), or an arg the provider lists the target with
-//!   (`TargetMeta::listed_args`), and a param's value must be a
-//!   [`ParamValue`]. A target with no params takes only its provider's args;
-//!   a BUILD target, whose provider declares none, takes no args at all.
-//! - **`${param:<name>}`** in the config of a target that declares params is
-//!   replaced by the bound value, or the default. Only in a field whose
-//!   [`DriverField::deferred`] says it is data; anywhere else it could choose
-//!   an edge, an output or a runner, so it is refused (I4). A value is
-//!   inserted verbatim and never re-tokenized as a template: [`ParamValue`]
-//!   holds no `${`, and the string is checked again after the substitution in
+//!   `os`, fs's `f`), or an arg that the provider lists the target with
+//!   (`TargetMeta::listed_args`). A param's value must be a [`ParamValue`]. A
+//!   target with no params takes only its provider's args. The provider of a
+//!   BUILD target declares none, so without params it takes no args at all.
+//! - **`${param:<name>}`** in the config of a target that declares params. It is
+//!   replaced by the bound value, or the default, but only in a field whose
+//!   [`DriverField::deferred`] says that it is data. Anywhere else it could
+//!   choose an edge, an output or a runner, so it is refused. A value is
+//!   inserted verbatim and never tokenized again as a template. [`ParamValue`]
+//!   holds no `${`, and the string is checked again after the substitution, in
 //!   case two pieces join into one.
 //!
-//! A target with no params is never walked, so its config is moved, not
-//! copied, and bash's `${param:offset}` survives in it.
+//! The config of a target with no params is never walked. So it is moved and
+//! not copied, and bash's `${param:offset}` stays in it.
 //!
 //! [`DriverField::deferred`]: hplugin::driver::DriverField::deferred
 //! [`Provider::address_args`]: hplugin::provider::Provider::address_args
@@ -51,32 +51,32 @@ pub enum ParamError {
         arg: String,
         /// The params the target declares, sorted.
         declared: Vec<ParamName>,
-        /// The provider whose `get` answered `addr`: whose target refused
-        /// the arg. A `Box<str>`, not a `String`, to keep the error within
-        /// `result_large_err`'s bound.
+        /// The provider whose `get` answered `addr`, and whose target refused
+        /// the arg. A `Box<str>` and not a `String`, to keep the error under
+        /// the size limit of clippy's `result_large_err`.
         provider: Box<str>,
-        /// The args its provider gives it, sorted: the provider's address
-        /// args ([`Provider::address_args`]) and those the target is listed
-        /// with, less any that is also a param.
+        /// The args that its provider gives it, sorted: the provider's address
+        /// args ([`Provider::address_args`]) and the args that the target is
+        /// listed with, without any that is also a param.
         ///
         /// [`Provider::address_args`]: hplugin::provider::Provider::address_args
         provider_args: Vec<String>,
-        /// The required params (no default) `addr` leaves unbound, sorted:
-        /// what a command that runs the target still has to bind.
+        /// The required params (no default) that `addr` leaves unbound, sorted.
+        /// A command that runs the target still has to bind them.
         required: Vec<ParamName>,
     },
     /// The address binds a declared param to a value that is not a
-    /// [`ParamValue`]. `error` is said in the text, so it is not also the
-    /// source (a chain reader would say it twice).
+    /// [`ParamValue`]. The text holds `error`, so `error` is not also the
+    /// source: a reader that prints the chain would print it twice.
     #[error("{addr}: param `{param}`: {error}")]
     InvalidValue {
         addr: Addr,
         param: ParamName,
         error: InvalidParamValue,
     },
-    /// `${param:…}` in a field that does not take one: it would let a value
-    /// choose an edge, an output or a runner (I4). Also a reference inside a
-    /// map key, or nested inside another `${…}`.
+    /// `${param:…}` in a field that does not take one, where a value could
+    /// choose an edge, an output or a runner. Also a reference inside a map
+    /// key, or nested inside another `${…}`.
     #[error(
         "{addr}: `{field}` holds `{reference}`, and a param can only be substituted into a \
          field that takes deferred values; `{field}` shapes the target"
@@ -85,8 +85,8 @@ pub enum ParamError {
         addr: Addr,
         field: String,
         reference: String,
-        /// The driver's options that do take one, sorted; empty when it has
-        /// none, or its schema is unknown.
+        /// The driver's options that do take one, sorted. Empty when it has
+        /// none, or when its schema is unknown.
         deferrable: Vec<String>,
     },
     /// `${param:<name>}` names no declared param.
@@ -101,9 +101,9 @@ pub enum ParamError {
         name: String,
         declared: Vec<ParamName>,
     },
-    /// Substituting joined a value with the text around it into a new `${…}`
-    /// (a value ending in `$` before a literal `{`). A value never re-enters
-    /// templating (I4).
+    /// Substituting joined a value with the text around it into a new `${…}`,
+    /// for example a value ending in `$` before a literal `{`. A value is never
+    /// read as a template.
     #[error(
         "{addr}: `{field}`: substituting {} would form a new `${{…}}` reference; a param's \
          value is never templated",
@@ -114,9 +114,9 @@ pub enum ParamError {
         field: String,
         params: Vec<ParamName>,
     },
-    /// A string mentions `${param:` but does not tokenize as a template (an
-    /// unterminated `${` somewhere in it), so nothing in it can be
-    /// substituted: the reference would reach the driver as literal text.
+    /// A string mentions `${param:` but does not tokenize as a template,
+    /// because it holds an unterminated `${`. So nothing in it can be
+    /// substituted, and the reference would reach the driver as literal text.
     #[error(
         "{addr}: `{field}` mentions `${{param:…}}` but is not a well-formed template (an \
          unterminated `${{`), so no param can be substituted into it"
@@ -181,11 +181,11 @@ impl fmt::Display for Names<'_> {
 
 /// Check `spec.addr`'s args against `meta`'s params and the `address_args`
 /// (sorted) of `provider`, the provider whose `get` answered it, and
-/// substitute `${param:…}` into the config. `schema` is asked for the
-/// driver's schema only once a reference has been found.
+/// substitute `${param:…}` into the config. `schema` returns the driver's
+/// schema, and is called only after a reference is found.
 ///
-/// The args are checked for every target. Returns `spec` itself, untouched
-/// and uncopied, when `meta` declares no params.
+/// The args are checked for every target. When `meta` declares no params, this
+/// returns `spec` itself, without a change or a copy.
 pub(crate) fn apply(
     mut spec: TargetSpec,
     meta: Option<&TargetMeta>,
@@ -211,8 +211,8 @@ pub(crate) fn apply(
         meta,
         schema: schema.as_ref(),
     };
-    // Sorted, so which of two bad fields is reported never depends on hash
-    // order.
+    // Sorted, so that hash order does not decide which of two bad fields is
+    // reported.
     let mut keys: Vec<&String> = spec
         .config
         .iter()
@@ -232,7 +232,7 @@ pub(crate) fn apply(
         let Some(v) = spec.config.get(key) else {
             continue;
         };
-        // The rule plugin-buildfile checks at evaluation, too.
+        // plugin-buildfile also checks this rule, at evaluation.
         if !deferrable {
             if let Some((at, r)) = refused_outside_deferrable(v, key) {
                 return Err(ctx.not_deferrable(&at, &r));
@@ -370,8 +370,8 @@ impl Ctx<'_> {
                 let mut out: Option<std::collections::HashMap<String, Value>> = None;
                 for k in keys {
                     let at = format!("{path}.{k}");
-                    // A key is never substituted: an env var's name, a dep's
-                    // label, is shape.
+                    // A key is never substituted: the name of an env var or the
+                    // label of a dep shapes the target.
                     if let Some(r) = claimed_in(k) {
                         return Err(self.not_deferrable(&at, r));
                     }
@@ -387,19 +387,20 @@ impl Ctx<'_> {
         }
     }
 
-    /// `s` with its `${param:…}` substituted, or `None` when it claims none.
+    /// `s` with its `${param:…}` substituted, or `None` when it holds none.
     fn string(&self, s: &str, field: &str) -> Result<Option<String>, ParamError> {
-        // An unterminated `${` is not a template. Here the string mentions
-        // `${param:` (the caller's gate) in a target that declares params, so
-        // a reference in it could not be substituted: refused, typed, before
-        // any driver or deferred walk sees the literal.
+        // An unterminated `${` is not a template. The caller checked that the
+        // string mentions `${param:`, in a target that declares params, and a
+        // reference in it could not be substituted. So it is refused here, with
+        // a typed error, before a driver or a deferred walk sees the literal.
         let Ok(pieces) = template::parse(s) else {
             return Err(ParamError::Malformed {
                 addr: self.addr.clone(),
                 field: field.to_owned(),
             });
         };
-        // A reference inside one heph does not claim is refused even here.
+        // A param inside another `${…}` is refused, even in a field that takes
+        // params.
         if let Some(inner) = nested_claim(&pieces) {
             return Err(self.not_deferrable(field, inner));
         }
@@ -411,14 +412,14 @@ impl Ctx<'_> {
         }
 
         let mut out = String::with_capacity(s.len());
-        // The references left in place, in order: what the result must
-        // tokenize back to.
+        // The references left in place, in order. The result must tokenize to
+        // exactly these.
         let mut kept: Vec<&str> = Vec::new();
         let mut substituted: Vec<ParamName> = Vec::new();
         for p in &pieces {
             match p {
                 Piece::Text(t) => out.push_str(t),
-                // A driver option is somebody else's text: `$$` byte for byte.
+                // The driver reads this text later, so `$$` stays as it is.
                 Piece::Escape => out.push_str("$$"),
                 Piece::Ref(r) if claims(r) => {
                     let Some((name, decl)) = self.meta.params.get_key_value(r.arg) else {
@@ -435,9 +436,9 @@ impl Ctx<'_> {
                             out.push_str(v);
                             substituted.push(name.clone());
                         }
-                        // A required param the address leaves unbound: a
-                        // family, refused when its def is resolved. `get`
-                        // returns it with the reference in place.
+                        // The address leaves a required param unbound, so this
+                        // is a family. `get` returns it with the reference in
+                        // place, and it is refused when its def is resolved.
                         None => {
                             out.push_str(r.raw);
                             kept.push(r.raw);
@@ -484,10 +485,10 @@ impl ParamError {
         }
     }
 
-    /// The hints the refusal carries, a hint that binds params in `form`.
-    /// A pure function of the refusal, as [`FamilyUnbound::hints`] is: the
-    /// diagnostic carries the [`BindForm::Address`] list, and `heph run`
-    /// replaces it with [`BindForm::RunParam`]'s for the address it
+    /// The hints of the refusal. A hint that binds params writes them in `form`.
+    /// This is a pure function of the refusal, as [`FamilyUnbound::hints`] is.
+    /// The diagnostic carries the [`BindForm::Address`] list, and `heph run`
+    /// replaces it with the [`BindForm::RunParam`] list for the address that it
     /// requested.
     pub fn hints(&self, form: BindForm) -> Vec<Hint> {
         match self {
@@ -549,28 +550,28 @@ impl ParamError {
     }
 }
 
-/// `err` under its diagnostic, which says it whole and what to do about it,
-/// so a command prints that and not the chain it rides. The typed
-/// [`ParamError`] stays on the chain for callers that match on it.
+/// `err` under its diagnostic, which holds the full message and says what to do
+/// about it. So a command prints the diagnostic and not the error chain. The
+/// typed [`ParamError`] stays on the chain for callers that match on it.
 pub(crate) fn refused(err: ParamError) -> anyhow::Error {
     let mut d = Diagnostic::new(Stage::Spec, err.to_string()).with_addr(err.addr().format());
     d.restates_source = true;
-    // The address form, which every reader can use; `heph run` swaps in its
-    // `--param` form for the address it requested (`culprit_record`).
+    // The address form, which every reader can use. For the address that it
+    // requested, `heph run` replaces it with its `--param` form
+    // (`culprit_record`).
     d.hints = err.hints(BindForm::Address);
     anyhow::Error::new(err).context(d)
 }
 
 /// The arg of `addr` that `e` refuses, and the provider whose target refused
-/// it, when `e` is the refusal of `addr`'s own args: the target that answers
-/// `addr` takes no such arg (a
-/// [`ParamError::UndeclaredArg`] naming this same addr). A refusal naming
-/// another addr came from resolving something else, and is not this one.
+/// it. `Some` only when `e` is a [`ParamError::UndeclaredArg`] that names this
+/// same `addr`: the target that answers `addr` takes no such arg. A refusal that
+/// names another addr came from resolving something else.
 ///
-/// What makes a listed candidate unresolvable alongside a not-found
-/// (`skip_unresolvable`): a provider listing a name under args (plugin-go's
-/// `build@v=…`) that another provider's target answers first, declaring no
-/// such param.
+/// `skip_unresolvable` drops a listed candidate for this, as it does for a
+/// not-found. It happens when a provider lists a name with args (plugin-go's
+/// `build@v=…`), but a target of another provider answers that name first and
+/// declares no such param.
 pub(crate) fn refused_arg<'e>(addr: &Addr, e: &'e anyhow::Error) -> Option<(&'e str, &'e str)> {
     match hcore::hmemoizer::downcast_chain_ref::<ParamError>(e)? {
         ParamError::UndeclaredArg {
@@ -583,9 +584,9 @@ pub(crate) fn refused_arg<'e>(addr: &Addr, e: &'e anyhow::Error) -> Option<(&'e 
     }
 }
 
-/// How to address `addr` without its undeclared `arg`: every required param
-/// it leaves unbound, in `form`, and no optional one (an optional param is
-/// not what the user is missing).
+/// How to address `addr` without its undeclared `arg`. It holds every required
+/// param that `addr` leaves unbound, in `form`. It holds no optional param,
+/// because the target runs without one.
 fn undeclared_arg_hint(addr: &Addr, arg: &str, required: &[ParamName], form: BindForm) -> String {
     let mut args = addr.args.clone();
     args.remove(arg);
@@ -620,17 +621,18 @@ fn undeclared_arg_hint(addr: &Addr, arg: &str, required: &[ParamName], form: Bin
     out
 }
 
-/// `addr`'s [`FamilyUnbound`] refusal when `meta` makes it a family `addr`
-/// does not bind (I2): the typed refusal under its diagnostic, which says it
-/// whole and how to give it a value. `None` for every other target.
+/// The [`FamilyUnbound`] refusal of `addr`, when `meta` declares a required
+/// param that `addr` does not bind. Such a target is a family and has no def.
+/// The typed refusal is under its diagnostic, which holds the full message and
+/// says how to give the param a value. `None` for every other target.
 pub(crate) fn family_unbound(addr: &Addr, meta: Option<&TargetMeta>) -> Option<anyhow::Error> {
     let meta = meta?;
     let missing = meta.unbound_params(addr);
     if missing.is_empty() {
         return None;
     }
-    // Root-relative, as `heph inspect file` takes a path: an attach entry
-    // is relative to the declaring package.
+    // `heph inspect file` takes a path relative to the root, but an attach
+    // entry is relative to the package that declares it.
     let pkg = addr.package.as_str();
     let rooted = |p: &str| {
         if pkg.is_empty() {
@@ -653,22 +655,22 @@ pub(crate) fn family_unbound(addr: &Addr, meta: Option<&TargetMeta>) -> Option<a
     };
     let mut d = Diagnostic::new(Stage::Spec, refusal.to_string()).with_addr(addr.format());
     d.restates_source = true;
-    // The address form: the one this refusal's every reader can use. `heph
-    // run` swaps in its `--param` form for the address it requested.
+    // The address form, which every reader can use. For the address that it
+    // requested, `heph run` replaces it with its `--param` form.
     d.hints = refusal.hints(BindForm::Address);
     Some(anyhow::Error::new(refusal).context(d))
 }
 
-/// The typed refusal `e` is, as a `T`: on its chain, or kept on the
-/// [`TargetFailure`] a `result` hands its caller in place of the chain
-/// (D7b). Never read from text.
+/// The typed refusal in `e`, as a `T`. It is on the chain of `e`, or on the
+/// [`TargetFailure`] that a `result` returns to its caller in place of the
+/// chain. It is never read from text.
 pub fn refusal<T: std::error::Error + Send + Sync + 'static>(e: &anyhow::Error) -> Option<&T> {
     hcore::hmemoizer::find::<T>(e)
         .or_else(|| hcore::hmemoizer::find::<TargetFailure>(e).and_then(|tf| tf.refusal::<T>()))
 }
 
-/// The refusal a caller matches on that `e` is, to keep on its recorded
-/// [`TargetFailure`]: a [`FamilyUnbound`] or a [`ParamError`].
+/// The refusal in `e` that a caller can match on: a [`FamilyUnbound`] or a
+/// [`ParamError`]. The recorded [`TargetFailure`] keeps it.
 pub(crate) fn kept_refusal(
     e: &anyhow::Error,
 ) -> Option<std::sync::Arc<dyn std::error::Error + Send + Sync>> {
@@ -855,8 +857,8 @@ mod tests {
         );
     }
 
-    /// The listed args are all a target needs to declare for its address to
-    /// take them: no doc, param, attach entry or endpoint beside them.
+    /// An address takes the listed args of its target even when the target
+    /// declares nothing else: no doc, param, attach entry or endpoint.
     #[test]
     fn listed_args_alone_are_accepted() {
         let meta = TargetMeta::check(&MetaDecl {
@@ -1000,7 +1002,8 @@ mod tests {
         );
     }
 
-    /// The spec's adversarial table, through an address arg.
+    /// Values that break a rule of [`ParamValue`], and near misses that do not,
+    /// given as an address arg.
     #[test]
     fn param_value_rules_refused_at_get() {
         use hmodel::htaddr::ParamValueRule as R;
@@ -1083,9 +1086,9 @@ mod tests {
         }
     }
 
-    /// A refusal rides under its diagnostic: the headline is the refusal,
-    /// said once, and `NotDeferrable`'s hint names the driver's options that
-    /// do take a `${param:…}`, sorted.
+    /// A refusal is under its diagnostic. The headline is the text of the
+    /// refusal, printed once. The hint of `NotDeferrable` names the driver's
+    /// options that do take a `${param:…}`, sorted.
     #[test]
     fn refused_carries_a_diagnostic_with_hints() {
         let m = meta(&[("x", Some("1"))]);
@@ -1130,10 +1133,10 @@ mod tests {
         );
     }
 
-    /// An undeclared arg's hint is the whole address (or `heph run` command)
-    /// that runs the target: every required param the address leaves
-    /// unbound, and never an optional one, which sorts first here (board r1
-    /// product-vision 3).
+    /// The hint for an undeclared arg is the whole address (or `heph run`
+    /// command) that runs the target. It holds every required param that the
+    /// address leaves unbound, and never an optional one. The optional param
+    /// sorts first here, so a hint that takes the first param fails.
     #[test]
     fn undeclared_arg_hint_names_the_required_params() {
         let m = meta(&[("count", Some("1")), ("req1", None), ("req2", None)]);
@@ -1217,7 +1220,7 @@ mod tests {
                 "{run}: {err:?}"
             );
         }
-        // Apart, the same values are inserted verbatim.
+        // With a space between them, the same values are inserted verbatim.
         let out = apply(
             spec("//p:t", &[("run", s("${param:a} ${param:b}"))]),
             Some(&m),

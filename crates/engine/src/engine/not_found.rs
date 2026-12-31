@@ -1,19 +1,24 @@
-//! "Did you mean" for a target not found (error-reporting D4, I4).
+//! "Did you mean" for a target not found.
 //!
-//! On the error path only. [`Engine::load_not_found`] lists the missing
-//! target's package once per request, when the request is about to record a
-//! failure that names it (`prime_not_found` in `result.rs`, right before the
-//! classifier; or [`Engine::missing_target`] for a read), and keeps the
-//! names. A not-found that is control flow (a candidate a walk drops with
-//! `skip_unresolvable`) lists nothing. [`suggest`] then reads them, without
-//! awaiting, when the request records the failure.
+//! This runs on the error path only. [`Engine::load_not_found`] lists the
+//! missing target's package once per request, and keeps the names. It runs when
+//! the request is about to record a failure that names the target:
+//! `prime_not_found` in `result.rs`, right before the classifier, or
+//! [`Engine::missing_target`] for a read. When the request records the failure,
+//! [`suggest`] reads the names without awaiting. A not-found that is control
+//! flow (a candidate that a walk drops with `skip_unresolvable`) lists nothing.
 //!
-//! Fail closed (I4): the listing runs with a [`ListingExecutor`], which
-//! refuses every callback, so it can never build and a provider that needs a
-//! callback to list (go reads `states_under` for its variants) fails its
-//! listing rather than list a short set; a listing that failed, skipped a
-//! provider or ran past [`LISTING_TIMEOUT`] suggests nothing; the package walk (`list_packages`) is never
-//! called, only the request's memoized walks are read.
+//! A suggestion never builds, never walks packages, and never comes from a list
+//! that may be incomplete:
+//!
+//! - The listing runs with a [`ListingExecutor`], which refuses every callback,
+//!   so it can never build. A provider that needs a callback to list (go reads
+//!   `states_under` for its variants) fails its listing and does not return an
+//!   incomplete one.
+//! - A listing that failed, skipped a provider or ran past [`LISTING_TIMEOUT`]
+//!   suggests nothing.
+//! - The package walk (`list_packages`) is never called. Only the request's
+//!   memoized walks are read.
 
 use crate::engine::Engine;
 use crate::engine::request_state::RequestState;
@@ -29,9 +34,9 @@ use hplugin::error::TargetNotFoundError;
 use hplugin::provider::{ProviderExecutor, State};
 use std::sync::Arc;
 
-/// The executor a suggestion's listing runs with: every callback is an
-/// error, `states_under` included (where [`NoopExecutor`]'s answers empty),
-/// so a listing that would need one fails and suggests nothing (I4).
+/// The executor that a suggestion's listing runs with. Every callback is an
+/// error, so a listing that needs one fails and suggests nothing. That includes
+/// `states_under`, for which [`NoopExecutor`] returns an empty answer.
 ///
 /// [`NoopExecutor`]: hplugin::provider::NoopExecutor
 #[derive(Debug)]
@@ -63,32 +68,31 @@ impl ProviderExecutor for ListingExecutor {
 /// The most target names a root not-found lists.
 pub(crate) const LISTED: usize = 5;
 
-/// How long a not-found's listing may take before it is abandoned and
-/// suggests nothing (fail closed, I4). The failed target's record, and
-/// every dependent's, waits for it, so the bound is small. The `get` that
-/// just reported the target missing evaluated its package, so a provider
-/// that keeps its evaluation answers the listing in milliseconds, and 250 ms
-/// leaves room for a loaded machine. A provider that lists through a
-/// callback already fails closed ([`ListingExecutor`]); this bounds one that
-/// is merely slow.
+/// How long a not-found's listing may take. After that it is abandoned and
+/// suggests nothing. The records of the failed target and of every dependent
+/// wait for it, so the limit is small. The `get` that just reported the target
+/// missing evaluated its package. So a provider that keeps its evaluation
+/// answers the listing in milliseconds, and 250 ms leaves room for a loaded
+/// machine. This limit is for a provider that is slow. One that lists through a
+/// callback fails at once ([`ListingExecutor`]).
 pub(crate) const LISTING_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(250);
 
 /// One package's target names, sorted and deduped, as every provider listed
-/// them; `None` when a provider's probe or listing failed, so the names may
-/// be short. Loaded at most once per package per request.
+/// them. `None` when a provider's probe or listing failed, because the names may
+/// be incomplete. Loaded at most once per package per request.
 pub(crate) type ListingCell = Arc<tokio::sync::OnceCell<Option<Arc<[String]>>>>;
 
 impl Engine {
     /// List `pkg` for a not-found's suggestions, once per request
-    /// ([`ListingCell`]). Error path only: every caller just had `get`
-    /// report a target in `pkg` missing, which probed it already, and is
-    /// about to record it.
+    /// ([`ListingCell`]). Call it on the error path only. In every caller, `get`
+    /// just reported a target in `pkg` missing, so the package is already
+    /// probed, and the caller is about to record the failure.
     ///
-    /// A package over [`CANDIDATES_CAP`](hcore::suggest::CANDIDATES_CAP)
-    /// targets keeps no names (nothing would be suggested from them), so
-    /// its listing is never copied or sorted. A listing over
-    /// [`LISTING_TIMEOUT`] is dropped and keeps none either, for the rest of
-    /// the request.
+    /// A package with more targets than
+    /// [`CANDIDATES_CAP`](hcore::suggest::CANDIDATES_CAP) keeps no names,
+    /// because nothing is suggested from them. So its listing is never copied
+    /// or sorted. A listing that takes longer than [`LISTING_TIMEOUT`] is
+    /// dropped, and the package has no names for the rest of the request.
     pub(crate) async fn load_not_found(self: &Arc<Self>, rs: &Arc<RequestState>, pkg: &PkgBuf) {
         let cell = rs.not_found_cell(pkg);
         cell.get_or_init(|| async {
@@ -119,17 +123,20 @@ impl Engine {
     }
 }
 
-/// `rec`, the record of `e` against `culprit`, with D4's suggestions when
-/// `e` is a target not found: `culprit` itself (the root), or a dependency
-/// `culprit` declared ([`MissingDep`](hplugin::error::MissingDep)).
+/// `rec`, the record of `e` against `culprit`, with suggestions when `e` is a
+/// target not found. The missing target is `culprit` itself (the root), or a
+/// dependency that `culprit` declared
+/// ([`MissingDep`](hplugin::error::MissingDep)).
 ///
-/// - Its package listed targets: the nearest names as full addrs, and for
-///   the root the package's targets too (at most [`LISTED`]).
-/// - It listed none, and the request's memoized package walks prove the
-///   package does not exist: the nearest packages, the target name kept
-///   (`//lib:a` for `//libb:a`), and for the root the message
+/// - If its package listed targets, the suggestions are the nearest names as
+///   full addrs. For the root they also hold the package's targets (at most
+///   [`LISTED`]).
+/// - If it listed none, and the request's memoized package walks prove that the
+///   package does not exist, the suggestions are the nearest packages, with the
+///   same target name (`//lib:a` for `//libb:a`). For the root the message is
 ///   "no package //libb".
-/// - Otherwise, or when the record already has hints of its own, `rec`.
+/// - Otherwise, or when the record already has its own hints, `rec` does not
+///   change.
 pub(crate) fn suggest(
     rs: &RequestState,
     rec: FailureRecord,
@@ -154,10 +161,10 @@ pub(crate) fn suggest(
     crate::engine::failure_record::suggested(rec, scrub, message, hints)
 }
 
-/// An exact address a read (`inspect`, `log`, `query`) was given that names
-/// no target (D7, GRAPH-13): one shape whichever command asked. Its message
+/// An exact address that was given to a read (`inspect`, `log`, `query`) and
+/// that names no target. Every command reports it in this one shape. The message
 /// is the headline, `no target `nope` in package //pkg` (or `no package
-/// //libb`), and its hints D4's suggestions for a root.
+/// //libb`). The hints are the ones that a root not-found gets.
 #[derive(Debug, Clone)]
 pub struct MissingTarget {
     pub addr: Addr,
@@ -174,11 +181,11 @@ impl std::fmt::Display for MissingTarget {
 impl std::error::Error for MissingTarget {}
 
 impl Engine {
-    /// `addr` resolved first, for a read that names one exact target: `Some`
-    /// when no provider has it, with the suggestions a root not-found gets;
-    /// `None` when it resolved, or failed some other way (the command's own
-    /// path reports that, from the same memoized spec). Lists `addr`'s
-    /// package only when it is missing, as [`Engine::load_not_found`] does.
+    /// Resolves `addr`, for a read that names one exact target. `Some` when no
+    /// provider has it, with the suggestions that a root not-found gets. `None`
+    /// when it resolved or failed in another way: the command's own path
+    /// reports that failure, from the same memoized spec. This lists `addr`'s
+    /// package with [`Engine::load_not_found`], only when `addr` is missing.
     pub async fn missing_target(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -209,9 +216,9 @@ impl Engine {
     }
 }
 
-/// D4's suggestions for `missing`, from its package's listing: a message of
-/// their own (for the root, "no package //libb") and the hints. `None` when
-/// the package was not listed, or its listing may be short (I4).
+/// The suggestions for `missing`, from the listing of its package: an optional
+/// message (for the root, "no package //libb") and the hints. `None` when the
+/// package was not listed, or when its listing may be incomplete.
 fn suggestions(
     rs: &RequestState,
     missing: &Addr,
@@ -258,7 +265,7 @@ fn suggestions(
                 "targets in //{pkg}: {}",
                 hcore::suggest::listed(others(), LISTED)
             );
-            // The rest are a command away (PV-7).
+            // When names are left out, the text says which command lists all.
             if others().nth(LISTED).is_some() {
                 text.push_str(&format!("; `heph query all //{pkg}` lists them all"));
             }
@@ -286,11 +293,12 @@ fn in_package(missing: &Addr, pkg: PkgBuf) -> String {
     Addr::new(pkg, missing.name.clone(), missing.args.clone()).format()
 }
 
-/// The packages the request's memoized walks hold, when they prove `pkg`
-/// does not exist: every provider has a walk under `pkg` or one of its
+/// The packages that the request's memoized walks hold, when they prove that
+/// `pkg` does not exist: every provider has a walk under `pkg` or one of its
 /// ancestors, and none holds `pkg`. `None` when any provider has no such
 /// walk, its walk failed, or one holds `pkg` (a package with no targets).
-/// Reads memoized walks only; never walks (I4).
+/// This reads memoized walks only and never starts one, so a suggestion never
+/// costs a package walk.
 fn absent_packages(rs: &RequestState, pkg: &PkgBuf) -> Option<Vec<String>> {
     let engine = rs.data.engine.upgrade()?;
     let mut all: Vec<String> = Vec::new();

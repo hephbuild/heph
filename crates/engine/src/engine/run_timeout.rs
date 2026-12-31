@@ -1,53 +1,53 @@
 //! A target's `timeout`, enforced by the engine around the driver's `run`.
 //!
 //! The driver only moves the declaration onto the def
-//! ([`TargetDef::timeout`](hplugin::driver::targetdef::TargetDef::timeout));
-//! everything else is here, so a driver — a cdylib above all — cannot opt out
-//! of it by ignoring it, or by ignoring cancellation:
+//! ([`TargetDef::timeout`](hplugin::driver::targetdef::TargetDef::timeout)).
+//! Everything else is here, so a driver, a loaded plugin's included, cannot
+//! escape its timeout by ignoring it, or by ignoring cancellation:
 //!
-//! 1. The run gets a cancellation token of its own, which its [`RunStop`]
-//!    (the request's token, and the abandonment of the execute it runs in) is
-//!    forwarded into. A run without a timeout is handed the [`RunStop`]
-//!    directly.
+//! 1. The run gets a cancellation token of its own. Its [`RunStop`] (the
+//!    request's token, and the abandonment of the execute it runs in) is
+//!    forwarded into that token. A run without a timeout is handed the
+//!    [`RunStop`] directly.
 //! 2. When the timeout elapses, that token is cancelled, as timed out
-//!    ([`Cancellable::timed_out`](hcore::hasync::Cancellable::timed_out)):
-//!    the driver's own cancellation path runs (exec kills the process group),
-//!    and the managed layer tells the timeout from a request cancel by it.
+//!    ([`Cancellable::timed_out`](hcore::hasync::Cancellable::timed_out)). The
+//!    driver's own cancellation path runs (exec kills the process group). The
+//!    flag tells the managed layer that this is not a request cancel.
 //! 3. The run then has [`GRACE`] to return. Whether it does or not, the
-//!    target fails with [`TimedOutError`]; a run still going after the grace
-//!    is dropped (abandoned) rather than waited on. Its process may still be
-//!    running: dropping the future stops heph waiting, not the program. So an
-//!    abandoned run's sandbox is not removed under it ([`is_abandoned`]): it
-//!    is left on disk, its `sandbox` slot back at once, for the target's next
-//!    run to reclaim. Credential material is the exception, removed anyway.
-//! 4. However [`enforce`] ends — a result, a timeout, or being dropped
-//!    unfinished (fail-fast aborting the target's memo cell) — a run that has
-//!    not returned has its token cancelled. A driver that handed the token to
-//!    a task of its own (exec's process wait) is never left holding a live
-//!    token nothing can reach.
+//!    target fails with [`TimedOutError`]. A run still going after the grace
+//!    is abandoned: its future is dropped. That stops heph waiting, but the
+//!    process may still be running. So an abandoned run's sandbox is not
+//!    removed under it ([`is_abandoned`]). The sandbox stays on disk for the
+//!    target's next run to reclaim, and its `sandbox` slot is free at once.
+//!    Credential material is the exception: it is removed anyway.
+//! 4. [`enforce`] ends with a result, with a timeout, or by being dropped
+//!    unfinished (fail-fast aborts the target's memo cell). In each case, a
+//!    run that has not returned has its token cancelled. A driver can hand
+//!    the token to a task of its own (exec's process wait), and that task must
+//!    not keep a live token that nothing can cancel.
 //!
-//! A timed-out run is a **failure**, not a cancellation: it is not
+//! A timed-out run is a **failure**, not a cancellation. It is not
 //! [`is_cancelled`](hplugin::error::is_cancelled), so its log is kept for the
 //! failure diagnostic, and nothing is cached. What the driver returned after
-//! being cancelled — usually its own cancellation error — is discarded as the
-//! *reason*, since it describes the cancellation rather than why the target
-//! failed; the failure artifacts it carried (exec's log) are kept on the
-//! [`TimedOutError`], so the failure box shows what the run printed.
+//! being cancelled is usually its own cancellation error. It is discarded as
+//! the *reason*, because it does not say why the target failed. The failure
+//! artifacts it carried (exec's log) are kept on the [`TimedOutError`], so the
+//! failure box shows what the run printed.
 //!
 //! The clock covers the target's own process. A driver that
 //! [arms the run clock](hplugin::driver::Driver::arms_run_clock) (`exec`,
 //! `bash`) starts it right after spawning the process and stops it when the
-//! process exits, so staging the inputs, preparing the runner and collecting
-//! the outputs are not timed, any more than the queue for admission,
-//! dependency resolution, or the engine's sandbox lease and credentials before
-//! `run`. A driver that does not arm it is timed from the call to its `run` to
-//! its return. A loaded plugin's driver can arm it too.
-//! `--shell` never gets one: it is a person at a prompt.
+//! process exits. So staging the inputs, preparing the runner and collecting
+//! the outputs are not timed. Neither is what comes before `run`: the queue
+//! for admission, dependency resolution, and the engine's sandbox lease and
+//! credentials. A driver that does not arm it is timed from the call to its
+//! `run` to its return. A loaded plugin's driver can arm it too. `--shell`
+//! never gets a timeout, because a person is at the prompt.
 //!
 //! Nothing here reaches a hash. A limit does not change what a run that
 //! finishes within it produces, so changing it never rebuilds anything. That
 //! holds only while no driver exposes the timeout to the run itself (argv,
-//! env, a file): a run that can read its limit can produce something that
+//! env, a file). A run that can read its limit can produce something that
 //! depends on it.
 
 use hcore::hasync::{Cancellable, StdCancellationToken};
@@ -63,9 +63,9 @@ use tokio::sync::watch;
 /// How long a run past its timeout has, once cancelled, to return before the
 /// engine stops waiting for it.
 ///
-/// Long enough for a driver that honours cancellation to kill a process tree
-/// and collect it; short enough that one that does not cannot hold a build
-/// hostage.
+/// It is long enough for a driver that honours cancellation to kill a process
+/// tree and collect it. It is short enough that a driver that does not cannot
+/// block a build for long.
 pub const GRACE: Duration = Duration::from_secs(10);
 
 /// A run outlasted its target's `timeout`.
@@ -82,7 +82,7 @@ impl fmt::Display for TimedOutError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             f,
-            // U25: the one wording, the box's and the record's.
+            // The failure box and the failure record use this same wording.
             "{} timed out after {} (its timeout)",
             self.addr.format(),
             self.timeout
@@ -119,10 +119,9 @@ pub fn timed_out(e: &anyhow::Error) -> Option<&TimedOutError> {
 
 /// Cancels the run's token when dropped, unless the run returned first.
 ///
-/// What makes the run token a *child* of [`enforce`] structurally: a caller
-/// that drops `enforce` mid-run (fail-fast aborting the memo cell, a
-/// `try_join_all` sibling failing) cancels it here, rather than leaving a
-/// driver's detached task holding a token no one will ever cancel.
+/// A caller can drop [`enforce`] during the run: fail-fast aborts the memo
+/// cell, or a `try_join_all` sibling fails. Without this, a driver's detached
+/// task would then hold a token that nobody will ever cancel.
 struct CancelOnDrop<'a> {
     token: &'a StdCancellationToken,
     armed: bool,
@@ -136,13 +135,13 @@ impl Drop for CancelOnDrop<'_> {
     }
 }
 
-/// Resolves when the run has been on its clock for `timeout`; never, when the
-/// run has not started its clock or has stopped it.
+/// Resolves when the run has been on its clock for `timeout`. Never resolves
+/// when the run has not started its clock or has stopped it.
 ///
-/// With no `clock` (a driver that does not arm one) the whole run is on it, so
+/// With no `clock` (a driver that does not arm one) the whole run is timed, so
 /// this is `timeout` from now. With one, it waits for the driver to start it,
-/// then gives the process `timeout`, unless the driver stops it first. A run
-/// that dropped its clock running is still on it: only a stop ends it.
+/// then gives the process `timeout`, unless the driver stops it first. Only a
+/// stop ends the clock: a run that drops it while it runs is still timed.
 async fn deadline(clock: Option<watch::Receiver<RunClockState>>, timeout: Duration) {
     let Some(mut clock) = clock else {
         return tokio::time::sleep(timeout).await;
@@ -156,8 +155,8 @@ async fn deadline(clock: Option<watch::Receiver<RunClockState>>, timeout: Durati
             RunClockState::Idle => {}
         }
         if clock.changed().await.is_err() {
-            // Dropped unstarted: the process never ran, so it cannot outlast
-            // its timeout. The run is about to return anyway.
+            // The clock was dropped before it started. The process never ran,
+            // so it cannot outlast its timeout, and the run is about to return.
             return std::future::pending().await;
         }
     }
@@ -172,8 +171,8 @@ async fn deadline(clock: Option<watch::Receiver<RunClockState>>, timeout: Durati
             }
         }
     };
-    // Biased toward the stop: a process that exited in the same poll the
-    // deadline came due finished within its limit.
+    // The stop is polled first, because a process that exits in the same poll
+    // as the deadline finished within its limit.
     tokio::select! {
         biased;
         () = stopped => std::future::pending().await,
@@ -181,8 +180,8 @@ async fn deadline(clock: Option<watch::Receiver<RunClockState>>, timeout: Durati
     }
 }
 
-/// Aborts a watchdog task however its owner ends: [`enforce`]'s, and a
-/// credential command's timeout.
+/// Aborts a watchdog task however its owner ends. [`enforce`] uses it, and so
+/// does the timeout of a credential command.
 pub(crate) struct AbortOnDrop(pub(crate) tokio::task::JoinHandle<()>);
 
 impl Drop for AbortOnDrop {
@@ -191,31 +190,31 @@ impl Drop for AbortOnDrop {
     }
 }
 
-/// The token a run is handed: cancelled when the request's token is, or when
-/// nobody wants the execute it runs in any more.
+/// The token a run is handed. It is cancelled when the request's token is, or
+/// when nobody wants the result of the execute it runs in.
 ///
 /// Fail-fast stops a running sibling by dropping its last caller, which
-/// evicts its memo cell and aborts the cell's task. The abort lands at the
-/// task's next yield, and a run that holds its thread instead never reaches
-/// one while its process lives: exec's output park on macOS is a
-/// `block_in_place`. The process then ran to its own end, and a failure it
-/// reached after the stop was kept as the target's.
+/// evicts its memo cell and aborts the cell's task. The abort takes effect at
+/// the task's next yield. A run that holds its thread does not yield while its
+/// process lives: on macOS, exec waits for output in a `block_in_place`. With
+/// the abort alone, the process would run to its own end, and a failure it
+/// reached after the stop would be kept as the target's.
 ///
-/// So the run's token is the pair: the request's token and the cell's
+/// So the run's token is a pair: the request's token and the cell's
 /// [`abandoned_token`](hcore::hmemoizer::abandoned_token), which the memoizer
-/// cancels before it aborts the task. Whoever holds a clone (exec's process
-/// wait, on a task of its own) hears either one directly, so the driver's
-/// cancellation path runs (exec kills the process group) whether or not the
-/// run ever yields, and however soon its future is dropped after the abort:
-/// nothing has to be forwarded by a task that the same drop could abort.
+/// cancels before it aborts the task. A task that holds a clone (exec's
+/// process wait) sees either one directly. So the driver's cancellation path
+/// runs (exec kills the process group) even if the run never yields, and
+/// however soon its future is dropped after the abort. No task forwards the
+/// stop, because the same drop could abort that task.
 ///
-/// Outside a memoized body there is nothing to be abandoned by, and the pair
-/// is the request's token alone.
+/// Outside a memoized body nothing can abandon the run, and the token is the
+/// request's token alone.
 ///
-/// A caller that is not a memo cell but can be left the same way passes its
-/// own token as `caller` ([`ExecuteFlags::stop`]): a credential producer
-/// flight, whose run on its owner's state stops when the owner leaves. It is
-/// heard exactly as the abandonment is, for the same reason.
+/// A caller that is not a memo cell can also leave its run. It passes its own
+/// token as `caller` ([`ExecuteFlags::stop`]). A credential producer flight
+/// does this: its run on its owner's state stops when the owner leaves. That
+/// token works exactly as the abandonment does, for the same reason.
 ///
 /// [`ExecuteFlags::stop`]: crate::engine::execute::ExecuteFlags::stop
 #[derive(Clone)]
@@ -226,15 +225,16 @@ pub(crate) struct RunStop {
 }
 
 impl RunStop {
-    /// Taken on the execute's own task, where its memo cell is visible.
+    /// Call it on the execute's own task, where its memo cell is visible.
     ///
-    /// Async because taking the cell's token first moves the rest of the
-    /// execute off its caller's stack ([`abandoned_token`]): a run may hold
-    /// its thread (exec's output park on macOS), and reached inline on the
-    /// caller's stack it would hold the caller too, so the caller would never
-    /// hear a sibling fail, never abandon this execute, and the stop would
-    /// never come. Every await before the run can resolve on its first poll
-    /// (`lease.prepare()`'s job finishing before its handle is polled).
+    /// It is async because taking the cell's token first moves the rest of
+    /// the execute off its caller's stack ([`abandoned_token`]). A run may
+    /// hold its thread (exec's wait for output on macOS). Inline on the
+    /// caller's stack, it would hold the caller too. The caller would then
+    /// never see a sibling fail and never abandon this execute, so the stop
+    /// would never come. No await before the run is sure to move it, because
+    /// each can resolve on its first poll (`lease.prepare()`'s job can finish
+    /// before its handle is polled).
     ///
     /// [`abandoned_token`]: hcore::hmemoizer::abandoned_token
     pub(crate) async fn new(
@@ -256,9 +256,9 @@ impl Cancellable for RunStop {
             || self.caller.as_ref().is_some_and(|c| c.is_cancelled())
     }
 
-    /// A stop is never a timeout: `enforce` times a run out on a token of
-    /// its own. The request's token is never cancelled as timed out either;
-    /// it is read rather than assumed.
+    /// A stop is never a timeout, because `enforce` times a run out on a token
+    /// of its own. The request's token is never cancelled as timed out either,
+    /// but this reads it instead of assuming so.
     fn timed_out(&self) -> bool {
         self.request.timed_out()
     }
@@ -282,9 +282,9 @@ impl Cancellable for RunStop {
     }
 }
 
-/// Whether the run in progress on this task was told to stop rather than
-/// left to finish: the request was cancelled, the execute it runs in was
-/// abandoned, or its caller left (see [`RunStop`]).
+/// Whether the run in progress on this task was told to stop. That is so when
+/// the request was cancelled, the execute it runs in was abandoned, or its
+/// caller left (see [`RunStop`]).
 pub(crate) fn stop_requested(
     request: &StdCancellationToken,
     caller: Option<&StdCancellationToken>,
@@ -296,16 +296,17 @@ pub(crate) fn stop_requested(
 
 /// Await `run`, which was started with `run_token`, holding it to `timeout`.
 ///
-/// `parent` (the request's token) cancelling is forwarded into `run_token`,
-/// and the run's own result — a cancellation, normally — is returned as is:
-/// a request that was cancelled did not time out. Past the timeout,
-/// `run_token` is cancelled and the run gets `grace` to return before it is
-/// dropped; either way the result is [`TimedOutError`], carrying the failure
-/// artifacts of whatever the run returned. Dropped before it finishes,
-/// `run_token` is cancelled.
+/// A cancellation of `parent` (the run's [`RunStop`]) is forwarded into
+/// `run_token`. The run's own result, normally a cancellation, is then
+/// returned as is, because a run that was told to stop did not time out.
+///
+/// Past the timeout, `run_token` is cancelled and the run gets `grace` to
+/// return before it is dropped. Either way the result is [`TimedOutError`],
+/// with the failure artifacts of what the run returned. If this future is
+/// dropped before it finishes, `run_token` is cancelled.
 ///
 /// `clock` is the engine's end of the run's
-/// [`RunClock`](hplugin::driver::RunClock) when the driver arms one: the
+/// [`RunClock`](hplugin::driver::RunClock) when the driver arms one. The
 /// timeout then runs only while the driver says its process runs. `None`
 /// times the whole of `run`.
 pub(crate) async fn enforce<T, P>(
@@ -324,18 +325,19 @@ where
         token: run_token,
         armed: true,
     };
-    // The deadline and the request's cancellation are also watched from a
-    // task of their own. A run may hold its thread rather than return
-    // `Pending` — exec's output tee on macOS parks in `block_in_place` while
-    // the target's pipes are open — and then the `select!` below is not
-    // polled until it lets go: without the watchdog a run was stopped only
-    // once it closed its output, and one that returned in that same poll
-    // was reported as its own result. Cancelling the token is what makes
-    // such a run let go (exec's process wait, on a task of its own, kills
-    // the process group). Aborted when `enforce` ends, so it never touches
-    // the token of a run that finished. It waits on the same deadline as the
-    // `select!`, on its own receiver of the run's clock: a clock that never
-    // starts, or stops, never times the run out from here either.
+    // A task of its own also watches the deadline and `parent`. A run may hold
+    // its thread instead of returning `Pending`: on macOS, exec's output tee
+    // waits in `block_in_place` while the target's pipes are open. The
+    // `select!` below is then not polled until the run releases the thread.
+    // Without the watchdog, such a run is stopped only once it closes its
+    // output, and one that returns in that same poll is reported as its own
+    // result. Cancelling the token makes the run release the thread, because
+    // exec's process wait, on a task of its own, kills the process group.
+    //
+    // The watchdog is aborted when `enforce` ends, so it never touches the
+    // token of a run that finished. It waits on the same deadline as the
+    // `select!`, on its own receiver of the run's clock. So a clock that never
+    // starts, or that stops, never times the run out from here either.
     let _watchdog = AbortOnDrop(tokio::spawn(enclose::enclose!(
         (run_token => token, parent, clock => watched) async move {
             tokio::select! {
@@ -346,10 +348,10 @@ where
         }
     )));
     tokio::pin!(run);
-    // Biased, the request's cancellation first: a request already cancelled
-    // never gives the driver a poll with a live token. Then the run, so a run
-    // that finished is reported as finished however late the timeout became
-    // ready in the same poll — unless the watchdog had already stopped it.
+    // The order matters. `parent` comes first, so a request already cancelled
+    // never gives the driver a poll with a live token. The run comes before
+    // the deadline, so a run that finishes in the poll where the deadline is
+    // due is reported as finished, unless the watchdog already stopped it.
     let stopped = tokio::select! {
         biased;
         () = parent.cancelled() => {
@@ -360,9 +362,10 @@ where
         }
         out = &mut run => {
             guard.armed = false;
-            // The watchdog cancelled it at its timeout while it held its
-            // thread: it returned because it was stopped. A request cancel
-            // the watchdog forwarded is not a timeout, and is returned as is.
+            // If the token says timed out, the watchdog cancelled the run at
+            // its timeout while it held its thread, and it returned because it
+            // was stopped. A request cancel that the watchdog forwarded is not
+            // a timeout, and the run's result is returned as is.
             if !run_token.timed_out() {
                 return out;
             }
@@ -371,17 +374,17 @@ where
         () = deadline(clock, timeout.duration()) => None,
     };
 
-    // Timed out, and the token says so: the managed layer keeps a timed-out
-    // run's `failure_out` and nothing of a cancelled one's, and a cdylib's
-    // token hears it across the seam (`StableCancel::cancel_timed_out`).
+    // The token must say that this is a timeout. The managed layer keeps the
+    // `failure_out` of a timed-out run and nothing of a cancelled one's. A
+    // loaded plugin's call is cancelled with the timeout as its reason.
     run_token.cancel_timed_out();
     let returned = match stopped {
         Some(out) => Ok(out),
         None => tokio::time::timeout(grace, &mut run).await,
     };
     let (abandoned_after, artifacts) = match returned {
-        // Even an `Ok` is a timeout: the run returned only because it was
-        // stopped, and whatever it produced is not what a finished run would.
+        // Even an `Ok` is a timeout. The run returned only because it was
+        // stopped, so its output is not that of a finished run.
         Ok(Ok(_discarded)) => (None, Vec::new()),
         Ok(Err(discarded)) => (
             None,
@@ -511,9 +514,9 @@ mod tests {
         );
     }
 
-    /// The log the run attached to its cancellation error rides on the
-    /// timeout, so the failure slot keeps what it printed — and that does not
-    /// make the timeout a cancellation.
+    /// The timeout carries the log that the run attached to its cancellation
+    /// error, so the failure slot keeps what it printed. That does not make
+    /// the timeout a cancellation.
     #[tokio::test(start_paused = true)]
     async fn the_discarded_results_failure_artifacts_ride_on_the_timeout() {
         let parent = StdCancellationToken::new();
@@ -534,8 +537,8 @@ mod tests {
         assert_eq!(log.name, "log.txt");
     }
 
-    /// A run that comes back `Ok` once it is cancelled still timed out: it
-    /// returned because it was stopped, not because it finished.
+    /// A run that returns `Ok` once it is cancelled still timed out, because
+    /// it was stopped and did not finish.
     #[tokio::test(start_paused = true)]
     async fn a_run_that_returns_ok_once_cancelled_is_still_timed_out() {
         let parent = StdCancellationToken::new();
@@ -551,8 +554,8 @@ mod tests {
         assert_eq!(te.abandoned_after, None);
     }
 
-    /// The request being cancelled while the run is in its grace changes
-    /// nothing: the timeout came first, and it is what the target reports.
+    /// A request cancelled while the run is in its grace changes nothing. The
+    /// timeout came first, so the target reports the timeout.
     #[tokio::test(start_paused = true)]
     async fn a_request_cancelled_during_the_grace_stays_timed_out() {
         let parent = StdCancellationToken::new();
@@ -641,9 +644,9 @@ mod tests {
         assert!(!is_timed_out(&err), "{err:#}");
     }
 
-    /// A request cancelled before the run is first polled: the driver's very
-    /// first poll already sees its token cancelled, so it never starts work
-    /// the request no longer wants.
+    /// When a request is cancelled before the run is first polled, the
+    /// driver's first poll already sees its token cancelled. So the driver
+    /// does not start work that nobody wants.
     #[tokio::test(start_paused = true)]
     async fn an_already_cancelled_request_never_polls_the_run_with_a_live_token() {
         let parent = StdCancellationToken::new();
@@ -663,9 +666,9 @@ mod tests {
         );
     }
 
-    /// B1: whoever drops `enforce` before the run returns — fail-fast
-    /// aborting the memo cell — cancels the run's token, so a driver task
-    /// holding a clone of it (exec's process wait) is not left running.
+    /// Dropping `enforce` before the run returns cancels the run's token.
+    /// Fail-fast does this when it aborts the memo cell. Without the cancel, a
+    /// driver task that holds a clone (exec's process wait) keeps running.
     #[tokio::test(start_paused = true)]
     async fn dropping_enforce_mid_run_cancels_the_runs_token() {
         let parent = StdCancellationToken::new();
@@ -689,10 +692,10 @@ mod tests {
     }
 
     /// A run that holds its thread until its token is cancelled, as exec's
-    /// output tee does on macOS: it parks in `block_in_place` on a condvar
-    /// that re-checks a flag, and is never `Pending` while the target's pipes
-    /// are open. `at_most` bounds it, so a test that regresses fails rather
-    /// than hangs.
+    /// output tee does on macOS. The tee waits in `block_in_place` on a
+    /// condvar that re-checks a flag, and is never `Pending` while the
+    /// target's pipes are open. `at_most` bounds the wait, so a regression
+    /// fails the test instead of hanging it.
     fn parked(token: &StdCancellationToken, at_most: Duration) -> anyhow::Result<()> {
         let until = std::time::Instant::now() + at_most;
         tokio::task::block_in_place(|| {
@@ -708,10 +711,10 @@ mod tests {
     }
 
     /// A run that never yields still has its token cancelled at its timeout,
-    /// and fails as timed out: the clock does not wait for the run to give
-    /// `enforce` a poll. Before, a macOS exec run was stopped only once its
-    /// output pipes closed, and one that ran on past its timeout and then
-    /// returned in a single poll was reported as its own result.
+    /// and fails as timed out. If the clock waited for the run to give
+    /// `enforce` a poll, a macOS exec run would stop only once its output
+    /// pipes closed. A run that passed its timeout and then returned in a
+    /// single poll would be reported as its own result.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_run_that_holds_its_thread_is_stopped_at_its_timeout() {
         let parent = StdCancellationToken::new();
@@ -739,9 +742,9 @@ mod tests {
         assert!(!hplugin::error::is_cancelled(&err), "{err:#}");
     }
 
-    /// The request's cancellation reaches a timed run that never yields, as
-    /// it reaches an untimed one (handed the request's token directly): it
-    /// is not held until the run lets go of its thread.
+    /// The request's cancellation reaches a timed run that never yields, as it
+    /// reaches an untimed one, which is handed the [`RunStop`] directly.
+    /// It does not wait until the run releases its thread.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_request_cancel_reaches_a_run_that_holds_its_thread() {
         let parent = StdCancellationToken::new();
@@ -773,9 +776,9 @@ mod tests {
         assert!(hplugin::error::is_cancelled(&err), "{err:#}");
     }
 
-    /// The watchdog runs on the run's clock: a run that holds its thread
-    /// after starting its clock is stopped at its timeout from the start, and
-    /// one that holds it after stopping its clock is never timed out.
+    /// The watchdog uses the run's clock. A run that holds its thread after
+    /// starting its clock is stopped at its timeout, counted from that start.
+    /// One that holds it after stopping its clock is never timed out.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_watchdog_runs_on_the_run_clock() {
         let parent = StdCancellationToken::new();
@@ -824,7 +827,7 @@ mod tests {
     }
 
     /// The longest timeout the wire can carry does not overflow the deadline
-    /// arithmetic; a quick run returns normally.
+    /// arithmetic. A quick run returns normally.
     #[tokio::test(start_paused = true)]
     async fn the_longest_timeout_does_not_overflow() {
         let parent = StdCancellationToken::new();
@@ -861,9 +864,9 @@ mod tests {
         Ok(())
     }
 
-    /// The clock covers the process alone: a run whose staging and output
-    /// collection each take far longer than its timeout, but whose process
-    /// is quick, finishes.
+    /// The clock covers the process alone. A run with a quick process finishes
+    /// even if its staging and its output collection each take far longer than
+    /// its timeout.
     #[tokio::test(start_paused = true)]
     async fn staging_and_collection_are_not_timed() {
         let parent = StdCancellationToken::new();
@@ -894,9 +897,9 @@ mod tests {
         );
     }
 
-    /// The process is held to its timeout from its spawn, not from `run`:
-    /// 100s of staging, then a process that would take an hour, stops at
-    /// 110s, timed out exactly as an unclocked run is.
+    /// The process is held to its timeout from its spawn, not from `run`. A
+    /// run with 100s of staging, then a process that would take an hour, stops
+    /// at 110s. It times out exactly as a run without a clock does.
     #[tokio::test(start_paused = true)]
     async fn a_process_past_its_timeout_is_timed_out_from_its_spawn() {
         let parent = StdCancellationToken::new();
@@ -927,8 +930,8 @@ mod tests {
         assert_eq!(timed_out(&err).expect("timed out").abandoned_after, None);
     }
 
-    /// A driver that started its clock and then dropped it without stopping
-    /// it is still on the clock: only a stop ends it.
+    /// A run is still timed when its driver starts the clock and then drops it
+    /// without stopping it. Only a stop ends the clock.
     #[tokio::test(start_paused = true)]
     async fn a_clock_dropped_while_running_keeps_running() {
         let parent = StdCancellationToken::new();
@@ -962,10 +965,11 @@ mod tests {
         assert!(!stop.timed_out());
     }
 
-    /// A caller's own stop (a credential producer flight's token, which its
-    /// owner leaving cancels) is heard by a clone the driver handed away,
-    /// with the request's token untouched, as an abandonment is: a run that
-    /// holds its thread is stopped without its future being polled again.
+    /// A caller's own stop reaches a clone the driver handed away, as an
+    /// abandonment does, and leaves the request's token untouched. An example
+    /// is the token of a credential producer flight, cancelled when its owner
+    /// leaves. So a run that holds its thread is stopped without its future
+    /// being polled again.
     #[tokio::test]
     async fn a_callers_stop_reaches_a_clone_its_driver_handed_away() {
         let request = StdCancellationToken::new();
@@ -982,10 +986,10 @@ mod tests {
         assert!(!request.is_cancelled(), "only this run stops");
     }
 
-    /// The race the stop is built for: fail-fast drops the last caller of an
-    /// execute whose driver handed its token to a task of its own (exec's
-    /// process wait). However soon the body is dropped after the abort, that
-    /// task's clone hears the stop, and the request's token is untouched.
+    /// Fail-fast drops the last caller of an execute whose driver handed its
+    /// token to a task of its own (exec's process wait). However soon the body
+    /// is dropped after the abort, that task's clone sees the stop, and the
+    /// request's token is untouched.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_abandoned_execute_stops_a_clone_its_driver_handed_away() {
         let memo: StopMemo = hcore::hmemoizer::Memoizer::with_tag_task(
@@ -1018,8 +1022,8 @@ mod tests {
     }
 
     /// On the abandoned execute's own task, the failure that follows its stop
-    /// is a stop: `stop_requested` reads the abandonment while the body still
-    /// holds its thread, before any abort could land.
+    /// counts as a stop. `stop_requested` reads the abandonment while the body
+    /// still holds its thread, before any abort can take effect.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_abandoned_execute_reads_as_stop_requested_on_its_own_task() {
         let memo: StopMemo = hcore::hmemoizer::Memoizer::with_tag_task(
@@ -1058,9 +1062,9 @@ mod tests {
         assert!(!request.is_cancelled());
     }
 
-    /// Abandoned before its timeout, a timed run that holds its thread is
-    /// stopped as a cancellation, not timed out: `enforce` forwards the stop
-    /// as it forwards a request cancel.
+    /// A timed run that holds its thread and is abandoned before its timeout
+    /// is cancelled, not timed out. `enforce` forwards the stop as it forwards
+    /// a request cancel.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_abandoned_timed_run_is_a_cancel_not_a_timeout() {
         let abandoned = StdCancellationToken::new();

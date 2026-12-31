@@ -3,16 +3,17 @@
 //! The cache starts out unusable: it is never probed, read or written until its
 //! credential's material is in hand. The first fetch happens lazily, at the
 //! pre-lock point of a target that missed locally and would look in the
-//! remote cache (D10, D18): between dropping the target's read lock and taking
-//! its write lock, so the frame holds no per-addr lock while the credential's
-//! tools build. A fully local run never gets there and acquires nothing.
+//! remote cache. That point is between dropping the target's read lock and
+//! taking its write lock, so the frame holds no per-addr lock while the
+//! credential's tools build. A fully local run never gets there and acquires
+//! nothing.
 //!
 //! The fetch resolves tools, runs the source, then checks the material's kind
-//! against the cache's scheme (I14) and enables the cache. A failure of the
+//! against the cache's scheme and enables the cache. A failure of the
 //! credential itself, mismatch included, disables only this cache for the run
-//! and the build goes on (I12). A target the fetch builds and that fails is a
+//! and the build goes on. When a target that the fetch builds fails, it is a
 //! failed target: whatever needed the cache fails with it, and no cache is
-//! turned off. A cancelled fetch leaves the cache as it found it (D30).
+//! turned off. A cancelled fetch leaves the cache as it found it.
 //!
 //! The kinds a cache's material must be are its backend's declaration
 //! (`BackendDecl::accepts`); the check against them is
@@ -67,16 +68,17 @@ pub enum CacheCredentialState {
     },
 }
 
-/// Why a credentialed cache sat out a lookup or an operation. A skip is not a
-/// failure of the cache: it never reaches the error breaker (D33).
+/// Why a lookup or an operation skipped a credentialed cache. A skip is not a
+/// failure of the cache: it never reaches the error breaker.
 ///
 /// The first three are decided at a target's pre-lock point, before any
 /// client call; the last three by the client, on one operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CacheSkipReason {
-    /// The target is in the credential's closure set (D36).
+    /// The target is in the credential's closure set: fetching the credential
+    /// can build it.
     Closure,
-    /// The credential's closure walk is running on this request (D36), or the
+    /// The credential's closure walk is running on this request, or the
     /// lookup's wait for it, or for the fetch, ended with no answer.
     ClosurePending,
     /// The closure walk found a cycle, or could not finish: the cache is off
@@ -250,23 +252,25 @@ pub(crate) fn is_credential_skip(e: &anyhow::Error) -> bool {
     e.chain().any(link)
 }
 
-/// `W`'s default (the engine's `lapse_lock_wait`, D-W19). The remote cache
-/// client's whole refresh wait is bounded by it, the wait for a
-/// [`REFRESH_CLI_MAX`] permit before it creates a flight included: well
-/// under the cache's 60s metadata timeout, so a slow source, a full permit
-/// pool or a sign-in waiting on a browser in another terminal costs one
-/// skipped operation, not a timed-out one (D-W5).
+/// The default of the engine's `lapse_lock_wait`, called `W` in these comments.
 ///
-/// [`REFRESH_CLI_MAX`]: crate::engine::live_credential::REFRESH_CLI_MAX
+/// It bounds the whole refresh wait of the remote cache's client, which
+/// includes the wait for a [`REFRESH_CLI_MAX`] permit before the client creates
+/// a flight. It is well under the cache's 60s metadata timeout. So a slow
+/// source, a full permit pool or a sign-in that waits on a browser in another
+/// terminal costs one skipped operation, not a timed-out one.
+///
 /// Every other refresh (a target's, a helper socket's, a nested one) waits at
 /// most `W`, and at most its source's `timeout`, while its flight waits on
-/// another process's hold of the credential lock (D33). Either way the waiter
-/// detaches: the flight runs on and publishes (D-W12).
+/// another process's hold of the credential lock. Either way the waiter
+/// detaches: the flight runs on and publishes.
+///
+/// [`REFRESH_CLI_MAX`]: crate::engine::live_credential::REFRESH_CLI_MAX
 pub(crate) const LAPSE_LOCK_WAIT: Duration = Duration::from_secs(20);
 
 /// One credentialed cache's credential: its state and its current material.
 /// Shared by the engine, which fetches, and the cache's client, which only
-/// reads and refreshes in place (it never starts a first fetch, D11).
+/// reads and refreshes in place (it never starts a first fetch).
 pub(crate) struct CacheCredentialCell {
     pub(super) cache: String,
     pub(super) credential: Addr,
@@ -291,12 +295,12 @@ pub(crate) struct CacheCredentialCell {
     skips: [AtomicU64; CacheSkipReason::ALL.len()],
 }
 
-/// What a lapse refreshes through: the credential's own cell, the one every
-/// run and helper holding the credential refreshes through too, so they share
-/// one refresh in flight and one failure memory (R-I7, R-I13).
+/// What a lapse refreshes through: the credential's own cell. Every run and
+/// helper that holds the credential refreshes through the same cell, so they
+/// share one refresh in flight and one failure memory.
 pub(crate) struct CacheRefresh {
     cell: Arc<CredentialCell>,
-    /// The cell's refresher: the source the first fetch chose (D29).
+    /// The cell's refresher: the source the first fetch chose.
     refresher: Arc<Refresher>,
     store: Arc<CredentialStore>,
     clock: Clock,
@@ -328,8 +332,8 @@ impl CacheRefresh {
     }
 }
 
-/// What lets a cell a failure disabled fetch again (D37). A kind mismatch
-/// has none: nothing does.
+/// What lets a cell that a failure disabled fetch again. A kind mismatch has
+/// none: nothing lets that cell fetch again.
 #[derive(Clone)]
 enum Rearm {
     /// The first fetch failed in a root request: another request fetches
@@ -339,7 +343,7 @@ enum Rearm {
     /// A refresh of the material under `key` failed. The credential's cell
     /// remembers that failure, not this one; a first fetch is made again
     /// once the cell forgot it: that key's own entry moved, or another
-    /// holder's refresh under it succeeded (R-I7).
+    /// holder's refresh under it succeeded.
     Refresh {
         cell: Arc<CredentialCell>,
         store: Arc<CredentialStore>,
@@ -348,7 +352,7 @@ enum Rearm {
 }
 
 /// The cell's state, and how many first fetches are running (one per
-/// request at most, D34).
+/// request at most).
 ///
 /// Lock order: `state`, then `material`, `refresh`, `failure`; then the
 /// credential cell's own locks, never the other way.
@@ -356,8 +360,8 @@ struct CellState {
     state: CacheCredentialState,
     fetchers: usize,
     /// The current `Disabled` state went out as a
-    /// [`BuildEventKind::RemoteCacheDisabled`] (D28): each turn-off is
-    /// reported once, on whichever request takes it first.
+    /// [`BuildEventKind::RemoteCacheDisabled`]: each turn-off is reported
+    /// once, on whichever request takes it first.
     reported: bool,
 }
 
@@ -421,7 +425,7 @@ impl CacheCredentialCell {
     }
 
     /// `acquired`'s material, held, when it is a kind the cache's backend
-    /// accepts (I14).
+    /// accepts.
     fn admit(&self, acquired: &Acquired) -> Result<Held, KindMismatch> {
         fit_kind(&self.accepts, &acquired.material)?;
         Ok(Held::of(acquired))
@@ -487,7 +491,7 @@ impl CacheCredentialCell {
 
     /// Whether a lookup of root request `request` has a first fetch to make:
     /// the cell is not enabled, and not disabled by a failure this request
-    /// cannot retry (D37). Read again under the state lock by `claim`.
+    /// cannot retry. `claim` checks it again under the state lock.
     fn needs_fetch(&self, request: &str, home: &std::path::Path) -> bool {
         match self.state.lock().state {
             CacheCredentialState::NotBootstrapped | CacheCredentialState::Fetching => true,
@@ -496,10 +500,10 @@ impl CacheCredentialCell {
         }
     }
 
-    /// Whether the remembered failure lets `request` fetch again (D37): a
-    /// failed first fetch, only in another root request and only once the
-    /// material store changed; a failed refresh, once the credential's cell
-    /// no longer remembers it (R-I7). No memory (a kind mismatch) never does.
+    /// Whether the remembered failure lets `request` fetch again. A failed
+    /// first fetch does only in another root request, and only once the
+    /// material store changed. A failed refresh does once the credential's
+    /// cell has forgotten it. No memory (a kind mismatch) never does.
     fn retryable(&self, request: &str, home: &std::path::Path) -> bool {
         // Cloned out: the checks stat a file and take the credential cell's
         // lock, neither under this one.
@@ -584,18 +588,21 @@ impl CacheCredentialCell {
     /// The material for one operation of the cache's client.
     ///
     /// Usable material is returned as it is. Lapsed material is refreshed in
-    /// place, through the credential's own cell: the refresh every run and
-    /// helper holding the credential shares (R-I13). An operation that finds
-    /// one in flight waits for it and takes its material; a failure the cell
-    /// remembers is this operation's answer with no source run (R-I7). The
-    /// source the first fetch chose re-runs in the sandbox this engine kept
-    /// for it, resolving nothing through the engine and taking no result
-    /// lock (D11, D29). The operation skips the cache instead, never failing
-    /// on it, when there is nothing to re-run in (`lapsed_under_lock`, and
-    /// the next pre-lock point makes a first fetch), when the refresh has no
-    /// material within `W` (`credential_busy`; it detaches and the flight
-    /// publishes for a later operation), or when the refresh failed: that
-    /// disables the cache until the cell forgets the failure (D37).
+    /// place, through the credential's own cell: every run and helper that
+    /// holds the credential shares that refresh. An operation that finds one
+    /// in flight waits for it and takes its material. A failure the cell
+    /// remembers is this operation's answer, with no source run. The source
+    /// the first fetch chose re-runs in the sandbox this engine kept for it.
+    /// It resolves nothing through the engine and takes no result lock.
+    ///
+    /// The operation skips the cache, and never fails on it, in three cases:
+    ///
+    /// - There is nothing to re-run in (`lapsed_under_lock`). The next
+    ///   pre-lock point makes a first fetch.
+    /// - The refresh has no material within `W` (`credential_busy`). The
+    ///   operation detaches, and the flight publishes for a later one.
+    /// - The refresh failed. That disables the cache until the cell forgets
+    ///   the failure.
     pub(super) async fn material_for_op(&self) -> object_store::Result<Arc<Material>> {
         if let Some(client) = self.usable(SystemTime::now()) {
             return Ok(client);
@@ -658,8 +665,8 @@ impl CacheCredentialCell {
                 Err(self.skip(CacheSkipReason::LapsedUnderLock))
             }
             SharedRefresh::Busy => Err(self.skip(CacheSkipReason::CredentialBusy)),
-            // Not the source's answer (a stop, D30): the cache stays enabled
-            // and the next operation tries again.
+            // Not the source's answer but a stop: the cache stays enabled and
+            // the next operation tries again.
             SharedRefresh::Failed {
                 remembered: false, ..
             } => Err(self.skip(CacheSkipReason::CredentialBusy)),
@@ -697,9 +704,8 @@ impl CacheCredentialCell {
     }
 
     /// Disable an enabled cache whose refresh failed, or whose refreshed
-    /// material does not fit it. A cell that is no
-    /// longer enabled (another operation unfetched or disabled it first) is
-    /// left as it is.
+    /// material does not fit it. A cell that is not enabled (another operation
+    /// unfetched or disabled it first) is left as it is.
     fn disable_enabled(&self, phase: CacheDisablePhase, reason: String, failure: Option<Rearm>) {
         let mut st = self.state.lock();
         if st.state == CacheCredentialState::Enabled {
@@ -709,8 +715,8 @@ impl CacheCredentialCell {
 
     /// Disable the cache for the rest of the run, with the one warning naming
     /// the sign-in command when signing in can help. `failure` is what lets a
-    /// later root request fetch again (D37, see [`Self::retryable`]); `None`
-    /// never does. The typed event goes out through
+    /// later root request fetch again (see [`Self::retryable`]); `None` never
+    /// does. The typed event goes out through
     /// [`Self::take_disable_report`].
     fn disable_locked(
         &self,
@@ -761,7 +767,7 @@ impl CacheCredentialCell {
 
     /// The [`BuildEventKind::RemoteCacheDisabled`] for the cell's current
     /// turn-off, the first time it is asked for; `None` when the cell is not
-    /// disabled or that turn-off was reported already (D28).
+    /// disabled or that turn-off was reported already.
     pub(crate) fn take_disable_report(&self) -> Option<BuildEventKind> {
         let mut st = self.state.lock();
         let CacheCredentialState::Disabled {
@@ -800,9 +806,8 @@ impl CacheCredentialCell {
     /// Join the first fetch for root request `request`: `None` once the cell
     /// is enabled, or disabled by a failure `request` may not retry (see
     /// [`Self::retryable`]). Several requests may each hold a claim, since a
-    /// request never waits on another's fetch (D34); the first to settle
-    /// wins, and the cell is `NotBootstrapped` again once every claim dropped
-    /// unsettled.
+    /// request never waits on another's fetch. The first to settle wins. The
+    /// cell is `NotBootstrapped` again once every claim dropped unsettled.
     fn claim(self: &Arc<Self>, request: &str, home: &std::path::Path) -> Option<FetchClaim> {
         let mut st = self.state.lock();
         match st.state {
@@ -826,7 +831,7 @@ impl CacheCredentialCell {
 /// One request's share in a first fetch. Dropped unsettled (the fetch was
 /// cancelled, or its future dropped) by the last holder, it puts the cell
 /// back to `NotBootstrapped`, so the next lookup fetches afresh and nothing
-/// is remembered as a failure (D30).
+/// is remembered as a failure.
 struct FetchClaim {
     cell: Arc<CacheCredentialCell>,
 }
@@ -879,8 +884,9 @@ impl Drop for FetchClaim {
     }
 }
 
-/// Each cache credential's closure set on one root request (D36), keyed by
-/// the credential: two caches sharing a credential share its walk.
+/// Each cache credential's closure set on one root request: the targets its
+/// fetch can reach. Keyed by the credential, so two caches that share a
+/// credential share its walk.
 #[derive(Default)]
 pub(crate) struct CacheClosures(parking_lot::Mutex<HashMap<Addr, ClosureSlot>>);
 
@@ -957,7 +963,7 @@ impl CacheClosures {
             }
             Some(ClosureSlot::Walking { joined, ended, .. }) => {
                 // Built under the walk: the walk may be waiting on this very
-                // frame, so it never waits (D36).
+                // frame, so it never waits.
                 if marked {
                     joined.push(target.clone());
                     return Verdict::Skip(CacheSkipReason::ClosurePending);
@@ -1039,7 +1045,7 @@ impl CacheClosures {
     }
 
     /// Forget a walk that did not finish (cancelled): the set is unknown and
-    /// the next lookup walks again (D30). Its waiters wake and skip.
+    /// the next lookup walks again. Its waiters wake and skip.
     fn abandon(&self, credential: &Addr) {
         let mut map = self.0.lock();
         if matches!(map.get(credential), Some(ClosureSlot::Walking { .. })) {
@@ -1277,7 +1283,7 @@ impl Drop for BlockedTarget<'_> {
 /// Where a target asks for its credentialed caches' first fetch.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Point {
-    /// Its pre-lock point (D18), in its own frame: waits on a closure walk
+    /// Its pre-lock point, in its own frame: waits on a closure walk
     /// only under [`Engine::wait_for_walk`]'s rule, and counts its skips.
     PreLock,
     /// Its detached upload task, after the run: waits on the walk outright
@@ -1332,7 +1338,7 @@ async fn wait_for_walk_unless_needed(
 }
 
 /// How a first fetch ended when it settled no cache: it left each as it
-/// found it (D30).
+/// found it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum PutBack {
     /// A target it builds failed, `root` or what `root` needs: a failed
@@ -1360,12 +1366,13 @@ impl std::fmt::Display for PutBack {
 impl std::error::Error for PutBack {}
 
 /// Say that `target` skips `cells`, caches of one credential, at its pre-lock
-/// point, and why, which the end-of-run summary only counts: one log line,
-/// always at `debug` (it is a line per target), and one `RemoteCacheSkipped`
-/// per cache. A skip the request's cancellation caused sends no event, nor
-/// does one that holds for the whole run (`disabled`, `closure_failed`):
-/// `RemoteCacheDisabled` says it once, and an event per target would be a
-/// large part of a big run's log.
+/// point, and why. The end-of-run summary only counts skips.
+///
+/// It writes one log line, always at `debug` because it is a line per target,
+/// and sends one `RemoteCacheSkipped` per cache. A skip that the request's
+/// cancellation caused sends no event. Nor does one that holds for the whole
+/// run (`disabled`, `closure_failed`): `RemoteCacheDisabled` says it once, and
+/// an event per target would be a large part of a big run's log.
 fn report_skip(
     rs: &RequestState,
     target: &Addr,
@@ -1409,8 +1416,7 @@ fn report_skip(
 struct ClosureCycle(String);
 
 /// One edge of a closure walk: the target it reaches, and whether the
-/// reaching side names it in a `${read://}` (T-Y: that hop is named as a
-/// read).
+/// reaching side names it in a `${read://}`, which the rendered path marks.
 struct ClosureEdge {
     to: Addr,
     read: bool,
@@ -1432,20 +1438,21 @@ fn render_closure_path(path: &[(Addr, bool)]) -> String {
 }
 
 impl Engine {
-    /// The pre-lock point of a target that missed locally (D18): make the
-    /// first fetch of every credentialed cache that has not had one, so its
-    /// lookup under the write lock can use it.
+    /// The pre-lock point of a target that missed locally: make the first
+    /// fetch of every credentialed cache that has not had one, so its lookup
+    /// under the write lock can use it.
     ///
     /// `remote` is whether the target needs the remote cache at all: it looks
     /// in it, or it is about to run with a cold `remote = True` scratch
     /// ([`Self::wants_remote_scratch`]). One that does neither never fetches.
     ///
-    /// The request's first such frame starts the credential's closure walk
-    /// (D36), in a task of its own: the walk never runs in a target's frame,
-    /// which it might come to wait on. A target in the closure set skips the
-    /// cache, since the fetch may wait on it; one outside it waits for the
-    /// request's one fetch, holding no lock. Another request's fetch is never
-    /// waited on (D34): a request fetches on its own edges.
+    /// The request's first such frame starts the credential's closure walk,
+    /// which finds the targets the fetch can reach. The walk runs in a task of
+    /// its own, never in a target's frame, which it might come to wait on. A
+    /// target in the closure set skips the cache, since the fetch may wait on
+    /// it. One outside it waits for the request's one fetch, holding no lock.
+    /// Another request's fetch is never waited on: a request fetches on its
+    /// own edges.
     ///
     /// While the walk runs, a target waits for it, unless a provider needs
     /// that target: the walk may be waiting on that provider, so it skips the
@@ -1457,12 +1464,12 @@ impl Engine {
     /// A skip there is for the lookup only: the target's upload asks again
     /// ([`Self::bootstrap_cache_credentials_for_upload`]).
     ///
-    /// A credential that cannot be acquired never fails the target (I12): the
-    /// failed fetch disables the cache with a warning naming the sign-in
-    /// command, and is remembered: no later lookup in this root request
-    /// fetches again, nor one in a later request until the material store
-    /// changed (D37). A target the fetch builds and that fails is a failed
-    /// target: the error is `target`'s, as a failed dependency's would be.
+    /// A credential that cannot be acquired never fails the target. The failed
+    /// fetch disables the cache with a warning naming the sign-in command, and
+    /// is remembered: no later lookup in this root request fetches again, nor
+    /// one in a later request until the material store changed. When a target
+    /// that the fetch builds fails, it is a failed target: the error is
+    /// `target`'s, as a failed dependency's would be.
     pub(crate) async fn bootstrap_cache_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1475,23 +1482,26 @@ impl Engine {
         Ok(())
     }
 
-    /// Before a target's upload, in its detached upload task: for a target
-    /// whose pre-lock lookup was released from a closure walk's wait and
-    /// skipped (`closure_pending`), the first fetch of that credential's
-    /// caches, so it still uploads once the walk is done (D36). Any other
-    /// target's upload uses the cache as its lookup left it.
+    /// The first fetch that a target's upload makes, in its detached upload
+    /// task. It is for a target whose pre-lock lookup was released from a
+    /// closure walk's wait and skipped (`closure_pending`): with this fetch
+    /// the target still uploads once the walk is done. Any other target's
+    /// upload uses the cache as its lookup left it.
     ///
     /// The task waits for a running walk whatever any provider is building:
     /// it is no frame, so nothing the walk can reach waits on it. It is called
     /// before the task takes an upload slot or a read on the revision, so it
-    /// holds no lock and no slot; the walk waits on no upload task, and the
-    /// request's drain of background work comes only after its builds. The
-    /// fetch it may make waits only on targets in the credential's closure;
-    /// a member skips, as at its pre-lock point. This target's run is over,
-    /// so even a fetch that reaches it (through the dependencies of a target
-    /// a provider's executor built, which the walk does not see) finds its
-    /// result done; the request's dependency graph refuses that edge as a
-    /// cycle, and the fetch skips rather than fails ([`Self::first_fetch`]).
+    /// holds no lock and no slot. The walk waits on no upload task, and the
+    /// request's drain of background work comes only after its builds.
+    ///
+    /// The fetch it may make waits only on targets in the credential's
+    /// closure. A member skips, as at its pre-lock point. A fetch can still
+    /// reach this target, through the dependencies of a target a provider's
+    /// executor built, which the walk does not see. This target's run is over,
+    /// so that fetch finds its result done. The request's dependency graph
+    /// refuses that edge as a cycle, and the fetch skips rather than fails
+    /// ([`Self::first_fetch`]).
+    ///
     /// The wait has no clock of its own: it ends with the walk or the
     /// request's cancellation, and the upload as a whole with its own
     /// deadline.
@@ -1591,13 +1601,13 @@ impl Engine {
             let closures = &rs.data.cache_closures;
             // An upload asks only when its lookup was released from the walk:
             // any other skip (a lapse under the lock, a turned-off cache) is
-            // the upload's too, as before.
+            // the upload's too.
             if point == Point::Upload && !closures.take_released(credential, target) {
                 continue;
             }
             if !cell.needs_fetch(rs.request_id(), &self.home) {
                 // Turned off: this target's lookup skips the cache, counted
-                // for the end-of-run summary (D28).
+                // for the end-of-run summary.
                 if count && cell.is_disabled() {
                     let reason = CacheSkipReason::Disabled;
                     cell.count_skip(reason);
@@ -1691,10 +1701,10 @@ impl Engine {
                     }
                 }
                 Verdict::Fetch => {
-                    // The edge target → credential, the one a waiter on the
-                    // request's fetch would otherwise not have: a target the
-                    // walk missed that the fetch reaches is a cycle here, and
-                    // skips rather than waits on itself.
+                    // Record the edge target → credential, which a waiter on
+                    // the request's fetch would otherwise not have. With it, a
+                    // target that the walk missed and the fetch reaches is a
+                    // cycle here, and skips rather than waits on itself.
                     if rs.track_dep(credential).is_err() {
                         wait.end(CredentialWaitOutcome::Answered);
                         if count {
@@ -1759,7 +1769,7 @@ impl Engine {
     }
 
     /// Join the request's one first fetch of `credential`, until a lapse hands
-    /// a cache back (D33): then the request fetches again.
+    /// a cache back: then the request fetches again.
     ///
     /// A fetch settles its caches itself (`None`); `Some` is one that settled
     /// none, and everyone who shared it goes on without them. The memo's own
@@ -1800,18 +1810,18 @@ impl Engine {
     /// that uses the caches itself instead of running a target (`heph tool
     /// scratch push`): no target's pre-lock point fetches for it. Returns the
     /// caches that stay off, and why; the caller decides whether that is an
-    /// error. A target a credential needs and that fails is one: that
-    /// target's failure, recorded for the report.
+    /// error. When a target that a credential needs fails, this returns that
+    /// target's failure as an error, recorded for the report.
     ///
-    /// `rs` is the command's root request. No closure walk is needed first
-    /// (D36): no target asks here, so there is none the fetch could come back
-    /// to and wait on. Never call it from a target's frame, which needs
+    /// `rs` is the command's root request. No closure walk is needed first:
+    /// no target asks here, so there is none the fetch could come back to and
+    /// wait on. Never call it from a target's frame, which needs
     /// [`Self::bootstrap_cache_credentials`]'s rules. A target the fetch
     /// builds follows them, and skips the cache as a member of the closure.
     ///
-    /// Within a request a failed fetch is remembered, not made again (D37),
-    /// so calling this once per item of a list is cheap, and picks up a cache
-    /// a lapse handed back in between.
+    /// Within a request a failed fetch is remembered, not made again. So
+    /// calling this once per item of a list is cheap, and picks up a cache
+    /// that a lapse handed back in between.
     pub async fn fetch_cache_credentials(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1858,8 +1868,8 @@ impl Engine {
 
     /// Count a skip on every cache of `credential` that is not enabled: a
     /// cache enabled meanwhile is used, not skipped. Returns the ones that
-    /// skip for `reason`: without those turned off already, which would sit
-    /// this lookup out whatever it is.
+    /// skip for `reason`. That leaves out those turned off already, which
+    /// this lookup would skip whatever the reason.
     fn count_skips(
         &self,
         rs: &RequestState,
@@ -1886,7 +1896,7 @@ impl Engine {
 
     /// The first fetch of `credential` on this request, settling every cache
     /// that names it. A failure is remembered against this request and the
-    /// store as it stands (D37). `Err` when it settled none, and why.
+    /// store as it stands. `Err` when it settled none, and why.
     async fn first_fetch(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -1902,15 +1912,15 @@ impl Engine {
         if claims.is_empty() {
             return Ok(());
         }
-        // Under the fetch's scope (D30): the tools it builds report as the
-        // fetch's work, on the requester's stream and cancel token.
+        // Under the fetch's scope: the tools it builds report as the fetch's
+        // work, on the requester's stream and cancel token.
         let fetch = rs.for_cache_fetch(credential);
         let fetched = self
             .acquire_credential(&fetch, credential, &Chain::root())
             .await;
-        // What a lapse re-runs, installed with the material (D29), in the
-        // credential's own cell: the one a run or helper holding the
-        // credential refreshes through, the root chain's.
+        // What a lapse re-runs, installed with the material in the
+        // credential's own cell. That is the root chain's cell, the one a run
+        // or helper holding the credential refreshes through.
         let refresh = match &fetched {
             Ok(acquired) => self.refresher(acquired).map(|r| {
                 Arc::new(CacheRefresh::new(
@@ -1927,7 +1937,7 @@ impl Engine {
         // Nothing to settle: returning drops the claims, which puts the cells
         // back, and nothing is remembered as a failure.
         if let Err(e) = &fetched {
-            // Cancelled (D30).
+            // A cancelled fetch is not a failed one.
             if hplugin::error::is_cancelled(e)
                 || hcore::hasync::Cancellable::is_cancelled(rs.ctoken())
             {
@@ -1970,9 +1980,9 @@ impl Engine {
     }
 
     /// Emit each credentialed cache's turn-off not reported yet on `rs`'s
-    /// event stream (D28): a fetch's right after it settles, a refresh's
-    /// (made inside the cache client, with no request) at the end of the
-    /// next batch.
+    /// event stream. A fetch's goes out right after it settles. A refresh's
+    /// (made inside the cache client, with no request) goes out at the end of
+    /// the next batch.
     pub(crate) fn report_cache_disables(&self, rs: &RequestState) {
         for cell in self.remote_caches.credential_cells() {
             if let Some(event) = cell.take_disable_report() {
@@ -1982,8 +1992,7 @@ impl Engine {
     }
 
     /// The end of a batch: the turn-offs not reported yet, then each
-    /// credentialed cache's skips by reason, for the end-of-run summary
-    /// (D28, D36).
+    /// credentialed cache's skips by reason, for the end-of-run summary.
     pub(crate) fn report_cache_credentials(&self, rs: &RequestState) {
         self.report_cache_disables(rs);
         for cell in self.remote_caches.credential_cells() {
@@ -1994,8 +2003,8 @@ impl Engine {
     }
 
     /// Start `credential`'s closure walk on this request, in a task no frame
-    /// awaits (D36): a frame that ran it inline could be what the walk waits
-    /// on, through a provider's executor. Called only by the lookup that
+    /// awaits: a frame that ran it inline could be what the walk waits on,
+    /// through a provider's executor. Called only by the lookup that
     /// claimed the walk ([`Verdict::Pending`] `start`), so one task per
     /// request and credential at a time.
     ///
@@ -2021,7 +2030,7 @@ impl Engine {
             let mut guard = guard;
             let walked = tokio::select! {
                 biased;
-                // The guard drops: abandoned, waiters wake (D30).
+                // The guard drops: abandoned, waiters wake.
                 () = ctoken.cancelled() => return,
                 walked = Self::walk_closure(&engine, &wrs, &credential) => walked,
             };
@@ -2044,8 +2053,8 @@ impl Engine {
     /// Why this cannot deadlock within one request. A deadlock needs a chain
     /// of waits from the walk back to this frame.
     ///
-    /// What the waiting frame holds. It is a target at its pre-lock point
-    /// (D18): no write lock, no resource slot, no upload permit. It holds its
+    /// What the waiting frame holds. It is a target at its pre-lock point:
+    /// no write lock, no resource slot, no upload permit. It holds its
     /// own in-flight result and riding reads on its dependencies. Only
     /// another target's result waits on the first; only a writer of one of
     /// those dependencies waits on the second, and a writer is a target's
@@ -2229,11 +2238,10 @@ impl Engine {
         true
     }
 
-    /// The targets `credential`'s fetch can reach (D36): over every source,
-    /// winning or not, each source's tools, runner, target and nested
-    /// credentials, and every input of those targets, transitively. Finding
-    /// `credential` itself in there is a cycle: some target or source on the
-    /// way consumes it.
+    /// The targets `credential`'s fetch can reach. For every source, winning
+    /// or not, that is its tools, runner, target and nested credentials, and
+    /// every input of those targets, transitively. Finding `credential` itself
+    /// in there is a cycle: some target or source on the way consumes it.
     ///
     /// Reads specs and defs only, under a state with no parent (no edge from
     /// the target that started it) marked with the walk, so a target a
@@ -2338,8 +2346,8 @@ impl Engine {
     /// built outside a fetch) leaves a lapse to skip the operation.
     fn refresher(self: &Arc<Self>, acquired: &Acquired) -> Option<Refresher> {
         let kept = acquired.kept.clone()?;
-        // A cache credential is acquired under the root chain (above): its
-        // refreshes re-run into the root chain's cell.
+        // `first_fetch` acquires a cache credential under the root chain, so
+        // its refreshes re-run into the root chain's cell.
         Some(Refresher::new(
             self,
             kept.def().clone(),
@@ -2351,8 +2359,8 @@ impl Engine {
 }
 
 impl RequestState {
-    /// `credential`'s closure set on this request, once walked (D36). For
-    /// tests and diagnostics.
+    /// `credential`'s closure set on this request, once walked. For tests and
+    /// diagnostics.
     pub fn cache_closure(&self, credential: &Addr) -> Option<Vec<Addr>> {
         self.data.cache_closures.members(credential)
     }
@@ -2372,10 +2380,8 @@ fn reason_line(why: &str, known: &Scrub) -> String {
     crate::engine::remote_cache::one_line(&known.apply(why)).0
 }
 
-/// The error a client sees when it is asked for material it does not have.
-/// Unreachable while the cache is consulted only once enabled.
-/// The closure walk turned `caches` off for this request (D28, D36): one
-/// typed event per cache. Signing in cannot fix a closure, so no remedy.
+/// The closure walk turned `caches` off for this request: one typed event per
+/// cache. Signing in cannot fix a closure, so no remedy.
 fn emit_closure_disabled(rs: &RequestState, caches: &[&str], credential: &Addr, reason: String) {
     for cache in caches {
         rs.emit(BuildEventKind::RemoteCacheDisabled {
@@ -2432,10 +2438,9 @@ mod tests {
         CacheCredentialCell::new("main", credential, Accepts::http_for_tests())
     }
 
-    /// D36: the first lookup claims the walk; a later one during it waits,
-    /// unless it was built under the walk (it skips, and joins the set) or
-    /// has waited already; a target outside the set fetches, one inside
-    /// skips.
+    /// The first lookup claims the walk. A later one during it waits, unless
+    /// it was built under the walk (it skips, and joins the set) or has
+    /// waited already. A target outside the set fetches, one inside skips.
     #[tokio::test]
     async fn the_closure_set_answers_each_lookup() {
         let closures = CacheClosures::default();
@@ -2508,8 +2513,8 @@ mod tests {
         );
     }
 
-    /// D30, D36: a cancelled walk records no set and no outcome, wakes its
-    /// waiters, and the next lookup walks again.
+    /// A cancelled walk records no set and no outcome, and wakes its waiters.
+    /// The next lookup walks again.
     #[tokio::test]
     async fn a_cancelled_closure_walk_leaves_the_set_unknown_and_the_next_lookup_walks_again() {
         let closures = CacheClosures::default();
@@ -2595,10 +2600,10 @@ mod tests {
         }
     }
 
-    /// The user's rule for the walk's wait: no clock. A lookup outside the
-    /// set, from its frame or its upload, waits for a walk that takes an
-    /// hour (well past the 20s this wait used to give up after), then asks
-    /// again and fetches.
+    /// The wait for the walk has no clock. A lookup outside the set, from its
+    /// frame or its upload, waits for a walk that takes an hour, then asks
+    /// again and fetches. With a time limit it would skip the cache and
+    /// rebuild what it could have downloaded.
     #[tokio::test(start_paused = true)]
     async fn a_lookup_waits_for_the_walk_however_long_it_takes() {
         let closures = CacheClosures::default();
@@ -2663,10 +2668,10 @@ mod tests {
         ));
     }
 
-    /// The wait's two other ends: the request's cancellation (frame and
-    /// upload), and, for a frame only, a provider that needs its target,
-    /// already when it would start or from some point of the wait on, or a
-    /// needed target blocked by a lock (the deadlock guards).
+    /// The wait's other ends. The request's cancellation ends it for a frame
+    /// and for an upload. Two deadlock guards end it for a frame only: a
+    /// provider needs its target (already when the wait would start, or from
+    /// some point of the wait on), or a needed target is blocked by a lock.
     #[tokio::test(start_paused = true)]
     async fn the_walks_wait_ends_on_cancellation_or_once_the_target_is_needed() {
         let (cred, app, root) = (addr("//auth:cache"), addr("//app:a"), addr("//gen:b"));
@@ -3011,8 +3016,8 @@ mod tests {
         assert_eq!(engine.blocked_targets_for_test(), 0);
     }
 
-    /// D36: a lookup released from the walk's wait is remembered across the
-    /// walk's end, for its upload to ask once; nothing else is.
+    /// A lookup released from the walk's wait is remembered across the walk's
+    /// end, for its upload to ask once. Nothing else is.
     #[test]
     fn a_released_lookup_is_asked_again_once_by_its_upload() {
         let closures = CacheClosures::default();
@@ -3043,7 +3048,7 @@ mod tests {
         let cell = http_cell(&addr);
         let home = hcore::fsutil::tempdir().expect("home");
         let claim = cell.claim("r1", home.path()).expect("first claim");
-        // Another request fetches on its own edges rather than wait (D34).
+        // Another request fetches on its own edges rather than wait.
         let other = cell
             .claim("req2", home.path())
             .expect("a second request's claim");
@@ -3101,8 +3106,8 @@ mod tests {
         }
     }
 
-    /// D28: each turn-off is one typed event, whoever asks first; a new
-    /// turn-off after a retry is reported again.
+    /// Each turn-off is one typed event, whoever asks first. A new turn-off
+    /// after a retry is reported again.
     #[test]
     fn a_turn_off_is_reported_once() {
         let addr = hmodel::htaddr::parse_addr("//auth:cache").expect("addr");
@@ -3150,9 +3155,9 @@ mod tests {
         assert!(cell.take_disable_report().is_none());
     }
 
-    /// D37: a failed fetch is not fetched again in its own root request, nor
-    /// in another one until the material store changed; then exactly one
-    /// claim fetches.
+    /// A failed fetch is not made again in its own root request, nor in
+    /// another one until the material store changed. Then exactly one claim
+    /// fetches.
     #[test]
     fn a_remembered_failure_is_fetched_again_only_after_the_store_changed() {
         let addr = hmodel::htaddr::parse_addr("//auth:cache").expect("addr");
@@ -3184,7 +3189,7 @@ mod tests {
         );
         let claim = cell.claim("req2", home.path()).expect("the store changed");
         assert_eq!(cell.state(), CacheCredentialState::Fetching);
-        // A third request joins the running fetch on its own edges (D34).
+        // A third request joins the running fetch on its own edges.
         let joined = cell.claim("r3", home.path()).expect("joins");
         drop(claim);
         assert_eq!(cell.state(), CacheCredentialState::Fetching);
@@ -3192,7 +3197,7 @@ mod tests {
         assert_eq!(
             cell.state(),
             CacheCredentialState::NotBootstrapped,
-            "a cancelled retry is not remembered (D30)"
+            "a cancelled retry is not remembered"
         );
     }
 
@@ -3294,9 +3299,8 @@ mod tests {
             )
         }
 
-        /// R-I13: a cache operation and a helper finding one credential
-        /// lapsed share one refresh: the source runs once and both take its
-        /// material.
+        /// A cache operation and a helper that find one credential lapsed
+        /// share one refresh: the source runs once and both take its material.
         #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
         async fn a_cache_and_a_helper_share_one_refresh() {
             let home = hcore::fsutil::tempdir().expect("home");
@@ -3346,7 +3350,7 @@ mod tests {
             assert!(cache.enabled());
         }
 
-        /// R-I7, D37: a refresh failure is one memory per credential. The
+        /// A refresh failure is one memory per credential. The
         /// cache's failure is a helper's answer with no source run, and it
         /// re-arms the cache when that credential's own entry is written,
         /// never on an unrelated credential's write.
@@ -3360,7 +3364,7 @@ mod tests {
                 Arc::new(move || {
                     calls.fetch_add(1, Ordering::SeqCst);
                     // `//auth:c`'s own source failing in a refresh's
-                    // flight, as the flight marks it (I-W6).
+                    // flight, as the flight marks it.
                     async {
                         Err(anyhow::anyhow!("the vendor CLI says no").context(
                             crate::engine::credential::AcquireFailed {
@@ -3432,9 +3436,9 @@ mod tests {
         }
     }
 
-    /// D33: lapsed material with nothing to re-run it in skips the operation
-    /// as `lapsed_under_lock`, and hands the cache back to the next pre-lock
-    /// point; the skip is typed through the client's error.
+    /// Lapsed material with nothing to re-run it in skips the operation as
+    /// `lapsed_under_lock`, and hands the cache back to the next pre-lock
+    /// point. The skip is typed through the client's error.
     #[tokio::test]
     async fn a_lapse_with_no_refresher_skips_and_unfetches() {
         let addr = hmodel::htaddr::parse_addr("//auth:cache").expect("addr");
@@ -3491,10 +3495,10 @@ mod tests {
         assert_eq!(cell.skip_count(CacheSkipReason::CredentialBusy), 3);
     }
 
-    /// I14, host side: a cache's cell takes what its scheme's backend
-    /// declares it accepts (a plugin's `accepts`, core's own for http), and
-    /// material of another kind disables the cache at bootstrap, phase
-    /// `Kind`. One row per scheme, each with a misfit and a fit.
+    /// A cache's cell takes what its scheme's backend declares it accepts (a
+    /// plugin's `accepts`, core's own for http). Material of another kind
+    /// disables the cache at bootstrap, phase `Kind`. One row per scheme, each
+    /// with a misfit and a fit.
     #[test]
     fn a_cache_kind_must_fit_its_scheme() {
         use crate::engine::cache_backend_registry::tests::DeclOnly;

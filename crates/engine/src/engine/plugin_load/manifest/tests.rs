@@ -97,9 +97,9 @@ fn manifest_version_read_first() {
     }
 }
 
-/// A released manifest from before the format version, byte for byte: it stays
-/// pinned in workspaces for good, so every later heph reads its name and its
-/// version.
+/// A released manifest from before the format version, byte for byte. It stays
+/// pinned in workspaces for good, so every later heph has to read its name and
+/// its version.
 #[test]
 fn a_released_manifest_from_before_the_protocol_is_named() {
     let released = include_bytes!("testdata/released_before_protocol.json");
@@ -124,7 +124,8 @@ fn a_released_manifest_from_before_the_protocol_is_named() {
     }
 }
 
-/// Of a manifest in that form only the name has to be there.
+/// A manifest with `artifacts` and no format version needs only a name to be
+/// recognized, whatever its other fields hold.
 #[test]
 fn a_manifest_from_before_the_protocol_is_read_for_its_name_alone() {
     let said = |manifest: &str| {
@@ -144,7 +145,7 @@ fn a_manifest_from_before_the_protocol_is_read_for_its_name_alone() {
     ] {
         assert_eq!(said(manifest), before("go"));
     }
-    // No plugin has this name; it is shown all the same, escaped.
+    // No plugin can have this name. The message still shows it, escaped.
     let (is_before, text) = said(r#"{"name": "G\u001b[31m", "artifacts": []}"#);
     assert!(is_before && !text.contains('\u{1b}'), "{text}");
     for manifest in [
@@ -157,8 +158,8 @@ fn a_manifest_from_before_the_protocol_is_read_for_its_name_alone() {
     }
 }
 
-/// The spec's `string_requires_is_built_before`: whatever the string, on the
-/// default host or an entry's own.
+/// Any string as the `requires` of `core.native` marks a plugin from before the
+/// protocol, on the default host or on an entry's own.
 #[test]
 fn a_string_requires_is_from_before_the_protocol() {
     for requires in ["0.28.0", "99.0.0", "wat"] {
@@ -180,7 +181,8 @@ fn a_string_requires_is_from_before_the_protocol() {
             );
         }
     }
-    // It is `core.native` alone that once had a version there.
+    // Only older manifests for `core.native` have a version there. A string is a
+    // valid `requires` for any other host.
     let other = json!({"name": "wasm.module", "requires": "1.0"});
     parse(&with(base(), "/host", other)).expect("another host's own format");
 }
@@ -221,8 +223,8 @@ fn unknown_keys_are_ignored() {
     );
 }
 
-/// A wrong type and a missing field are serde's to word; the message says
-/// where.
+/// serde words the error for a wrong type or a missing field. The message adds
+/// where it is.
 #[test]
 fn known_keys_are_checked() {
     for (manifest, want) in [
@@ -403,7 +405,7 @@ fn startup_asset_missing_variant_at_load() {
             assert_eq!(names, ["lib", "star"]);
         }
     }
-    // Lazy: fails at use, with no version or manifest.
+    // A lazy asset fails at use, with no version or manifest in the message.
     let e = m
         .select_asset("protoc", &Platform::new("linux", "amd64"), &url_base())
         .unwrap_err();
@@ -516,8 +518,8 @@ fn local_assets() {
         let s = m.select_startup(&Platform::host(), &base).unwrap();
         assert_eq!(s[0].label(), format!("asset src ({want})"));
     }
-    // A local path stays inside the manifest's directory (I19), at parse and
-    // if one is resolved unparsed.
+    // A local path stays inside the manifest's directory: parsing refuses any
+    // other, and resolving one that was not parsed does not leave it either.
     for bad in ["", "..", "../b", "a/..", "a/../../b", "./../b", "/", "/abs"] {
         assert_eq!(
             parse_with(&local(bad), ManifestOrigin::Path)
@@ -579,10 +581,10 @@ fn relative_url_in_a_url_manifest() {
         (pinned, "a b.tar", "https://h/rel/v1/a%20b.tar"),
         (pinned, "./@s/a:b.tar", "https://h/rel/v1/@s/a:b.tar"),
         (pinned, "a.tar?sig=x", "https://h/rel/v1/a.tar?sig=x"),
-        // The base's query and fragment are its own.
+        // The asset's url does not get the query and fragment of the base.
         ("https://h/d/p.json?t=/x/y", "a.tar", "https://h/d/a.tar"),
         ("https://h/d/p.json#x/y", "a.tar", "https://h/d/a.tar"),
-        // Its credentials go to its own host alone.
+        // The credentials of the base go only to its own host.
         ("https://u:pw@h/p.json", "a.tar", "https://u:pw@h/a.tar"),
         ("https://u:pw@h/p.json", "//cdn/a.tar", "https://cdn/a.tar"),
         ("https://[::1]:8080/p.json", "a", "https://[::1]:8080/a"),
@@ -612,7 +614,8 @@ fn relative_url_in_a_path_manifest() {
         (plain, "a.tar?x=1", "/repo/dist/a.tar"),
         ("/repo/dev/../dist/p.json", "a.tar", "/repo/dist/a.tar"),
         ("/repo/dev/../p.json", "../a.tar", "/a.tar"),
-        // What a url gives a meaning is part of a directory's name here.
+        // Characters that have a meaning in a url are part of a directory's
+        // name here.
         ("/r e/a%20b?c#d/p.json", "a.tar", "/r e/a%20b?c#d/a.tar"),
         (
             "/repo/\u{e9}/p.json",
@@ -657,8 +660,8 @@ fn absolute_urls() {
     }
 }
 
-/// The message names the asset and never quotes the url: nothing says which
-/// part of it is the secret.
+/// The message names the asset and never quotes the url, because nothing says
+/// which part of a malformed url is the secret.
 #[test]
 fn malformed_urls_are_refused_unquoted() {
     for url in [
@@ -687,7 +690,6 @@ fn malformed_urls_are_refused_unquoted() {
     }
 }
 
-/// What is shown of a url that is fetched.
 #[test]
 fn labels_and_warnings_hide_secrets() {
     let pinned = ManifestBase::Url("https://u:s3cret@h/rel/p.json?t=s3cret".into());
@@ -738,8 +740,8 @@ fn url_checked_on_selected_variant() {
     assert!(m.check_publishable(None).is_err());
 }
 
-/// A mirrored release directory keeps its manifest's bytes: the same parsed
-/// manifest resolves against each base.
+/// A mirror of a release directory has the same manifest bytes, so one parsed
+/// manifest has to resolve against each base.
 #[test]
 fn same_bytes_under_two_bases() {
     let m = parse(&base()).unwrap();
@@ -915,21 +917,22 @@ fn unknown_entry_kind_is_skipped() {
     ] {
         let mut v = base();
         v["entries"]["widgets"] = value.clone();
-        // A near miss of a known key is an unknown one too.
+        // A key that differs from a known one only in case is unknown too.
         v["entries"]["Functions"] = value.clone();
         let m = parse(&v).unwrap_or_else(|e| panic!("{value}: {e}"));
         assert_eq!(m.skipped_entries, ["Functions", "widgets"], "{value}");
         assert_eq!(m.entries, without.entries, "{value}");
         assert_eq!(m.startup_assets(), without.startup_assets(), "{value}");
     }
-    // It hides no error of the others.
+    // A skipped entry does not hide an error in another one.
     let mut v = with(base(), "/entries/widgets", json!("src/w"));
     v["entries"]["functions"] = json!("nope/f");
     assert!(parse(&v).is_err());
 }
 
-/// Whatever form the value of a later key takes, and of an entry's own host too.
-/// Where the host's plugin is does not make two hosts of one.
+/// An unknown key is skipped whatever its value is, in the default host and in
+/// an entry's own host. Two entries on one host that give it different urls
+/// still run on one host.
 #[test]
 fn unknown_host_keys_are_skipped() {
     for value in [json!(null), json!("a"), json!([1, {"name": 2}])] {
@@ -960,7 +963,7 @@ fn unknown_host_keys_are_skipped() {
             ("buildfile.starlark", json!(1))
         );
     }
-    // One that is misspelled is no `requires`.
+    // A misspelled `requires` is skipped, so the host has none.
     let host = json!({"name": "h.d", "require": 1});
     assert_eq!(
         err(&with(base(), "/host", host)),
@@ -968,7 +971,7 @@ fn unknown_host_keys_are_skipped() {
     );
 }
 
-/// Only an address that `add` could take is advised, and no secret of it.
+/// A message advises only a url that `add` could take, without its secrets.
 #[test]
 fn host_urls_are_advice() {
     for (url, want) in [
@@ -1030,7 +1033,8 @@ fn host_names() {
     }
 }
 
-/// Whatever it says, the plugin loads; what is shown stays on one line.
+/// The plugin loads whatever its description says, and the description is shown
+/// on one line.
 #[test]
 fn a_description_is_shown_as_text() {
     let long = "é".repeat(200);
@@ -1051,8 +1055,8 @@ fn a_description_is_shown_as_text() {
     assert_eq!(parse(&base()).expect("none").shown_description(), None);
 }
 
-/// What a host reads is what the manifest has, on the default host and on an
-/// entry's own. Only `null` says nothing, and is refused as such.
+/// A host gets the `requires` exactly as the manifest has it, on the default
+/// host and on an entry's own. Only `null` counts as left out, and is refused.
 #[test]
 fn requires_is_passed_as_it_is() {
     let nested = (0..100).fold(json!(1), |inner, _| json!([inner]));
@@ -1074,7 +1078,7 @@ fn requires_is_passed_as_it_is() {
             assert_eq!(group.host.requires.to_string(), requires.to_string());
         }
     }
-    // As much of it as a manifest can hold.
+    // The largest `requires` that a manifest can hold.
     let empty = with(base(), "/host/requires", json!("")).to_string().len();
     let text = json!("x".repeat(MAX_MANIFEST_BYTES - empty));
     let v = with(base(), "/host/requires", text.clone());
@@ -1090,8 +1094,8 @@ fn requires_is_passed_as_it_is() {
     );
 }
 
-/// Every field that format 1 has, as published: a change that this test needs
-/// shuts out manifests that are out there.
+/// Every field that format 1 has, as published. If a change makes this test
+/// fail, heph can no longer read manifests that are already released.
 #[test]
 fn format_1_is_read_forever() {
     let text = r#"{
@@ -1120,7 +1124,7 @@ fn format_1_is_read_forever() {
         let group = group.expect("the host");
         (group.host.requires.clone(), group.entries.len())
     };
-    // As written: what is in it is the host's to read.
+    // `requires` stays as written, because only the host reads what is in it.
     let native = json!({"protocol": [1, 14], "needs": ["runtime_read"], "later": {"a": 1}});
     assert_eq!(on("core.native"), (native, 8));
     assert_eq!(on("buildfile.starlark"), (json!(1), 1));

@@ -8,14 +8,13 @@ use hmodel::htpkg::PkgBuf;
 use rustc_hash::FxHashSet;
 use std::sync::Arc;
 
-/// Walk the matcher and pick the most specific `Package` / `PackagePrefix`
-/// constraint that any path-to-MatchYes must satisfy. Used to narrow the
-/// `list_packages` scan; the per-addr matcher still runs afterwards, so
-/// over-broad prefixes only cost perf, never correctness.
+/// The most specific `Package` or `PackagePrefix` that every match of the
+/// matcher must satisfy. It narrows the `list_packages` scan. The matcher still
+/// runs on each addr afterwards, so a prefix that is too broad costs only time,
+/// never correctness.
 ///
-/// `And` arms are intersected — pick the longest narrowing arm. `Or` / `Not`
-/// can't be narrowed in general (any arm could match a different prefix),
-/// so they fall back to empty.
+/// For `And`, this is the longest prefix of its arms. `Or` and `Not` give the
+/// empty prefix, because each arm could match a different prefix.
 fn narrowing_prefix(m: &htmatcher::Matcher) -> PkgBuf {
     match m {
         htmatcher::Matcher::Package(p) | htmatcher::Matcher::PackagePrefix(p) => p.clone(),
@@ -31,59 +30,51 @@ fn narrowing_prefix(m: &htmatcher::Matcher) -> PkgBuf {
 }
 
 impl Engine {
-    /// Every package that can hold a match for `m`, deduped, in an order that
-    /// does not depend on the order any provider returned: each provider's block
-    /// is sorted, then the blocks are concatenated in provider-registration
-    /// order.
+    /// Every package that can hold a match for `m`, deduped. The order does not
+    /// depend on the order that a provider returned: each provider's block is
+    /// sorted, then the blocks are joined in provider-registration order.
     ///
-    /// # Scope is the engine's guarantee, not the provider's
+    /// # The engine guarantees the scope, not the provider
     ///
-    /// [`ListPackagesRequest::prefix`] is a *hint*. Honoring it is an
-    /// optimization a provider may skip, and the buildfile provider does skip it
-    /// — one shared workspace walk serves both `list_packages` and the
-    /// `heph.core.packages()` builtin, which needs the whole list. So the prefix
-    /// narrows the *walk* where a provider bothers (plugin-go joins it onto the
-    /// search root), and the matcher narrows the *answer* here, for everyone.
+    /// [`ListPackagesRequest::prefix`] is a *hint*, and a provider may ignore
+    /// it. The buildfile provider does: one shared workspace walk serves both
+    /// `list_packages` and the `heph.core.packages()` builtin, which needs the
+    /// whole list. So the prefix narrows the *walk* of a provider that uses it
+    /// (plugin-go joins it onto the search root), and the matcher narrows the
+    /// *answer* here, for every provider.
     ///
-    /// Leaving the second half to each caller did not hold: `query` and `states`
-    /// re-pruned, `EngineProviderExecutor::states_under` did not — so
-    /// `states_under("some/dir")` probed every package in the workspace, and a
-    /// probe is a whole-package Starlark evaluation. `heph inspect packages
-    /// //foo/...` and `heph tool build-fmt //foo/...` did not re-prune either,
-    /// and answered for the whole workspace. One filter here, at the only place
-    /// that sees both the matcher and the provider answers, is what makes a
-    /// scoped selector cost its scope — and `MatchNo` is the sound half of the
-    /// tri-state (see [`htmatcher::Matcher::matches_pkg`]): every arm that
-    /// cannot decide from the package path alone shrugs, so the filter is
-    /// over-inclusive by construction and can only cost time, never a result.
+    /// The filter is here and not in each caller, because a caller that forgets
+    /// it answers for the whole workspace. For example,
+    /// `EngineProviderExecutor::states_under("some/dir")` would probe every
+    /// package, and a probe is a Starlark evaluation of a whole package. The
+    /// filter drops a package only on `MatchNo` (see
+    /// [`htmatcher::Matcher::matches_pkg`]). A matcher that cannot decide from
+    /// the package path alone keeps the package. So the filter can keep too many
+    /// packages, which costs time, but it never loses a result.
     ///
-    /// The order is load-bearing, not cosmetic. It reaches a def hash by more
-    /// than one route — `query` → `pluginquery`'s `deps` → `plugingroup` folds
-    /// them in order, and `EngineProviderExecutor::states_under` accumulates
-    /// package-major so it also drives `ListRequest::states` order — and it
-    /// reaches the sandbox as list-file line order. A provider is meanwhile free
-    /// to hand back `HashSet` iteration order, i.e. a per-process hash seed.
-    /// In-tree that was a live bug (fixed at the buildfile provider in #218); a
-    /// third-party cdylib provider is outside our reach entirely, so the engine
-    /// enforces rather than documenting a contract it cannot check.
+    /// # The order must be the same on every run
     ///
-    /// Sorted per provider, not globally, because `query` walks `self.providers`
-    /// *inside* its per-package loop: the addr order it produces is
-    /// package-major / provider-minor and so already rests on registration
-    /// order. That order is config-declared and deterministic for a given
-    /// workspace config — the always-on `query` and `fs`, then `plugins:`
-    /// entries in the order written — so a global sort would buy no determinism
-    /// the per-provider sort doesn't already give, while re-interleaving every
-    /// provider's block, re-keying every multi-provider query target for
-    /// nothing. (Reordering `plugins:` therefore re-keys those targets. That is
-    /// a user editing the build, not a per-process seed.)
+    /// The order decides the order of `query`, and so of the `deps` that
+    /// `pluginquery` gives to `plugingroup`. It also decides the order of
+    /// `ListRequest::states`, because `EngineProviderExecutor::states_under`
+    /// collects the states package by package. A provider or a driver can put
+    /// such an order into a def hash. But a provider can return `HashSet`
+    /// iteration order, which changes with the hash seed of each process
+    /// (<https://github.com/hephbuild/heph/pull/218> fixed that in the buildfile
+    /// provider). heph cannot check a third-party provider, so the engine sorts.
     ///
-    /// Deliberately no `debug_assert!` / `warn!` when a provider hands back an
-    /// unsorted list: `plugingo` legitimately returns a pre-order DFS, which is
-    /// deterministic but not lexicographic once a sibling name is a
-    /// punctuation-extended prefix of another (`-` is 0x2D, `/` is 0x2F). So
-    /// sortedness is the wrong predicate; the invariant worth checking is
-    /// *determinism*, which a single (memoized) call cannot observe.
+    /// The sort is per provider, not global. `query` walks the providers
+    /// *inside* its loop over packages, so its order already depends on the
+    /// registration order. That order is fixed by the workspace config: the
+    /// always-on `query` and `fs`, then the `plugins:` entries as written. A
+    /// global sort would mix the blocks of the providers and add no determinism.
+    /// So a user who reorders `plugins:` changes the order here.
+    ///
+    /// There is no `debug_assert!` or `warn!` for a provider that returns an
+    /// unsorted list, because such a list can be correct. `plugingo` returns a
+    /// pre-order DFS. That is deterministic, but not lexicographic when one
+    /// sibling name is another plus punctuation (`-` is 0x2D, `/` is 0x2F). The
+    /// property to check is *determinism*, and one memoized call cannot show it.
     pub async fn packages(
         &self,
         m: &htmatcher::Matcher,
@@ -97,34 +88,32 @@ impl Engine {
     }
 }
 
-/// [`Engine::packages`]' merge: the per-provider blocks deduped across
-/// providers in registration order, minus the packages `m` rejects outright.
+/// The merge of [`Engine::packages`]: the blocks of the providers in
+/// registration order, deduped, without the packages that `m` rejects.
 ///
-/// Split out so a keep-going walk can merge just the providers whose listing
-/// succeeded, in the same order, without [`Engine::packages`] ever answering
-/// with a short list — that one stays all-or-nothing, because `states_under`
-/// reads it and its answer reaches a def hash.
+/// It is a separate function so that a keep-going walk can merge only the
+/// providers whose listing succeeded, in the same order. [`Engine::packages`]
+/// itself must fail when one listing fails and never return an incomplete list,
+/// because `states_under` reads it and its answer can reach a def hash.
 pub(crate) fn merge_packages(
     m: &htmatcher::Matcher,
     per_provider: &[Arc<Vec<String>>],
 ) -> Vec<String> {
     let mut all_packages = Vec::new();
-    // Different providers can list the same package; dedup so callers
-    // (e.g. `query`) don't scan a package more than once. A package listed
-    // by two providers keeps the position of the first one that listed it.
+    // Two providers can list the same package. Dedup, so that callers such as
+    // `query` scan it only once. The package keeps the position that the first
+    // of these providers gave it.
     //
-    // Overlapping the walks in `provider_packages` must not be allowed to
-    // reorder this merge: the fold runs over `per_provider` in
-    // provider-registration order, exactly as the serial loop did,
-    // regardless of which walk finished first.
+    // The walks in `provider_packages` run at the same time, and their finish
+    // order must not change this merge. So the loop goes over `per_provider`,
+    // which is in provider-registration order.
     let mut seen: FxHashSet<&str> = FxHashSet::default();
 
-    // A whole-graph selector rejects nothing, so skip the check rather than
-    // build a `PkgBuf` per package to be told so — `//...` is the single
-    // most common selector and the one with the most packages to say it
-    // about. Every other matcher pays one `PkgBuf` per *unique* package
-    // (after the dedup below), and saves a probe plus a `list` for each one
-    // it rejects.
+    // A whole-graph selector rejects nothing, so skip the check and do not
+    // build a `PkgBuf` per package. `//...` is the most common selector and the
+    // one with the most packages. Every other matcher costs one `PkgBuf` per
+    // *unique* package (after the dedup below), and saves a probe and a `list`
+    // for each package that it rejects.
     let scoped = !m.is_whole_graph();
 
     for pkgs in per_provider {
@@ -144,17 +133,19 @@ pub(crate) fn merge_packages(
 }
 
 impl Engine {
-    /// Each provider's package list for `m`, in provider-registration order:
-    /// the memoized, sorted, deduped blocks [`packages`](Self::packages) merges.
+    /// Each provider's package list for `m`, in provider-registration order.
+    /// These are the memoized, sorted, deduped blocks that
+    /// [`packages`](Self::packages) merges.
     ///
-    /// One entry per provider, each its own `Result`, so a caller that can do
-    /// without one provider's packages is not forced to lose the others. The
-    /// cells are the ones `packages` reads, keyed by provider and narrowing
-    /// prefix, so asking twice in one request walks the workspace once.
+    /// Each provider has its own `Result`, so a caller that can work without one
+    /// provider's packages still gets the others. The memoizer key is the
+    /// provider and the narrowing prefix, so two calls in one request walk the
+    /// workspace once.
     ///
-    /// The blocks are not filtered by `m`: a block may hold packages the
-    /// matcher rejects (the prefix is only a hint to the provider). Each block
-    /// is sorted byte-lexicographically, so membership is a binary search.
+    /// The blocks are not filtered by `m`. A block may hold packages that the
+    /// matcher rejects, because the prefix is only a hint to the provider. Each
+    /// block is sorted byte-lexicographically, so a caller can use a binary
+    /// search on it.
     pub(crate) async fn provider_packages(
         &self,
         m: &htmatcher::Matcher,
@@ -162,19 +153,18 @@ impl Engine {
     ) -> Vec<anyhow::Result<Arc<Vec<String>>>> {
         let prefix = narrowing_prefix(m);
 
-        // Each provider's `list_packages` is an independent workspace walk — the
-        // buildfile provider's recursive BUILD-file scan and the go provider's
-        // `collect_go_packages` cover the same tree and never touched the same
-        // state, yet ran one after the other. Overlap them: the walks are the
-        // producer for the whole pipeline, so their latency is on the critical
-        // path of every `query` / `validate` / `labels` / `revdeps`.
+        // The walks of the providers run at the same time. Each `list_packages`
+        // is an independent workspace walk: the buildfile provider's scan for
+        // BUILD files and the go provider's `collect_go_packages` cover the same
+        // tree and share no state. Every `query`, `validate`, `labels` and
+        // `revdeps` waits for all of them.
         //
         // `join_all`, not `try_join_all`: the walks are few (one per registered
-        // provider) and already running, so short-circuiting saves nothing — and
-        // `try_join_all` would return whichever walk failed *first in time*,
-        // making "which provider does heph blame" a race on a flaky mount. The
-        // serial loop always blamed the earliest-registered failing provider;
-        // taking the lowest-index error in `packages` keeps that.
+        // provider) and already running, so an early return saves nothing.
+        // `try_join_all` would return the walk that failed *first in time*, so
+        // on an unreliable mount the provider that heph blames would vary.
+        // `packages` takes the error with the lowest index, so it always blames
+        // the failing provider that was registered first.
         futures::future::join_all(self.providers.iter().map(|provider| {
             let req = ListPackagesRequest {
                 prefix: prefix.clone(),
@@ -197,34 +187,30 @@ impl Engine {
                             for res in it {
                                 pkgs.push(res?.pkg.into_string());
                             }
-                            // Canonicalize the provider's block rather than
-                            // trusting it to be ordered — see `packages`'
-                            // docs for why the order matters and why the
-                            // sort is per provider. Inside the memoizer, so
-                            // it is paid once per (provider, prefix) per
-                            // request, not once per call.
+                            // Sort the provider's block, because a provider
+                            // can return any order. The docs of `packages` say
+                            // why the order matters and why the sort is per
+                            // provider. The sort is inside the memoizer, so it
+                            // runs once per (provider, prefix) per request.
                             //
-                            // This is the canonical package ordering for the
-                            // whole engine, and it must stay a
-                            // byte-lexicographic `String` compare. A
-                            // collation-aware or case-folding comparator
-                            // would make `LC_COLLATE` an undeclared hash
-                            // input: two machines would order the same tree
-                            // differently and could never share a
-                            // remote-cache entry for a query-backed target.
+                            // The whole engine uses this package order. It must
+                            // stay a byte-lexicographic `String` compare. A
+                            // compare that uses the locale or folds case would
+                            // make `LC_COLLATE` an undeclared input: two
+                            // machines would order the same tree differently,
+                            // and could not share a remote-cache entry whose
+                            // key depends on the order.
                             //
-                            // `dedup` is free once sorted (adjacent, no
-                            // hashing) and shrinks the `Arc<Vec<String>>`
-                            // shared for the rest of the request. The
-                            // cross-provider dedup in `packages` needs its own
-                            // set: `Vec::dedup` only collapses adjacent
-                            // equals, and the blocks are memoized apart.
+                            // `dedup` costs little on a sorted list, and makes
+                            // the `Arc<Vec<String>>` smaller for the rest of
+                            // the request. The merge across providers still
+                            // needs its own set: `Vec::dedup` only removes
+                            // adjacent equals, and the blocks are memoized
+                            // separately.
                             //
-                            // The sort lives inside the per-provider
-                            // memoizer cell, which is also why overlapping
-                            // the walks cannot disturb it: each block is
-                            // canonicalized by its own future, and the merge
-                            // in `packages` re-imposes registration order.
+                            // The walks run at the same time, but each block is
+                            // sorted by its own future, and the merge in
+                            // `packages` uses registration order.
                             pkgs.sort_unstable();
                             pkgs.dedup();
                             Ok(Arc::new(pkgs))
@@ -258,10 +244,10 @@ mod tests {
     /// Fake provider: a name plus the exact package sequence it lists.
     ///
     /// `rotating` makes it rotate that sequence by one more position on every
-    /// call — a deterministic stand-in for a provider whose order is not stable
-    /// between calls (`HashSet` iteration order being the real-world shape).
-    /// `calls` is shared with the test so it can assert the provider really was
-    /// re-asked, rather than trusting the memoizer to be per-request.
+    /// call. That is a deterministic model of a provider whose order changes
+    /// between calls, such as one that returns `HashSet` iteration order.
+    /// `calls` is shared with the test, so that the test can assert that the
+    /// provider was asked again and the memoizer did not answer.
     struct ListsPkgs {
         name: &'static str,
         pkgs: &'static [&'static str],
@@ -391,8 +377,8 @@ mod tests {
             .await?;
 
         // The always-on built-in `fs` provider also advertises its `@heph/fs`
-        // package; it sorts first because it is registered before `p1`/`p2`.
-        // `foo` still appears exactly once despite four listings across providers.
+        // package. It comes first because it is registered before `p1` and `p2`.
+        // `foo` appears once, although the providers list it four times.
         assert_eq!(pkgs, vec!["@heph/fs".to_string(), "foo".to_string()]);
         Ok(())
     }
@@ -404,22 +390,15 @@ mod tests {
         })
     }
 
-    /// Supersedes `packages_preserves_each_providers_listing_order`, which
-    /// asserted the opposite: that the engine imposes no order and hands a
-    /// provider's sequence through verbatim. That was only safe while every
-    /// provider honored a *documented* ordering contract — which a third-party
-    /// cdylib provider is under no obligation to do, and which the in-tree
-    /// buildfile provider itself violated until #218. The engine now sorts each
-    /// provider's block, so the output no longer depends on it.
-    ///
-    /// The order is not cosmetic: it reaches a def hash through `query` →
-    /// `pluginquery`'s `deps` → `plugingroup`, which folds `deps` in order, and
-    /// the sandbox's list-file line order.
+    /// The engine sorts each provider's block, so the output does not depend on
+    /// the order that the provider returned. heph cannot make a third-party
+    /// provider return a stable order, and [`Engine::packages`] says what
+    /// depends on it.
     #[tokio::test]
     async fn packages_sorts_each_providers_listing() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
         let mut engine = engine_with_builtins(&root)?;
-        // Deliberately reverse-sorted: the engine must impose its own order.
+        // Sorted in reverse, so that only the engine's sort can pass the test.
         engine.register_provider(move |_| {
             Box::new(ListsPkgs::new("p1", &["zeta", "mid", "alpha"]))
         })?;
@@ -431,20 +410,17 @@ mod tests {
             .packages(&Matcher::PackagePrefix(pkg("")), &rs)
             .await?;
 
-        // `@heph/fs` from the always-on built-in provider, registered first;
-        // then p1's block sorted; then p2's only new package. Note `beta` lands
-        // *after* `zeta`: the result is deliberately not one global sort. The
-        // per-package loop in `query` already walks providers in registration
-        // order, so sorting globally would re-interleave every provider's block
-        // — re-keying every multi-provider query target — for no determinism
-        // that sorting per provider doesn't already give.
+        // First `@heph/fs`, from the always-on built-in provider, which is
+        // registered first. Then p1's block, sorted. Then p2's only new package.
+        // `beta` comes *after* `zeta`, because the result is not one global
+        // sort. A global sort would mix the blocks of the providers and add no
+        // determinism.
         assert_eq!(pkgs, vec!["@heph/fs", "alpha", "mid", "zeta", "beta"]);
         Ok(())
     }
 
-    /// Two engines given the same packages in different listing orders must
-    /// produce byte-identical output. This is the property a documented contract
-    /// could not enforce: a provider is free to return anything.
+    /// Two engines whose providers list the same packages in different orders
+    /// must return the same list.
     #[tokio::test]
     async fn packages_order_is_independent_of_how_a_provider_lists() -> anyhow::Result<()> {
         async fn run(
@@ -467,12 +443,12 @@ mod tests {
             run(&["zeta", "mid", "delta", "alpha"], &["mid", "beta"]).await?,
             expected
         );
-        // Shuffled, and the shared package listed from the other side first.
+        // Shuffled, and `p2` lists the shared package last.
         assert_eq!(
             run(&["mid", "alpha", "zeta", "delta"], &["beta", "mid"]).await?,
             expected
         );
-        // Already sorted — the compliant provider's result is unchanged.
+        // Already sorted: the result is the same.
         assert_eq!(
             run(&["alpha", "delta", "mid", "zeta"], &["beta", "mid"]).await?,
             expected
@@ -480,14 +456,15 @@ mod tests {
         Ok(())
     }
 
-    /// A provider whose order drifts between calls — the shape of the #218 bug,
-    /// where `HashSet` iteration order made the same tree list differently on
-    /// every run — must not make the engine's output drift with it. A fresh
-    /// `RequestState` per iteration bypasses the per-request memoizer, so the
-    /// provider really is re-asked and really does return a different order each
-    /// time. The call count is asserted, not assumed: if `mem_packages` ever
-    /// became engine-level, the loop would collapse to one call at rotation 0 and
-    /// this would silently degrade into a copy of the test above.
+    /// A provider whose order changes between calls must not change the engine's
+    /// output. A provider that returns `HashSet` iteration order does this: the
+    /// same tree lists differently on every run
+    /// (<https://github.com/hephbuild/heph/pull/218>).
+    ///
+    /// Each iteration has a new `RequestState`, because the memoizer is per
+    /// request. So the provider is asked again and returns another order. The
+    /// test asserts the call count. If `mem_packages` were per engine, the loop
+    /// would make one call, and the test would check no more than the one above.
     #[tokio::test]
     async fn packages_is_stable_across_requests_when_a_provider_reorders() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -513,9 +490,9 @@ mod tests {
         Ok(())
     }
 
-    /// A provider whose `list_packages` is a slow workspace walk. Records how
-    /// many walks were in flight at once, so a test can tell an overlapped fan-out
-    /// from a serial loop without relying on wall-clock alone.
+    /// A provider whose `list_packages` is a slow workspace walk. It records how
+    /// many walks run at once, so that a test can distinguish parallel walks from
+    /// a serial loop without the wall-clock time alone.
     struct SlowWalk {
         name: &'static str,
         pkgs: &'static [&'static str],
@@ -605,18 +582,15 @@ mod tests {
         }
     }
 
-    /// Each provider's `list_packages` is an independent workspace walk (the
-    /// buildfile BUILD-file scan and the go `collect_go_packages` scan cover the
-    /// same tree). They used to run strictly one after another, so their
-    /// latencies added; now they overlap.
+    /// The workspace walks of the providers run at the same time. In a serial
+    /// loop, their times would add up.
     ///
-    /// Asserted on observed concurrency rather than only wall-clock: a serial
-    /// loop can never put two walks in flight at once, whatever the machine.
+    /// The test asserts how many walks ran at once, and not only the wall-clock
+    /// time: a serial loop never runs two at once, on any machine.
     ///
-    /// The blocks are deliberately unsorted, so this also pins the composition
-    /// with #230's per-provider sort: the sort lives inside the memoizer cell
-    /// and must survive the fan-out, while the merge across blocks must stay in
-    /// registration order rather than becoming one global sort.
+    /// The blocks are unsorted, so this also checks the order. Each provider's
+    /// block must be sorted, and the merge must stay in registration order and
+    /// not become one global sort.
     #[tokio::test]
     async fn packages_overlaps_the_provider_walks() -> anyhow::Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -661,23 +635,20 @@ mod tests {
             elapsed < delay * 3,
             "three overlapped {delay:?} walks must beat three serial ones, took {elapsed:?}"
         );
-        // Each block sorted (`alpha` before `zeta`, whichever walk finished
-        // first), blocks concatenated in registration order (`mid` and `beta`
-        // land *after* `zeta`, so this is not one global sort). That composite
-        // is the order that reaches a def hash.
+        // Each block is sorted: `alpha` before `zeta`, whichever walk finished
+        // first. The blocks are joined in registration order: `mid` and `beta`
+        // come *after* `zeta`, so this is not one global sort.
         assert_eq!(pkgs, vec!["@heph/fs", "alpha", "zeta", "mid", "beta"]);
         Ok(())
     }
 
-    /// The listing is scoped by the *matcher*, not by whether the provider
-    /// honored `ListPackagesRequest::prefix` — `ListsPkgs` ignores it, exactly
-    /// like the buildfile provider (one shared workspace walk also serves
-    /// `heph.core.packages()`).
+    /// The *matcher* limits the listing, even when the provider ignores
+    /// `ListPackagesRequest::prefix`. `ListsPkgs` ignores it, as the buildfile
+    /// provider does.
     ///
-    /// Without this, every consumer had to re-prune, and the ones that forgot
-    /// answered for the whole workspace: `states_under("foo")` probed — i.e.
-    /// Starlark-evaluated — every package in the tree, and `heph inspect
-    /// packages //foo/...` printed all of them.
+    /// Without this, a caller that does not filter answers for the whole
+    /// workspace: `states_under("foo")` evaluates every package in the tree, and
+    /// `heph inspect packages //foo/...` prints all of them.
     #[tokio::test]
     async fn packages_scopes_the_listing_to_the_matcher() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -696,15 +667,15 @@ mod tests {
             .await?;
 
         // `foobar` is not under `foo`: the prefix is a package prefix, not a
-        // string one. The built-in `fs` provider's `@heph/fs` is dropped too —
-        // it is out of scope like any other package.
+        // string prefix. The built-in `fs` provider's `@heph/fs` is not under
+        // `foo` either.
         assert_eq!(pkgs, vec!["foo".to_string(), "foo/deep".to_string()]);
         Ok(())
     }
 
-    /// The shape `heph run <label> //some/dir/...` parses to. The label arm can
-    /// never prune on a package path, but it must not *widen* the scan either:
-    /// `And` intersects, so the package arm still decides.
+    /// This is the matcher of `heph run <label> //some/dir/...`. The label arm
+    /// cannot reject a package from its path, but it must not *widen* the scan
+    /// either: in an `And`, the package arm still decides.
     #[tokio::test]
     async fn packages_scope_survives_an_unprunable_and_arm() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -728,9 +699,8 @@ mod tests {
         Ok(())
     }
 
-    /// The other half of the same prune: an arm that cannot decide from the
-    /// package path shrugs, and a shrug keeps the package. Over-inclusive costs
-    /// time; dropping a package here would lose results outright.
+    /// A matcher that cannot decide from the package path keeps the package. An
+    /// extra package costs time, but a dropped one would lose results.
     #[tokio::test]
     async fn packages_keeps_everything_for_an_unprunable_matcher() -> anyhow::Result<()> {
         let root = tempfile::tempdir()?;
@@ -801,7 +771,7 @@ mod tests {
 
     #[test]
     fn or_returns_empty() {
-        // Or arms could each match different prefixes; can't narrow safely.
+        // Each arm of an `Or` could match a different prefix.
         let m = Matcher::Or(vec![
             Matcher::Package(pkg("foo")),
             Matcher::Package(pkg("bar")),

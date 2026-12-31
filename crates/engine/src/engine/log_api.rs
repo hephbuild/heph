@@ -1,33 +1,33 @@
 //! The log API: a target's log, by address.
 //!
 //! A log is reached by address, never by a path. The API reads whichever of
-//! these is newest (spec "Where a log comes from"):
+//! these is newest:
 //!
-//! - **a run going on**: its live file, `<home>/runs/<engine-id>/<n>.log`,
-//!   found in this engine's own [`LiveRuns`] or, for another heph on the same
-//!   workspace, through a [`LiveRunLogLocator`] (the session records, which
-//!   the engine cannot read itself); a running run is always the newest.
-//!   One that has written nothing has no file, and is [`NoOutputYet`]:
-//!   this engine knows its own from the moment its log is made, with or
-//!   without a session;
-//! - **a `cache = false` success**: its live file, kept until its heph exits;
-//! - **a failure**: the failure slot's `log.txt`;
+//! - **a run going on**: its live file, `<home>/runs/<engine-id>/<n>.log`.
+//!   This engine's own runs are in [`LiveRuns`]. The runs of another heph on
+//!   the same workspace come through a [`LiveRunLogLocator`], which reads the
+//!   session records that the engine cannot read itself. A running run is
+//!   always the newest. One that has written nothing has no file, and is
+//!   [`NoOutputYet`]. This engine knows its own run from the moment its log
+//!   is made, with or without a session.
+//! - **a `cache = false` success**: its live file, kept until its heph exits.
+//! - **a failure**: the failure slot's `log.txt`.
 //! - **a success or a local hit**: the cache entry's `Log` artifact, a tar of
-//!   one file in seekable zstd, read through the seek table, so a tail
-//!   decodes about one frame;
+//!   one file in seekable zstd. It is read through the seek table, so a tail
+//!   decodes about one frame.
 //! - **a remote hit**: the same artifact, fetched on demand, once, into the
-//!   local entry ([`Engine::open_log`] with `fetch_remote`), under the shared
-//!   read lock, only after the remote manifest is checked against the local
-//!   mirrored one.
+//!   local entry ([`Engine::open_log`] with `fetch_remote`). The fetch holds
+//!   the shared read lock, and first checks the remote manifest against the
+//!   local mirrored one.
 //!
 //! Among the finished ones, the newest by time wins.
 //!
-//! **Reading never builds** (I10): no resolve, no hash, no exclusive lock, no
-//! run. The only lock taken is a remote fetch's shared read lock on the
-//! revision. Nothing here reaches a hash (I6).
+//! **Reading never builds**: no resolve, no hash, no exclusive lock, no run.
+//! The only lock taken is a remote fetch's shared read lock on the revision.
+//! Nothing here reaches a hash.
 //!
-//! **Blocking.** [`OpenLog`]'s reads and [`LogFollower::poll`] do file IO;
-//! call them through `hcore::blocking`, off the render task.
+//! **Blocking.** [`OpenLog`]'s reads and [`LogFollower::poll`] do file IO.
+//! Call them through `hcore::blocking`, off the render task.
 
 use crate::engine::Engine;
 use crate::engine::cache_codec;
@@ -56,11 +56,11 @@ const CHUNK: usize = 64 * 1024;
 /// How often a follower asks the locator, or looks at the stored sources,
 /// while it waits: each costs reading files.
 const RECHECK: Duration = Duration::from_millis(250);
-/// How long a follow waiting on a run that does not stream its log looks
-/// for its stored log once the run is over, before ending with none. The
-/// session says the run is over once its result is (`ResultEnd`), after the
-/// store; the store's sqlite write can still be queued then, unseen by
-/// another heph, for a moment.
+/// How long a follow keeps looking for the stored log of a run that does not
+/// stream its log, once that run is over. After this it ends with no log.
+/// The session says the run is over at its `ResultEnd`, which comes after the
+/// store. The store's sqlite write can still be queued then, so another heph
+/// does not see it for a moment.
 const NOT_STREAMED_SETTLE: Duration = Duration::from_secs(2);
 /// Largest stored blob read into memory when its backend has no seekable
 /// reader (a blob under the spill threshold, held in sqlite).
@@ -69,9 +69,9 @@ const IN_MEMORY_MAX: u64 = 64 << 20;
 /// Where a log was read from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LogSource {
-    /// A run's live file. `running` while the run goes on; a finished one is
-    /// a `cache = false` success's kept file. `session` names the other
-    /// heph's session it was found through, `None` for this engine's own.
+    /// A run's live file. `running` is true while the run goes on; a finished
+    /// one is the kept file of a `cache = false` success. `session` names the
+    /// other heph's session it was found through, `None` for this engine's own.
     Live {
         running: bool,
         session: Option<String>,
@@ -109,9 +109,9 @@ pub struct LogUnavailable {
 pub struct LogOptions {
     /// Finds runs going on in other hephs on this workspace.
     pub locator: Option<Arc<dyn LiveRunLogLocator>>,
-    /// Fetch a remote hit's log into the local entry. Only a reader that
-    /// shows a log asks for it; a list's last-line column never does. Only
-    /// such a reader waits, on a miss, for queued cache writes to commit.
+    /// Fetch a remote hit's log into the local entry, and on a miss wait for
+    /// queued cache writes to commit. Only a reader that shows a log sets it;
+    /// a list's last-line column never does.
     pub fetch_remote: bool,
     /// Only the log of the run at this input hash (`heph log --current`):
     /// every source at another hash is passed over, however new.
@@ -211,10 +211,11 @@ fn running_where(session: Option<&str>) -> String {
 /// ends instead of streaming it, no byte of it has arrived, and nothing
 /// stored is newer. The UI says "this target's driver does not stream its
 /// log".
-/// Outranks [`NoOutputYet`]: such a run is started too. For another
-/// session's run, only when no hashin was asked for, since the run's start
-/// does not say which hashin it runs. Only [`Engine::open_log`] returns it: a
-/// follow waits for the run instead.
+///
+/// It outranks [`NoOutputYet`], since such a run is started too. For another
+/// session's run it is returned only when no hashin was asked for, since the
+/// run's start does not say which hashin it runs. Only [`Engine::open_log`]
+/// returns it: a follow waits for the run instead.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "no live log; the run {} is on a driver that does not stream its log",
@@ -227,9 +228,9 @@ pub struct LogNotStreamed {
 
 /// A finished log the API could read, before it is opened.
 enum Stored {
-    /// A finished live file (a `cache = false` success's), opened when it
-    /// was found: the file of a run whose entry is being written is
-    /// unlinked a moment later, and the open file still reads.
+    /// The finished live file of a `cache = false` success, opened when it
+    /// was found. The file of a run whose entry is being written is unlinked
+    /// a moment later, and an open file can still be read then.
     Retained(LiveRun, File),
     Slot(failure_slot::SlotManifest),
     Cache {
@@ -298,14 +299,9 @@ enum Latest {
 }
 
 impl Engine {
-    /// `addr`'s newest log, opened. `Ok(None)` when heph holds none for it;
-    /// [`LogUnavailable`] when one exists but cannot be read.
-    ///
-    /// Never builds. A remote hit's log is fetched only when `fetch_remote`
-    /// is set, and then once: the next open reads the local copy.
-    /// Whether `heph log <addr>` would find a log for `addr`: the log API
-    /// over local sources, never fetching, with a remote hit's log (which
-    /// `heph log` fetches) counted. What a failure's `log:` row is decided on.
+    /// Whether `heph log <addr>` would find a log for `addr`. It decides
+    /// whether a failure gets a `log:` row. It never fetches: a remote hit's
+    /// log counts as found, since `heph log` fetches it.
     pub async fn log_readable(self: &Arc<Self>, addr: &Addr) -> bool {
         match self.open_log(addr, &LogOptions::default()).await {
             Ok(found) => found.is_some(),
@@ -315,6 +311,11 @@ impl Engine {
         }
     }
 
+    /// `addr`'s newest log, opened. `Ok(None)` when heph holds none for it;
+    /// [`LogUnavailable`] when one exists but cannot be read.
+    ///
+    /// Never builds. A remote hit's log is fetched only when `fetch_remote`
+    /// is set, and then once: the next open reads the local copy.
     pub async fn open_log(
         self: &Arc<Self>,
         addr: &Addr,
@@ -324,12 +325,12 @@ impl Engine {
         if matches!(latest, Latest::None) && opts.fetch_remote {
             // A remote hit's mirrored manifest is a queued write until the
             // sqlite writer commits it, and the cache listing does not wait
-            // on that queue: an open right after the hit found nothing. On
-            // the miss path only, let what is queued commit and look again.
-            // Only for a reader that shows a log (`fetch_remote`): the
-            // last-line column opens every visible row with no log, and
-            // waiting there on every queued write in a busy build stalls it;
-            // it looks again on its next pass anyway.
+            // on that queue. Without this wait, an open right after the hit
+            // finds nothing.
+            // Only a reader that shows a log (`fetch_remote`) waits. The
+            // last-line column opens every visible row with no log, so in a
+            // busy build waiting on every queued write would stall it. It
+            // looks again on its next pass anyway.
             self.sqlite_writes.drain_queued_writes().await;
             latest = self.latest_log_blocking(addr, opts).await?;
         }
@@ -358,14 +359,16 @@ impl Engine {
         }
     }
 
-    /// Follow `addr`'s log: the run going on, from its first byte, to its
-    /// end. When none is going on, `wait_for_start` waits for the next one
-    /// (or for a newer finished log to appear); otherwise the newest
-    /// finished log is read through once. `Ok(None)` when there is nothing
-    /// to read and nothing to wait for. A run on a driver that does not
-    /// stream its log is waited on, as a live run is followed, until its log
-    /// is stored ([`LogFollower::not_streamed`] says so meanwhile), or until
-    /// it is over with none stored (cancelled, `cache = false`).
+    /// Follow `addr`'s log: the run going on, from its first byte to its end.
+    ///
+    /// When none is going on, `wait_for_start` waits for the next one, or for
+    /// a newer finished log to appear. Without it, the newest finished log is
+    /// read through once. `Ok(None)` when there is nothing to read and
+    /// nothing to wait for.
+    ///
+    /// A run on a driver that does not stream its log is waited on until its
+    /// log is stored, or until it is over with none stored (cancelled,
+    /// `cache = false`). [`LogFollower::not_streamed`] says so meanwhile.
     pub async fn follow_log(
         self: &Arc<Self>,
         addr: &Addr,
@@ -448,8 +451,8 @@ impl Engine {
         hashin: Option<&str>,
     ) -> anyhow::Result<Latest> {
         let wanted = |h: &str| hashin.is_none_or(|w| w == h);
-        // This engine's own run going on, before its first byte or after:
-        // known in-process, so no session is needed to tell it from a
+        // This engine's own run going on, before its first byte or after. It
+        // is known in-process, so no session is needed to tell it from a
         // target that has not run.
         let started = self
             .run_logs
@@ -478,10 +481,10 @@ impl Engine {
                 retained = Some((run, file));
             }
         }
-        // Going on, its file not created yet (or created a moment ago, and
-        // the next look reads it): newer than anything retained or stored.
-        // A driver that does not stream its log outranks "no output yet":
-        // its bytes come only as the run ends.
+        // The run is going on and its file is not created yet, so it is newer
+        // than anything retained or stored. (If the file was created a moment
+        // ago, the next look reads it.) A driver that does not stream its log
+        // outranks "no output yet": its bytes come only as the run ends.
         if let Some(run) = started {
             if run.not_streamed {
                 return Ok(Latest::NotStreamed {
@@ -670,11 +673,12 @@ impl Engine {
     }
 
     /// Fetch the `Log` blob `name` of `addr`'s remote-mirrored entry into the
-    /// local one, once, under the revision's shared read lock (which keeps
-    /// GC off it), and only when the remote manifest is the one the local
-    /// entry mirrored: a log must never describe another run than the
-    /// outputs held. `Ok(Err(reason))` when it cannot be served; nothing is
-    /// written then.
+    /// local one, once. It holds the revision's shared read lock, so GC cannot
+    /// delete the entry meanwhile.
+    ///
+    /// It fetches only when the remote manifest is the one the local entry
+    /// mirrored: a log must never describe another run than the outputs held.
+    /// `Ok(Err(reason))` when it cannot be served; nothing is written then.
     async fn fetch_remote_log(
         self: &Arc<Self>,
         addr: &Addr,
@@ -732,17 +736,17 @@ impl Engine {
 }
 
 /// Whether a run that started at `start_ms` on a driver that does not stream
-/// its log is the answer over the newest stored log, stamped `stored_ms`. A
-/// stored log from the same millisecond is an older run's (this run stores its
-/// log only when it ends, after its start), so the start wins the tie; only a
-/// strictly newer stored log outranks it.
+/// its log is the answer over the newest stored log, stamped `stored_ms`. Only
+/// a strictly newer stored log outranks the start. One from the same
+/// millisecond belongs to an older run, since this run stores its log only
+/// when it ends.
 fn start_outranks(stored_ms: Option<u64>, start_ms: u64) -> bool {
     stored_ms.is_none_or(|stored| stored <= start_ms)
 }
 
-/// Whether a local manifest and a remote one describe the same revision:
-/// target, input hash and every artifact's content in order, however each names
-/// its blobs ([`same_artifact`]) and whenever each was written.
+/// Whether a local manifest and a remote one describe the same revision: the
+/// same target, input hash and content of every artifact, in order. How each
+/// names its blobs ([`same_artifact`]) and when each was written do not count.
 fn same_revision(local: &Manifest, remote: &RemoteManifest) -> bool {
     local.target == remote.target
         && local.hashin == remote.hashin
@@ -875,13 +879,13 @@ pub enum FollowStep {
 
 enum Follow {
     /// No run going on when following began, and none since. `baseline` is
-    /// the newest finished log then: a newer one means a run came and went
-    /// between two polls.
+    /// the time of the newest finished log then. A newer one means that a run
+    /// started and ended between two polls.
     Waiting {
         baseline: Option<u64>,
         /// Waiting on a run going on, in this engine or another session,
-        /// that has written nothing yet: when it ends without a byte, so
-        /// does the follow.
+        /// that has written nothing yet. When it ends without a byte, the
+        /// follow ends too.
         started: Option<NoOutputYet>,
         /// Waiting on a run, in this engine or another session, on a driver
         /// that does not stream its log (`baseline` is then its start).
@@ -896,10 +900,11 @@ enum Follow {
 }
 
 /// A log being followed: [`Engine::follow_log`]. Each [`poll`](Self::poll)
-/// returns what is new; a run's bytes end where the run ends, and once its
-/// live file is gone the follower goes on in what replaced it (the cache
-/// entry's `Log`, the failure slot), found by the run's input hash, from the
-/// byte it had reached: no gap, no repeated byte.
+/// returns what is new, and the log ends where the run ends.
+///
+/// Once the run's live file is gone, the follower goes on in what replaced it:
+/// the cache entry's `Log` or the failure slot, found by the run's input hash.
+/// It continues from the byte it had reached: no gap, no repeated byte.
 pub struct LogFollower {
     engine: Arc<Engine>,
     addr: Addr,
@@ -975,7 +980,7 @@ impl LogFollower {
                         Latest::Running(run) => Follow::Live(run),
                         Latest::Stored(s) if baseline.is_none_or(|b| s.at_unix_ms() > b) => {
                             // A cache entry whose log is not on disk is a
-                            // remote hit's: it never becomes local by
+                            // remote hit's. Its log never becomes local by
                             // itself, so it is fetched or refused, never
                             // waited on.
                             let entry = match &s {
@@ -998,10 +1003,10 @@ impl LogFollower {
                             return Ok(FollowStep::Idle);
                         }
                         // The run waited on is over (its result ended, or its
-                        // session did) and no newer log is stored: once the
-                        // store's write has had time to land, none will be (a
-                        // cancelled run, a `cache = false` success). The
-                        // follow ends, as a streamed run's does.
+                        // session did) and no newer log is stored. Once the
+                        // store's write has had time to commit, none will be:
+                        // the run was cancelled, or is a `cache = false`
+                        // success. The follow then ends.
                         _ if waits_on_run => {
                             let since = over_since.unwrap_or_else(Instant::now);
                             if since.elapsed() < NOT_STREAMED_SETTLE {
@@ -1028,8 +1033,8 @@ impl LogFollower {
                     if !self.live_ended()? {
                         return Ok(FollowStep::Idle);
                     }
-                    // Ended, seen before this final read: what it returns is
-                    // the rest of the file.
+                    // The end was seen before this final read, so the read
+                    // returns the rest of the file.
                     let Follow::Live(run) = &mut self.state else {
                         continue;
                     };
@@ -1037,12 +1042,12 @@ impl LogFollower {
                     run.file
                         .read_to_end(&mut rest)
                         .with_context(|| format!("reading the live log of {}", self.addr))?;
-                    // This engine's run whose returned log was renamed over
-                    // the streamed one: the file read is one whole log,
-                    // either of them, and continuing in the entry from its
-                    // offset would splice the two. A run gone from memory
-                    // is done too: past `ended`, the file read here is the
-                    // one its entry or slot copied.
+                    // When the returned log of this engine's run was renamed
+                    // over the streamed one, the file read is one of the two,
+                    // whole. Continuing in the entry from its offset would
+                    // join parts of both. A run gone from memory is done too:
+                    // past `ended`, the file read here is the one its entry
+                    // or slot copied.
                     let whole = matches!(&run.end,
                         LiveEnd::InProcess(log) if log.upgrade().is_none_or(|log| log.replaced()));
                     let hashin = run.hashin.clone();
@@ -1140,14 +1145,15 @@ impl LogFollower {
             LiveEnd::InProcess(log) => Ok(log.upgrade().is_none_or(|log| log.ended())),
             LiveEnd::Located { file, .. } => {
                 use std::os::unix::fs::MetadataExt as _;
-                // Unlinked once what replaces it is in place. Across
-                // processes, a driver's returned log renamed over the
-                // streamed one drops this inode's nlink to 0 as well: the
+                // The file is unlinked once what replaces it is in place.
+                //
+                // A known limitation: a driver's returned log renamed over
+                // the streamed one also drops this inode's nlink to 0. The
                 // follower then goes on in the cache entry from its offset,
-                // which can splice the streamed head onto the imported rest.
-                // Accepted: it takes a driver that both streams and returns
-                // a log, followed from another heph, and the entry
-                // holds the whole imported log.
+                // and can join the start of the streamed log to the rest of
+                // the returned one. It takes a driver that both streams and
+                // returns a log, followed from another heph, and the entry
+                // still holds the whole returned log.
                 if run.file.metadata()?.nlink() == 0 {
                     return Ok(true);
                 }
@@ -1158,8 +1164,8 @@ impl LogFollower {
                 let Some(locator) = &self.locator else {
                     return Ok(false);
                 };
-                // Its end recorded, a newer run of the addr, or its session
-                // gone: this run is over.
+                // This run is over when its end is recorded, the addr has a
+                // newer run, or its session is gone.
                 Ok(!matches!(
                     locator.locate(&self.engine.home, &self.addr.format())?,
                     Some(LocatedRunLog::Live { record, .. }) if record.file == file
@@ -1188,8 +1194,9 @@ impl LogFollower {
         }
     }
 
-    /// Once a followed run ended: where its log went, and so how it ended
-    /// (`FailureSlot`: it failed; `Cache`: it succeeded and was cached).
+    /// Once a followed run ended: where its log went, and so how it ended.
+    /// `FailureSlot` means it failed, `Cache` that it succeeded and was cached.
+    ///
     /// `None` while it runs, when the follow never saw a run going on, or
     /// when nothing replaced its live file (an uncached success, a run whose
     /// heph keeps it until it exits).
@@ -1398,12 +1405,11 @@ mod tests {
         }
     }
 
-    /// spec `log_tail_is_bounded`: whatever is asked, a tail returns at most
-    /// [`TAIL_MAX`] bytes, reading only those: a 1 GB (sparse) slot log, and
-    /// a cached `Log` blob of many seekable-zstd frames, of which a tail
-    /// decodes about the frames that hold it, not the log. A blob that does
-    /// not decode is [`LogUnavailable`]. (The second-tail cache is the
-    /// list's, in the UI: I4.)
+    /// Whatever is asked, a tail returns at most [`TAIL_MAX`] bytes and reads
+    /// only those. This holds for a 1 GB (sparse) slot log, and for a cached
+    /// `Log` blob of many seekable-zstd frames, of which a tail decodes about
+    /// the frames that hold it. A blob that does not decode is
+    /// [`LogUnavailable`].
     #[test]
     fn log_tail_is_bounded() {
         let dir = tempfile::tempdir().expect("tempdir");

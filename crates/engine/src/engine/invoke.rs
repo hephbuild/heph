@@ -1,7 +1,7 @@
-//! `Engine::invoke`: how an entrypoint target — one whose def has
+//! `Engine::invoke`: how an entrypoint target runs. An entrypoint is a target
+//! whose def has
 //! [`TargetDef::entrypoint`](crate::engine::driver::targetdef::TargetDef::entrypoint)
-//! set, from `entrypoint = True` on exec/bash or any driver's equivalent —
-//! runs.
+//! set, from `entrypoint = True` on exec/bash or any driver's equivalent.
 //!
 //! An entrypoint is *invoked*, not built: it runs through its driver's
 //! ordinary `run` (or `run_shell`) in its own sandbox, with
@@ -9,17 +9,20 @@
 //! caller's cwd (per [`Workdir`]), environment, args and terminal. It is never
 //! cached and never anyone's input.
 //!
-//! `invoke` resolves the def, refuses undeclared args before any dep builds
-//! (N5), builds the closure through the ordinary `result_addr`, drains the
-//! cache writes those builds queued (E15), asks for the target's `approval` if
-//! it requires one, then runs the shared sandbox block
-//! ([`Engine::run_in_sandbox`]) with an invocation lease (R11, R12).
+//! `invoke` does these steps in order:
 //!
-//! What it deliberately leaves out, against `execute`: the request memoizer
-//! (two calls in one process are two runs), the per-address execute lock, the
-//! worker permit, and every cache write of the entrypoint's own (N1, N10).
-//! The engine installs no signal handler: the caller hands in the relay's
-//! receiver and the dispositions (R9).
+//! 1. It resolves the def, and refuses undeclared args before any dep builds.
+//! 2. It builds the closure through the ordinary `result_addr`, and drains the
+//!    cache writes those builds queued.
+//! 3. It asks for the target's `approval` if it requires one.
+//! 4. It runs the shared sandbox block ([`Engine::run_in_sandbox`]) with an
+//!    invocation lease.
+//!
+//! Unlike `execute`, it does not use the request memoizer (two calls in one
+//! process are two runs), the per-address execute lock or the worker permit,
+//! and it never writes the entrypoint itself to the cache. The engine installs
+//! no signal handler: the caller hands in the relay's receiver and the
+//! dispositions.
 
 use crate::engine::Engine;
 use crate::engine::InteractiveWrapper;
@@ -62,38 +65,36 @@ pub struct InvokeRequest {
     pub env: Vec<(OsString, OsString)>,
     /// `heph run --shell`: the driver's `run_shell` instead of `run`.
     pub shell: bool,
-    /// Signals the caller relays to the tool while it runs (R9). A closed
-    /// channel is "no more signals", never a cancel.
+    /// Signals the caller relays to the tool while it runs. A closed channel
+    /// is "no more signals", never a cancel.
     pub signals: SignalReceiver,
     /// Dispositions the tool gets before it execs: what the caller recorded
     /// at startup.
     pub dispositions: Vec<(Signal, Disposition)>,
     /// The open-file soft limit the tool execs with: what the caller recorded
-    /// at startup, before heph raised its own (R8). `None` leaves heph's.
+    /// at startup, before heph raised its own. `None` leaves heph's.
     pub nofile: Option<u64>,
     /// The signals blocked in the tool at exec: the caller's recorded mask.
     pub blocked: Vec<Signal>,
     /// Wraps the driver's run, as for a build: the CLI pauses its TUI here.
-    /// The streams it hands in are ignored — the tool inherits heph's fds.
+    /// The streams it hands in are ignored: the tool inherits heph's fds.
     pub wrapper: Option<InteractiveWrapper>,
     /// Run once the closure is materialized, right before the driver spawns
-    /// the tool: where the CLI stops treating Ctrl-C as "cancel" (R9).
+    /// the tool: where the CLI stops treating Ctrl-C as "cancel".
     pub handover: Option<Handover>,
     /// Run once the tool has exited, by the driver that reaped it
     /// ([`Foreground::on_exit`]): where the CLI stops reading a signal as the
-    /// user cancelling the tool (R27). A cdylib driver fires it too, through
-    /// the SDK's `RunOutFrame.exited`, which the host reads as it arrives. A
-    /// run that never fires it (one that failed before the tool, or whose
-    /// wait was cancelled) is marked exited by the caller once `invoke`
-    /// returns.
+    /// user cancelling the tool. A loaded plugin's driver fires it too, with
+    /// the protocol's `EventRequest.Exited`. A run that never fires it (one
+    /// that failed before the tool, or whose wait was cancelled) is marked
+    /// exited by the caller once `invoke` returns.
     pub on_exit: Option<ToolExited>,
     /// The ports bound for the target's endpoints, by name: what
-    /// `${endpoint:<name>}` renders in this run. Rides on this run's
-    /// `RunRequest` alone (EP5), never on the request's shared state, so no
-    /// dep sees it.
+    /// `${endpoint:<name>}` renders in this run. Only this run's `RunRequest`
+    /// carries it, never the request's shared state, so no dep sees it.
     pub endpoints: hplugin::driver::EndpointBinding,
     /// `heph run --invocation <ID>`: the sandbox is `id-<ID>` under the
-    /// invocation parent instead of a random name (ED11, EP6).
+    /// invocation parent instead of a random name.
     pub invocation: Option<InvocationId>,
     /// This process's session, written into the ID's lock file for a
     /// refused second owner to name. Never reaches the tool.
@@ -106,8 +107,7 @@ pub struct InvokeRequest {
 
 /// What an invocation bound, as its tool is about to start: the typed form
 /// of the [`InvocationStart`](hcore::events::BuildEventKind::InvocationStart)
-/// event. Runtime-only (EP1): none of it reaches a hash or the target's
-/// identity.
+/// event. Runtime-only: none of it reaches a hash or the target's identity.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvocationStarted {
     /// Every declared endpoint, in name order, at the port this run bound.
@@ -248,7 +248,7 @@ impl std::fmt::Debug for InvokeRequest {
     }
 }
 
-/// How an invocation that got past resolution ended (R4). A failure *before*
+/// How an invocation that got past resolution ended. A failure *before*
 /// the target resolved to an entrypoint is `invoke`'s `Err` instead.
 ///
 /// For the binary: `Exited(Exit::Code(0))` exits 0; any other `Exited`
@@ -267,7 +267,7 @@ pub enum InvokeOutcome {
     Failed(anyhow::Error),
 }
 
-/// An entrypoint named as some target's input (N2).
+/// An entrypoint named as some target's input, which is refused.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "{entrypoint} is an entrypoint (`entrypoint = True`) and cannot be an input{}: an entrypoint runs in \
@@ -305,7 +305,8 @@ impl EntrypointAsInput {
 }
 
 /// An entrypoint reached by a build: a direct `result_addr`, a multi-target
-/// selection, or anything else that would execute it (N2, R14).
+/// selection, or anything else that would execute it. An entrypoint is only
+/// ever invoked, on its own.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "{addr} is an entrypoint (`entrypoint = True`){}: it is invoked on its own with `heph run {addr}`, \
@@ -315,7 +316,7 @@ impl EntrypointAsInput {
 pub struct EntrypointNotBuildable {
     pub addr: Addr,
     /// How many targets the selection that reached it resolved to, once the
-    /// walk knows (R18); `None` for a direct build of the address.
+    /// walk knows; `None` for a direct build of the address.
     pub selected: Option<usize>,
 }
 
@@ -338,7 +339,7 @@ impl EntrypointNotBuildable {
     }
 }
 
-/// Trailing args for an entrypoint that did not declare `args = True` (N5).
+/// Trailing args for an entrypoint that did not declare `args = True`.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "{addr} takes no arguments, but was given {count}. Declare `args = True` on it to pass the \
@@ -350,9 +351,9 @@ pub struct UndeclaredArgs {
 }
 
 /// `--invocation <ID>` naming an ID a live invocation of the same target
-/// holds (EP6): its run, or a dropped run's teardown that has not finished.
-/// Exit 1, like every refusal. The holder is what it wrote into the ID's lock
-/// file, best-effort.
+/// holds: its run, or a dropped run's teardown that has not finished. Exit 1,
+/// like every refusal. The holder's details are read from what it wrote into
+/// the ID's lock file, so they may be missing.
 #[derive(Debug, thiserror::Error)]
 #[error(
     "{addr}: the invocation ID `{invocation}` is in use by a live invocation{}; pick a fresh ID \
@@ -384,10 +385,10 @@ impl InvocationInUse {
 }
 
 /// The failure record of `addr`'s own invocation failing with `e` (an
-/// entrypoint refused before or around its run, e.g. [`InvocationInUse`]):
-/// `addr` is the culprit and the entry, reached from itself, scrubbed of what
-/// the request handed it. For a caller reporting an invocation's own failure
-/// in the shape every other failure takes.
+/// entrypoint refused before or around its run, e.g. [`InvocationInUse`]).
+/// `addr` is the culprit and the entry, reached from itself, and the record is
+/// scrubbed of what the request handed it. A caller uses it to report an
+/// invocation's own failure in the shape every other failure takes.
 pub fn invocation_failure_record(
     rs: &RequestState,
     addr: &Addr,
@@ -421,9 +422,9 @@ fn holder_hint(pid: Option<u32>, session: Option<&str>) -> String {
 
 /// The run's whole binding: the client's ports (`overrides`) over every
 /// declared endpoint's default. Refuses an override naming an endpoint the
-/// target does not declare (listing the ones it does), and two endpoints
-/// ending on one port, whether each got it by override or by default: one
-/// of the two binds would fail inside the target, after the build.
+/// target does not declare, and lists the ones it does. Also refuses two
+/// endpoints on one port, whether each got it by override or by default:
+/// one of the two binds would fail inside the target, after the build.
 fn bind_endpoints(
     addr: &Addr,
     overrides: &hplugin::driver::EndpointBinding,
@@ -620,10 +621,10 @@ impl Engine {
         rs: Arc<RequestState>,
         addr: &Addr,
     ) -> anyhow::Result<ResolvedEntrypoint> {
-        // The entrypoint's own frame never reaches the terminal chokepoint in
-        // `inner_result_addr`: a shell into it is `req.shell`, the driver's
+        // The entrypoint itself never reaches the place in `inner_result_addr`
+        // that opens a shell: a shell into it is `req.shell`, the driver's
         // `run_shell` on the handover's PTY. A `--shell=` naming one of its
-        // deps is entered at the chokepoint, as those deps build below.
+        // deps does open there, as those deps build below.
         rs.track_dep(addr).map_err(anyhow::Error::new)?;
         let rs = rs.with_parent(addr.clone());
 
@@ -647,12 +648,12 @@ impl Engine {
     /// `heph run <addr> --invocation <ID> --prepare`: build everything the
     /// invocation needs, exactly as [`invoke`](Self::invoke) does before it
     /// runs, and say where the run with this ID will put things. Invokes
-    /// nothing: no sandbox, no ID lock (EP6: a live holder of the ID does not
+    /// nothing: no sandbox, no ID lock (so a live holder of the ID does not
     /// refuse it), no scratch guard, no credential.
     ///
-    /// The paths are a function of the home, the address, the
-    /// ID and the `program` deps' declared outputs, through the same
-    /// functions the run's sandbox and the bridge's staging use (ED17).
+    /// The paths are a function of the home, the address, the ID and the
+    /// `program` deps' declared outputs. They come from the same functions
+    /// the run's sandbox and the bridge's staging use, so they agree.
     pub async fn prepare_invocation(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -751,9 +752,9 @@ impl Engine {
     }
 
     /// The checks an invocation makes after its def resolves and before
-    /// anything builds, shared by the run and `--prepare`: a mistyped
-    /// `--dry-run` or `--endpoint` is the caller's to fix, not a run's to
-    /// fail.
+    /// anything builds, shared by the run and `--prepare`. A mistyped
+    /// `--dry-run` or `--endpoint` is the caller's mistake, so it is refused
+    /// before the run starts.
     fn check_invocation(
         &self,
         addr: &Addr,
@@ -772,8 +773,8 @@ impl Engine {
             }
             .into());
         }
-        // Before any dep builds: a mistyped `--endpoint` name or a port two
-        // endpoints would share is the caller's to fix, not a run's to fail.
+        // Before any dep builds: a mistyped `--endpoint` name, or a port two
+        // endpoints would share, is the caller's mistake.
         let declared = spec.meta.as_deref().map_or(&[][..], |m| &m.endpoints[..]);
         let endpoints = bind_endpoints(addr, overrides, declared)?;
         // `<pkg>/__invoke/__target_x/` is also where the build sandbox of
@@ -818,11 +819,11 @@ impl Engine {
         addr: &Addr,
         target: &Arc<crate::engine::driver::targetdef::TargetDef>,
     ) -> anyhow::Result<(Vec<hplugin::driver::RunInput>, LinkedTargetDef)> {
-        // For the closure only: the tool then runs for as long as it likes, and
-        // the reads on its inputs are what keeps them.
+        // Held for the closure only: the tool then runs for as long as it likes,
+        // and the read locks on its inputs keep them.
         let _resolving = self.resolving(rs).await?;
         // The closure. Expanding the inputs is what refuses an entrypoint
-        // among them (N2); linking selects the runtime ones and their outputs.
+        // among them; linking selects the runtime ones and their outputs.
         let expanded = Arc::clone(self)
             .expanded_inputs_for(rs.clone(), addr)
             .await?;
@@ -832,10 +833,10 @@ impl Engine {
 
         // Build everything: the runtime inputs for their artifacts, and every
         // other input (hash-only deps, `${read://…}` producers) because the
-        // invocation depends on them having been built — they are just not
-        // wired in. That includes a `${runtime_read://…}` producer, whose
-        // edge is unhashed: an invocation is never cached, so "built only on
-        // a miss" (I2) does not apply here, and it is outside that rule (D15).
+        // invocation needs them built, although they are not staged. That
+        // includes a `${runtime_read://…}` producer, whose edge is unhashed. A
+        // build runs such a producer only on a cache miss, but an invocation is
+        // never cached, so it always does.
         let fail_fast = rs.fail_fast();
         let hash_only = expanded.iter().filter(|i| !i.runtime).map(|input| {
             enclose::enclose!((Arc::clone(self) => engine, rs) async move {
@@ -847,8 +848,8 @@ impl Engine {
                         &ResultOptions::default(),
                     )
                     .await?;
-                // One with outputs realized its set as it handed them out
-                // (H3); one with support files alone did not.
+                // An input with outputs realized its set when it handed them
+                // out. One with support files alone did not.
                 if !rs.data.realize_sets.is_empty() {
                     let meta = Arc::clone(&engine).meta(rs.clone(), &input.r#ref.r#ref);
                     let set = meta.await?.realize;
@@ -866,11 +867,11 @@ impl Engine {
         hash_only?;
 
         // The process may exit as soon as the tool does, without the teardown
-        // that would otherwise flush what these builds queued: drain it now,
-        // so a cold call leaves its deps cached (E15). The local cache only:
-        // the request's other background work — remote uploads above all,
-        // which can take minutes — runs on beside the tool and is drained as
-        // for any command once it exits, rather than delaying its start.
+        // that would otherwise flush what these builds queued. Drain it here,
+        // so a cold call leaves its deps cached. This drains the local cache
+        // only. The request's other background work, such as remote uploads,
+        // can take minutes: it continues beside the tool and is drained once
+        // the tool exits, as for any command, so it does not delay the start.
         // Cancellable: a Ctrl-C while a slow write commits ends the run here.
         // Biased: a cancel that landed while a dep build was stuck elsewhere
         // wins over a drain that has just become ready.
@@ -910,9 +911,9 @@ impl Engine {
         )?;
         let declared = spec.meta.as_deref().map_or(&[][..], |m| &m.endpoints[..]);
 
-        // A client-named invocation takes its ID before anything builds: a
-        // live holder refuses this run at once, and the lock is then held
-        // through the create and until the tree is gone (EP6).
+        // A client-named invocation takes its ID before anything builds, so a
+        // live holder refuses this run at once. The lock is then held while
+        // the sandbox is created and until its tree is gone.
         let parent = invoke_parent(&self.home, addr);
         let id_lock = match &req.invocation {
             None => None,
@@ -952,8 +953,8 @@ impl Engine {
 
         // Asked before every run, once its deps (which a notice shows) are
         // built, and before the run takes a scratch slot, a credential, a
-        // sandbox or the terminal. The wait is covered as a build's is: the
-        // notice is read from the store while the question is open.
+        // sandbox or the terminal. As for a build, the wait holds the resolution
+        // lock: the notice is read from the store while the question is open.
         if spec.approval.required {
             let _resolving = self.resolving(rs).await?;
             self.gate_approval(rs, spec, &linked)
@@ -991,25 +992,25 @@ impl Engine {
             .await
             .stage(Boundary::ResolveCredentials, addr)?;
         // An invocation looks in no remote cache, but may restore a cold
-        // scratch from one. Before its own credentials, which could lapse
-        // while a fetch builds its tools, and before the scratch slots, which
-        // one of those tools may need.
+        // scratch from one. This comes before its own credentials, which could
+        // lapse while a fetch builds its tools, and before the scratch slots,
+        // which one of those tools may need.
         let remote_scratch = self
             .wants_remote_scratch(rs, addr, &target.inputs, false)
             .await;
         self.bootstrap_cache_credentials(rs, addr, remote_scratch)
             .await?;
-        // Acquired before the sandbox exists, as a build's are; presented
-        // inside it by `run_in_sandbox`. An invocation takes no admission (no
-        // cpu, no `sandbox` slot), so nothing waits between acquiring and
-        // checking: what the check finds is material its source handed back
-        // lapsed, or that lapsed while a later credential was acquired. Its
-        // failure is the invocation's credentials stage, the top of what the
-        // caller prints.
+        // Credentials are acquired before the sandbox exists, as a build's are,
+        // and `run_in_sandbox` presents them inside it. An invocation takes no
+        // admission (no cpu, no `sandbox` slot), so nothing waits between
+        // acquiring and checking. The check finds only material that its source
+        // handed back lapsed, or that lapsed while a later credential was
+        // acquired. Its failure is the invocation's credentials stage, the top
+        // of what the caller prints.
         //
-        // Before the scratch slots, as a build's are: a credential's producer
-        // may need the very slot this invocation declares, and acquiring it
-        // while holding the slot would wait on itself.
+        // They come before the scratch slots, as a build's do: a credential's
+        // producer may need the same slot this invocation declares, and
+        // acquiring it while holding the slot would wait on itself.
         let (credentials, ()) = self
             .acquire_usable(rs, addr, credentials, || async { anyhow::Ok(()) })
             .await?
@@ -1020,9 +1021,9 @@ impl Engine {
             .await
             .stage(Boundary::AcquireScratch, addr)?;
 
-        // The invocation's own sandbox, created exclusively (under its ID's
-        // name when the client gave one); then any sibling a crashed heph
-        // left, swept off the request's path.
+        // Create the invocation's own sandbox exclusively, under its ID's name
+        // when the client gave one. Then sweep any sibling a crashed heph left,
+        // in the background.
         // Plain paths throughout: an invocation never goes through FUSE.
         // A reclaim waiting on a sweeper stops when the request is cancelled.
         let pending = rs.bg_pending();
@@ -1071,7 +1072,7 @@ impl Engine {
             "invoking",
         );
         // The caller's env, then the real root under a name of its own:
-        // `$WORKSPACE_ROOT` is the sandbox's, consistent with `$SRC_x` (R17).
+        // `$WORKSPACE_ROOT` is the sandbox's, consistent with `$SRC_x`.
         let mut base_env = req.env;
         base_env.push((
             OsString::from("HEPH_ROOT"),
@@ -1097,13 +1098,13 @@ impl Engine {
             options = options.with_args(args);
         }
 
-        // This target runs again: its last failure no longer describes it.
-        // Before the run, as a build's is cleared when its next run starts.
+        // This target runs again, so its last failure does not describe it.
+        // Clear it before the run, as a build's is cleared.
         rs.clear_failure(&self.failure_slots, addr).await;
 
-        // What the run bound, said once before the driver runs (EP8): on the
-        // event stream for the session's record, and to the caller's hook for
-        // the lines it prints once its TUI is down.
+        // Report what the run bound, once, before the driver runs: on the event
+        // stream for the session's record, and to the caller's hook for the
+        // lines it prints once its TUI is down.
         let started = InvocationStarted {
             endpoints: bound_endpoints(&endpoints, declared),
             invocation: req.invocation.clone(),
@@ -1137,25 +1138,25 @@ impl Engine {
                     options,
                     allotment: Some(allotment),
                     endpoints,
-                    // An entrypoint's run is never logged (R22).
+                    // An entrypoint's run is never logged.
                     log: None,
                     stop: None,
                 },
             )
             .await;
-        // The run's guards (stage holds, slots) go before the tree does; the
-        // response carries nothing else an invocation keeps. Nor does what the
-        // wrapper did with the terminal: an invocation is never logged (R22),
-        // so there is no tail to leave out.
+        // Drop the run's guards (stage holds, slots) before the tree is
+        // removed. The response carries nothing else an invocation keeps. What
+        // the wrapper did with the terminal is not needed either: an invocation
+        // is never logged, so there is no tail to leave out.
         let ran = ran.map(|(r, _terminal)| r.map(drop));
-        // What a failed run left for `failure_out` is in the sandbox: into the
-        // failure slot before the teardown below removes it.
+        // What a failed run left for `failure_out` is in the sandbox. Move it
+        // into the failure slot before the teardown below removes it.
         let ran = match ran {
             Ok(Err(e)) => Ok(Err(self.keep_failure_out(addr, sandbox.dir(), e).await)),
             other => other,
         };
 
-        // Every exit removes the sandbox, before this returns (E20).
+        // Every exit removes the sandbox, before this returns.
         if let Err(e) = hcore::blocking::run(move || sandbox.teardown()).await {
             tracing::warn!(
                 addr = %addr,
@@ -1167,15 +1168,16 @@ impl Engine {
     }
 
     /// Keep a failed invocation's `failure_out` matches in `addr`'s failure
-    /// slot, as `out/` and nothing else: an invocation is never logged (R22),
-    /// so the slot has no `log.txt` whatever the driver attached.
+    /// slot, as `out/` and nothing else: an invocation is never logged, so the
+    /// slot has no `log.txt` whatever the driver attached.
     ///
     /// The managed layer packed the matches into a tar under `sandbox_dir`
     /// only after a failed process exit, never under `--shell` or a cancel
-    /// (`hdriver_support::failure_out::keeps_failure_out`); parse accepted
+    /// (`hdriver_support::failure_out::keeps_failure_out`). Parse accepted
     /// `failure_out` only with `workdir = "sandbox"`, where the program wrote
-    /// into that sandbox. A run that kept nothing returns `err` untouched. A
-    /// failed keep never hides the run's own failure: it is one context line.
+    /// into that sandbox. A run that kept nothing returns `err` untouched. An
+    /// error while keeping the matches never hides the run's own failure: it
+    /// is one context line.
     async fn keep_failure_out(
         &self,
         addr: &Addr,
@@ -1214,8 +1216,9 @@ impl Engine {
 mod tests {
     use super::*;
 
-    /// The hint names the flag to change, and the holder's remedies follow
-    /// it, each behind its own separator, or nothing does.
+    /// The hint names the flag to change. What the user can do about the
+    /// holder follows it, each part after its own separator, when the holder
+    /// is known.
     #[test]
     fn invocation_in_use_hint_text() -> anyhow::Result<()> {
         let hint = |pid, session: Option<&str>| -> anyhow::Result<String> {

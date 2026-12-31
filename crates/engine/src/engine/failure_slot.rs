@@ -2,26 +2,25 @@
 //!
 //! When a target's run fails, the engine copies the log the driver returned
 //! (its `Log` failure artifact, [`hplugin::error::failure_log`]) into
-//! `<home>/failures/<addr-key>/`: a `log.txt`, and a `manifest.json` written
-//! **last** saying what the slot is for ([`SlotFor`]: the target's address as
-//! fields, or a source file's path), the revision (none for a failure before
-//! the run), when it failed and the fill's own id (P12). The failure box
-//! renders the tail from the copy and points at it (`full log: <path>`).
+//! `<home>/failures/<addr-key>/`: a `log.txt`, and a `manifest.json`, which is
+//! written **last**. The manifest says what the slot is for ([`SlotFor`]: the
+//! target's address as fields, or a source file's path), the revision (none for
+//! a failure before the run), when it failed and the fill's own id. The failure
+//! box renders the tail from the copy and points at it (`full log: <path>`).
 //!
-//! When the run kept `failure_out` matches (the managed layer packed them into
-//! a tar in the sandbox, [`hplugin::error::failure_out_tar`]), the tar is
-//! **unpacked** into the slot as `out/`, laid out by workspace-relative path,
-//! and removed when the driver handed it over (`owned`). Only a regular file
-//! inside the sandbox is read or removed. Only file members are unpacked,
+//! The run may have kept `failure_out` matches: the managed layer packed them
+//! into a tar in the sandbox ([`hplugin::error::failure_out_tar`]). The tar is
+//! then **unpacked** into the slot as `out/`, laid out by workspace-relative
+//! path. It is removed when the driver handed it over (`owned`). Only a regular
+//! file inside the sandbox is read or removed. Only file members are unpacked,
 //! never a link, and only at a plain relative path, so nothing lands outside
-//! `out/`. `out/` is an additive sibling of
-//! `log.txt` under the same manifest version: a slot holds a log, an `out/`,
-//! or both. A failed unpack of `out/` keeps the log slot and records why
-//! ([`FailureSlot::out_error`]).
+//! `out/`. A slot holds a log, an `out/`, or both: `out/` needs no manifest
+//! version of its own. A failed unpack of `out/` keeps the log slot and records
+//! why ([`FailureSlot::out_error`]).
 //!
 //! When a failed `in_place` run's fixes were written back over the tree, the
 //! slot also holds `fixes.txt` ([`FIXES`]): every path written, one per line,
-//! workspace-relative. Another additive sibling under the same manifest.
+//! workspace-relative. It needs no manifest version of its own either.
 //!
 //! **Diagnostics only.** Nothing that hashes, selects content or stages into a
 //! sandbox ever reads a slot, and a slot is never a cache entry: it is not in the
@@ -32,38 +31,38 @@
 //!   hashin)` run: in `execute`'s failure arm, under the target's execute lock.
 //!   For a run that shares nothing with another process (a source file, say)
 //!   that lock is this process's own, so two processes can fill one slot at
-//!   once: each puts a whole one in place, and the last to do so stays, which
-//!   may be the one whose run is the older. An older heph, which does not
-//!   expect it, can lose its slot to such a fill, and warn.
+//!   once. Each puts a whole slot in place, and the last one stays, even when
+//!   its run is the older. An older heph does not expect this: it can lose its
+//!   slot to such a fill, and warn.
 //! - **Copied, never moved.** The driver's file stays where it is, and the
 //!   failed sandbox is removed only once the fill is done (or left on disk
 //!   under `--keep-failed-sandboxes`). `std::fs::copy` reflinks
 //!   where the filesystem can (`clonefile` on APFS, `copy_file_range` on btrfs and
-//!   XFS). A log outside the sandbox — a symlink pointing out of it included — is
-//!   not copied.
+//!   XFS). A log outside the sandbox is not copied, nor is a symlink that points
+//!   out of it.
 //! - **Atomic.** The slot is built in a `.tmp-` directory beside it and renamed
 //!   into place, so a reader sees the old slot, the new one or none, never a
 //!   partial one. A slot without a manifest, or with an unknown version, or
 //!   for another target or file, reads as absent. What a slot is for is read
 //!   from its manifest's typed [`SlotFor`] only, never from its directory name.
 //! - **Cleared when the target next resolves**: on a cache hit, under its result
-//!   lock, and when its next run starts, under its execute lock (this
-//!   process's own for such a run, as above). To keep a warm
+//!   lock, and when its next run starts, under its execute lock (which can be
+//!   this process's own, as above). To keep a warm
 //!   run free of a syscall per target, an engine lists `failures/` once and
 //!   clears only the slots it saw or filled.
 //! - **A slot for every fresh claim** ([`write_claim`]). The claim's
-//!   compacted record is written as `diagnostic.json`: into the slot the run
-//!   filled, under that fill's id, or into a slot of its own (manifest and
-//!   `diagnostic.json`, no revision) for a failure that kept nothing — one
-//!   before the run, or a source file that did not evaluate (keyed by
-//!   [`file_key`]). In the background, counted on the request's `bg_pending`;
-//!   a fill or a clear of the same slot waits for it. Not for credential
-//!   material, nor for a record another request surfaced.
+//!   compacted record is written as `diagnostic.json` into the slot the run
+//!   filled, under that fill's id. A failure that kept nothing gets a slot of
+//!   its own (manifest and `diagnostic.json`, no revision): one before the run,
+//!   or a source file that did not evaluate (keyed by [`file_key`]). The write
+//!   runs in the background, counted on the request's `bg_pending`, and a fill
+//!   or a clear of the same slot waits for it. There is no such write for
+//!   credential material, nor for a record another request surfaced.
 //! - **No log for credential material.** A target whose outputs are material
-//!   gets its tail read into memory instead; its `failure_out` matches still
-//!   get an `out/` (what a target lists there is its author's to judge).
+//!   gets its tail read into memory instead. Its `failure_out` matches still
+//!   get an `out/`: the target's author decides what is safe to list there.
 //! - **A failed fill never hides the failure**: it warns, and the target's own
-//!   error surfaces as it would have.
+//!   error surfaces unchanged.
 
 use crate::engine::driver::outputartifact::{Content, OutputArtifact, Type as ArtifactType};
 use crate::engine::sandbox_cleaner::PendingCounter;
@@ -88,12 +87,11 @@ use hcore::failure_log::{DIAGNOSTIC, MANIFEST};
 /// The kept `failure_out` matches, inside a slot, by workspace-relative path.
 pub const OUT: &str = "out";
 /// Every path a failed `in_place` run wrote back over the tree, one per line,
-/// workspace-relative (D21): the full list past the failure box's truncation.
+/// workspace-relative: the full list, which the failure box truncates.
 pub const FIXES: &str = "fixes.txt";
-/// The manifest's shape: 2 names the slot by its typed [`SlotFor`]. Version 1
-/// (a released heph's) named it by an `addr` string; this heph never reads
-/// one, by its version alone, and a version-2 manifest is not version 1 to
-/// that heph either.
+/// The manifest's shape: 2 names the slot by its typed [`SlotFor`]. Version 1,
+/// which a released heph writes, names it by an `addr` string. Each heph
+/// checks the version and reads only its own.
 const MANIFEST_VERSION: u32 = 2;
 /// Bytes of the readable part of a key.
 const READABLE_MAX: usize = 48;
@@ -101,14 +99,14 @@ const READABLE_MAX: usize = 48;
 /// The directory name of `addr`'s slot: a short readable part for a human
 /// browsing `failures/`, then a 128-bit digest of the address.
 ///
-/// The digest makes the name injective (up to a collision of the digest, and a
-/// reader checks the manifest's address anyway); the readable part is only
+/// The digest makes the name unique, up to a collision of the digest, and a
+/// reader checks the manifest's address anyway. The readable part is only
 /// lowercase `[a-z0-9_]`, so the name is filesystem-safe, cannot be `.` or
 /// `..`, never starts with a dot, never differs from another only by case, and
-/// stays far under `NAME_MAX`. Flat: never nested by package.
+/// stays far under `NAME_MAX`. Slots are flat, never nested by package.
 ///
-/// Not [`Addr::hash_str`]: a 64-bit digest, where this name takes 128 bits.
-/// The fields are length-prefixed the same way.
+/// This is not [`Addr::hash_str`], whose digest has only 64 bits. The fields
+/// are length-prefixed the same way.
 pub fn addr_key(addr: &Addr) -> String {
     target_key(addr.package.as_str(), &addr.name, &addr.args)
 }
@@ -141,9 +139,9 @@ fn target_key(package: &str, name: &str, args: &BTreeMap<String, String>) -> Str
 const FILE_KEY_DOMAIN: &str = "file:";
 
 /// The directory name of the slot of the source file at workspace-relative
-/// `rel`, which a provider reported as not evaluating: as [`addr_key`], over `file:<rel>`. Its
-/// digest never meets an address's: an address's starts with a length, and
-/// `file:` read as one is far past any name.
+/// `rel`, which a provider reported as not evaluating: as [`addr_key`], over
+/// `file:<rel>`. It never hashes the same bytes as an address does: those start
+/// with a length, and `file:` read as a length is longer than any name.
 pub fn file_key(rel: &str) -> String {
     let mut h = xxhash_rust::xxh3::Xxh3::new();
     h.update(FILE_KEY_DOMAIN.as_bytes());
@@ -152,8 +150,8 @@ pub fn file_key(rel: &str) -> String {
 }
 
 /// What a slot keeps the failure of, recorded in its manifest when the slot
-/// is made. It is the only thing a reader tells a target's slot from a source
-/// file's by: never the directory name, never the text of another field.
+/// is made. A reader tells a target's slot from a source file's by this alone,
+/// never by the directory name or the text of another field.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum SlotFor {
@@ -256,8 +254,8 @@ fn key_name(chars: impl Iterator<Item = char>, digest: u128) -> String {
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SlotManifest {
     pub version: u32,
-    /// What the slot is for: the only place a reader takes the target or the
-    /// file from; the directory name is not read for it.
+    /// What the slot is for. A reader takes the target or the file from here
+    /// only, never from the directory name.
     pub slot_for: SlotFor,
     /// The run's revision; `None` for a failure before the run, which has
     /// none, and for an invocation, which is never hashed.
@@ -265,11 +263,11 @@ pub struct SlotManifest {
     pub hashin: Option<String>,
     /// Milliseconds since the Unix epoch.
     pub failed_at: u64,
-    /// This fill's id, a uuid minted per fill (P12): what a record's log
-    /// reference is compared against to tell the slot was since replaced.
-    /// Every fill writes one; `None` only in a manifest that omits it, whose
-    /// log is then shown with no claim about whose it is. (An older heph's
-    /// slot is version 1 and not read at all.) Never hashed.
+    /// This fill's id, a new uuid for each fill. A record's log reference is
+    /// compared with it, to tell whether another fill replaced the slot.
+    /// Every fill writes one. It is `None` only in a manifest that omits it,
+    /// whose log is then shown with no claim about whose it is. (An older
+    /// heph's slot is version 1 and not read at all.) Never hashed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fill_id: Option<String>,
     /// For a source file's slot ([`SlotFor::File`]): the packages whose
@@ -279,17 +277,16 @@ pub struct SlotManifest {
     pub packages: Vec<String>,
     /// For a source file's slot: the provider whose evaluation of the file
     /// failed. Only a target that provider resolves clears the slot through
-    /// [`packages`](Self::packages). Every file slot's fill writes one;
-    /// `None` only in a manifest that omits it, which any provider's target
-    /// clears.
+    /// [`packages`](Self::packages). Every file slot's fill writes one. It is
+    /// `None` only in a manifest that omits it, and any provider's target
+    /// clears that slot.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     /// The run wrote nothing: its log was 0 bytes long, by the file's
-    /// length, so the slot keeps no `log.txt` (RUN-19). What the slot holds
-    /// is this manifest's to say: a slot whose manifest says so is complete
-    /// with no other file in it ([`read_any_manifest`]), and is never read as
-    /// absent while its `diagnostic.json` is still being written, or when
-    /// that write is skipped or fails. Never hashed.
+    /// length, so the slot keeps no `log.txt`. A slot whose manifest says so
+    /// is complete with no other file in it ([`read_any_manifest`]). Without
+    /// this field it would read as absent while its `diagnostic.json` is still
+    /// being written, or when that write is skipped or fails. Never hashed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub wrote_nothing: bool,
 }
@@ -298,28 +295,28 @@ pub struct SlotManifest {
 /// packages its manifest lists, and the provider that evaluated it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 struct FileSlot {
-    /// The workspace-relative file the slot is about: compared as a string,
-    /// so a clear never hashes a key.
+    /// The workspace-relative file the slot is about. It is compared as a
+    /// string, so a clear never hashes a key.
     file: Arc<str>,
     packages: Vec<String>,
     provider: Option<String>,
 }
 
 impl FileSlot {
-    /// Whether a spec `provider` resolved for a target of `package`, declared
-    /// in the file `source`, says this slot's file evaluated again: the spec
-    /// was declared in that very file (H-M3 rule a), or the provider that
-    /// failed on the file evaluated one of the packages the file was reached
-    /// through without error, and so loaded every file of that package
-    /// cleanly (rule b).
+    /// Whether `spec`, resolved for a target of `package`, says that this
+    /// slot's file evaluated again. One of these is enough:
+    ///
+    /// - (a) The spec was declared in that very file.
+    /// - (b) The provider that failed on the file evaluated, without error, one
+    ///   of the packages the file was reached through. It then loaded every
+    ///   file of that package.
     ///
     /// Rule (b) assumes a listed package still loads the file, which the
     /// engine cannot see: no provider reports a package's loaded files. A
     /// listed package that stops loading a still-broken `F` clears `F`'s slot,
-    /// although other packages still fail on it. Accepted: a slot is
+    /// although other packages still fail on it. This is accepted: a slot is
     /// diagnostics only (never hashed, never selects an artifact), and the
     /// next evaluation of a package that still loads `F` fills it again.
-    /// Closing it needs the provider to report each package's load set.
     fn cleared_by(&self, spec: &EngineTargetSpec, package: &str) -> bool {
         spec.spec.source.as_ref().map(|s| s.file()) == Some(&*self.file)
             || (self.provider.as_deref().is_none_or(|p| p == spec.provider)
@@ -337,15 +334,15 @@ pub struct FailureSlot {
     pub log: Option<FailureLog>,
     /// The slot's `out/`, when the run's `failure_out` matches were kept.
     pub out: Option<PathBuf>,
-    /// What `out` holds at the target's package, grouped ([`kept_groups`]):
-    /// counted once here, so no renderer walks the slot.
+    /// What `out` holds at the target's package, grouped ([`kept_groups`]).
+    /// It is counted once here, so no renderer walks the slot.
     pub kept: Vec<hcore::events::KeptGroup>,
     /// How many groups past `kept` were left out.
     pub kept_more: u32,
     /// Why the run's `failure_out` matches were not kept, when keeping them
     /// failed: the unpack's error chain, a frame per error
-    /// ([`error_frames`](hplugin::error::error_frames)), which the target's
-    /// error carries as one context line.
+    /// ([`error_frames`](hplugin::error::error_frames)). The target's error
+    /// carries it as one context line.
     pub out_error: Option<Vec<String>>,
     /// What the run's `in_place` write-back on failure did, with the slot's
     /// `fixes.txt` filled in when it was kept.
@@ -356,20 +353,20 @@ pub struct FailureSlot {
     /// failure after the run, while hashing its artifacts, fills no slot and
     /// carries a default one with only this set.
     pub sandbox: Option<hplugin::error::SandboxFate>,
-    /// The run's output reached a terminal as it ran ([`TerminalUse`]): the
-    /// log is kept all the same, and a renderer leaves its tail out of the
-    /// box. Set by the engine ([`with_streamed`](Self::with_streamed)).
+    /// The run's output reached a terminal as it ran ([`TerminalUse`]). The
+    /// log is still kept, and a renderer leaves its tail out of the box. Set
+    /// by the engine ([`with_streamed`](Self::with_streamed)).
     ///
     /// [`TerminalUse`]: crate::engine::TerminalUse
     pub streamed: bool,
-    /// The run itself went fine and a step past it failed (hashing its
-    /// artifacts, checking the host paths it declared): the record is
+    /// The run itself succeeded and a step after it failed (hashing its
+    /// artifacts, checking the host paths it declared). The record is
     /// [`FailedIn::AfterRun`](hcore::failure::FailedIn::AfterRun), so a run
-    /// that streamed still gets its box (D6.1c). Set by the engine
+    /// that streamed still gets its box. Set by the engine
     /// ([`after_run`](Self::after_run)), never by the fill.
     pub after_run: bool,
-    /// The id of the fill that put the slot in place, when one did: what the
-    /// failure's record names its log by ([`hcore::failure::LogRef`]).
+    /// The id of the fill that put the slot in place, when one did. The
+    /// failure's record names its log by it ([`hcore::failure::LogRef`]).
     pub fill_id: Option<String>,
     /// How many lines the slot's `log.txt` has, counted after the copy; 0
     /// with no log on disk.
@@ -378,9 +375,9 @@ pub struct FailureSlot {
     /// the claim's `diagnostic.json` is not written for it.
     pub material: bool,
     /// The run wrote nothing: its log was 0 bytes long, by the file's
-    /// length, so none is kept, on disk or in memory (RUN-19). Engine-only:
-    /// what tells the engine not to ask whether `heph log` can read a log
-    /// for the failure, so no row points at a log with nothing in it.
+    /// length, so none is kept, on disk or in memory. Only the engine reads
+    /// this: it then does not ask whether `heph log` can read a log for the
+    /// failure, so no row points at an empty log.
     pub wrote_nothing: bool,
 }
 
@@ -399,7 +396,7 @@ impl FailureSlot {
         self
     }
 
-    /// The same slot, saying the failure came past a run that went fine.
+    /// The same slot, saying the failure came after a run that succeeded.
     #[must_use]
     pub fn after_run(mut self) -> Self {
         self.after_run = true;
@@ -415,12 +412,13 @@ impl fmt::Display for FailureSlot {
 
 impl std::error::Error for FailureSlot {}
 
-/// A failure after a run whose output reached a terminal, where no
-/// [`FailureSlot`] rides the chain: the cache store, the codegen write-back
-/// (D6.1c). Its own type, not an empty slot: a slot on the chain says
-/// `execute` decided the run failed and kept it (`ErrorDetail::kept`), and
-/// whether a failure is a stop must not depend on a TTY being attached.
-/// Empty `Display`, like the slot.
+/// Marks a failure after a run whose output reached a terminal, where the
+/// error chain has no [`FailureSlot`]: the cache store, the codegen write-back.
+///
+/// It is not an empty slot. A slot on the chain says that `execute` decided the
+/// run failed and kept it (`ErrorDetail::kept`), and whether a failure is a
+/// stop must not depend on a TTY being attached. Its `Display` is empty, like
+/// the slot's.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct RunStreamed;
 
@@ -472,13 +470,13 @@ pub(crate) struct Fill<'a> {
     /// become the slot's `fixes.txt`.
     pub fixes: Option<hplugin::error::FailureFixes>,
     /// Keep the failure's `Log` artifact. False for an entrypoint's
-    /// invocation, which is never logged (R22): its slot holds `out/` only,
+    /// invocation, which is never logged: its slot holds `out/` only,
     /// whatever its driver attached.
     pub keep_log: bool,
-    /// What the run's record is scrubbed of. A material run's memory tail
-    /// is scrubbed of it *before* it is cut to the record's cap (H-M1): a
-    /// cut first could leave a secret's suffix at the tail's head, where no
-    /// later scrub recognises it.
+    /// What the run's record is scrubbed of. A material run's memory tail is
+    /// scrubbed *before* it is cut to the record's cap. A cut first could
+    /// leave the end of a secret at the start of the tail, where no later
+    /// scrub recognises it.
     pub scrub: crate::engine::failure_record::Scrub,
 }
 
@@ -487,32 +485,33 @@ pub struct FailureSlots {
     root: PathBuf,
     /// Slot names this engine knows exist: what `failures/` held when it was
     /// first listed ([`listed`](Self::listed)), plus the slots filled before
-    /// or after that. Read only once listed ([`known`](Self::known)); a
-    /// write lands whenever it comes, so a slot written while the listing
-    /// runs is never lost between the two.
+    /// or after that. It is read only once listed ([`known`](Self::known)),
+    /// but a write adds its key at any time, so a slot written while the
+    /// listing runs is never lost.
     known: std::sync::Mutex<HashSet<String>>,
     /// Set once `failures/` is listed into `known`, on first use.
     listed: tokio::sync::OnceCell<()>,
-    /// Each source file's slot (`file:` manifests), known or with a claim
-    /// write in flight: the packages and provider it lists. Filled with
-    /// `known`, and by [`write_claim`] when it registers (CQ-4), then set to
-    /// what is on disk once it has written ([`Self::follow_disk`]); a target
+    /// Each source file's slot ([`SlotFor::File`] manifests), known or with a
+    /// claim write in flight: the packages and provider it lists. An entry is
+    /// added with `known`, and by [`write_claim`] when it registers, so a
+    /// clear finds the file before its slot is on disk. It is set to what is
+    /// on disk once the claim has written ([`Self::follow_disk`]). A target
     /// that says the file evaluated again ([`FileSlot::cleared_by`]) clears
-    /// it ([`clear`](Self::clear)).
+    /// the slot ([`clear`](Self::clear)).
     file_slots: std::sync::Mutex<HashMap<String, FileSlot>>,
     /// Claim writes ([`write_claim`]) registered and not yet done.
     writes: PendingCounter,
-    /// Of [`writes`](Self::writes), how many each slot key has: raised when
+    /// How many of [`writes`](Self::writes) each slot key has: raised when
     /// the write registers, lowered once it has landed and is known. A clear
-    /// of a key with one waits for that key's to land (CQ-4), not for every
+    /// of a key waits for the claim writes of that key only, not for every
     /// claim write of the engine.
     claims: Claims,
     /// One exclusion per slot key, held by a fill, a claim write or a clear
-    /// while it changes that slot: a clear or a fill never lands under a
-    /// claim write registered before it. The entries no one holds are pruned
-    /// when the map outgrows twice what it held after the last prune
-    /// (FQ-1): amortized O(1) per lookup, where pruning on every lookup was
-    /// O(n) each and O(n²) over a burst of failures.
+    /// while it changes that slot. A clear or a fill never lands before a
+    /// claim write that registered before it. The entries no one holds are
+    /// pruned when the map reaches twice the size it had after the last prune.
+    /// That is amortized O(1) per lookup. Pruning on every lookup would be
+    /// O(n) each, and O(n²) over a burst of failures.
     slot_locks: std::sync::Mutex<SlotLocks>,
     #[cfg(any(test, feature = "test-support"))]
     fills: std::sync::atomic::AtomicU64,
@@ -534,8 +533,8 @@ pub struct FailureSlots {
 #[cfg(test)]
 type RemoveDirAll = Box<dyn FnOnce(&Path) -> io::Result<()> + Send>;
 
-/// The slot exclusions ([`FailureSlots::slot_lock`]): one per key, the ones
-/// no one holds pruned once the map doubles past its last pruned size.
+/// The slot exclusions ([`FailureSlots::slot_lock`]), one per key. The ones no
+/// one holds are pruned once the map is twice its size after the last prune.
 #[derive(Default)]
 struct SlotLocks {
     map: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
@@ -609,13 +608,13 @@ impl FailureSlots {
     }
 
     /// The exclusion of the slot `key`, held once no claim write of it is
-    /// registered: what a clear or a fill changes the slot under. A claim
-    /// registered before the call has not always taken the exclusion yet
-    /// (one whose `try_lock` failed queues only once its task first runs),
-    /// so the exclusion alone does not order it first: it is waited for,
-    /// exclusion released, and so is every claim that registers meanwhile.
-    /// The wakeup is armed under the count's lock, so a claim that lands
-    /// after the check cannot be missed.
+    /// registered. A clear or a fill holds it while it changes the slot.
+    ///
+    /// The exclusion alone does not put an earlier claim first: a claim whose
+    /// `try_lock` failed queues only once its task first runs. So this waits,
+    /// with the exclusion released, for every claim registered before the call
+    /// or during the wait. The wakeup is armed under the count's lock, so a
+    /// claim that lands after the check cannot be missed.
     async fn exclusive(&self, key: &str) -> tokio::sync::OwnedMutexGuard<()> {
         loop {
             let excl = self.slot_lock(key).lock_owned().await;
@@ -635,8 +634,8 @@ impl FailureSlots {
     }
 
     /// Whether a claim write of the slot `key` is registered and not yet
-    /// landed. Only claims count: a fill or a clear holding the exclusion is
-    /// not a slot a clear has to wait for (CQ-4).
+    /// landed. Only claims count: a clear does not wait for a slot because a
+    /// fill or another clear holds its exclusion.
     fn slot_busy(&self, key: &str) -> bool {
         self.lock_claims().get(key).is_some_and(|c| c.n > 0)
     }
@@ -678,8 +677,8 @@ impl FailureSlots {
     /// The newest complete slot of a source file whose manifest lists
     /// `package`, with its directory: what `inspect failure //d:t` answers
     /// when `d/BUILD` did not evaluate and `//d:t` has no slot of its own.
-    /// Lists `failures/` and reads every slot's manifest, which says whether
-    /// it is a file's; for a command, not a build.
+    /// It lists `failures/` and reads every slot's manifest, so it is for a
+    /// command, not for a build.
     pub fn read_file_of_package(&self, package: &str) -> Option<(PathBuf, SlotManifest)> {
         std::fs::read_dir(&self.root)
             .ok()?
@@ -687,8 +686,8 @@ impl FailureSlots {
                 let e = e.ok()?;
                 let dir = e.path();
                 let m = read_any_manifest(&dir)?;
-                // In its own directory: a manifest under another key is not
-                // that slot's.
+                // A manifest in the directory of another key is not that
+                // slot's.
                 (matches!(m.slot_for, SlotFor::File { .. })
                     && e.file_name().to_str() == Some(m.slot_for.key().as_str())
                     && m.packages.iter().any(|p| p == package))
@@ -731,16 +730,17 @@ impl FailureSlots {
     }
 
     /// Every source file slot that `spec`, resolved for a target of
-    /// `package`, says evaluated again ([`FileSlot::cleared_by`]). `spec` is
-    /// asked only when there is a file slot; without it (the target's spec
-    /// was not resolved in this request) there is none. They stay in the
-    /// file map until [`clear`](Self::clear) has removed them. With them, the
-    /// spec they were selected by, which `clear` checks each one against
-    /// again before it removes it.
+    /// `package`, says evaluated again ([`FileSlot::cleared_by`]), and that
+    /// spec. `spec` is called only when there is a file slot. When it gives
+    /// nothing (the target's spec was not resolved in this request), no file
+    /// is selected.
     ///
-    /// `spec` is asked with none of the slots' locks held: it reads the
-    /// request's spec memo, which has locks of its own. What changes in the
-    /// file map meanwhile is the recheck's.
+    /// The files stay in the file map until [`clear`](Self::clear) has removed
+    /// them. `clear` checks each one against the spec again before it removes
+    /// it, which covers a file map that changed in between.
+    ///
+    /// `spec` is called with none of the slots' locks held: it reads the
+    /// request's spec memo, which has locks of its own.
     fn files_of(
         &self,
         package: &str,
@@ -752,10 +752,11 @@ impl FailureSlots {
         let Some(spec) = spec() else {
             return (Vec::new(), None);
         };
-        // A key's entry is one claim's slot while several are registered,
-        // and the slot on disk is whichever of them writes last: the file is
-        // selected when the entry or any of them says it evaluated again.
-        // The recheck after the wait decides on the slot they leave.
+        // While several claims of a key are registered, its entry is the slot
+        // of one of them, and the slot on disk is the last one written. So the
+        // file is selected when the entry or any of the claims says it
+        // evaluated again. The recheck after the wait decides on the slot they
+        // leave.
         let files = self.lock_file_slots();
         let claims = self.lock_claims();
         let keys = files
@@ -772,8 +773,8 @@ impl FailureSlots {
     }
 
     /// Forget the slot `key` that a clear has just removed, under its
-    /// exclusion: unless a claim of it registered meanwhile, whose write
-    /// lands after this and is then the slot.
+    /// exclusion. A key with a claim that registered meanwhile stays: that
+    /// claim's write lands after this and is then the slot.
     fn forget_removed(&self, known: &std::sync::Mutex<HashSet<String>>, key: &str) {
         let mut set = known
             .lock()
@@ -787,17 +788,17 @@ impl FailureSlots {
 
     /// Set the file key `key`'s `file_slots` entry to the slot on disk
     /// (`on_disk`, `None` when there is none), after a claim of the file
-    /// wrote under the slot's exclusion. The entry was the last registered
-    /// claim's, and the disk is the last written one's: they differ when
+    /// wrote under the slot's exclusion. The entry holds the last registered
+    /// claim, and the disk holds the last written one. They differ when
     /// claims take the exclusion in another order than they registered, or
-    /// when a write fails over an older slot. No entry for no slot keeps
-    /// `clear`'s empty fast path.
+    /// when a write fails over an older slot. With no slot there is no entry,
+    /// which keeps `clear`'s fast path for an empty map.
     ///
-    /// Left as it is while another claim of the file is registered (this
-    /// one is still counted: the caller holds its [`Claimed`]). That claim
-    /// writes after this one, and sets the entry when it has. Until then a
-    /// clear finds the file by the entry or by any registered claim's slot
-    /// ([`ClaimCount::files`]), so not only by the last to register (CQ-4).
+    /// The entry stays as it is while another claim of the file is registered
+    /// (this one is still counted: the caller holds its [`Claimed`]). That
+    /// claim writes after this one, and then sets the entry. Until then a
+    /// clear finds the file by the entry or by the slot of any registered
+    /// claim ([`ClaimCount::files`]), not only of the last to register.
     fn follow_disk(&self, key: &str, on_disk: Option<FileSlot>) {
         let mut files = self.lock_file_slots();
         if self.lock_claims().get(key).is_some_and(|c| c.n > 1) {
@@ -814,21 +815,22 @@ impl FailureSlots {
     /// lookup, never a syscall. Best-effort: a failure to remove is logged.
     ///
     /// A claim write registered for the slot before this call
-    /// ([`write_claim`]) lands first, and is then removed with it; so is
-    /// every claim of the key that registers while the clear waits, since
-    /// the wait lasts until none is registered ([`Self::exclusive`]). A
-    /// source file's slot that a claim replaced meanwhile is removed only
-    /// if it still says the file evaluated again. The wait is for the
-    /// clear's own keys' claims only. A slot leaves this engine's record
-    /// only once it is removed, so a clear dropped while it waits leaves
-    /// the slot for the next one. One dropped while it removes lets the
-    /// removal finish with the exclusion held, and the key stays recorded:
-    /// a later clear's remove finds nothing.
+    /// ([`write_claim`]) lands first, and is then removed with it. The same
+    /// holds for every claim of the key that registers while the clear waits,
+    /// since the wait lasts until none is registered ([`Self::exclusive`]).
+    /// The wait is only for claims of the keys this clear removes.
+    ///
+    /// A slot leaves this engine's record only once it is removed, so a clear
+    /// dropped while it waits leaves the slot for the next one. A clear
+    /// dropped while it removes lets the removal finish with the exclusion
+    /// held. The key stays recorded, and a later clear finds nothing to
+    /// remove.
     ///
     /// A source file's slot goes too when `spec`, the target's resolved
-    /// spec, says the file evaluated again ([`FileSlot::cleared_by`]): D5's
-    /// "a target fixed and rebuilt green clears its slot". `spec` is asked
-    /// only when a source file has a slot.
+    /// spec, says the file evaluated again ([`FileSlot::cleared_by`]): a file
+    /// that is fixed must not keep its failure. If a claim replaced that slot
+    /// during the wait, the new one must say so too. `spec` is called only
+    /// when a source file has a slot.
     pub async fn clear(&self, addr: &Addr, spec: impl FnOnce() -> Option<Arc<EngineTargetSpec>>) {
         let known = self.known().await;
         let pending = self.writes.load(std::sync::atomic::Ordering::Acquire) > 0;
@@ -837,7 +839,8 @@ impl FailureSlots {
             let set = known
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            // The common case, a home with no failures: not even the key.
+            // The common case, a home with no failures: do not even compute
+            // the key.
             if set.is_empty() && !pending {
                 return;
             }
@@ -855,10 +858,10 @@ impl FailureSlots {
             // A claim registered before this clear lands first, and is then
             // removed with the slot.
             let excl = self.exclusive(&key).await;
-            // Rule (b) was decided on the file's slot as it was at selection.
-            // A claim of the file that registered while this clear waited may
-            // list other packages, and it is what is on disk now: removed only
-            // if it still says the file evaluated again.
+            // The file was selected by its slot as it was before the wait. A
+            // claim of the file that registered during the wait may list other
+            // packages, and its slot is the one on disk. So check again that
+            // the slot says the file evaluated again.
             if let Some(spec) = selected_by
                 && !self
                     .lock_file_slots()
@@ -877,13 +880,14 @@ impl FailureSlots {
                 .unwrap_or_else(|| Box::new(|d| std::fs::remove_dir_all(d)));
             #[cfg(not(test))]
             let remove_dir_all = |d: &Path| std::fs::remove_dir_all(d);
-            // The exclusion rides into the job and back: a clear dropped
+            // The exclusion moves into the job and back. A clear dropped
             // while the job runs leaves it to finish detached, and nothing
             // lands in the slot before the removal is done.
             //
-            // Moved aside first: another process may fill the slot meanwhile
-            // (the exclusion is this one's), and a reader sees it whole or
-            // not at all. What cannot be removed there is litter gc sweeps.
+            // The slot is moved aside first: another process may fill it
+            // meanwhile (the exclusion holds in this process only), and a
+            // reader sees it whole or not at all. gc removes what cannot be
+            // removed here.
             let aside = self.root.join(temp_name(&key));
             let (gone, failed, _excl) = hcore::blocking::run(move || {
                 let (gone, failed) = match std::fs::rename(&dir, &aside) {
@@ -904,19 +908,19 @@ impl FailureSlots {
     }
 
     /// Keep the failed run's log and return the context `classify_failure`
-    /// reads it back from. Never fails: whatever goes wrong is logged, and the
-    /// target's own error is what surfaces.
+    /// reads it back from. It never fails: any error is logged, and the
+    /// target's own error is the one that surfaces.
     pub(crate) async fn fill(&self, fill: Fill<'_>) -> FailureSlot {
         self.fill_with(fill, None, SlotIo::REAL).await
     }
 
     /// [`fill`](Self::fill) from the run's live log
-    /// ([`crate::engine::run_log`]), read through its open descriptor: when
-    /// the run had one, it is the log, and any `Log` the failure carries was
-    /// already imported into it or dropped. An empty live log, or none,
-    /// keeps no log at all (RUN-19): the slot is still filled, so an older
-    /// run's log is never read as this one's, and says the run wrote
-    /// nothing ([`FailureSlot::wrote_nothing`]).
+    /// ([`crate::engine::run_log`]), read through its open descriptor. When
+    /// the run had one, it is the log: any `Log` the failure carries was
+    /// already imported into it or dropped. An empty live log, or none, keeps
+    /// no log at all. The slot is still filled, so an older run's log is never
+    /// read as this one's, and it says the run wrote nothing
+    /// ([`FailureSlot::wrote_nothing`]).
     pub(crate) async fn fill_live(
         &self,
         fill: Fill<'_>,
@@ -934,8 +938,8 @@ impl FailureSlots {
         live: Option<Option<std::fs::File>>,
         ops: SlotIo,
     ) -> FailureSlot {
-        // RUN-19: a run that wrote nothing keeps no log, decided by the
-        // log's length in bytes, never by its text.
+        // A run that wrote nothing keeps no log. The log's length in bytes
+        // decides that, never its text.
         let (source, live_empty) = match live {
             Some(file) => match file.filter(|f| f.metadata().is_ok_and(|m| m.len() > 0)) {
                 Some(file) => (Some(LogSource::Fd(file)), false),
@@ -951,8 +955,8 @@ impl FailureSlots {
             _ => Vec::new(),
         };
         // A run that wrote nothing still fills its slot, so an older run's
-        // log is never read as this one's; material's slot would hold
-        // nothing (it gets no `diagnostic.json`), so it fills none.
+        // log is never read as this one's. A slot for credential material
+        // would hold nothing (it gets no `diagnostic.json`), so there is none.
         let empty_fills = !fill.material;
         if source.is_none() && out.is_none() && written.is_empty() && !(live_empty && empty_fills) {
             return FailureSlot {
@@ -963,12 +967,13 @@ impl FailureSlots {
             };
         }
         let key = addr_key(fill.addr);
-        // A claim registered before this fill lands first: the fill is then
-        // the slot.
+        // A claim registered before this fill lands first, and the fill then
+        // replaces it.
         let excl = self.exclusive(&key).await;
-        // Known before the slot is built: a fill dropped while its job runs
-        // leaves the job to finish detached, and the slot it builds is still
-        // one a clear removes. A fill that builds none takes the key back.
+        // The key is known before the slot is built. A fill dropped while its
+        // job runs leaves the job to finish detached, and a clear must still
+        // remove the slot it builds. A fill that builds none takes the key
+        // back.
         let known = self.known().await;
         let added = known
             .lock()
@@ -994,7 +999,7 @@ impl FailureSlots {
             fill.scrub,
         );
         let addr = fill.addr.clone();
-        // The exclusion rides into the job and back, as in `clear`.
+        // The exclusion moves into the job and back, as in `clear`.
         let (filled, excl) = hcore::blocking::run(move || {
             let filled = 'job: {
             let source = source.and_then(|source| match source {
@@ -1008,7 +1013,7 @@ impl FailureSlots {
                 other => Some(other),
             });
             // A log of 0 bytes, by its length, is no log: the run wrote
-            // nothing (RUN-19).
+            // nothing.
             let (source, wrote_nothing) = match source {
                 Some(s) if log_len(&s).is_ok_and(|n| n == 0) => (None, true),
                 s => (s, live_empty),
@@ -1016,7 +1021,8 @@ impl FailureSlots {
             let out = out.and_then(|tar| staged_out_tar(&addr, tar, &roots));
             let tail_of = |source: &LogSource| match memory_tail(source, lines) {
                 Ok(mut t) => {
-                    // Scrubbed whole, then cut (H-M1).
+                    // Scrub the whole tail, then cut it: a cut first could
+                    // leave part of a secret that the scrub does not find.
                     if let std::borrow::Cow::Owned(clean) = scrub.apply(&t.text) {
                         t.text = clean;
                     }
@@ -1028,7 +1034,8 @@ impl FailureSlots {
                     None
                 }
             };
-            // Material: the log never reaches the disk; `out/` still does.
+            // The log of credential material never reaches the disk. Its
+            // `out/` does.
             let (slot_log, memory) = match source {
                 Some(s) if material => (None, tail_of(&s)),
                 s => (s, None),
@@ -1060,8 +1067,8 @@ impl FailureSlots {
                 None,
                 ops,
             );
-            // The tar was packed for this fill alone: freed once read, whatever
-            // became of the slot.
+            // The tar was packed for this fill alone, so it is freed once read,
+            // even when the slot was not kept.
             if let Some(tar) = &out {
                 free_owned_tar(&addr, tar);
             }
@@ -1141,10 +1148,10 @@ impl FailureSlots {
     }
 }
 
-/// What a fresh claim writes into the culprit's slot (P28): the claim's
-/// record as `diagnostic.json`, beside the log the run kept, or in a slot of
-/// its own for a failure that kept nothing (one before the run, a source
-/// file that did not evaluate).
+/// What a fresh claim writes into the culprit's slot: the claim's record as
+/// `diagnostic.json`. It goes beside the log the run kept, or in a slot of its
+/// own for a failure that kept nothing (one before the run, or a source file
+/// that did not evaluate).
 pub(crate) struct ClaimWrite {
     pub culprit: hplugin::error::Culprit,
     /// The claim's record, compacted and scrubbed.
@@ -1168,9 +1175,9 @@ impl ClaimWrite {
 }
 
 /// Counts a claim write on its counters until dropped, however its task
-/// ends. Dropped last: once it stops counting, the write is drained, so
-/// everything else the write holds, every `Arc` of the slot's exclusion
-/// included, has gone before it.
+/// ends. It must be dropped last. Once it stops counting, the write counts as
+/// drained, so everything else the write holds must be dropped before it,
+/// every `Arc` of the slot's exclusion included.
 struct Registered {
     counters: [PendingCounter; 2],
     /// Run right after the counters are lowered
@@ -1218,10 +1225,10 @@ type Claims = Arc<std::sync::Mutex<HashMap<String, ClaimCount>>>;
 #[derive(Default)]
 struct ClaimCount {
     n: usize,
-    /// The file slot each of them writes, for a file's key: whichever of
-    /// them writes last is the slot, and `file_slots` names only one until
-    /// they have all landed ([`FailureSlots::follow_disk`]). A clear
-    /// selects the file by any of them ([`FailureSlots::files_of`]).
+    /// The file slot each of them writes, for a file's key. The last one
+    /// written is the slot, and `file_slots` names only one until they have
+    /// all landed ([`FailureSlots::follow_disk`]). A clear selects the file
+    /// by any of them ([`FailureSlots::files_of`]).
     files: Vec<FileSlot>,
     /// Notified each time one of them is done.
     landed: Arc<tokio::sync::Notify>,
@@ -1257,7 +1264,7 @@ impl Drop for Claimed {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if let Some(c) = claims.get_mut(&self.key) {
             c.n = c.n.saturating_sub(1);
-            // Equal slots are the same to a clear: any one of them goes.
+            // Equal slots are the same to a clear, so remove any one of them.
             if let Some(file) = &self.file
                 && let Some(i) = c.files.iter().position(|f| f == file)
             {
@@ -1273,11 +1280,11 @@ impl Drop for Claimed {
 
 /// Write `claim` into the failure slots of `engine`, in the background.
 ///
-/// Registered here, synchronously, before the claim's winner returns: on
-/// `bg_pending` (the process does not exit before it lands) and on the
-/// slots' own count, with the slot's exclusion taken now when it is free. A
-/// clear or a fill of the slot that comes later waits for it. With no
-/// runtime it is written inline.
+/// The write is registered here, synchronously, before the claim's winner
+/// returns: on `bg_pending` (the process does not exit before it lands) and on
+/// the slots' own count. The slot's exclusion is taken here too when it is
+/// free. A clear or a fill of the slot that comes later waits for the write.
+/// With no runtime it is written inline.
 pub(crate) fn write_claim(
     engine: Arc<crate::engine::Engine>,
     bg_pending: PendingCounter,
@@ -1293,9 +1300,10 @@ pub(crate) fn write_claim(
         }),
         hplugin::error::Culprit::Target(_) => None,
     };
-    // Counted before the file goes into `file_slots`: a clear that finds the
-    // file there finds it busy too, and a clear that comes after the insert
-    // sees a write pending, so its empty fast path does not skip it.
+    // Count the write before the file goes into `file_slots`. A clear that
+    // finds the file there then finds it busy too. A clear that comes after
+    // the insert sees a write pending, so its fast path for an empty home does
+    // not skip the file.
     let registered = Registered::new([bg_pending, Arc::clone(&slots.writes)]);
     #[cfg(test)]
     let registered = registered.with_done(
@@ -1306,8 +1314,8 @@ pub(crate) fn write_claim(
             .take(),
     );
     let claimed = Claimed::new(Arc::clone(&slots.claims), key.clone(), file_slot.clone());
-    // A file's slot is clearable from now, not from when it lands: a clear
-    // that comes first finds it, and waits for it (CQ-4).
+    // A clear can find a file's slot from here on, before the write lands, and
+    // waits for it. Otherwise that clear would miss the slot, and leave it.
     if let Some(slot) = &file_slot {
         slots.lock_file_slots().insert(key.clone(), slot.clone());
         #[cfg(test)]
@@ -1326,9 +1334,9 @@ pub(crate) fn write_claim(
         Ok(handle) => {
             handle.spawn(async move {
                 let _registered = registered;
-                // `lock` goes in both arms. Left captured, it would drop with
-                // the future, after `_registered`: a wait for the writes to
-                // drain could return with the exclusion still referenced,
+                // Both arms consume `lock`. Left captured, it would drop with
+                // the future, after `_registered`. A wait for the writes to
+                // drain could then return with the exclusion still referenced,
                 // and a prune would keep it.
                 let _excl = match held {
                     Some(g) => {
@@ -1337,7 +1345,8 @@ pub(crate) fn write_claim(
                     }
                     None => lock.lock_owned().await,
                 };
-                // Lowered first, while the exclusion is still held.
+                // Declared last, so its count is lowered first, while the
+                // exclusion is still held.
                 let _claimed = claimed;
                 let root = engine.failure_slots.root.clone();
                 let (new_slot, on_disk, key) = hcore::blocking::run(move || {
@@ -1361,15 +1370,15 @@ pub(crate) fn write_claim(
         }
         Err(_) => {
             let _registered = registered;
-            // The closure owns `lock`, so it goes here in both cases.
+            // The closure owns `lock`, so `lock` is dropped here in both cases.
             let _excl = held.unwrap_or_else(|| lock.blocking_lock_owned());
             let _claimed = claimed;
             let (new_slot, on_disk) = write_claim_landed(&slots.root, &key, &claim, file_slot);
             if let Some(on_disk) = on_disk {
                 slots.follow_disk(&key, on_disk);
             }
-            // Listed or not: a listing that runs now merges into the same
-            // set, so neither loses the key.
+            // This is safe before `failures/` is listed: a listing merges into
+            // the same set, so neither loses the key.
             if new_slot {
                 slots
                     .known
@@ -1381,10 +1390,10 @@ pub(crate) fn write_claim(
     }
 }
 
-/// [`write_claim_logged`], and for a file claim (`file`, its own slot) the
-/// file slot the write leaves on disk ([`FailureSlots::follow_disk`]): its
-/// own when it built one, else whatever older slot is still there. Never
-/// fails: it logs.
+/// [`write_claim_logged`]. For a file claim (`file`, its own slot) it also
+/// returns the file slot the write leaves on disk
+/// ([`FailureSlots::follow_disk`]): its own when it built one, else any older
+/// slot that is still there. It never fails: it logs the error.
 fn write_claim_landed(
     root: &Path,
     key: &str,
@@ -1402,7 +1411,8 @@ fn write_claim_landed(
     (new_slot, on_disk)
 }
 
-/// [`write_claim_files`], under the slot's exclusion. Never fails: it logs.
+/// [`write_claim_files`], under the slot's exclusion. It never fails: it logs
+/// the error.
 fn write_claim_logged(root: &Path, key: &str, claim: &ClaimWrite) -> bool {
     match write_claim_files(root, key, claim) {
         Ok(new_slot) => new_slot,
@@ -1413,8 +1423,8 @@ fn write_claim_logged(root: &Path, key: &str, claim: &ClaimWrite) -> bool {
     }
 }
 
-/// [`write_claim`]'s files: into the slot the run filled, or a slot of its
-/// own. True when it built a slot of its own.
+/// Write [`write_claim`]'s files into the slot the run filled, or into a slot
+/// of its own. Returns true when it built a slot of its own.
 fn write_claim_files(root: &Path, key: &str, claim: &ClaimWrite) -> anyhow::Result<bool> {
     use anyhow::Context as _;
     match &claim.fill_id {
@@ -1484,7 +1494,6 @@ fn write_claim_files(root: &Path, key: &str, claim: &ClaimWrite) -> anyhow::Resu
     }
 }
 
-/// A new fill's id (P12).
 fn new_fill_id() -> String {
     uuid::Uuid::new_v4().as_simple().to_string()
 }
@@ -1510,11 +1519,11 @@ struct Filled {
 
 /// The files under `out` (a slot's `out/`) at `package`, grouped by first
 /// path component: a directory (`report/`) with how many files it holds, or
-/// a top-level file alone. Sorted by name; the first
-/// [`KEPT_GROUPS_CAP`](hcore::events::KEPT_GROUPS_CAP), and how many more.
-/// `failure_out` is package-relative and the slot mirrors the workspace, so
-/// `//web:lint`'s groups read `report/`, not `web/`. Symlinks are counted,
-/// never followed; an unreadable directory reads as empty.
+/// a top-level file alone. They are sorted by name. Returns the first
+/// [`KEPT_GROUPS_CAP`](hcore::events::KEPT_GROUPS_CAP), and how many more
+/// there are. `failure_out` is package-relative and the slot mirrors the
+/// workspace, so `//web:lint`'s groups read `report/`, not `web/`. Symlinks
+/// are counted, never followed. An unreadable directory reads as empty.
 pub(crate) fn kept_groups(out: &Path, package: &str) -> (Vec<hcore::events::KeptGroup>, u32) {
     use hcore::events::{KEPT_GROUPS_CAP, KeptGroup};
     let Ok(entries) = std::fs::read_dir(out.join(package)) else {
@@ -1575,10 +1584,10 @@ impl SlotIo {
         unpack: |tar, to| {
             use anyhow::Context as _;
             std::fs::create_dir(to).with_context(|| format!("creating {}", to.display()))?;
-            // A member is a workspace-relative path, and a file: anything
+            // A member must be a file at a workspace-relative path. Anything
             // else could land outside `out/` (`../x`, or a link `l -> ..`
-            // followed by `l/x`). The managed layer packs a link as what it
-            // resolves to, so a link member was never its.
+            // followed by `l/x`). The managed layer packs the file a link
+            // resolves to, so it never packs a link member.
             hcore::hartifactcontent::unpack::unpack_files_only(
                 tar,
                 to,
@@ -1590,8 +1599,8 @@ impl SlotIo {
 
 /// The `failure_out` tar `tar` names, read from its resolved path, if that is
 /// a regular file inside one of `roots`. Anything else is refused with a
-/// warning: the tar is the managed layer's, packed in the sandbox, and heph
-/// neither reads nor removes a file it does not own.
+/// warning. The managed layer packs the tar in the sandbox, and heph neither
+/// reads nor removes a file it does not own.
 fn staged_out_tar(
     addr: &Addr,
     mut tar: OutputArtifact,
@@ -1616,7 +1625,7 @@ fn staged_out_tar(
 }
 
 /// Remove the `failure_out` tar once the fill has read it, when the driver
-/// handed it over (`owned`); one it keeps is left alone.
+/// handed it over (`owned`). A tar the driver keeps is left alone.
 fn free_owned_tar(addr: &Addr, tar: &OutputArtifact) {
     if let Content::TarPath(t) = &tar.content
         && t.owned
@@ -1628,9 +1637,9 @@ fn free_owned_tar(addr: &Addr, tar: &OutputArtifact) {
 }
 
 /// The `Log` artifact to keep, if the failure carries one this module can
-/// read. Only `Log` is honored; the first one found is the outermost
-/// attachment ([`hplugin::error::with_failure_artifacts`] puts newer ones
-/// first), and any other is ignored.
+/// read. Artifacts of another type are ignored. The first `Log` found is the
+/// outermost attachment ([`hplugin::error::with_failure_artifacts`] puts newer
+/// ones first), and any other is ignored.
 fn select_log(addr: &Addr, err: &anyhow::Error) -> Option<LogSource> {
     let artifacts = hplugin::error::failure_artifacts(err)?;
     let mut chosen: Option<&OutputArtifact> = None;
@@ -1656,7 +1665,8 @@ fn select_log(addr: &Addr, err: &anyhow::Error) -> Option<LogSource> {
 }
 
 /// `path` with every symlink resolved, if it is a regular file inside one of
-/// `roots`. `None` for a missing file — not a second error — or one outside.
+/// `roots`. `None` for a file outside them, or for a missing file, which must
+/// not be a second error.
 fn resolve_in_roots(path: &Path, roots: &[PathBuf]) -> io::Result<Option<PathBuf>> {
     let real = match crate::engine::run_log::inside_roots(path, roots) {
         Ok(Some(real)) => real,
@@ -1686,12 +1696,12 @@ fn log_len(source: &LogSource) -> io::Result<u64> {
     }
 }
 
-/// `tail` within [`RECORD_CAP`](hcore::failure::RECORD_CAP) (E2): a log
-/// kept only in memory is held on the error chain as long as the failure
-/// is, so it gets the record's cap, not [`TAIL_MAX_BYTES`]. The caller has
-/// already scrubbed it ([`Fill::scrub`]). Whole lines are dropped from the
-/// front, so no line is cut unless the last one alone is over the cap; then
-/// its end is kept, at a char boundary. True when it cut.
+/// `tail`, cut to [`RECORD_CAP`](hcore::failure::RECORD_CAP). A log kept only
+/// in memory stays on the error chain as long as the failure does, so it gets
+/// the record's cap, not [`TAIL_MAX_BYTES`]. The caller has already scrubbed
+/// it ([`Fill::scrub`]). Whole lines are dropped from the front, so no line is
+/// cut unless the last one alone is over the cap. Then its end is kept, at a
+/// char boundary. The flag is true when it cut.
 ///
 /// [`TAIL_MAX_BYTES`]: hcore::failure_log::TAIL_MAX_BYTES
 fn capped_tail(mut tail: LogTail) -> (LogTail, bool) {
@@ -1702,7 +1712,7 @@ fn capped_tail(mut tail: LogTail) -> (LogTail, bool) {
     let len = tail.text.len();
     let over = len - cap;
     // The first line that starts at or past `over`, when one starts before
-    // the end; else the cut inside the last line.
+    // the end. Otherwise the cut is inside the last line.
     let from = over.saturating_sub(1);
     let line_start = tail
         .text
@@ -1780,7 +1790,7 @@ impl Drop for TempDir {
 }
 
 /// A fresh name beside the slot `key` that no reader takes for a slot, and
-/// that gc sweeps as litter once it is old.
+/// that gc removes once it is old.
 pub(crate) fn temp_name(key: &str) -> String {
     format!("{TEMP_PREFIX}{key}-{}", uuid::Uuid::new_v4().as_simple())
 }
@@ -1801,11 +1811,11 @@ struct Built {
 /// Build the slot `key` under `root` from `log` and the `failure_out` tar
 /// `out`, and rename it into place, replacing any slot already there.
 ///
-/// `out` is unpacked in as `out/`: every file a new inode, whatever
-/// filesystem the sandbox is on. A failure there drops `out/` and keeps the
+/// `out` is unpacked as `out/`, where every file is a new inode, whatever
+/// filesystem the sandbox is on. A failed unpack drops `out/` and keeps the
 /// rest of the slot, unless there is neither a log nor a fixes list to keep.
-/// Anything else that fails before the rename leaves the old slot as it was
-/// and the temporary directory removed.
+/// Any other failure before the rename leaves the old slot as it was, and the
+/// temporary directory is removed.
 ///
 /// `diagnostic` is a claim's `diagnostic.json`, for a slot that keeps only
 /// that ([`write_claim`]).
@@ -1839,7 +1849,8 @@ fn fill_slot(
                 LogSource::Fd(from) => copy_fd(from, &path)
                     .with_context(|| format!("copying the live log to {}", path.display()))?,
             }
-            // Opened only to count; nothing keeps the file (E2).
+            // The file is opened only to count its lines. Nothing keeps it
+            // open.
             let file = std::fs::File::open(&path)
                 .with_context(|| format!("opening {}", path.display()))?;
             let lines = hcore::failure_log::count_lines(&file)
@@ -1856,9 +1867,9 @@ fn fill_slot(
             {
                 Ok(()) => (true, None),
                 Err(e) if log.is_some() || !fixes.is_empty() => {
-                    // Half an unpack is not an `out/`: the slot is kept without
-                    // it, for its log or its `fixes.txt` (a material target
-                    // has no log on disk, and its fixes are still worth a
+                    // A partial unpack is not an `out/`. The slot is kept
+                    // without it, for its log or its `fixes.txt` (a material
+                    // target has no log on disk, but it can have fixes to
                     // list).
                     match std::fs::remove_dir_all(&to) {
                         Err(e) if e.kind() != io::ErrorKind::NotFound => {
@@ -1885,7 +1896,7 @@ fn fill_slot(
         let path = temp.path().join(DIAGNOSTIC);
         std::fs::write(&path, bytes).with_context(|| format!("writing {}", path.display()))?;
     }
-    // Last: a slot is complete exactly when its manifest exists.
+    // Written last: a slot without its manifest reads as absent.
     let json = serde_json::to_vec(manifest).context("encoding the failure manifest")?;
     let manifest_path = temp.path().join(MANIFEST);
     std::fs::write(&manifest_path, json)
@@ -1907,7 +1918,7 @@ fn fill_slot(
         match std::fs::rename(temp.path(), &dest) {
             Ok(()) => break,
             // Another process filled the slot in between (not every run holds
-            // the lock file): the last one in wins.
+            // the lock file). The last one renamed into place stays.
             Err(e)
                 if matches!(
                     e.kind(),
@@ -1949,14 +1960,16 @@ pub fn read_manifest(dir: &Path, addr: &Addr) -> Option<SlotManifest> {
 }
 
 /// The manifest of the slot at `dir`, if it is complete and of a version this
-/// heph reads, whichever address it names. What `heph tool gc` reads a slot
-/// it found by listing with. A complete slot holds a `log.txt`, an `out/`, a
-/// `fixes.txt`, a `diagnostic.json` (a failure before the run keeps only
-/// that), or any of them together. A `diagnostic.json` of a version this heph
-/// does not read still makes the slot complete; it reads as no diagnostic
+/// heph reads, whichever address it names. `heph tool gc` uses it for a slot
+/// it found by listing.
+///
+/// A complete slot holds a `log.txt`, an `out/`, a `fixes.txt`, a
+/// `diagnostic.json` (a failure before the run keeps only that), or any of
+/// them together. A `diagnostic.json` of a version this heph does not read
+/// still makes the slot complete, but it reads as no diagnostic
 /// ([`hcore::failure_log::read_diagnostic`]). A slot whose manifest says the
-/// run wrote nothing ([`SlotManifest::wrote_nothing`]) is complete by what
-/// the manifest declares, whichever other files it holds.
+/// run wrote nothing ([`SlotManifest::wrote_nothing`]) is complete whichever
+/// other files it holds.
 pub(crate) fn read_any_manifest(dir: &Path) -> Option<SlotManifest> {
     let bytes = std::fs::read(dir.join(MANIFEST)).ok()?;
     let m = parse_manifest(&bytes)
@@ -1980,8 +1993,7 @@ pub(crate) fn read_any_manifest(dir: &Path) -> Option<SlotManifest> {
 /// Why a manifest's bytes are not a manifest this heph reads.
 #[derive(Debug)]
 enum ManifestRefused {
-    /// Of a version other than [`MANIFEST_VERSION`]; nothing past the number
-    /// was read.
+    /// Its version is not [`MANIFEST_VERSION`]. Only the number was read.
     Version(u32),
     /// Not JSON, no numeric `version`, or a version-2 manifest whose fields
     /// do not parse.
@@ -2052,10 +2064,10 @@ pub(crate) fn write_test_file_slot(root: &Path, rel: &str, failed_at: u64) -> Pa
     dir
 }
 
-/// The slot names under `root`; temporaries are not slots. With them, each
-/// source file slot's name and the packages its manifest lists. Whether a
-/// slot is a file's is its manifest's [`SlotFor`], so every slot's manifest
-/// is read, once per engine; the name says nothing about it.
+/// The slot names under `root` (temporaries are not slots), and each source
+/// file's slot by its name. Only a manifest's [`SlotFor`] says whether a slot
+/// is a file's, never its name, so every slot's manifest is read, once per
+/// engine.
 fn list_slots(root: &Path) -> (HashSet<String>, HashMap<String, FileSlot>) {
     let Ok(entries) = std::fs::read_dir(root) else {
         return Default::default();
@@ -2067,8 +2079,8 @@ fn list_slots(root: &Path) -> (HashSet<String>, HashMap<String, FileSlot>) {
     let files = slots
         .iter()
         .filter_map(|n| {
-            // In its own directory: a manifest under another key is not
-            // that slot's.
+            // A manifest in the directory of another key is not that
+            // slot's.
             let m = read_any_manifest(&root.join(n)).filter(|m| m.slot_for.key() == *n)?;
             Some((n.clone(), file_slot_of(m)?))
         })
@@ -2077,8 +2089,8 @@ fn list_slots(root: &Path) -> (HashSet<String>, HashMap<String, FileSlot>) {
 }
 
 /// What a clear needs of a source file slot's manifest `m`. `None` when it
-/// is not a file's, or lists no package: no target's clear can take it
-/// (it is gc's).
+/// is not a file's, or lists no package: then no target's clear removes the
+/// slot, only gc does.
 fn file_slot_of(m: SlotManifest) -> Option<FileSlot> {
     let SlotFor::File { path } = m.slot_for else {
         return None;
@@ -2100,9 +2112,9 @@ mod tests {
         hmodel::htaddr::parse_addr(s).expect("addr")
     }
 
-    /// The kept files are grouped at the target's package, a directory by
-    /// its file count and a file alone, sorted and capped; an empty
-    /// directory is no group.
+    /// The kept files are grouped at the target's package: a directory with
+    /// its file count, or a file alone. Groups are sorted and capped. An
+    /// empty directory is no group.
     #[test]
     fn kept_groups_at_package_sorted_and_capped() {
         let dir = hcore::fsutil::tempdir().expect("tempdir");
@@ -2215,9 +2227,9 @@ mod tests {
         }
     }
 
-    /// FQ-11: a memory tail whose one line is over the cap keeps its end
-    /// from a char boundary. `€` is 3 bytes and the cut point falls inside
-    /// one: the cut moves to the next char, never splits it.
+    /// A memory tail whose one line is over the cap keeps its end, from a
+    /// char boundary. `€` is 3 bytes and the cut point falls inside one, so
+    /// the cut moves to the next char.
     #[test]
     fn memory_tail_cap_at_char_boundary() {
         let cap = hcore::failure::RECORD_CAP;
@@ -2232,7 +2244,7 @@ mod tests {
         assert!(tail.text.chars().all(|c| c == '€'));
         assert!(line.ends_with(&tail.text));
         assert_eq!(tail.start_line, 1, "no line was dropped");
-        // Whole lines go from the front first.
+        // Whole lines are dropped from the front first.
         let lines = format!("{}\n{}", "x".repeat(100), "€".repeat(cap / 3 - 10));
         let (tail, cut) = capped_tail(LogTail {
             text: lines,
@@ -2376,7 +2388,8 @@ mod tests {
         );
         std::fs::write(slots.slot_dir(&t).join(MANIFEST), v1).expect("m");
         assert_eq!(slots.read(&t), None, "a version-1 manifest");
-        // By its version alone: the typed field under version 1 is not read.
+        // The version alone decides: a typed field under version 1 is not
+        // read.
         let mut v1_typed = serde_json::to_value(&target).expect("json");
         v1_typed["version"] = 1.into();
         std::fs::write(slots.slot_dir(&t).join(MANIFEST), v1_typed.to_string()).expect("m");
@@ -2392,9 +2405,9 @@ mod tests {
         assert_eq!(slots.read_file_of_package("d"), None);
     }
 
-    /// A manifest's version is read before anything else in it: another
-    /// version is refused by its number whatever its other fields hold, a
-    /// version-1 manifest that is otherwise a valid version-2 one included.
+    /// A manifest's version is read before anything else in it. Another
+    /// version is refused by its number whatever its other fields hold, even
+    /// a version-1 manifest that is otherwise a valid version-2 one.
     #[test]
     fn manifest_version_is_read_before_the_rest() {
         let t = addr("//p:t");
@@ -2436,10 +2449,11 @@ mod tests {
         }
     }
 
-    /// What a slot is for is its manifest's typed field, never its name nor
-    /// any text: the target `//file:d`, whose key reads `file_d-…` like a
-    /// file's, is a target's, though its manifest lists a package; and the
-    /// file at `p:t`, whose path reads like an address, is a file's.
+    /// Only the manifest's typed field says what a slot is for, never its
+    /// name or any text. The key of the target `//file:d` reads `file_d-…`
+    /// like a file's and its manifest lists a package, but its slot is a
+    /// target's. The path of the file `p:t` reads like an address, but its
+    /// slot is a file's.
     #[test]
     fn slot_kind_is_the_manifests_not_the_names() {
         let home = tempfile::tempdir().expect("tempdir");
@@ -2475,8 +2489,9 @@ mod tests {
         assert_eq!(slots.read_file("p:t"), Some(file));
     }
 
-    /// A file's key is readable, filesystem-safe, its own per path, and never
-    /// an address's, even one spelled like the path.
+    /// A file's key is readable, filesystem-safe and different for each path.
+    /// It is never an address's key, even for an address spelled like the
+    /// path.
     #[test]
     fn file_key_is_its_own() {
         let k = file_key("d/BUILD");
@@ -2492,8 +2507,8 @@ mod tests {
         assert_ne!(k, addr_key(&addr("//file:d")));
     }
 
-    /// A manifest written before `hashin` was optional, and one written for a
-    /// failure before the run (no `hashin`, no `fill_id`), both read.
+    /// A manifest with a `hashin` and no `fill_id` reads, and so does one for
+    /// a failure before the run, with neither.
     #[test]
     fn slot_manifest_without_hashin_reads() {
         let home = tempfile::tempdir().expect("tempdir");
@@ -2517,7 +2532,7 @@ mod tests {
     }
 
     /// A slot filled before the run holds a manifest and `diagnostic.json`
-    /// only, and is complete: not read as absent.
+    /// only. It is complete, and does not read as absent.
     #[test]
     fn slot_with_diagnostic_and_no_log_is_complete() {
         let home = tempfile::tempdir().expect("tempdir");
@@ -2541,9 +2556,9 @@ mod tests {
         assert_eq!(read.diagnostic.message, "no such dep");
     }
 
-    /// RUN-19: a run that wrote nothing fills a slot holding only its
-    /// manifest, which says so. The slot reads at once, before any
-    /// `diagnostic.json` is written (or if none ever is), never as absent.
+    /// A run that wrote nothing fills a slot holding only its manifest, which
+    /// says so. The slot never reads as absent, even before its
+    /// `diagnostic.json` is written, or when none ever is.
     #[tokio::test]
     async fn a_run_that_wrote_nothing_fills_a_slot_that_reads_at_once() {
         let home = tempfile::tempdir().expect("home");
@@ -2602,8 +2617,8 @@ mod tests {
         );
     }
 
-    /// Two processes fill one slot at once, with no lock between them: every
-    /// fill lands whole, and nothing is left beside the last one.
+    /// When two processes fill one slot at once, with no lock between them,
+    /// every fill lands whole, and nothing is left beside the last one.
     #[test]
     fn fills_of_one_slot_at_once_all_land() {
         let home = tempfile::tempdir().expect("tempdir");
@@ -2637,8 +2652,9 @@ mod tests {
     }
 
     /// Several processes fill and clear one slot at once, with no lock
-    /// between them: whoever takes the slot at any moment, as gc does, has a
-    /// whole one of a single run, nobody warns, and nothing is left over.
+    /// between them. A process that takes the slot at any moment, as gc does,
+    /// gets a whole one of a single run. No process warns, and nothing is left
+    /// over.
     #[test]
     fn fills_and_clears_at_once_leave_a_whole_slot_or_none() {
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -2855,7 +2871,7 @@ mod tests {
             ("support", vec![as_type(ArtifactType::SupportFile)], None),
             ("empty", vec![], None),
             ("log file", vec![file(&in_log)], Some("in sandbox")),
-            // RUN-19: a log of 0 bytes is no log.
+            // A log of 0 bytes is no log.
             ("zero-byte", vec![file(&empty)], None),
             (
                 "missing file",
@@ -2882,8 +2898,8 @@ mod tests {
         assert_eq!(std::fs::read(&secret).expect("untouched"), b"outside\n");
     }
 
-    /// Every fill mints its own id, written to the manifest and handed back
-    /// on the slot with the copy's line count; an invocation's fill (no
+    /// Every fill makes its own id. It is written to the manifest and returned
+    /// on the slot, with the copy's line count. An invocation's fill (no
     /// revision) writes no `hashin`.
     #[tokio::test]
     async fn each_fill_mints_its_fill_id() {
@@ -2918,7 +2934,8 @@ mod tests {
         assert_ne!(ids.first(), ids.get(1), "two fills, two ids");
     }
 
-    /// Credential material never gets a slot: the tail is read into memory.
+    /// Credential material whose run kept only a log gets no slot: the tail is
+    /// read into memory.
     #[tokio::test]
     async fn material_target_keeps_tail_in_memory() {
         let home = tempfile::tempdir().expect("home");
@@ -2950,10 +2967,10 @@ mod tests {
         assert!(!slots.root().exists(), "no slot, not even the directory");
     }
 
-    /// FQ-1: thousands of claim writes at distinct keys walk at most twice
-    /// as many exclusion-map entries as there were lookups (a walk per
-    /// lookup was N²/2); once they are done, the next lookup due prunes the
-    /// map back down.
+    /// Thousands of claim writes at distinct keys walk at most twice as many
+    /// entries of the exclusion map as there were lookups. A walk on every
+    /// lookup would be N²/2. Once the writes are done, the next lookup that is
+    /// due to prune shrinks the map again.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn slot_locks_prune_amortized_over_many_claims() {
         const N: usize = 4_000;
@@ -2990,9 +3007,9 @@ mod tests {
             let a = addr(&format!("//p:t{i}"));
             assert!(engine.failure_slots.read(&a).is_some(), "{a} landed");
         }
-        // Nothing is held now: lookups at new keys, each released at once,
-        // grow the map to its next prune, which drops it below its
-        // high-water mark (FQ round 2).
+        // Nothing is held here. Lookups at new keys, each released at once,
+        // grow the map to its next prune, which drops it below its largest
+        // size.
         let len = || {
             engine
                 .failure_slots
@@ -3016,17 +3033,17 @@ mod tests {
             "only the last lookup's entry is left: {}",
             len()
         );
-        // Generous: the quadratic walk took seconds at this size.
+        // The limit is generous: a quadratic walk takes seconds at this size.
         assert!(elapsed < std::time::Duration::from_secs(60), "{elapsed:?}");
     }
 
     /// A claim write counts as drained only once nothing of it references
-    /// its slot's exclusion, spawned or inline. Before the fix, a spawned
-    /// write that took the exclusion as it registered left its `Arc`
-    /// captured in the future, dropped after the count was lowered: a wait
-    /// for the writes to drain could return with the exclusion still
-    /// referenced, and a prune kept it (darwin CI:
-    /// `slot_locks_prune_amortized_over_many_claims` was left 2 entries).
+    /// its slot's exclusion, spawned or inline. The trap is a spawned write
+    /// that takes the exclusion as it registers: an `Arc` left captured in the
+    /// future drops after the count is lowered. A wait for the writes to drain
+    /// could then return with the exclusion still referenced, and a prune
+    /// would keep it. `slot_locks_prune_amortized_over_many_claims` then fails
+    /// now and then, with 2 entries left.
     #[tokio::test]
     async fn a_drained_claim_write_references_no_exclusion() {
         let (engine, _dir) = crate::engine::cache_test_support::test_engine();
@@ -3084,10 +3101,10 @@ mod tests {
         }
     }
 
-    /// H-M1: a material run's memory tail is scrubbed before it is cut to
-    /// the record's cap. One line over the cap, cut inside a secret: cut
-    /// first, the secret's suffix would head the tail, where no scrub knows
-    /// it.
+    /// A material run's memory tail is scrubbed before it is cut to the
+    /// record's cap. The log is one line over the cap, and the cut falls
+    /// inside a secret. A cut first would leave the end of the secret at the
+    /// start of the tail, where no scrub recognises it.
     #[tokio::test]
     async fn memory_tail_scrubbed_before_the_cut() {
         let secret = "MEMTAIL-SECRET-0123456789-abcdef";
@@ -3116,7 +3133,8 @@ mod tests {
             keep_log: true,
             scrub,
         };
-        // The fixture has teeth: unscrubbed, the cut leaves the suffix.
+        // Without a scrub, the cut leaves the suffix, so this log does test
+        // the order.
         let raw = slots.fill(fill(Default::default())).await;
         let raw = raw.log.expect("a tail").tail().expect("tail").text.clone();
         assert!(raw.starts_with(suffix), "{:?}", raw.get(..40));
@@ -3167,7 +3185,7 @@ mod tests {
 
     /// A sandbox with a packed `failure_out` tar holding
     /// `pkg/report/index.html` and `pkg/report/data/trace.zip`, where the
-    /// managed layer packs it; returns the tar.
+    /// managed layer packs it. Returns the tar.
     fn stage(sandbox: &Path) -> PathBuf {
         stage_with(sandbox, |_| {})
     }
@@ -3229,7 +3247,7 @@ mod tests {
             .await
     }
 
-    /// D21: the paths a failed `in_place` run wrote back land in `fixes.txt`,
+    /// The paths a failed `in_place` run wrote back land in `fixes.txt`,
     /// one per line, and a slot holding only that list is still a slot. A
     /// reason with no paths writes no file and fills no slot.
     #[tokio::test]
@@ -3330,11 +3348,11 @@ mod tests {
     }
 
     /// A source file's slot lists the packages reached through it and the
-    /// provider that failed on it. That provider resolving a target of one of
-    /// them clears it (rule b: the package evaluated, its loaded files with
-    /// it), a target of another package does not, and a slot listing no
-    /// package stays. A manifest naming no provider (which no fill writes)
-    /// is cleared by any provider's target.
+    /// provider that failed on it. The slot is cleared when that provider
+    /// resolves a target of one of them: the package then evaluated, and its
+    /// loaded files with it. A target of another package does not clear it,
+    /// and a slot listing no package stays. A manifest naming no provider
+    /// (which no fill writes) is cleared by any provider's target.
     #[tokio::test]
     async fn clear_takes_the_file_slots_of_the_targets_package() {
         let home = tempfile::tempdir().expect("home");
@@ -3362,9 +3380,9 @@ mod tests {
         assert!(!old.exists(), "an older slot names no provider");
     }
 
-    /// H-M3: another provider serving a target of `d` says nothing about the
-    /// file the first one failed on: its slot stays. The failing provider's
-    /// own target there clears it.
+    /// When another provider serves a target of `d`, that says nothing about
+    /// the file the first one failed on, so its slot stays. The failing
+    /// provider's own target there clears it.
     #[tokio::test]
     async fn another_providers_target_keeps_the_file_slot() {
         let home = tempfile::tempdir().expect("home");
@@ -3385,8 +3403,8 @@ mod tests {
         assert!(!d.exists());
     }
 
-    /// H-M3 rule a: a target declared in the file itself clears its slot,
-    /// whatever package the slot lists: a fixed `.bzl` declaring a target.
+    /// A target declared in the file itself clears its slot, whatever package
+    /// the slot lists. An example is a fixed `.bzl` that declares a target.
     #[tokio::test]
     async fn a_target_declared_in_the_file_clears_its_slot() {
         let home = tempfile::tempdir().expect("home");
@@ -3400,9 +3418,9 @@ mod tests {
         assert!(!defs.exists(), "a target declared in lib/defs.bzl resolved");
     }
 
-    /// CQ-4: a file claim registered before a clear that says the file
-    /// evaluated is found by it, though it has not landed: the clear waits
-    /// for it and removes it, and the write never lands after the clear.
+    /// A clear that says the file evaluated finds a file claim registered
+    /// before it, even one that has not landed. The clear waits for the claim
+    /// and removes its slot, so the write never lands after the clear.
     #[tokio::test]
     async fn clear_finds_a_file_claim_in_flight() -> anyhow::Result<()> {
         let root = hcore::fsutil::tempdir()?;
@@ -3410,8 +3428,8 @@ mod tests {
             crate::engine::Config::for_tests(root.path()),
         )?);
         let slots = &engine.failure_slots;
-        // Listed first, and the claim's exclusion held elsewhere, so the
-        // write is in flight when the clear comes.
+        // `failures/` is listed first, and the claim's exclusion is held here,
+        // so the write is in flight when the clear comes.
         slots.clear(&addr("//nothing:t"), || None).await;
         let busy = slots.slot_lock(&file_key("d/BUILD")).lock_owned().await;
         let record = hcore::failure::FailureRecord::new(hcore::diagnostic::Diagnostic::new(
@@ -3457,11 +3475,10 @@ mod tests {
         }
     }
 
-    /// CQ IMPORTANT: a clear that runs just after a file claim put the file
-    /// into `file_slots` already sees the claim as busy. Before the fix the
-    /// count was raised after the insert, so a clear in that window took the
-    /// file, found nothing busy and removed nothing, and the write then
-    /// landed untracked.
+    /// A clear that runs just after a file claim put the file into
+    /// `file_slots` already sees the claim as busy. If the count were raised
+    /// after the insert, a clear between the two would take the file, find
+    /// nothing busy and remove nothing. The write would then land untracked.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn clear_right_after_a_file_claim_registers_waits_for_it() -> anyhow::Result<()> {
         let root = hcore::fsutil::tempdir()?;
@@ -3495,8 +3512,8 @@ mod tests {
                     .await;
             }
         });
-        // Before the fix the clear finishes here, having removed nothing;
-        // after it, it waits for the claim, which the hook holds.
+        // The clear must wait for the claim, which the hook holds. A clear
+        // that finishes here has removed nothing.
         let finished_early =
             tokio::time::timeout(std::time::Duration::from_millis(500), &mut clear)
                 .await
@@ -3528,9 +3545,9 @@ mod tests {
         }
     }
 
-    /// CQ MINOR: a clear waits for its own key's claim, not for every claim
-    /// of the engine: with another key's claim held in flight, it still
-    /// finishes once its own has landed.
+    /// A clear waits for its own key's claim, not for every claim of the
+    /// engine. With another key's claim held in flight, it still finishes once
+    /// its own has landed.
     #[tokio::test]
     async fn a_clear_waits_only_for_its_own_keys_claim() -> anyhow::Result<()> {
         let root = hcore::fsutil::tempdir()?;
@@ -3565,12 +3582,12 @@ mod tests {
         Ok(())
     }
 
-    /// Review round 2 (#701): a claim made while its slot's exclusion is
-    /// busy, then a clear of the slot, which queues on the exclusion before
-    /// the claim's task has run. The clear takes the exclusion first, and
-    /// must still land after the claim's write: a clear that removed the
-    /// slot there would leave the claim's write to bring the cleared slot
-    /// back. It waits on the slot's claim count, so the slot stays cleared.
+    /// A claim is made while its slot's exclusion is busy. A clear of the slot
+    /// then queues on the exclusion before the claim's task has run. The clear
+    /// takes the exclusion first, and must still remove the slot after the
+    /// claim's write. Otherwise that write would bring the cleared slot back.
+    /// The clear waits on the slot's claim count, so the slot stays cleared.
+    /// See https://github.com/hephbuild/heph/pull/701.
     #[tokio::test]
     async fn a_clear_queued_before_a_busy_claim_lands_after_it() -> anyhow::Result<()> {
         let root = hcore::fsutil::tempdir()?;
@@ -3604,13 +3621,12 @@ mod tests {
         Ok(())
     }
 
-    /// CQ MINOR: a clear dropped while it waits for a claim forgets nothing,
-    /// so a later clear still removes the slot. The slot is a run's, and the
-    /// claim writes its diagnostic into it (its `fill_id` is the run's): its
-    /// landing builds no slot and records nothing, so only what the clear
-    /// left recorded still names the slot. (Review round 2: a file claim's
-    /// landing records its file again, so a version of this test on a file
-    /// slot passed with the bug put back.)
+    /// A clear dropped while it waits for a claim forgets nothing, so a later
+    /// clear still removes the slot. The slot is a run's, and the claim writes
+    /// its diagnostic into it (its `fill_id` is the run's). That write builds
+    /// no slot and records nothing, so only what the clear left recorded still
+    /// names the slot. A file slot would not test this: a file claim that
+    /// lands records its file again, which hides the bug.
     #[tokio::test]
     async fn a_cancelled_clear_keeps_the_slot_it_waited_for() -> anyhow::Result<()> {
         let root = hcore::fsutil::tempdir()?;
@@ -3661,8 +3677,8 @@ mod tests {
         Ok(())
     }
 
-    /// CQ NIT: a file claim whose write fails leaves no `file_slots` entry
-    /// behind, so `clear`'s empty fast path holds again.
+    /// A file claim whose write fails leaves no `file_slots` entry behind, so
+    /// `clear`'s fast path for an empty map works again.
     #[tokio::test]
     async fn a_failed_file_claim_write_forgets_its_file() -> anyhow::Result<()> {
         let root = hcore::fsutil::tempdir()?;
@@ -3698,11 +3714,10 @@ mod tests {
         }
     }
 
-    /// CQ MINOR 1: a clear selects a file by rule (b) against the slot it
-    /// sees, then waits for that file's claims. A claim that registered
-    /// during the wait, reached through another package, is the slot once
-    /// it lands: the clear leaves it, since nothing says that package
-    /// evaluated.
+    /// A clear selects a file by the packages of the slot it sees, then waits
+    /// for that file's claims. A claim that registers during the wait, reached
+    /// through another package, is the slot once it lands. The clear leaves
+    /// it, since nothing says that package evaluated.
     #[tokio::test]
     async fn a_clear_rechecks_a_file_claimed_during_its_wait() -> anyhow::Result<()> {
         let root = hcore::fsutil::tempdir()?;
@@ -3747,12 +3762,11 @@ mod tests {
         Ok(())
     }
 
-    /// CQ MINOR 3: two claims of a file that write in another order than
-    /// they registered. The first registers while the exclusion is held, so
-    /// it queues only when its task runs; the second takes the free
-    /// exclusion at once and writes first. The disk is then the first
-    /// claim's (`a`), and `file_slots` follows it: a target of `a` clears
-    /// the slot.
+    /// Two claims of a file write in another order than they registered. The
+    /// first registers while the exclusion is held, so it queues only when its
+    /// task runs. The second takes the free exclusion at once and writes
+    /// first. The slot on disk is then the first claim's (`a`), and
+    /// `file_slots` follows it: a target of `a` clears the slot.
     #[tokio::test]
     async fn file_slots_follow_claims_written_out_of_order() -> anyhow::Result<()> {
         let root = hcore::fsutil::tempdir()?;
@@ -3790,14 +3804,16 @@ mod tests {
         Ok(())
     }
 
-    /// CQ MINOR (review round 2): two claims of a file, reached through `a`
-    /// and then `b`. `a`'s registers while the exclusion is busy and queues
-    /// once its task runs; `b`'s takes the free exclusion and writes first,
-    /// so `a`'s writes last and is the slot. A clear through `a` comes before
-    /// either lands, while `file_slots` holds the last registration, `b`'s.
-    /// It selects the file all the same, by `a`'s claim still registered,
-    /// waits for both, and removes the slot `a`'s claim wrote. Before the fix
-    /// it skipped the file, and that slot outlived a target of `a` resolving.
+    /// There are two claims of a file, reached through `a` and then `b`. The
+    /// claim of `a` registers while the exclusion is busy and queues once its
+    /// task runs. The claim of `b` takes the free exclusion and writes first,
+    /// so the claim of `a` writes last and is the slot.
+    ///
+    /// A clear through `a` comes before either lands, while `file_slots` holds
+    /// the last registration, `b`'s. It must still select the file, by the
+    /// registered claim of `a`, wait for both, and remove the slot. Selected
+    /// by `file_slots` alone, the file would be skipped, and its slot would
+    /// stay after a target of `a` resolved.
     #[tokio::test]
     async fn a_clear_selects_a_file_by_every_registered_claim() -> anyhow::Result<()> {
         let root = hcore::fsutil::tempdir()?;
@@ -3834,9 +3850,9 @@ mod tests {
         Ok(())
     }
 
-    /// CQ MINOR 3: a file claim whose write fails over an older slot of the
-    /// file puts back that slot's entry: the older slot is what is on disk,
-    /// and a target of its package clears it.
+    /// A file claim whose write fails over an older slot of the file puts back
+    /// that slot's entry. The older slot is still on disk, and a target of its
+    /// package clears it.
     #[cfg(unix)]
     #[tokio::test]
     async fn a_failed_file_claim_write_restores_the_slot_on_disk() -> anyhow::Result<()> {
@@ -3884,10 +3900,10 @@ mod tests {
         Ok(())
     }
 
-    /// CQ MINOR 2: a clear dropped while its removal runs leaves the removal
-    /// to finish detached, and the exclusion held until it has: a claim of
-    /// the slot that comes after the drop lands once the removal is done,
-    /// rather than under it, where the removal deleted it.
+    /// A clear dropped while its removal runs leaves the removal to finish
+    /// detached, with the exclusion held until it has. A claim of the slot
+    /// that comes after the drop then lands once the removal is done. If it
+    /// landed during the removal, the removal could delete it.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_clear_dropped_mid_removal_keeps_the_exclusion() -> anyhow::Result<()> {
         let root = hcore::fsutil::tempdir()?;
@@ -3930,7 +3946,7 @@ mod tests {
             PendingCounter::default(),
             target_claim(&a),
         );
-        // Before the fix the claim lands now, under the removal.
+        // The claim must not land here, during the removal.
         let early = tokio::time::timeout(
             std::time::Duration::from_millis(300),
             slots.writes_drained(),
@@ -3946,11 +3962,11 @@ mod tests {
         Ok(())
     }
 
-    /// CQ MINOR 4: a fill waits for a claim of its slot registered before
-    /// it, though the claim has not queued on the exclusion yet: its
-    /// `try_lock` failed, and its task has not run. Before the fix the fill
-    /// queued first, took the exclusion first, and the claim's own slot
-    /// then replaced the fill's.
+    /// A fill waits for a claim of its slot registered before it, even when
+    /// the claim has not queued on the exclusion yet: its `try_lock` failed,
+    /// and its task has not run. Without the wait, the fill would take the
+    /// exclusion first, and the claim's own slot would then replace the
+    /// fill's.
     #[tokio::test]
     async fn a_fill_waits_for_a_claim_registered_before_it() -> anyhow::Result<()> {
         let root = hcore::fsutil::tempdir()?;
@@ -3991,9 +4007,9 @@ mod tests {
         Ok(())
     }
 
-    /// D10: a slot with an `out/` and no log is a slot; I3: `clear` takes
-    /// `out/` with it. D22: a material target's log stays in memory while its
-    /// `out/` is kept.
+    /// A slot with an `out/` and no log is a slot, and `clear` removes its
+    /// `out/` too. A material target's log stays in memory while its `out/` is
+    /// kept.
     #[tokio::test]
     async fn fills_and_reads_a_slot_without_a_log() {
         let home = tempfile::tempdir().expect("home");
@@ -4041,8 +4057,8 @@ mod tests {
         assert!(!dir.join(LOG).exists(), "a material log never reaches disk");
     }
 
-    /// The tar is read only when it is a regular file inside the sandbox:
-    /// anything else is left where it is, and no slot is made.
+    /// The tar is read only when it is a regular file inside the sandbox.
+    /// Anything else is left where it is, and no slot is made.
     #[tokio::test]
     async fn refuses_a_tar_outside_the_sandbox() {
         let home = tempfile::tempdir().expect("home");
@@ -4068,12 +4084,12 @@ mod tests {
         assert!(sandbox.path().is_dir());
     }
 
-    /// I7: a failed unpack of `out/` — or no slot at all — never hides the
-    /// target's error, and the log slot is kept where it can be. The owned
-    /// tar is freed either way.
+    /// A failed unpack of `out/`, or no slot at all, never hides the target's
+    /// error, and the log slot is kept where it can be. The owned tar is freed
+    /// either way.
     #[tokio::test]
     async fn failed_output_copy_keeps_the_failure() {
-        // The unpack dies half way, `out/` partly written.
+        // The unpack fails with `out/` partly written.
         let fail_half_way = SlotIo {
             unpack: |tar, to| {
                 (SlotIo::REAL.unpack)(tar, to)?;
@@ -4109,7 +4125,8 @@ mod tests {
                 "{name}"
             );
 
-            // Nothing but `out/` to keep: no slot, and still the error.
+            // With nothing but `out/` to keep there is no slot, and the error
+            // still surfaces.
             let b = addr("//p:b");
             let staged_tar = stage(sandbox.path());
             let err = with_failure_artifacts(
@@ -4128,9 +4145,9 @@ mod tests {
         }
     }
 
-    /// A run with no log on disk — a material target — and fixes written
-    /// keeps its `fixes.txt` when unpacking `out/` fails: the slot is kept
-    /// without `out/`, not dropped.
+    /// A material target's run has no log on disk. When it wrote fixes and
+    /// unpacking `out/` fails, the slot is kept without `out/`, for its
+    /// `fixes.txt`.
     #[tokio::test]
     async fn failed_unpack_keeps_a_no_log_slots_fixes() {
         use hplugin::error::FailureFixes;
@@ -4197,8 +4214,8 @@ mod tests {
         );
     }
 
-    /// The tar's files are unpacked, a link member is not, and the owned tar
-    /// is freed; a borrowed one is left alone.
+    /// The tar's files are unpacked, and a link member is not. The owned tar
+    /// is freed, and a borrowed one is left alone.
     #[tokio::test]
     async fn failure_out_unpacks_and_frees_the_owned_tar() {
         let home = tempfile::tempdir().expect("home");
@@ -4243,8 +4260,8 @@ mod tests {
         );
     }
 
-    /// A raw tar header for `name`, written byte for byte: the `tar` crate's
-    /// builder refuses a `..` component, which is what this test feeds.
+    /// A raw tar header for `name`, written byte for byte. The `tar` crate's
+    /// builder refuses a `..` component, which this test needs.
     fn raw_header(name: &str, kind: tar::EntryType, size: u64, link: &str) -> tar::Header {
         let mut h = tar::Header::new_gnu();
         let gnu = h.as_gnu_mut().expect("gnu header");
@@ -4281,9 +4298,9 @@ mod tests {
         found
     }
 
-    /// A `failure_out` tar the managed layer never packs — a `../` member, a
-    /// link to `../../..` and a file written through that link — unpacked
-    /// through the real fill: nothing lands outside `out/`, and no link is
+    /// The real fill unpacks a hostile `failure_out` tar, which the managed
+    /// layer never packs: a `../` member, a link to `../../..` and a file
+    /// written through that link. Nothing lands outside `out/`, and no link is
     /// created.
     #[tokio::test]
     async fn failure_out_never_writes_outside_out() {
@@ -4349,8 +4366,8 @@ mod tests {
             .collect()
     }
 
-    /// D17: a fill dropped mid-way — the request cancelled while the blocking
-    /// job unpacks `out/` into the slot — leaves no `.tmp-` directory behind.
+    /// A fill is dropped when its request is cancelled while the blocking job
+    /// unpacks `out/` into the slot. It leaves no `.tmp-` directory behind.
     /// The job is detached, not killed: it runs to the end on its own and
     /// renames the slot into place.
     #[tokio::test]
@@ -4388,7 +4405,8 @@ mod tests {
             }
             () = ENTERED.notified() => {}
         }
-        // The fill's future is gone; its job is parked in `out/`'s unpack.
+        // The fill's future is gone, and its job waits in the unpack of
+        // `out/`.
         assert_eq!(
             temp_dirs(slots.root()).len(),
             1,

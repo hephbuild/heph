@@ -1,94 +1,87 @@
 //! Fire-and-forget background cleanup on dedicated OS threads.
 //!
-//! Posting to a queue is a non-blocking `crossbeam_channel::send`. A
-//! long-lived worker thread drains that queue and runs each job
-//! inline. No tokio waker is involved (avoids the macOS cross-thread
-//! waker hazard — `docs/RCA_MACOS_WAKER.md`), and no tokio worker is
-//! parked for the cleanup. (Both hazards were re-tested 2026-07-31 and did not
-//! reproduce in isolation — `docs/CONCURRENCY_MEASUREMENTS.md`; the dedicated
-//! thread stays because fire-and-forget with `bg_pending` exit accounting needs
-//! a long-lived owner regardless.)
+//! Posting to a queue is a non-blocking `crossbeam_channel::send`. Long-lived
+//! worker threads drain that queue and run each job inline. No tokio worker is
+//! parked for the cleanup, and no job depends on a tokio waker. On macOS, wakes
+//! that cross threads were seen to get lost under load
+//! (`docs/RCA_MACOS_WAKER.md`). An isolated test did not reproduce that
+//! (`docs/CONCURRENCY_MEASUREMENTS.md`). The dedicated threads are needed
+//! anyway: jobs that nobody awaits, but that process exit counts through
+//! `bg_pending`, need a long-lived owner.
 //!
-//! Each job is an opaque `FnOnce` so the layer that built the sandbox
-//! also owns the knowledge of how to tear it down. The FUSE bridge
-//! rms its upper-side dir directly (bypassing the live mount); the OS
-//! bridge rms the plain sandbox dir. The cleaner doesn't branch.
+//! Each job is an opaque `FnOnce`, so the layer that built the sandbox also
+//! decides how to tear it down. The FUSE bridge removes its upper-side dir
+//! directly, bypassing the live mount. The OS bridge removes the plain sandbox
+//! dir. The cleaner does not branch.
 //!
 //! ## Two lanes, one job class each
 //!
-//! There are two classes of background job and they must not share a
-//! queue. [`Lane::Reclaim`] is disk reclamation — a `remove_dir_all` of
-//! 5k–50k inodes for a finished Go sandbox, one job per executed target —
-//! and it is what keeps a build from running the disk out from under
-//! itself. [`Lane::Bookkeeping`] is cache housekeeping: today exactly one
-//! job, the batched post-write `cache.history` trim that
-//! `RequestStateData`'s drop submits, dominated by sqlite round-trips and
-//! reclaiming comparatively little per target.
+//! There are two classes of background job, and they must not share a queue:
 //!
-//! What makes them incompatible on one queue is *when* the bookkeeping job
-//! arrives. It is submitted at request-state drop — precisely the moment
-//! the reclaim backlog is deepest, since every sandbox the run finished
-//! with is still queued for removal. On a shared FIFO the trim batch lands
-//! behind all of them, so `cache.history` is only enforced after the last
-//! 5k–50k-inode removal completes, and process exit — gated on
-//! `bg_pending`, which both lanes feed — pays the rmdir drain *plus* the
-//! trim rather than the max of the two. Separate threads make the two
-//! costs concurrent, and keep a stalled sqlite round-trip from costing
-//! anything but bookkeeping latency.
+//! * [`Lane::Reclaim`] frees disk space, with one job per executed target. For
+//!   a finished Go sandbox the job is a `remove_dir_all` of 5k–50k inodes.
+//!   Without this lane a build can fill the disk.
+//! * [`Lane::Bookkeeping`] is cache housekeeping. Its one job is the batched
+//!   `cache.history` trim that the drop of `RequestStateData` submits. The trim
+//!   spends most of its time in sqlite round-trips and frees little per target.
 //!
-//! The split also keeps the classes separated structurally. Before the
-//! deferred-trim work the trim was enqueued *per target, mid-run, ahead of
-//! that same target's rmdir* (the rmdir rides a `defer!` firing at the end
-//! of the same scope), which put every removal behind a sqlite wait exactly
-//! when execution peaked. That specific shape is gone, but nothing except
-//! this lane boundary stops the next per-target bookkeeping job from
-//! recreating it.
+//! The trim is submitted when the request state drops. At that moment the
+//! reclaim backlog is deepest, because the sandboxes the run finished with can
+//! still be queued for removal. On a shared FIFO queue the trim would run after
+//! all of them. Process exit waits for `bg_pending`, which both lanes feed, so
+//! it would take the sum of the two costs. With separate threads it takes the
+//! larger one, and a stalled sqlite round-trip delays only bookkeeping.
 //!
-//! Lanes stay dedicated OS threads rather than moving onto
-//! `hcore::blocking`: that pool is sized for *bounded* jobs and already
-//! carries the cache writes (tar/gzip/borsh), so queued sqlite waits
-//! would contend with the very work they are bookkeeping for. Neither lane
-//! may move onto a tokio runtime — see the waker note above.
+//! The split also protects removals from a future bookkeeping job that runs
+//! once per target, in the middle of a run. On a shared queue such a job would
+//! put every removal behind a sqlite wait, just when execution peaks.
 //!
-//! Ordering: callers must invoke `enqueue` only *after* any read of the
-//! sandbox completes (per `project_sandbox_cleanup_ordering.md`). The
-//! bookkeeping lane runs its jobs in FIFO order on its one thread. The reclaim
-//! lane drains one queue with up to four threads (`MAX_RECLAIM_WORKERS`), so
-//! its jobs run concurrently and in **no** order relative to each other —
-//! sandbox removals are ordered by [`generation`] claims, never by queue
-//! position, so nothing there relied on FIFO. There is no ordering guarantee
-//! *between* lanes either — that is the point.
+//! The lanes do not use `hcore::blocking`. That pool is sized for *bounded*
+//! jobs and already carries the cache writes (tar/gzip/borsh), so queued sqlite
+//! waits would compete with those writes. Neither lane may move onto a tokio
+//! runtime, because of the lost wakes described above.
 //!
-//! That argument covers the plain sandbox directory, which is all
-//! [`generation::remove_stale`] knows about. A FUSE run's upper side
-//! (`<fuse.upper>/<rel>`) is a separate tree, and a superseded or cancelled
-//! run's upper dir, or a failed one kept by `--keep-failed-sandboxes`, is not
-//! removed by `remove_stale` — the successor's claim reclaims the plain dir
-//! only. (A failed run that is not kept is the exception:
-//! [`SandboxTeardown::reclaim`] removes its upper dir explicitly.)
-//! That is a known gap, independent of queue order: running the reclaim lane
-//! FIFO would not close it. It is also outside the `sandbox` pool's bound
-//! below: such an upper dir outlives the slot its run released. Known gap; a
-//! follow-up is to be filed.
+//! ## Ordering
+//!
+//! Callers must call `enqueue` only *after* every read of the sandbox is
+//! complete. The bookkeeping lane runs its jobs in FIFO order on its one thread.
+//! The reclaim lane drains one queue with up to four threads
+//! (`MAX_RECLAIM_WORKERS`), so its jobs run concurrently and in **no** order
+//! relative to each other. [`generation`] claims order the sandbox removals, not
+//! the queue position. There is no ordering guarantee *between* lanes either.
+//!
+//! The claims cover the plain sandbox directory, which is all that
+//! [`generation::remove_stale`] knows about. The upper side of a FUSE run
+//! (`<fuse.upper>/<rel>`) is a separate tree. [`SandboxTeardown::reclaim`]
+//! removes it for a failed run that is not kept. Known gap: nothing removes the
+//! upper dir of a superseded or cancelled run, or of a failed run kept by
+//! `--keep-failed-sandboxes`. Such a dir outlives the slot its run released, so
+//! it is also outside the bound of the `sandbox` pool described below. Running
+//! the reclaim lane in FIFO order would not close the gap.
 //!
 //! Both lanes decrement the same per-request `bg_pending` counter, so the
 //! shutdown path that blocks on it drains both.
 //!
 //! ## The reclaim backlog is bounded
 //!
-//! The queue itself is unbounded, and posting never blocks — but what can be
-//! posted to the reclaim lane is: a managed driver's execute is admitted with
-//! one slot of the `sandbox` resource pool beside its cpu, before its sandbox
-//! exists (`resource_pool`'s module docs), and that slot, split off the grant,
-//! rides in the sandbox's [`SandboxTeardown`] into its removal job, released
-//! when the removal returns. Live sandboxes plus sandboxes queued or being
-//! removed number at most the pool's capacity (a credential producer takes a
-//! slot too: its consumer acquires credentials before its own admission, so
-//! no run waits for a slot while holding one). When removal falls behind, new
-//! runs wait in admission instead of the disk filling. A failed run's sandbox
-//! is inside the bound too: its slot rides into the reclaim queued once the
-//! failure slot is filled. Outside the bound: failed sandboxes kept by
-//! `--keep-failed-sandboxes` (one per failed addr) and invocation sandboxes.
+//! The queue itself is unbounded, and posting never blocks. What bounds the
+//! backlog is the `sandbox` resource pool (`resource_pool`'s module docs):
+//!
+//! * The execute of a managed driver is admitted with one slot of that pool
+//!   beside its cpu, before its sandbox exists.
+//! * The slot is split off the grant and moves with the sandbox's
+//!   [`SandboxTeardown`] into the removal job. It is released when the removal
+//!   returns.
+//! * So the live sandboxes, plus those queued for removal or being removed,
+//!   number at most the pool's capacity. When removal falls behind, new runs
+//!   wait in admission instead of filling the disk.
+//! * A credential producer takes a slot too. Its consumer acquires credentials
+//!   before its own admission, so no run waits for a slot while it holds one.
+//! * The sandbox of a failed run is inside the bound: its slot moves into the
+//!   reclaim that is queued once the failure slot is filled.
+//!
+//! Outside the bound are invocation sandboxes and the failed sandboxes kept by
+//! `--keep-failed-sandboxes` (one per failed addr).
 use crossbeam_channel::{Sender, unbounded};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
@@ -100,13 +93,12 @@ use std::{io, thread};
 /// `remove_dir_all` that recovers from `PermissionDenied`. The Go module
 /// cache (and other read-only tooling) leaves `0555` directories behind;
 /// the kernel refuses to unlink their children until the dir is writable.
-/// On the first permission failure we recursively `chmod 0777` every
-/// directory under `dir` and retry the removal once.
+/// On the first permission failure it recursively runs `chmod 0777` on every
+/// directory under `dir` and retries the removal once.
 ///
 /// Borrowed from the Go toolchain's `modfetch.MakeDirsReadWrite`
 /// (`src/cmd/go/internal/modfetch/fetch.go` at golang/go@3c72dd513c30).
-// The permission-recovering `remove_dir_all` now lives in `heph-core` so the
-// driver-support crate can share it; re-exported here for existing callers.
+// It lives in `heph-core` so that the driver-support crate can share it.
 pub use hcore::fsutil::remove_dir_all;
 
 /// One cleanup unit. Returning an `io::Result` lets the cleaner thread
@@ -114,87 +106,82 @@ pub use hcore::fsutil::remove_dir_all;
 /// is common when retries collide).
 pub type SandboxCleanupJob = Box<dyn FnOnce() -> io::Result<()> + Send + 'static>;
 
-/// Per-request count of cleanup jobs enqueued but not yet finished (queued +
-/// in-flight). Lives in the request state (see `RequestStateData::bg_pending`)
-/// and is carried alongside each job so the global cleaner thread can decrement
-/// the right request's counter once the job has run. The shutdown path keeps
-/// the TUI open — and the process alive — until this drains to zero, so we never
-/// exit out from under an in-progress rmdir — and wakes that wait on the last
-/// decrement rather than having it poll (see [`hcore::pending`]).
+/// Per-request count of cleanup jobs that are queued or running. It lives in the
+/// request state (see `RequestStateData::bg_pending`). Each job carries it, so
+/// the global cleaner threads decrement the right request's counter once the job
+/// has run. The shutdown path keeps the TUI open and the process alive until the
+/// count reaches zero, so the process never exits during a removal. The last
+/// decrement wakes that wait, so it does not poll (see [`hcore::pending`]).
 pub use hcore::pending::PendingCounter;
 
 /// Queue entry: a failure `label`, the job, and the request counter to
 /// decrement when it completes.
 type Job = (String, SandboxCleanupJob, PendingCounter);
 
-/// Which queue — and so which worker threads — a job runs on.
+/// Which queue, and so which worker threads, a job runs on.
 ///
-/// The two classes have very different cost profiles and one must never be able
-/// to queue behind the other; see the module docs for why. Every job picks its
-/// lane explicitly so a third class cannot be added by accident.
+/// The two classes have very different costs, and one must never queue behind
+/// the other; see the module docs for why. Every job names its lane explicitly
+/// so a third class cannot be added by accident.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Lane {
-    /// Disk reclamation — `remove_dir_all` of a finished sandbox. Latency here
-    /// is the build's peak disk footprint and its post-build serial tail.
+    /// Disk reclamation: `remove_dir_all` of a finished sandbox. A delay here
+    /// raises the build's peak disk use and the wait at the end of the build.
     Reclaim,
-    /// Cache bookkeeping — the post-write GC trim. Blocks on sqlite; reclaims
-    /// little. Delaying it is cheap, so it never shares a queue with `Reclaim`.
+    /// Cache bookkeeping: the GC trim after cache writes. It blocks on sqlite
+    /// and frees little. A delay costs little, so it never shares a queue with
+    /// `Reclaim`.
     Bookkeeping,
 }
 
-/// Per-sandbox-path generations, serializing destructive jobs against the
-/// execute that owns the path now.
+/// Generations per sandbox path. They keep a removal job of an older execute
+/// away from the execute that owns the path now.
 ///
-/// The hazard: a sandbox-removal job is detached the moment it is queued — the
-/// pre-run stale-remove runs on `hcore::blocking`'s pool and its awaiter can be
-/// cancelled (cancel-on-abandonment makes that routine, and the production
-/// wedge was parked at exactly that await), and the post-run cleanup runs
-/// fire-and-forget on the cleaner thread. A later execute of the same target
-/// recreates the very directory such a straggler is about to delete, and a
-/// `remove_dir_all` landing on a live sandbox silently eats freshly written
-/// outputs.
+/// The hazard: a sandbox removal is detached the moment it is queued. The stale
+/// removal before a run is on `hcore::blocking`'s pool, and its awaiter can be
+/// cancelled, which is routine because an abandoned execute is cancelled. The
+/// cleanup after a run is on a cleaner thread, and nobody awaits it. A later
+/// execute of the same target recreates the directory that such a late job is
+/// about to delete. A `remove_dir_all` on a live sandbox silently deletes
+/// freshly written outputs.
 ///
 /// The scheme: **claim at queue time, check at walk time.** Every destructive
-/// job is queued carrying the generation its execute [`claim`]ed, and when the
-/// job finally runs it re-reads the path's current generation and declines if
-/// the path has moved on. This holds in *every* ordering — queue order, pool
-/// order, and lock-acquisition order are all irrelevant, because the claim
-/// happens synchronously on the execute's own path before the successor can
-/// exist, and the check happens under the gate at the last moment:
+/// job carries the generation its execute [`claim`]ed. When the job runs, it
+/// reads the path's current generation and declines if that has changed. This
+/// holds in *every* queue order, pool order and lock order. The claim happens
+/// synchronously in the execute itself, before a successor can exist, and the
+/// check happens under the gate at the last moment:
 ///
 /// * A stale job that starts after the successor's claim sees `current !=
-///   claimed` and declines. Declining is always safe: whatever it would have
-///   removed was already removed (or is about to be) by the successor's own
-///   [`remove_stale`].
-/// * A job that passed its check is walking under the `walk` lock, so the
-///   successor's own [`remove_stale`] queues behind it — and everything the
-///   in-flight walk touches predates the successor's creation, because
-///   creation only happens after the successor's awaited [`remove_stale`]
-///   returns.
+///   claimed` and declines. Declining is always safe: the successor's own
+///   [`remove_stale`] has already removed the same tree, or is about to.
+/// * A job that passed its check walks under the `walk` lock, so the
+///   successor's own [`remove_stale`] queues behind it. Everything that walk
+///   touches is older than the successor's sandbox, because the successor
+///   creates its sandbox only after its awaited [`remove_stale`] returns.
 /// * A cancelled execute with no successor keeps the current claim, so its own
-///   queued jobs still run and reclaim its mess.
+///   queued jobs still run and remove its tree.
 ///
-/// Two locks per path, and the split is load-bearing: [`claim`] takes only the
-/// `generation` mutex (an increment — microseconds even while a walk is in
-/// flight), so it is safe to call inline on a tokio worker at queue time.
-/// Walks hold the `walk` mutex for their whole duration and take `generation`
-/// only for the staleness check; walk holders are dedicated OS threads (the
-/// blocking pool, the reclaim lane's workers), never tokio workers. Two reclaim
-/// workers holding jobs for one path simply take turns on its `walk` lock. Lock order is
-/// `walk` then `generation`, and nothing takes them in the other order.
+/// Each path needs two separate locks. [`claim`] takes only the `generation`
+/// mutex, for an increment. That takes microseconds even during a walk, so it is
+/// safe to call inline on a tokio worker at queue time. A walk holds the `walk`
+/// mutex for its whole duration and takes `generation` only for the staleness
+/// check. Walks run on dedicated OS threads (the blocking pool, the reclaim
+/// lane's workers), never on tokio workers. Two reclaim workers with jobs for
+/// one path take turns on its `walk` lock. The lock order is `walk` then
+/// `generation`, and nothing takes them in the other order.
 ///
-/// Executes for one addr are serialized (in-process and cross-process by the
-/// per-addr execute lock, `ResultLock::lock_execute`), so the generation cannot
-/// advance under a *live* run — only past a cancelled or completed one.
+/// The per-addr execute lock (`ResultLock::lock_execute`) serializes the
+/// executes of one addr, within a process and across processes. So the
+/// generation cannot advance under a *live* run, only past a cancelled or
+/// completed one.
 ///
-/// Not covered: a straggler from *another process*. The flock serializes the
-/// executes themselves but not their detached jobs, and this registry is
-/// process-local. That exposure predates cancel-on-abandonment (any process
-/// exit with queued jobs had it) and is bounded by process lifetime — queued
-/// jobs die with the process that queued them. Every detached removal shares
-/// it: a passing run's bridge job, a cancelled run's drop reclaim, and a
-/// failed run's reclaim (queued once its failure slot is filled, and free to
-/// run after the execute lock is released).
+/// Not covered: a late job from *another process*. The flock serializes the
+/// executes but not their detached jobs, and this registry is local to the
+/// process. Queued jobs die with the process that queued them, which bounds the
+/// exposure. Every detached removal shares it: a passing run's bridge job, a
+/// cancelled run's drop reclaim, and a failed run's reclaim (queued once its
+/// failure slot is filled, and free to run after the execute lock is released).
 pub mod generation {
     use std::collections::HashMap;
     use std::io;
@@ -210,13 +197,13 @@ pub mod generation {
         generation: Mutex<u64>,
     }
 
-    /// Outer registry lock is held only to fetch/insert the per-path gate —
+    /// The registry lock is held only to fetch or insert the per-path gate,
     /// never across a walk, so unrelated sandboxes do not serialize each other.
     ///
-    /// Never pruned, deliberately: one entry per distinct sandbox path (≈ per
-    /// executed target addr) for the life of the process, ~a hundred bytes
-    /// each. Pruning would need proof that no queued job still references the
-    /// path, which is exactly the bookkeeping this module exists to avoid.
+    /// Never pruned, on purpose. It holds one entry of about a hundred bytes per
+    /// distinct sandbox path (roughly, per executed target addr) for the life of
+    /// the process. Pruning would need proof that no queued job still references
+    /// the path, and this module exists to avoid that bookkeeping.
     static GATES: OnceLock<Mutex<HashMap<PathBuf, Arc<PathGate>>>> = OnceLock::new();
 
     fn gate_for(dir: &Path) -> Arc<PathGate> {
@@ -234,9 +221,9 @@ pub mod generation {
     }
 
     /// Claim `dir` for a new execute. Advances the generation and returns it;
-    /// every removal job this execute queues carries the returned value. No
-    /// filesystem work and no walk lock — safe to call inline on the async
-    /// path at queue time, which is what makes the claim ordered *before* any
+    /// every removal job this execute queues carries the returned value. It does
+    /// no filesystem work and takes no walk lock, so it is safe to call inline
+    /// on the async path at queue time. That puts the claim *before* any
     /// successor can exist.
     pub fn claim(dir: &Path) -> u64 {
         let gate = gate_for(dir);
@@ -245,9 +232,9 @@ pub mod generation {
         *generation
     }
 
-    /// Run `f` under `dir`'s walk lock iff the path still belongs to the
+    /// Run `f` under `dir`'s walk lock, only if the path still belongs to the
     /// execute that claimed `claimed`; a superseded job declines with `Ok(())`.
-    /// Blocking: call it from the blocking pool, never a runtime worker.
+    /// It blocks: call it from a dedicated OS thread, never a runtime worker.
     pub(crate) fn run_if_current(
         dir: &Path,
         claimed: u64,
@@ -269,10 +256,11 @@ pub mod generation {
         f()
     }
 
-    /// The pre-run stale removal, run on the blocking pool with the claim its
-    /// execute took at queue time. Declines if a successor has reclaimed the
-    /// path — a queued job whose awaiter was cancelled must never delete the
-    /// successor's live sandbox.
+    /// Remove the tree at `dir`, with the claim its execute took at queue time.
+    /// The removal before a run calls it on the blocking pool; a reclaim calls it
+    /// on the reclaim lane. Declines if a successor has claimed the path: a
+    /// queued job whose awaiter was cancelled must never delete the successor's
+    /// live sandbox.
     pub fn remove_stale(dir: &Path, claimed: u64) -> io::Result<()> {
         run_if_current(
             dir,
@@ -303,50 +291,51 @@ pub mod generation {
 }
 
 /// Owns a claimed sandbox's teardown from claim to resolution, so that
-/// **every** exit makes exactly one teardown decision — and the right one.
+/// **every** exit makes exactly one teardown decision.
 ///
-/// Armed in `Engine::execute` the moment the path is [`generation::claim`]ed,
-/// carried back to `execute_and_cache_inner`. Three exits, three behaviours:
+/// It is armed in `Engine::execute` the moment the path is
+/// [`generation::claim`]ed, and carried back to `execute_and_cache_inner`. The
+/// exits are:
 ///
-/// * [`complete`](Self::complete) — **success** (the run and its cache write
-///   finished, or the cache write failed with an error value): the
-///   bridge-owned cleanup job is enqueued, guarded by this run's generation.
-///   The bridge job knows the real layout (plain dir vs FUSE upper side).
+/// * [`complete`](Self::complete): **success** (the run and its cache write
+///   finished, or the cache write failed with an error value). The cleanup job
+///   of the bridge is enqueued, guarded by this run's generation. The bridge
+///   job knows the real layout (plain dir or FUSE upper side).
 /// * [`defer_for_failure`](Self::defer_for_failure), then
-///   [`reclaim`](Self::reclaim) — **the target failed** (an `Err` is
-///   propagating out of the execute), by default: nothing is queued while the
-///   failure arm reads the sandbox (the `in_place` write-back's tars, the
-///   failure slot's copy of the log and unpack of `failure_out`); then the
-///   generation-checked reclaim is enqueued — of the FUSE upper-side
-///   directory too, when the run wrote there. The failure box renders the log
-///   tail from the slot's copy, never from the sandbox, so the reclaim cannot
-///   race it. A material target (its sandbox holds presented credentials)
-///   takes `reclaim` too, whatever the flag says, and stays armed until then.
-/// * [`leave_for_diagnostics`](Self::leave_for_diagnostics) — **the target
-///   failed under `--keep-failed-sandboxes`**: the sandbox is left on disk,
-///   untouched, for a post-mortem. The next execute's
-///   [`generation::remove_stale`] reclaims it. At most one tree per failed
-///   addr.
-/// * `Drop` without any of these — **cancellation or abandonment only** (the future
-///   was dropped or unwound without resolving): a generation-checked
-///   [`generation::remove_stale`] reclaim is enqueued. If a successor already
-///   reclaimed the path it declines; otherwise it removes this run's
-///   half-written tree. Without this, mass fail-fast (the wedge run had 1,135
-///   and 1,949 cancellations) leaves one abandoned sandbox tree per cancelled
-///   execute with nothing to collect them — `gc` has no sandbox sweep.
+///   [`reclaim`](Self::reclaim): **the target failed** (an `Err` is
+///   propagating out of the execute). This is the default for a failure.
+///   Nothing is queued while the failure arm reads the sandbox: the tars of
+///   the `in_place` write-back, and the failure slot's copy of the log and
+///   unpack of `failure_out`. Then the generation-checked reclaim is enqueued,
+///   which also removes the FUSE upper-side directory when the run wrote
+///   there. The failure box renders the log tail from the slot's copy, never
+///   from the sandbox, so the reclaim cannot race it. A material target (its
+///   sandbox holds presented credentials) takes `reclaim` too, whatever the
+///   flag says, and stays armed until then.
+/// * [`leave_for_diagnostics`](Self::leave_for_diagnostics): **the target
+///   failed under `--keep-failed-sandboxes`**. The sandbox stays on disk,
+///   untouched, so the user can inspect it. The next execute's
+///   [`generation::remove_stale`] removes it. At most one tree per failed addr.
+/// * `Drop` without any of these: **cancellation or abandonment only** (the
+///   future was dropped or unwound without resolving). A generation-checked
+///   [`generation::remove_stale`] is enqueued. It declines if a successor
+///   already claimed the path; otherwise it removes this run's half-written
+///   tree. Without this, every cancelled execute leaves its sandbox tree
+///   behind, and a fail-fast run can cancel thousands. Nothing else collects
+///   them: `gc` has no sandbox sweep.
 ///
-/// The drop path deliberately enqueues the reclaim rather than the bridge job:
-/// the bridge job's ordering contract (slot guards deregistered first) is
-/// only guaranteed on the completion path, while the reclaim touches nothing
-/// but the logical directory — the same operation the next execute's
-/// `remove_stale` would perform, just sooner.
+/// The drop path enqueues the reclaim and not the bridge job, on purpose. The
+/// bridge job needs the slot guards deregistered first, and only the completion
+/// path guarantees that. The reclaim touches only the logical directory, exactly
+/// as the next execute's `remove_stale` would.
 ///
 /// It also carries the run's `sandbox` pool slot, when it took one
-/// ([`with_sandbox_slot`](Self::with_sandbox_slot)): every path that queues a
-/// removal moves the slot into that job, released once the removal returns,
-/// and every path that queues none — `leave_for_diagnostics`, a `complete`
-/// with no bridge job, a drop after `defer_for_failure` (a cancellation
-/// during the fill, a run abandoned after its timeout) — drops it at once.
+/// ([`with_sandbox_slot`](Self::with_sandbox_slot)). A path that queues a
+/// removal moves the slot into that job, which releases it once the removal
+/// returns. A path that queues none releases the slot at once:
+/// `leave_for_diagnostics`, a `complete` with no bridge job, and a drop after
+/// `defer_for_failure` (a cancellation during the fill, or a run abandoned after
+/// its timeout).
 pub struct SandboxTeardown {
     dir: PathBuf,
     /// The claim on `dir`, `None` for a run that claimed none
@@ -359,19 +348,17 @@ pub struct SandboxTeardown {
     /// run's admission grant.
     slot: Option<crate::engine::resource_pool::Reservation>,
     /// The request's count of removals still holding a `sandbox` slot
-    /// (`RequestStateData::sandbox_removals`), counted into by the removal
-    /// that carries `slot`.
+    /// (`RequestStateData::sandbox_removals`). The removal that carries `slot`
+    /// counts in it.
     removals: Option<PendingCounter>,
-    /// What each removal this teardown queues waits for first: a test stands
-    /// in a slow disk with it. Nothing outside tests.
+    /// What each removal this teardown queues waits for first. A test uses it
+    /// to simulate a slow disk. Nothing outside tests.
     hold: RemovalHold,
     armed: bool,
 }
 
-/// Hand-written because the bridge's cleanup closure is not `Debug`; the
-/// closure is reported as present/absent, which is the part worth seeing in a
-/// log. Written out rather than skipped so the type still satisfies the
-/// derive-`Debug`-on-public-types rule.
+/// Hand-written because the bridge's cleanup closure is not `Debug`. It reports
+/// only whether the closure is present.
 impl std::fmt::Debug for SandboxTeardown {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("SandboxTeardown")
@@ -384,17 +371,18 @@ impl std::fmt::Debug for SandboxTeardown {
     }
 }
 
-/// `job`, counted in [`ResourcePool::removals_pending`] from now and
-/// releasing `slot` (when there is one) once it has run — whether it
-/// removed, declined (a successor owns the path), failed or panicked — or
-/// when the job is dropped unrun (a closed lane). The release runs on the
-/// reclaim lane's OS thread; `Reservation`'s drop needs no runtime and wakes
-/// a queued tokio waiter (`resource_pool`'s module docs).
+/// Wrap `job` so that it releases `slot` once it has run, whether it removed,
+/// declined (a successor owns the path), failed or panicked. A job dropped
+/// before it runs (a closed lane) releases the slot too. Without a slot, `job`
+/// is returned as it is.
+///
+/// The removal counts in [`ResourcePool::removals_pending`] from this call until
+/// the slot is released, and in `removals`, the request's own count, when given.
+///
+/// The release runs on the reclaim lane's OS thread. `Reservation`'s drop needs
+/// no runtime and wakes a queued tokio waiter (`resource_pool`'s module docs).
 ///
 /// [`ResourcePool::removals_pending`]: crate::engine::resource_pool::ResourcePool::removals_pending
-///
-/// `removals`, when given, is the request's own count of such removals: one
-/// more from now until the slot is released.
 fn releasing(
     job: SandboxCleanupJob,
     slot: Option<crate::engine::resource_pool::Reservation>,
@@ -404,8 +392,6 @@ fn releasing(
     let Some(slot) = slot else {
         return job;
     };
-    // Counted as a pending removal from the moment it is queued, through the
-    // hold and the removal itself, until the slot is released.
     let slot = CountedRemoval::new(slot.into_removal(), removals);
     Box::new(move || {
         // Dropped on every way out of this closure, an unwind included, and
@@ -449,10 +435,10 @@ impl Drop for CountedRemoval {
     }
 }
 
-/// What a removal holding a `sandbox` slot waits for before it runs: a test
-/// stands in a slow disk with a fixed delay ([`Engine::set_sandbox_removal_delay`])
-/// or holds removals until it says so ([`RemovalGate`]). Empty, and a no-op,
-/// outside tests.
+/// What a removal holding a `sandbox` slot waits for before it runs. A test
+/// simulates a slow disk with a fixed delay
+/// ([`Engine::set_sandbox_removal_delay`]), or holds removals until it opens a
+/// [`RemovalGate`]. Empty, and a no-op, outside tests.
 ///
 /// [`Engine::set_sandbox_removal_delay`]: crate::engine::Engine::set_sandbox_removal_delay
 #[derive(Debug, Clone, Default)]
@@ -492,10 +478,10 @@ pub(crate) struct GateState {
 }
 
 /// Holds every sandbox removal that releases a `sandbox` slot until the test
-/// opens it ([`Engine::set_sandbox_removal_gate`]), so a slot stays pending
-/// removal for exactly as long as the test needs rather than for a delay it
-/// hopes is long enough. Dropping the gate opens it, so a test that fails
-/// with it closed does not leave reclaim lane threads parked for good.
+/// opens it ([`Engine::set_sandbox_removal_gate`]). A slot then stays pending
+/// removal for exactly as long as the test needs, which no fixed delay can
+/// guarantee. Dropping the gate opens it, so a test that fails with it closed
+/// does not leave reclaim lane threads parked forever.
 ///
 /// [`Engine::set_sandbox_removal_gate`]: crate::engine::Engine::set_sandbox_removal_gate
 #[cfg(any(test, feature = "test-support"))]
@@ -578,7 +564,7 @@ impl SandboxTeardown {
     }
 
     /// Make each removal this teardown queues wait for `hold` first, so a
-    /// test can stand in a slow disk.
+    /// test can simulate a slow disk.
     #[cfg(any(test, feature = "test-support"))]
     pub(crate) fn with_removal_hold(mut self, hold: RemovalHold) -> Self {
         self.hold = hold;
@@ -601,11 +587,11 @@ impl SandboxTeardown {
     }
 
     /// The run completed (with a success or an error value): enqueue the
-    /// bridge cleanup, generation-guarded. Call only after every reader of the
-    /// sandbox is done — `cache_locally` reads from it.
+    /// bridge cleanup, guarded by the generation. Call it only after every
+    /// reader of the sandbox is done; `cache_locally` is one of them.
     ///
-    /// The sandbox slot rides in the job; with no job (a driver that hands
-    /// over no cleanup) nothing is queued and it is released here.
+    /// The sandbox slot moves into the job. With no job (a driver that hands
+    /// over no cleanup) nothing is queued, and the slot is released here.
     pub fn complete(mut self, label: String) {
         self.armed = false;
         let slot = self.slot.take();
@@ -628,34 +614,33 @@ impl SandboxTeardown {
     }
 
     /// The target failed and `--keep-failed-sandboxes` asked for its sandbox:
-    /// leave it on disk for a post-mortem. Nothing is enqueued — not the
-    /// bridge job, not a reclaim — and the tree survives until this target's
-    /// next run removes it. See the type docs for why this must never be
-    /// folded into `Drop`.
+    /// leave it on disk so the user can inspect it. Neither the bridge job nor a
+    /// reclaim is enqueued, and the tree survives until this target's next run
+    /// removes it. `Drop` must never do this: a cancelled run would leave its
+    /// tree behind.
     ///
-    /// The sandbox slot is released here: a kept sandbox is outside the
-    /// `sandbox` pool's bound, which it cannot hold — nothing removes it until
-    /// the addr runs again. It is bounded on its own, at one tree per failed
-    /// addr.
+    /// The sandbox slot is released here. A kept sandbox cannot hold it, because
+    /// nothing removes the tree until the addr runs again. Kept sandboxes have
+    /// their own bound: one tree per failed addr.
     pub fn leave_for_diagnostics(mut self) {
         self.armed = false;
         self.job = None;
         self.slot = None;
     }
 
-    /// The target failed, and its sandbox goes once the failure arm is done
-    /// reading it (the `in_place` write-back, the failure slot's fill): the
-    /// caller [`reclaim`](Self::reclaim)s it then. The default for a failed
-    /// run; `--keep-failed-sandboxes` takes
+    /// The target failed, and its sandbox is removed once the failure arm is
+    /// done reading it (the `in_place` write-back, the failure slot's fill). The
+    /// caller [`reclaim`](Self::reclaim)s it then. This is the default for a
+    /// failed run; `--keep-failed-sandboxes` takes
     /// [`leave_for_diagnostics`](Self::leave_for_diagnostics) instead.
     ///
-    /// Until that reclaim nothing is queued, and the drop reclaim is disarmed:
-    /// a cancellation while the fill is still unpacking out of the sandbox, on
-    /// a blocking thread the cancellation does not stop, must not queue a
-    /// removal under it. Such a drop leaves the tree to this addr's next run,
-    /// whose `remove_stale` reclaims it, and releases the slot at once. A run
-    /// abandoned after its timeout is dropped so on purpose: its process may
-    /// still be writing to the tree.
+    /// Until that reclaim nothing is queued, and the drop reclaim is disarmed.
+    /// The fill unpacks files out of the sandbox on a blocking thread that a
+    /// cancellation does not stop, so a cancellation must not queue a removal
+    /// under it. Such a drop releases the slot at once and leaves the tree to
+    /// the `remove_stale` of this addr's next run. A run abandoned after its
+    /// timeout is dropped this way on purpose: its process may still be writing
+    /// to the tree.
     #[must_use = "dropping a deferred teardown leaves the sandbox on disk; call reclaim()"]
     pub fn defer_for_failure(mut self) -> Self {
         self.armed = false;
@@ -663,22 +648,22 @@ impl SandboxTeardown {
         self
     }
 
-    /// The target failed and its sandbox must not outlive the failure — by
-    /// default ([`defer_for_failure`](Self::defer_for_failure)), and always
-    /// when its outputs are credential material: enqueue the
-    /// generation-checked [`generation::remove_stale`] reclaim now. The
-    /// sandbox slot rides in the job, released once the tree is gone. Call
-    /// once nothing reads the sandbox any more — after the failure slot's
-    /// fill. Not
-    /// [`complete`](Self::complete): a failed run hands over no bridge job,
-    /// so `complete` would enqueue nothing and leave the presented
+    /// The target failed and its sandbox must not outlive the failure: enqueue
+    /// the generation-checked removal now. This is the default for a failure
+    /// ([`defer_for_failure`](Self::defer_for_failure)), and always happens when
+    /// the target's outputs are credential material. The sandbox slot moves into
+    /// the job, which releases it once the removal returns. Call it once nothing
+    /// reads the sandbox any more, after the failure slot's fill.
+    ///
+    /// Do not use [`complete`](Self::complete) here: a failed run hands over no
+    /// bridge job, so `complete` would enqueue nothing and leave the presented
     /// credentials on disk.
     ///
-    /// `fuse_upper` is the sandbox's FUSE upper-side directory when the run
-    /// went through the mount: its writes, presented credentials included,
-    /// live there and not in `dir`. It is removed directly, bypassing the
-    /// mount, as the FUSE bridge's own cleanup job does for a passing run,
-    /// and under the same generation check as `dir`: a successor of this addr
+    /// `fuse_upper` is the sandbox's FUSE upper-side directory, when the run
+    /// went through the mount. The run's writes, presented credentials included,
+    /// are there and not in `dir`. It is removed directly, bypassing the mount,
+    /// as the FUSE bridge's own cleanup job does for a passing run. The same
+    /// generation check as for `dir` covers it, because a successor of this addr
     /// reuses the same upper path.
     pub fn reclaim(mut self, fuse_upper: Option<PathBuf>) {
         self.armed = false;
@@ -693,7 +678,7 @@ impl SandboxTeardown {
             other => other,
         };
         let job: SandboxCleanupJob = Box::new(move || {
-            // Both are attempted; the first error is the job's.
+            // Try both removals; the job returns the first error.
             let upper = remove(&upper);
             let plain = remove(&dir);
             upper.and(plain)
@@ -742,10 +727,10 @@ impl Drop for SandboxTeardown {
 impl Lane {
     /// This lane's queue.
     ///
-    /// One `OnceLock` per lane rather than one for both: a lane is only spawned
-    /// when something is actually enqueued onto it (a run with no cacheable
-    /// target never starts the bookkeeping thread), and a spawn failure on one
-    /// lane cannot take the other's already-created sender down with it.
+    /// Each lane has its own `OnceLock`, so its threads start only when a job is
+    /// enqueued onto it: a run with no cacheable target never starts the
+    /// bookkeeping thread. A failure to start one lane also leaves the other
+    /// lane's sender usable.
     fn cell(self) -> &'static OnceLock<Sender<Job>> {
         static RECLAIM: OnceLock<Sender<Job>> = OnceLock::new();
         static BOOKKEEPING: OnceLock<Sender<Job>> = OnceLock::new();
@@ -755,14 +740,12 @@ impl Lane {
         }
     }
 
-    /// The OS thread name this lane's worker carries.
+    /// The OS thread name of this lane's workers.
     ///
-    /// The reclaim lane keeps the historical name — it is what
-    /// `RCA_MACOS_WAKER.md` refers to and what shows up in existing stack dumps.
-    /// It is 20 bytes, so Linux's 16-byte `PR_SET_NAME` limit has always
-    /// truncated it to `heph-sandbox-cl` in `/proc/*/comm`, `gdb` and `perf`;
-    /// `heph-cache-gc` fits. Rust's own `Thread::name` reports the full string on
-    /// every target either way.
+    /// `heph-sandbox-cleaner` is 20 bytes, over Linux's 16-byte `PR_SET_NAME`
+    /// limit, so `/proc/*/comm`, `gdb` and `perf` show `heph-sandbox-cl`. Rust's
+    /// own `Thread::name` reports the full string on every target. The name does
+    /// not match [`Lane::Reclaim`] because existing stack dumps use it.
     fn thread_name(self) -> &'static str {
         match self {
             Lane::Reclaim => "heph-sandbox-cleaner",
@@ -773,19 +756,18 @@ impl Lane {
 
 /// The most worker threads the reclaim lane runs.
 ///
-/// A `remove_dir_all` is metadata-bound — one `unlink`/`rmdir` per inode — and
-/// a single thread issuing them leaves most of the filesystem's parallelism
-/// unused: a cold Go `validate` finishes thousands of sandboxes faster than one
-/// thread can remove them. The cap keeps a removal burst from competing with
-/// the build itself for the whole machine; it is a chosen bound, not a measured
-/// optimum.
+/// A `remove_dir_all` costs one `unlink` or `rmdir` per inode, and a single
+/// thread leaves most of the filesystem's parallelism unused. A cold Go
+/// `validate` finishes thousands of sandboxes faster than one thread can remove
+/// them. The cap keeps a burst of removals from competing with the build for the
+/// whole machine. It is a chosen bound, not a measured optimum.
 const MAX_RECLAIM_WORKERS: usize = 4;
 
 /// How many worker threads `lane` drains its queue with.
 ///
-/// Reclaim: [`MAX_RECLAIM_WORKERS`], or fewer on a smaller machine. Bookkeeping
-/// stays at exactly one — its one job class is a sqlite trim that a second
-/// thread would only contend with, and nothing about it is latency-critical.
+/// Reclaim: [`MAX_RECLAIM_WORKERS`], or fewer on a smaller machine. Bookkeeping:
+/// exactly one, because a second thread would only contend with the first on
+/// sqlite, and a delay there costs little.
 fn lane_workers(lane: Lane) -> usize {
     match lane {
         Lane::Reclaim => thread::available_parallelism()
@@ -799,18 +781,17 @@ fn lane_workers(lane: Lane) -> usize {
 ///
 /// Every worker drains the same queue (crossbeam's channel is multi-consumer),
 /// so with more than one worker jobs on the lane run concurrently and in no
-/// particular order. Nothing on the reclaim lane depends on its order: sandbox
-/// removals are ordered by [`generation`] claims, not by queue position, and
-/// an invocation sandbox's removal holds its `.owner` lock while it walks, which
-/// a concurrent sweep skips.
+/// particular order. Nothing on the reclaim lane depends on its order:
+/// [`generation`] claims order the sandbox removals, not the queue position. The
+/// removal of an invocation sandbox holds its `.owner` lock while it walks, and a
+/// concurrent sweep skips a locked sandbox.
 fn spawn_lane(lane: Lane) -> io::Result<Sender<Job>> {
     let name = lane.thread_name();
     let (tx, rx) = unbounded::<Job>();
     for _ in 0..lane_workers(lane) {
         spawn_worker(lane, rx.clone())
-            // Name the lane in the error: `sender` resolves both lanes through
-            // one expression, so the panic location alone doesn't say which one
-            // failed.
+            // Name the lane in the error: `sender` starts both lanes from one
+            // expression, so the panic location does not say which one failed.
             .map_err(|e| io::Error::new(e.kind(), format!("spawn {name} thread: {e}")))?;
     }
     Ok(tx)
@@ -824,19 +805,18 @@ fn spawn_worker(lane: Lane, rx: crossbeam_channel::Receiver<Job>) -> io::Result<
         .name(lane.thread_name().into())
         .spawn(move || {
             for (label, job, pending) in rx.iter() {
-                // catch_unwind so a panicking job doesn't kill the
-                // long-lived cleaner thread and silently drop every
-                // subsequent cleanup for the process lifetime.
+                // Without `catch_unwind`, a panicking job would kill this
+                // long-lived thread, and its later cleanups would never run.
                 let outcome = catch_unwind(AssertUnwindSafe(job));
-                // Decrement after the job runs (not on dequeue) so the
-                // counter only hits zero once the work is genuinely done.
+                // Decrement after the job runs, not on dequeue, so the
+                // counter reaches zero only once the work is done.
                 pending.fetch_sub(1, Ordering::AcqRel);
                 match outcome {
                     Ok(Ok(())) => (),
                     Ok(Err(err)) if err.kind() == io::ErrorKind::NotFound => (),
-                    // `?lane` here and in `enqueue`, never the thread name: one
-                    // `lane` field with one value space, or a log query for
-                    // `lane=Reclaim` silently misses every failure line.
+                    // Log `?lane` here and in `enqueue`, never the thread name.
+                    // Otherwise a log query for `lane=Reclaim` silently misses
+                    // these lines.
                     Ok(Err(err)) => {
                         tracing::error!(
                             error = %err,
@@ -859,34 +839,33 @@ fn spawn_worker(lane: Lane, rx: crossbeam_channel::Receiver<Job>) -> io::Result<
 }
 
 fn sender(lane: Lane) -> &'static Sender<Job> {
-    // Same stance as `hcore::blocking`: a process that cannot spawn its worker
+    // Panic, as `hcore::blocking` does: a process that cannot spawn its worker
     // threads has nothing to fall back to.
     lane.cell()
         .get_or_init(|| spawn_lane(lane).expect("spawn background cleanup lane"))
 }
 
-/// Enqueue a cleanup job onto `lane` for asynchronous execution. `label` is used
-/// only for log lines emitted if the job fails. `pending` is the request's
-/// in-flight counter, bumped here and dropped back by the lane's worker once the
-/// job has run — both lanes share one counter, so a shutdown blocking on it
-/// drains both. Non-blocking.
+/// Enqueue a cleanup job onto `lane` and return without waiting for it. `label`
+/// is used only in the log line of a job that fails. `pending` is the request's
+/// count of pending jobs: this call increments it, and the lane's worker
+/// decrements it once the job has run. Both lanes share one counter, so a
+/// shutdown that blocks on it drains both.
 pub fn enqueue(lane: Lane, label: String, job: SandboxCleanupJob, pending: PendingCounter) {
-    // Resolve the queue *before* counting: `sender` spawns the lane's thread on
-    // first use and panics if that fails. Bumping first would leave `bg_pending`
-    // permanently above zero, and the shutdown path only breaks when it reaches
-    // zero — a failed spawn would hang the run instead of ending it.
+    // Resolve the queue *before* counting: `sender` spawns the lane's threads on
+    // first use and panics if that fails. Counting first would leave
+    // `bg_pending` above zero forever. The shutdown path waits for zero, so a
+    // failed spawn would hang the run instead of ending it.
     let tx = sender(lane);
-    // Count before sending so the counter can never observe an enqueued job as
-    // already drained. The worker decrements once the job has run.
+    // Count before sending, so the counter never reads zero while a job is
+    // queued. The worker decrements it once the job has run.
     //
-    // Deliberately *not* split into a reserve-now / submit-later pair. The
-    // counter gates process exit through an untimed loop in both TUI backends,
-    // so a slot taken before the work is submitted is only ever released by
-    // whatever was supposed to submit it — and a `RequestStateData` pinned by an
-    // abandoned memoizer cell (a live hazard, see `hmemoizer::cell`'s retained
-    // future and the `fail_fast` fanout that drops in-flight awaiters) would
-    // then turn a silent leak into a process that never exits. A slot exists
-    // only for work already in this queue.
+    // Do not split this into a call that counts now and one that submits later.
+    // Both TUI backends wait for the counter before exit, with no time limit, so
+    // only the later submit could release that count. An abandoned memoizer cell
+    // can keep a `RequestStateData` alive (see the retained future in
+    // `hmemoizer::cell`, and the `fail_fast` fanout that drops in-flight
+    // awaiters). The submit would then never come, and the process would never
+    // exit. So the counter counts only work that is already in this queue.
     pending.fetch_add(1, Ordering::AcqRel);
     if let Err(err) = tx.send((label, job, Arc::clone(&pending))) {
         pending.fetch_sub(1, Ordering::AcqRel);
@@ -940,10 +919,10 @@ mod tests {
 
     const ALL_LANES: [Lane; 2] = [Lane::Reclaim, Lane::Bookkeeping];
 
-    /// The lane threads are process-global, so a test that deliberately parks one
-    /// would make any *other* test waiting on that lane look like a lane-split
-    /// failure. Every test that parks a lane holds this first, so at most one
-    /// does at a time.
+    /// The lane threads are global to the process. A test that parks one can make
+    /// *another* test that waits on that lane fail as if the lanes shared a
+    /// queue. Every test that parks a lane holds this lock first, so at most one
+    /// does so at a time.
     static PARKED: Mutex<()> = Mutex::new(());
 
     fn park_lock() -> std::sync::MutexGuard<'static, ()> {
@@ -971,8 +950,8 @@ mod tests {
         }
     }
 
-    /// A failed material target's sandbox is removed: no bridge job was ever
-    /// handed over, and `reclaim` needs none.
+    /// `reclaim` removes a failed material target's sandbox without a bridge
+    /// job, because a failed run hands none over.
     #[test]
     fn reclaim_removes_a_failed_material_sandbox() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -988,10 +967,10 @@ mod tests {
         }
     }
 
-    /// Under FUSE a failed material run's writes — the presented credential
-    /// among them — sit in the upper-side directory, not the plain sandbox:
-    /// `reclaim` removes both. The plain dir need not exist (the FUSE bridge
-    /// redirects the run away from it).
+    /// Under FUSE a failed material run's writes, the presented credential
+    /// included, are in the upper-side directory and not in the plain sandbox.
+    /// `reclaim` removes both. The plain dir need not exist, because the FUSE
+    /// bridge redirects the run away from it.
     #[test]
     fn reclaim_removes_a_failed_material_sandboxs_fuse_upper() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -1008,7 +987,7 @@ mod tests {
         assert!(!upper.exists(), "the upper side holds the credential");
         assert!(!sandbox.exists());
 
-        // Without a plain dir at all, the upper side still goes.
+        // Without a plain dir, the upper side is still removed.
         std::fs::create_dir_all(upper.join("ws")).expect("mkdir upper");
         let generation = generation::claim(&sandbox);
         SandboxTeardown::arm(sandbox.clone(), generation, Arc::clone(&pending))
@@ -1016,8 +995,8 @@ mod tests {
         wait_drained(&pending, Duration::from_secs(5));
         assert!(!upper.exists());
 
-        // A successor's claim makes the reclaim decline: the upper path is
-        // the successor's now.
+        // A successor's claim makes the reclaim decline, because the upper path
+        // then belongs to the successor.
         std::fs::create_dir_all(upper.join("ws")).expect("mkdir upper");
         let stale = generation::claim(&sandbox);
         let _successor = generation::claim(&sandbox);
@@ -1056,10 +1035,8 @@ mod tests {
 
     #[test]
     fn enqueue_swallows_notfound() {
-        // No assertion on log output (tracing is global); the
-        // important behavior is that a lane's worker thread doesn't die
-        // when a job returns NotFound. We follow up with another job
-        // that must run on the same thread.
+        // A lane must keep running jobs after one returns NotFound. The test
+        // makes no assertion on log output, because tracing is global.
         for lane in ALL_LANES {
             enqueue(
                 lane,
@@ -1087,9 +1064,9 @@ mod tests {
 
     #[test]
     fn pending_counter_drains_to_zero_after_job_runs() {
-        // A blocked job holds the request counter at 1 until released, then drops
-        // it back to 0 once the lane finishes it. This is the signal the
-        // shutdown path waits on to keep the TUI/process alive during drain.
+        // A blocked job holds the request counter at 1 until the lane finishes
+        // the job. The shutdown path keeps the TUI and the process alive until
+        // that counter is 0.
         let _parked = park_lock();
         let pending = counter();
         let gate = Arc::new(AtomicBool::new(false));
@@ -1111,7 +1088,7 @@ mod tests {
             wait_for(&started, Duration::from_secs(5)),
             "job did not run"
         );
-        // Spin until the worker's post-job decrement lands.
+        // Wait for the worker to decrement the counter after the job.
         let deadline = Instant::now() + Duration::from_secs(5);
         while pending.load(Ordering::Acquire) > 0 {
             assert!(Instant::now() < deadline, "counter did not drain to zero");
@@ -1119,16 +1096,13 @@ mod tests {
         }
     }
 
-    /// P6.2: neither lane may be gated by the other, in either direction.
+    /// A blocked job on one lane must not delay a job on the other, in either
+    /// direction.
     ///
-    /// The direction that matters in production is a blocked bookkeeping job
-    /// delaying a reclaim: it mirrors the execute path's real ordering — the
-    /// post-write GC trim is enqueued first, because the sandbox rmdir rides a
-    /// `defer!` that only fires at the end of the same scope — and the trim blocks
-    /// on a sqlite round-trip. With both classes on one FIFO thread the rmdir
-    /// cannot start until that round-trip returns; with a lane per class it runs
-    /// immediately. The mirror direction is asserted too so a future collapse onto
-    /// *either* single queue is caught.
+    /// The GC trim blocks on a sqlite round-trip. If both classes shared one FIFO
+    /// thread, a sandbox removal could not start until that round-trip returned,
+    /// and a trim would wait for every removal queued before it. The test covers
+    /// both directions, so it fails if the classes share *either* queue.
     #[test]
     fn a_blocked_lane_does_not_delay_the_other() {
         for (blocked, observed) in [
@@ -1138,7 +1112,7 @@ mod tests {
             let _parked = park_lock();
             let gate = Arc::new(AtomicBool::new(false));
             // Opens the gate even if an assertion below unwinds, so a failing run
-            // does not wedge a lane for the rest of the test binary.
+            // does not block a lane for the rest of the test binary.
             let _release = OpenOnDrop(Arc::clone(&gate));
 
             let started = Arc::new(AtomicBool::new(false));
@@ -1148,9 +1122,9 @@ mod tests {
                 gated_job(Arc::clone(&started), Arc::clone(&gate)),
                 counter(),
             );
-            // Only enqueue onto the observed lane once the blocked job genuinely
-            // owns a worker thread. Otherwise a shared queue could drain the second
-            // job first by luck and the test would pass against a single queue.
+            // Enqueue onto the observed lane only once the blocked job occupies a
+            // worker thread. Otherwise a shared queue could run the second job
+            // first by luck, and the test would pass against a single queue.
             assert!(
                 wait_for(&started, Duration::from_secs(5)),
                 "{blocked:?} job never started"
@@ -1167,12 +1141,11 @@ mod tests {
                 }),
                 counter(),
             );
-            // Generous on purpose. On a genuinely shared queue `ran` can never
-            // fire until `_release` drops, so this budget bounds only the failing
-            // case; it costs nothing when passing. A tight budget would instead
-            // turn ordinary CI load — the lanes are process-global and every other
-            // test in this binary feeds them — into a "the lanes share a queue"
-            // verdict that sends the reader to the wrong file.
+            // The timeout is long on purpose. On a shared queue `ran` cannot
+            // become true until `_release` drops, so only a failing run waits this
+            // long. A short timeout would report "the lanes share a queue" under
+            // ordinary CI load, because every other test in this binary also feeds
+            // these process-global lanes.
             assert!(
                 wait_for(&ran, Duration::from_secs(30)),
                 "{observed:?} did not run while {blocked:?} was parked — the lanes share a queue"
@@ -1180,9 +1153,9 @@ mod tests {
         }
     }
 
-    /// Shutdown blocks until `bg_pending` reaches zero. Splitting the lanes must
-    /// not let a job on either one escape that counter, or the process can exit
-    /// out from under an in-progress rmdir or trim.
+    /// Shutdown blocks until `bg_pending` reaches zero. That counter must include
+    /// the jobs of both lanes, or the process can exit during a removal or a
+    /// trim.
     #[test]
     fn both_lanes_drain_the_same_pending_counter() {
         let _parked = park_lock();
@@ -1200,8 +1173,8 @@ mod tests {
             );
             started
         });
-        // Both jobs must genuinely be running, not merely queued, or "in flight"
-        // below would be an assertion about the enqueue side alone.
+        // Both jobs must be running, not only queued. Otherwise the assertion
+        // below would test only the enqueue side.
         for (lane, started) in ALL_LANES.iter().zip(&started) {
             assert!(
                 wait_for(started, Duration::from_secs(30)),
@@ -1235,8 +1208,8 @@ mod tests {
         let inner = root.join("ro");
         std::fs::create_dir_all(&inner).expect("mkdir");
         std::fs::write(inner.join("file"), b"x").expect("write file");
-        // 0555 dir: kernel refuses to unlink children → plain remove_dir_all
-        // fails with PermissionDenied.
+        // The kernel refuses to unlink the children of a 0555 dir, so a plain
+        // remove_dir_all fails with PermissionDenied.
         std::fs::set_permissions(&inner, std::fs::Permissions::from_mode(0o555)).expect("chmod ro");
 
         assert!(
@@ -1248,45 +1221,41 @@ mod tests {
         assert!(!root.exists(), "directory should be gone");
     }
 
-    /// Round-2 review's red test: the *pre-run* removal of a superseded
-    /// execute must decline too — an earlier version generation-guarded only
-    /// the post-run cleanup.
+    /// The removal *before* a run must decline when its execute is superseded,
+    /// as the cleanup after a run does.
     ///
-    /// The hazard: execute N queues its pre-run removal on the blocking pool,
-    /// then N is cancelled at that very await — the production wedge's phase.
-    /// The job is `'static` and runs regardless, whenever the pool gets to it.
-    /// Execute N+1 for the same addr meanwhile reclaims the path, creates the
-    /// sandbox, and starts writing. When N's job finally runs — the pool was
-    /// backlogged, or its thread was descheduled between dequeue and the gate
-    /// (std `Mutex` is not FIFO, so "queued behind" has no order guarantee) —
-    /// it must see the stale claim and decline, not advance the generation and
-    /// remove the successor's live sandbox mid-run. Hence the claim/walk
-    /// split: [`generation::claim`] at queue time on the async path, and the
-    /// queued walk re-checks at run time.
+    /// The hazard: execute N queues that removal on the blocking pool, and is
+    /// cancelled while it awaits it. The job is `'static`, so it still runs, at
+    /// any later time. Meanwhile execute N+1 for the same addr claims the path,
+    /// creates the sandbox and starts writing. N's job can run after that: the
+    /// pool can have a backlog, or the thread can be descheduled between dequeue
+    /// and the gate (std `Mutex` is not FIFO). The job must then see its stale
+    /// claim and decline. It must not advance the generation and remove the live
+    /// sandbox of N+1. This is why [`generation::claim`] runs at queue time on
+    /// the async path, and the queued walk checks the claim again when it runs.
     #[test]
     fn a_superseded_pre_run_removal_declines_instead_of_deleting_the_new_sandbox() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let sandbox = tmp.path().join("sandbox");
         std::fs::create_dir_all(&sandbox).expect("mkdir");
 
-        // Execute N's pre-run removal job, constructed exactly as
-        // `execute.rs` queues it, at the moment N queues it: the claim is
-        // taken inline, the walk is deferred. N is then cancelled; the job
-        // stays queued on the pool.
+        // Execute N's removal job, built exactly as `execute.rs` queues it: the
+        // claim is taken inline, the walk is deferred. N is then cancelled, and
+        // the job stays queued on the pool.
         let claim_n = generation::claim(&sandbox);
         let n_job = {
             let sandbox = sandbox.clone();
             move || generation::remove_stale(&sandbox, claim_n)
         };
 
-        // Execute N+1 reclaims the path and starts writing.
+        // Execute N+1 claims the path and starts writing.
         let claim_n1 = generation::claim(&sandbox);
         assert!(claim_n1 > claim_n, "claims must advance");
         generation::remove_stale(&sandbox, claim_n1).expect("N+1 stale removal");
         std::fs::create_dir_all(&sandbox).expect("recreate N+1");
         std::fs::write(sandbox.join("fresh-output"), b"x").expect("write");
 
-        // The pool finally runs N's job.
+        // Only now does the pool run N's job.
         n_job().expect("a superseded pre-run removal reports success without acting");
 
         assert!(
@@ -1298,11 +1267,10 @@ mod tests {
 
     /// A cleanup job from a superseded execute must not touch the path.
     ///
-    /// The exact hazard: execute N is cancelled after its cleanup job is
-    /// queued (or the job simply has not run yet); execute N+1 reclaims the
-    /// path, removes stale bytes, and starts writing. When N's job finally
-    /// runs, the generation has moved on and the job must decline — running it
-    /// would delete N+1's freshly written outputs.
+    /// The hazard: execute N has queued its cleanup job, but the job has not run
+    /// yet. Execute N+1 claims the path, removes stale bytes, and starts
+    /// writing. When N's job runs, the generation has advanced and the job must
+    /// decline. Otherwise it would delete the outputs that N+1 just wrote.
     #[test]
     fn a_superseded_cleanup_job_declines_instead_of_deleting_the_new_sandbox() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1322,14 +1290,14 @@ mod tests {
             }),
         );
 
-        // Execute N+1 reclaims the path and writes fresh output.
+        // Execute N+1 claims the path and writes fresh output.
         let gen_n1 = generation::claim(&sandbox);
         assert!(gen_n1 > gen_n, "generations must advance");
         generation::remove_stale(&sandbox, gen_n1).expect("N+1 stale removal");
         std::fs::create_dir_all(&sandbox).expect("recreate N+1");
         std::fs::write(sandbox.join("fresh-output"), b"x").expect("write");
 
-        // N's straggler runs now — after the reclaim.
+        // N's job runs only now, after the claim of N+1.
         stale_job().expect("a superseded job reports success without acting");
         assert!(
             sandbox.join("fresh-output").exists(),
@@ -1435,7 +1403,7 @@ mod tests {
         );
     }
 
-    /// Spin until `pending` drains to zero — the cleaner ran everything queued.
+    /// Wait until `pending` is zero: the cleaner has run everything queued.
     fn wait_drained(pending: &PendingCounter, timeout: Duration) {
         let deadline = Instant::now() + timeout;
         while pending.load(Ordering::Acquire) > 0 {
@@ -1465,14 +1433,13 @@ mod tests {
         (teardown, bridge_ran)
     }
 
-    /// The failure leg, by default: while the failure arm reads the sandbox
-    /// (the write-back's tars, the slot's fill) nothing is queued against it;
-    /// once it is done, the reclaim removes it.
+    /// By default, nothing is queued against a failed run's sandbox while the
+    /// failure arm reads it (the write-back's tars, the slot's fill). Otherwise
+    /// a removal could race the fill, which still unpacks files out of the tree.
+    /// Once the failure arm is done, the reclaim removes the sandbox.
     ///
-    /// Deferring queues nothing, so a removal cannot race the fill still
-    /// unpacking out of the tree. The bridge job never runs: a failed run's
-    /// removal is the generation-checked reclaim, not the passing run's
-    /// cleanup.
+    /// The bridge job never runs: a failed run's removal is the
+    /// generation-checked reclaim, not the passing run's cleanup.
     #[test]
     fn a_failed_execute_removes_its_sandbox_once_the_failure_is_kept() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1500,10 +1467,10 @@ mod tests {
         );
     }
 
-    /// The failure leg under `--keep-failed-sandboxes`: the sandbox is left
-    /// on disk, untouched — bridge job dropped unused, no reclaim queued. The
-    /// pending counter is the proof: never bumped, so nothing can delete the
-    /// tree later; this addr's next run reclaims it.
+    /// Under `--keep-failed-sandboxes` a failed run's sandbox stays on disk,
+    /// untouched. The bridge job is dropped unused and no reclaim is queued. The
+    /// pending counter proves it: it never increases, so nothing can delete the
+    /// tree later. This addr's next run removes it.
     #[test]
     fn a_kept_failed_execute_leaves_its_sandbox() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1531,11 +1498,11 @@ mod tests {
 
     /// A cancelled execute's teardown reclaims its half-written sandbox.
     ///
-    /// This is the disk-leak fix: under mass fail-fast (the wedge run had
-    /// 1,135 and 1,949 *cancellations*) every cancelled execute drops its
-    /// `SandboxTeardown`, and each drop must queue a reclaim — `gc` has no
-    /// sandbox sweep, so nothing else would ever collect these trees. A
-    /// *failed* execute resolves its teardown explicitly instead: see
+    /// Without this, a fail-fast run, which can cancel thousands of executes,
+    /// leaks one tree per cancelled execute. Each cancelled execute drops its
+    /// `SandboxTeardown`, and each drop must queue a reclaim: `gc` has no sandbox
+    /// sweep, so nothing else collects these trees. A *failed* execute resolves
+    /// its teardown explicitly instead: see
     /// `a_failed_execute_removes_its_sandbox_once_the_failure_is_kept`.
     #[test]
     fn a_dropped_teardown_reclaims_its_sandbox() {
@@ -1558,13 +1525,13 @@ mod tests {
         );
     }
 
-    /// A dropped teardown whose path was reclaimed by a successor declines.
+    /// The reclaim of a dropped teardown declines when a successor has claimed
+    /// the path.
     ///
-    /// Pairs with `a_dropped_teardown_reclaims_its_sandbox` and must not be
-    /// deleted without it: on its own this would also pass if `Drop` enqueued
-    /// *nothing at all* (pending stays 0 and the drain returns immediately).
-    /// The sibling is what proves the enqueue happens, so together they pin
-    /// "enqueues, and declines when superseded".
+    /// Keep this test together with `a_dropped_teardown_reclaims_its_sandbox`,
+    /// which proves that `Drop` enqueues the reclaim. Alone, this test would also
+    /// pass if `Drop` enqueued *nothing at all*: the count would stay 0 and the
+    /// wait would return immediately.
     #[test]
     fn a_superseded_teardown_reclaim_declines() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1574,7 +1541,7 @@ mod tests {
         let claim_n = generation::claim(&sandbox);
         let teardown = SandboxTeardown::arm(sandbox.clone(), claim_n, Arc::clone(&pending));
 
-        // The successor reclaims and writes before N's drop-reclaim runs.
+        // The successor claims the path and writes before N's reclaim runs.
         let claim_n1 = generation::claim(&sandbox);
         generation::remove_stale(&sandbox, claim_n1).expect("successor stale removal");
         std::fs::create_dir_all(&sandbox).expect("recreate");
@@ -1589,8 +1556,8 @@ mod tests {
         );
     }
 
-    /// `complete` enqueues the bridge job (generation-guarded) exactly once —
-    /// consuming the teardown, so no reclaim can follow.
+    /// `complete` enqueues the bridge job, guarded by the generation, exactly
+    /// once. It consumes the teardown, so no reclaim can follow.
     #[test]
     fn a_completed_teardown_enqueues_the_bridge_job_once() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1622,8 +1589,8 @@ mod tests {
         );
     }
 
-    /// Completing with no bridge job enqueues nothing — the status quo for
-    /// drivers that hand back no cleanup closure.
+    /// `complete` with no bridge job enqueues nothing. Some drivers hand back no
+    /// cleanup closure.
     #[test]
     fn a_completed_teardown_without_a_job_enqueues_nothing() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1641,9 +1608,9 @@ mod tests {
 
     #[test]
     fn enqueue_survives_panicking_job() {
-        // Same shape as the NotFound case: a panic shouldn't kill a lane's
-        // thread; subsequent jobs still run. One panicker per worker, so a lane
-        // whose workers each died on theirs would run the follow-up on none.
+        // A panic must not kill a lane's thread. The lane gets one panicking job
+        // per worker, so if panics killed workers, none would be left to run the
+        // next job.
         for lane in ALL_LANES {
             let pending = counter();
             for _ in 0..lane_workers(lane) {
@@ -1669,7 +1636,7 @@ mod tests {
                 wait_for(&ran, Duration::from_secs(5)),
                 "{lane:?} stopped processing after panic"
             );
-            // A panicking job must still decrement the counter (catch_unwind path).
+            // A panicking job must still decrement the counter.
             let deadline = Instant::now() + Duration::from_secs(5);
             while pending.load(Ordering::Acquire) > 0 {
                 assert!(Instant::now() < deadline, "counter leaked after panic");
@@ -1678,9 +1645,8 @@ mod tests {
         }
     }
 
-    /// The reclaim lane drains with more than one thread: as many gated jobs as
-    /// it has workers are all *running* at once. On a single queue thread the
-    /// second never starts while the first is parked.
+    /// The reclaim lane runs as many gated jobs at once as it has workers. With a
+    /// single thread the second job never starts while the first is parked.
     #[test]
     fn the_reclaim_lane_runs_its_workers_concurrently() {
         let _parked = park_lock();
@@ -1716,10 +1682,10 @@ mod tests {
         wait_drained(&pending, Duration::from_secs(5));
     }
 
-    /// `bg_pending` stays exact with several workers draining one queue: every
-    /// job — passing, failing, `NotFound`, panicking — is counted in exactly
-    /// once and out exactly once, whichever worker took it. Enqueued from
-    /// several threads at once so the increments race the decrements too.
+    /// `bg_pending` stays exact with several workers draining one queue. Every
+    /// job (passing, failing, `NotFound`, panicking) increments it exactly once
+    /// and decrements it exactly once, whichever worker takes the job. Several
+    /// threads enqueue at once, so the increments race each other.
     #[test]
     fn a_multi_worker_drain_keeps_bg_pending_exact() {
         const PRODUCERS: usize = 4;
@@ -1766,18 +1732,18 @@ mod tests {
         gate.store(true, Ordering::SeqCst);
         wait_drained(&pending, Duration::from_secs(30));
         assert_eq!(ran.load(Ordering::SeqCst), TOTAL, "every job ran once");
-        // Exactly zero, not merely "not above zero": an extra decrement wraps
-        // the `usize` to a huge value and shutdown would wait forever.
+        // An extra decrement would wrap the `usize` to a huge value, and shutdown
+        // would wait forever.
         std::thread::sleep(Duration::from_millis(20));
         assert_eq!(pending.load(Ordering::Acquire), 0);
     }
 
-    /// Every way a teardown resolves gives its `sandbox` slot back: after the
-    /// removal for the four that queue one (complete, a reclaim, a failure's
-    /// held reclaim, a drop), at once for the three that queue none (left for
-    /// diagnostics, a completion with no bridge job, a failure held then
-    /// dropped by a cancellation). A leg that kept it would shrink the pool by
-    /// one for the rest of the process.
+    /// Every way a teardown resolves gives its `sandbox` slot back. The four that
+    /// queue a removal (a completion, a reclaim, a deferred reclaim, a drop)
+    /// release it after the removal. The three that queue none (left for
+    /// diagnostics, a completion with no bridge job, a deferred teardown dropped
+    /// by a cancellation) release it at once. A path that kept the slot would
+    /// shrink the pool by one for the rest of the process.
     #[test]
     fn every_teardown_path_releases_its_sandbox_slot() {
         use crate::engine::resource_pool::{Limit, ResourcePool};
@@ -1824,8 +1790,8 @@ mod tests {
         for (i, (leg, resolve, removes)) in legs.into_iter().enumerate() {
             let sandbox = tmp.path().join(format!("sandbox{i}"));
             std::fs::create_dir_all(&sandbox).expect("mkdir");
-            // A pool of one: granted at once only if the previous leg gave
-            // its slot back.
+            // The pool holds one slot, so this is granted at once only if the
+            // previous case gave its slot back.
             let mut grant = pool
                 .acquire_with(&Default::default(), &[(PoolName::sandbox(), 1)])
                 .expect("acquire")
@@ -1833,7 +1799,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("the leg before {leg} kept its slot"))
                 .expect("granted");
             let slot = grant.split_off(PoolName::SANDBOX).expect("a sandbox slot");
-            // The run ends before its sandbox is removed: its cpu returns now.
+            // The run ends before its sandbox is removed, so its cpu returns
+            // first.
             drop(grant);
             assert_eq!(pool.available(PoolName::CPU), Some(4 * CPU), "{leg}");
             assert_eq!(pool.available(PoolName::SANDBOX), Some(0), "{leg}");
@@ -1847,9 +1814,9 @@ mod tests {
         }
     }
 
-    /// A removal job holds its slot while it runs and gives it back after,
-    /// on a panic, and when it is dropped unrun (a closed lane). A queued
-    /// waiter is woken by the release, from a thread with no runtime.
+    /// A removal job holds its slot while it runs. It gives the slot back when it
+    /// returns, when it panics, and when it is dropped before it runs (a closed
+    /// lane). The release wakes a queued waiter from a thread with no runtime.
     #[test]
     fn a_reclaim_job_releases_its_slot_however_it_ends() {
         use crate::engine::resource_pool::{Limit, Reservation, ResourcePool};
@@ -1869,8 +1836,8 @@ mod tests {
             grant.split_off(PoolName::SANDBOX).expect("slot")
         };
 
-        // The request's count of removals holding a slot: it drops only
-        // once the slot is back, on every way out.
+        // The request's count of removals that hold a slot. It decreases only
+        // after the slot is released, however the job ends.
         let removals = PendingCounter::default();
         let seen = Arc::new(std::sync::Mutex::new(None));
         let job = releasing(
@@ -1886,9 +1853,9 @@ mod tests {
             RemovalHold::default(),
             None,
         );
-        // A run queued behind the slot, parked in an executor on its own
-        // thread: only a wake from the job's release, on a third thread with
-        // no runtime, can finish it. `parked` is set at its first Pending.
+        // A run waits for the slot, parked in an executor on its own thread. Only
+        // a wake from the job's release, on a third thread with no runtime, can
+        // finish it. `parked` is set at its first `Pending`.
         let mut waiter = pool
             .acquire_with(&Default::default(), &[(PoolName::sandbox(), 1)])
             .expect("acquire");
@@ -1955,8 +1922,8 @@ mod tests {
     }
 
     /// A closed [`RemovalGate`] holds a removal, and so its slot, until it is
-    /// opened, and dropping the gate opens it: a test that fails with the
-    /// gate closed does not park reclaim lane threads for good.
+    /// opened. Dropping the gate opens it, so a test that fails with the gate
+    /// closed does not park reclaim lane threads forever.
     #[test]
     fn a_removal_gate_holds_the_removal_and_its_slot_until_it_opens() {
         use crate::engine::resource_pool::{Limit, ResourcePool};
@@ -1967,7 +1934,7 @@ mod tests {
             (PoolName::sandbox(), Limit::Bounded(1)),
         ]);
         for by_drop in [false, true] {
-            // Opened and closed again first: a reopened gate holds anew.
+            // Open and close it first: a gate that is closed again must hold.
             let gate = RemovalGate::closed();
             gate.open();
             gate.close();
@@ -2010,9 +1977,9 @@ mod tests {
         }
     }
 
-    /// A queued removal is counted as pending from the moment it is queued,
-    /// while the gate holds it and while it runs, and drops back to 0 once it
-    /// has returned — on a panic and when dropped unrun too.
+    /// A removal counts as pending from the moment it is queued, while the gate
+    /// holds it and while it runs. The count returns to 0 once the removal has
+    /// returned, has panicked, or was dropped before it ran.
     #[test]
     fn a_pending_removal_is_counted_until_it_returns() {
         use crate::engine::resource_pool::{Limit, ResourcePool};

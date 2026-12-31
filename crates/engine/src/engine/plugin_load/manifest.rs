@@ -4,35 +4,35 @@
 //! plugin path serving each component kind (`entries`, each on the default
 //! host or its own) and the files it ships (`assets`, a map from name to
 //! variants). This module reads one and checks everything that can be checked
-//! from its bytes alone; it fetches nothing and knows no host but
-//! `core.native`, and that only for the one-library rule (D25).
+//! from its bytes alone. It fetches nothing. The only host it knows is
+//! `core.native`, which loads one library, so all its entries have to name the
+//! same asset. The `requires` of that host has rules of its own too.
 //!
 //! The format version is read before anything else, so a newer format is
 //! reported as that, not by what this heph cannot read in it. serde then
-//! reads the rest into the types below; what they cannot say,
-//! [`check_assets`] and [`check_entries`] check. What only the platform
-//! decides (the variant, its encoding, its url) is checked at load, for the
-//! variants it selects ([`Manifest::select_startup`],
+//! reads the rest into the types below. [`check_assets`] and
+//! [`check_entries`] check what the types cannot express. What only the
+//! platform decides (the variant, its encoding, its url) is checked at load,
+//! for the variants it selects ([`Manifest::select_startup`],
 //! [`Manifest::select_asset`]).
 //!
 //! A key this heph does not know is ignored at every level, whatever its
 //! value: a later heph may add one, and the plugin still works on this one. So
-//! a misspelled optional key (`encodng`) counts as left out. A key it does
-//! know is refused when it is missing or its value is wrong. In `entries`,
-//! where an unknown key is a component kind of a later heph,
-//! [`Manifest::skipped_entries`] names what was ignored, and
-//! [`Manifest::skipped_keys`] does everywhere else. Only `heph tool plugin
-//! pack`, which the plugin's author runs, refuses them
-//! ([`Manifest::check_known_keys`]).
+//! a misspelled optional key (`encodng`) counts as left out. A manifest is
+//! refused when a required key is missing or a known key has a wrong value.
 //!
-//! A manifest from before heph's plugin protocol is refused as that, and with
-//! the plugin's name and version ([`ManifestError::built_before`]): one in the
-//! form without a format version, and one whose `core.native` `requires` is a
-//! version string.
+//! [`Manifest::skipped_entries`] names the keys ignored in `entries`, where an
+//! unknown key is a component kind of a later heph. [`Manifest::skipped_keys`]
+//! names those ignored everywhere else. Only `heph tool plugin pack`, which the
+//! plugin's author runs, refuses them ([`Manifest::check_known_keys`]).
 //!
-//! A url, as written or resolved, reaches no hash: nothing here is keyed by
-//! one, and a parsed [`Manifest`] holds no base, so resolving against another
-//! base gives other urls from the same bytes (I24).
+//! A manifest from before heph's plugin protocol is refused as that, with the
+//! plugin's name and version ([`ManifestError::built_before`]). Such a manifest
+//! has no format version, or the `requires` of its `core.native` is a string.
+//!
+//! A url, as written or resolved, reaches no hash, and nothing here is keyed by
+//! one. A parsed [`Manifest`] holds no base, so the same bytes resolve to other
+//! urls against another base.
 //!
 //! # What is frozen
 //!
@@ -46,12 +46,12 @@
 //!   of [`CORE_NATIVE`] (`skips_unknown_requires_key`) too, so format 1 may gain
 //!   one anywhere. What every heph understands in that `requires` is `protocol`
 //!   and `needs` (`hplugin_abi::protocol::Requires`).
-//! - An earlier heph says nothing of a later key, so such a key is one it can do
-//!   without. What it must not miss, since it would have the wrong files used
-//!   for example, goes into `requires`, or into a new format, which it answers
-//!   with "upgrade heph" (`manifest_version_read_first`).
-//! - No manifest is refused for what its `description` or a `host.url` says,
-//!   only for one that is no string.
+//! - An earlier heph says nothing about a later key, so a new key has to be one
+//!   that it can do without. Anything it must not miss goes into `requires` or
+//!   into a new format, for example a key without which it uses the wrong files.
+//!   It answers a new format with "upgrade heph" (`manifest_version_read_first`).
+//! - The text of a `description` or a `host.url` never gets a manifest refused.
+//!   A value that is not a string does.
 
 pub mod path;
 pub mod url;
@@ -76,8 +76,8 @@ pub const FORMAT_VERSION: u64 = 1;
 pub const MAX_MANIFEST_BYTES: usize = 1 << 20;
 /// The most assets one manifest lists.
 pub const MAX_ASSETS: usize = 1000;
-/// The engine's own host, the native loader: the one host name the parser
-/// knows, for the one-library rule (D25).
+/// The engine's own host, the native loader. It is the one host name the parser
+/// knows, because all entries on it have to name one library.
 pub const CORE_NATIVE: &str = "core.native";
 /// The longest description shown, in bytes; a longer one is cut.
 const MAX_SHOWN_DESCRIPTION: usize = 200;
@@ -87,7 +87,7 @@ pub const KNOWN_OS: &[&str] = &["darwin", "linux"];
 pub const KNOWN_ARCH: &[&str] = &["amd64", "arm64"];
 
 /// How the manifest was reached: a `local` asset is allowed only in a
-/// manifest read through `path:` (I19).
+/// manifest read from disk.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManifestOrigin {
     /// Fetched by `url:`, pinned by its `.hephconfig` checksum.
@@ -117,7 +117,8 @@ impl ManifestError {
     }
 
     /// The manifest is from before heph's plugin protocol. No config file is
-    /// known here; who read it from one says more ([`Self::built_before`]).
+    /// known here. A caller that read the entry from one can say more, with
+    /// [`Self::built_before`].
     fn before_protocol(id: PluginId, origin: ManifestOrigin) -> Self {
         let entry = match origin {
             ManifestOrigin::Url => Pinned::Given,
@@ -447,8 +448,8 @@ impl Variant {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(try_from = "Vec<Variant>")]
 pub struct Asset {
-    /// One without a platform, or one per platform, sorted; all of one kind
-    /// (D40).
+    /// One without a platform, or one per platform, sorted. Those with a known
+    /// encoding are all files or all archives.
     variants: Vec<Variant>,
 }
 
@@ -492,10 +493,10 @@ impl Asset {
         })
     }
 
-    /// Whether the asset is a file or a directory, when its manifest says:
-    /// from its known encodings (all the same kind, D40). `None` for a
-    /// `local` asset, whose kind is the filesystem's, and for an asset whose
-    /// every encoding is unknown to this heph.
+    /// Whether the asset is a file or a directory, from its known encodings,
+    /// which are all of one kind. `None` for a `local` asset, whose kind only
+    /// the filesystem has, and for an asset with no encoding that this heph
+    /// knows.
     pub fn kind(&self) -> Option<AssetKind> {
         let encoding = self.variants().find_map(Variant::known_encoding)?;
         Some(if encoding.is_archive() {
@@ -650,8 +651,8 @@ pub fn parse_manifest_bytes(
     manifest.entries = entries;
     manifest.skipped_entries = skipped;
     manifest.skipped_keys = skipped_keys;
-    // Heph's plugin interface once had a version instead of the protocol.
-    // `pack` reads what to write from the library, and says so itself.
+    // A plugin from before the plugin protocol has a version string here. `pack`
+    // reads the right value from the library, and has its own message.
     let is_before = |e: &Entry| e.host.name == CORE_NATIVE && e.host.requires.is_string();
     if origin != ManifestOrigin::Pack && manifest.entries.iter().any(is_before) {
         return Err(ManifestError::before_protocol(manifest.id(), origin));
@@ -659,9 +660,9 @@ pub fn parse_manifest_bytes(
     Ok(manifest)
 }
 
-/// The plugin of a manifest in the form that heph released before the one with
-/// a format version. Releases with it stay pinned for good, so it is told by
-/// its name and its `artifacts` alone, and nothing else in it is an error.
+/// The plugin of a manifest in the older form, which has no format version.
+/// Releases with it stay pinned for good. Its name and its `artifacts` alone
+/// identify the form, and nothing else in it is an error.
 fn released_before_protocol(bytes: &[u8], src: &str) -> Option<PluginId> {
     #[derive(Deserialize)]
     struct Released {
@@ -811,8 +812,8 @@ fn check_assets(assets: &BTreeMap<String, Asset>, origin: ManifestOrigin) -> Res
 const LOCAL_IN_URL_MANIFEST: &str = "a local asset, but the manifest was fetched from a URL; local \
                                      assets are for path: manifests only";
 
-/// Every host states what the plugin needs from it, but for the one whose
-/// library is beside the manifest and can be asked.
+/// Every host has to have a `requires`. The exception is [`CORE_NATIVE`] in a
+/// manifest read from disk, where the plugin's library says what it requires.
 pub(super) fn check_requires(host: &HostRef, origin: ManifestOrigin) -> Result<(), String> {
     let native = host.name == CORE_NATIVE;
     if !host.requires.is_null() || native && origin != ManifestOrigin::Url {
@@ -873,7 +874,8 @@ fn check_entries(
             }
             (own.host, own.path)
         };
-        // Not of a skipped entry's, which a later heph may name otherwise.
+        // The host name of a skipped entry is not checked, because a later heph
+        // may allow other names there.
         let mut segments = host.name.split('.');
         let (plugin, local) = (segments.next(), segments.next());
         let named = |segment: Option<&str>| segment.is_some_and(is_valid_name_segment);
@@ -928,7 +930,6 @@ fn check_entries(
                 first.kind, entry.kind, entry.host.name, first.host.requires, entry.host.requires
             ));
         }
-        // One library for `core.native` (D25).
         if entry.host.name == CORE_NATIVE && first.path != entry.path {
             return Err(format!(
                 "{CORE_NATIVE} loads one library; entries.{} names {} and entries.{} names {}",
@@ -963,7 +964,7 @@ impl Manifest {
     /// one cut. `None` where there is nothing to show.
     pub fn shown_description(&self) -> Option<String> {
         let text = self.description.as_deref()?.trim();
-        // The two that `bound_text` leaves as they are.
+        // `bound_text` leaves these two control characters as they are.
         let line = text.replace('\n', "\\n").replace('\t', "\\t");
         let shown = hcore::diagnostic::bound_text(&line, MAX_SHOWN_DESCRIPTION, &mut false);
         (!shown.is_empty()).then_some(shown)
@@ -988,8 +989,8 @@ impl Manifest {
         self.entries.iter().map(|e| e.path.asset()).collect()
     }
 
-    /// The entries grouped by host, hosts in bytewise name order, each host's
-    /// entries in kind order: one `instantiate` per host (I23).
+    /// The entries grouped by host, for one `instantiate` per host. Hosts are in
+    /// bytewise name order, and each host's entries in kind order.
     pub fn hosts(&self) -> Vec<HostEntries<'_>> {
         let mut hosts: BTreeMap<&str, HostEntries<'_>> = BTreeMap::new();
         for entry in &self.entries {
@@ -1005,9 +1006,9 @@ impl Manifest {
         hosts.into_values().collect()
     }
 
-    /// The start-up assets' variants for `platform`, in name order, before any
-    /// download: each asset has one, then each one's encoding is known and its
-    /// url resolves against `base`.
+    /// The start-up assets' variants for `platform`, in name order. Downloads
+    /// nothing. It checks first that each asset has a variant, then that each
+    /// variant's encoding is known and its url resolves against `base`.
     pub fn select_startup(
         &self,
         platform: &Platform,
@@ -1035,8 +1036,8 @@ impl Manifest {
             .collect()
     }
 
-    /// The variant for `platform` of one asset fetched on first use: the
-    /// plugin still loads when it has none, so this fails at use.
+    /// The variant for `platform` of one asset that is fetched on first use. A
+    /// plugin whose asset has no such variant still loads, so this fails at use.
     pub fn select_asset(
         &self,
         name: &str,
@@ -1093,9 +1094,9 @@ impl Manifest {
         })
     }
 
-    /// What `heph tool plugin pack` alone adds: this heph knows every
-    /// `entries` kind and every other key. A loader ignores an unknown one, so
-    /// a misspelled one would otherwise ship a plugin that is silently missing
+    /// A check that only `heph tool plugin pack` makes: this heph knows every
+    /// `entries` kind and every other key. A loader ignores an unknown one.
+    /// Without this check, a misspelled key ships a plugin that silently misses
     /// a component or a setting.
     pub fn check_known_keys(&self) -> Result<(), ManifestError> {
         if let Some(key) = self.skipped_entries.first() {
@@ -1116,10 +1117,10 @@ impl Manifest {
         Ok(())
     }
 
-    /// What `heph tool plugin pack` and `check` add to the parse: every
-    /// variant, not only this platform's, has a known `os`/`arch` and
-    /// encoding and a url that checks (and, given a base, resolves). Plain
-    /// `http` is a warning.
+    /// What `heph tool plugin pack` and `check` add to the parse. Every variant,
+    /// not only this platform's, needs a known `os`/`arch`, a known encoding and
+    /// a valid url. Given a base, the url has to resolve. Plain `http` is a
+    /// warning.
     pub fn check_publishable(
         &self,
         base: Option<&ManifestBase>,

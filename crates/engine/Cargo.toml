@@ -72,19 +72,13 @@ quick_cache = "0.7"
 r2d2 = "0.8"
 r2d2_sqlite = "0.37"
 rayon = "1.12.0"
-# Two jobs, one client crate:
-#  - `blocking`: the credential chain's HTTP calls (see credential.rs).
-#  - `http2` + `stream`: the client we inject into object_store's store builders
-#    so cache transfers negotiate HTTP/2 via ALPN and fall back to HTTP/1.1,
-#    instead of object_store's HTTP/1.1-only default that storms connections
-#    under a wide fan-out (see remote_cache_objstore::NegotiatingConnector).
-# object_store 0.14 moved to reqwest 0.13 — the same major we already use — so
-# injecting a client no longer needs a second, renamed copy of reqwest kept in
-# lockstep with object_store's internal one (0.13 dropped that duplicate whole
-# HTTP+TLS stack from the build). `rustls` avoids a system OpenSSL link and
-# carries the platform trust store, matching object_store's own TLS setup. No
-# gzip/brotli features → responses are not auto-decompressed (cache blobs stay
-# raw).
+# The engine writes a cache credential's request headers with it
+# (`remote_cache_credential`). The client that cache transfers use is
+# `cache_objstore::NegotiatingConnector`.
+# Keep the major version equal to object_store's: another one would add a second
+# HTTP and TLS stack to the build. `rustls` avoids a link to the system OpenSSL
+# and uses the platform trust store, as object_store does. Do not add the gzip or
+# brotli features: they decompress responses, and cache blobs must stay raw.
 reqwest = { version = "0.13", default-features = false, features = ["blocking", "rustls", "http2", "stream"] }
 # Held at the release r2d2_sqlite is built against (see crates/walk/Cargo.toml).
 rusqlite = { version = "0.42", features = ["bundled", "blob"] }

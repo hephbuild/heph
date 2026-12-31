@@ -1,13 +1,13 @@
 //! Refresh ahead: when a presented credential file is rewritten before the
 //! material in it expires.
 //!
-//! This is the pure part: the [`Clock`], the refresh point and its jitter
-//! (R-I3), the [`next_action`] a run's timer asks on every wake (R-I15), and
-//! the [`refresh_plan`] that `heph auth explain` predicts from (R-D13). It does
-//! no IO and spawns nothing; the task that drives it lives beside the run.
+//! The decisions are pure: they do no IO and spawn nothing. They are the
+//! [`Clock`], the refresh point and its jitter, the [`next_action`] a run's
+//! timer asks on every wake, and the [`refresh_plan`] that `heph auth explain`
+//! predicts from. `RunRefresher` is the task that drives them for a run.
 //!
 //! Every constant here is engine-internal: none reaches a hash, a def or a
-//! config file (R-I10, O-R6).
+//! config file.
 
 use crate::engine::credential::FilesWritten;
 use crate::engine::live_credential::{CannotRefresh, FailReason, LiveCredential, Origin, Outcome};
@@ -31,22 +31,23 @@ const LEAD_CAP: Duration = Duration::from_secs(5 * 60);
 /// The jitter is under `min(life / 20, JITTER_CAP)`.
 const JITTER_CAP: Duration = Duration::from_secs(30);
 
-/// F: two attempts for one (run, credential) are never closer than this, on
-/// the monotonic clock (R-I3).
+/// The floor: two attempts for one (run, credential) are never closer than
+/// this, on the monotonic clock.
 const FLOOR: Duration = Duration::from_secs(15);
 
 /// The timer never sleeps longer than this in one go, so a wall-clock jump
-/// (a laptop resuming) is acted on within one slice (R-I15).
+/// (a laptop resuming) is acted on within one slice.
 const SLICE: Duration = Duration::from_secs(30);
 
-/// Under `4 * F` of life, a token refreshes at the floor (R-D8).
+/// The floor paces the refreshes of a token whose life is under this many
+/// floors.
 const SHORT_LIFETIME_FLOORS: u32 = 4;
 
 /// The timing a timer runs with: [`Timing::default`] in a binary; a test may
 /// shrink it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Timing {
-    /// F, the monotonic floor between two attempts.
+    /// The monotonic floor between two attempts.
     pub floor: Duration,
     /// The longest single sleep.
     pub slice: Duration,
@@ -62,14 +63,14 @@ impl Default for Timing {
 }
 
 /// The refresh clock: a wall time for deadlines and a monotonic instant for
-/// the floor (R-I15).
+/// the floor.
 ///
 /// In a binary the wall time is the engine's [`WallClock`] and the instant is
-/// tokio's, so they are read independently: a suspended laptop's wall clock
+/// tokio's, so they are read independently. A suspended laptop's wall clock
 /// jumps while the monotonic one may not, and the timer must see the jump.
 /// Under `test-support`, [`Clock::fake`] derives the wall time from a fixed
-/// anchor plus tokio's elapsed time, so a paused-clock test drives both, and
-/// its [`FakeClock`] steps the wall time on its own.
+/// anchor plus tokio's elapsed time, so a paused-clock test drives both. Its
+/// [`FakeClock`] steps the wall time on its own.
 #[derive(Clone, Debug)]
 pub struct Clock {
     kind: ClockKind,
@@ -154,7 +155,7 @@ impl FakeClock {
 
 /// How far ahead of `expiry` the refresh point of material acquired at
 /// `acquired_at` is, before jitter: `s + min(L/4, 5 min)` with `L` the life and
-/// `s = min(60 s, L/2)`, the skew margin `usable_at` applies (R-I3).
+/// `s = min(60 s, L/2)`, the skew margin `usable_at` applies.
 fn lead(life: Duration) -> Duration {
     SKEW_MARGIN.min(life / 2) + LEAD_CAP.min(life / 4)
 }
@@ -183,8 +184,8 @@ fn point_before(at: SystemTime, by: Duration) -> SystemTime {
 
 /// The deterministic jitter of one (run, credential), for material that
 /// lives `life`: in `[0, min(life / 20, 30 s))`. It only ever moves a point
-/// earlier (R-I3, R-D7), so consumers of one token spread out without any of
-/// them refreshing late.
+/// earlier, so consumers of one token spread out without any of them
+/// refreshing late.
 pub fn jitter(run: &str, credential: &str, life: Duration) -> Duration {
     let cap = JITTER_CAP.min(life / 20);
     let Ok(cap_ns) = u64::try_from(cap.as_nanos()) else {
@@ -211,7 +212,7 @@ pub struct Schedule {
 
 impl Schedule {
     /// The schedule of `material` held by `run` for `credential`; `None` when
-    /// the material has no expiry, which arms nothing (R-I2).
+    /// the material has no expiry, which arms nothing.
     pub fn new(
         material: &Material,
         acquired_at: SystemTime,
@@ -237,7 +238,7 @@ impl Schedule {
     }
 
     /// The refresh point before jitter: [`refresh_point`] of the held
-    /// material, the point `heph auth explain` predicts (R-D13).
+    /// material, the point `heph auth explain` predicts.
     pub fn unjittered_point(&self) -> SystemTime {
         point_before(self.expiry, lead(self.life()))
     }
@@ -249,7 +250,7 @@ impl Schedule {
     }
 
     /// Whether the life is short enough that the floor, not the point,
-    /// paces refreshes (R-D8).
+    /// paces refreshes.
     pub fn is_short(&self, timing: &Timing) -> bool {
         self.life() < timing.floor.saturating_mul(SHORT_LIFETIME_FLOORS)
     }
@@ -261,19 +262,19 @@ pub enum Memory {
     /// Nothing: refresh at the point.
     None,
     /// The last attempt, at wall time `at`, got a token that expires no later
-    /// than the held one (R-D4). The next is halfway from `at` to the usable
-    /// end; once that end has passed, only a moved store-entry stamp re-arms.
+    /// than the held one. The next is halfway from `at` to the usable end;
+    /// once that end has passed, only a moved store-entry stamp re-arms.
     StillCurrent { at: SystemTime, stamp_moved: bool },
-    /// The credential lock was busy (R-I6): not remembered, retried after the
-    /// floor plus the jitter.
+    /// The credential lock was busy: not remembered on the cell, retried after
+    /// the floor plus the jitter.
     Busy,
     /// The last attempt failed in a way the cell does not remember: a write
     /// of the run's files. Retried once the floor has passed.
     Retry,
-    /// A failed refresh is remembered on the cell (R-I7): only a moved stamp of
-    /// the credential's own store entry re-arms it, checked every floor.
+    /// A failed refresh is remembered on the cell: only a moved stamp of the
+    /// credential's own store entry re-arms it, checked every floor.
     Remembered { stamp_moved: bool },
-    /// The source cannot refresh (R-I5): the timer stops for this credential.
+    /// The source cannot refresh: the timer stops for this credential.
     CannotRefresh,
 }
 
@@ -303,7 +304,7 @@ pub enum Action {
     Stop,
 }
 
-/// The timer's one decision, taken on every wake (R-I15).
+/// The timer's one decision, taken on every wake.
 ///
 /// Deadlines are wall times and the floor is monotonic. A forward wall jump
 /// is acted on within one slice; a backward step reads as "not yet". A wall
@@ -366,12 +367,12 @@ pub fn next_action(
 }
 
 /// How a presentation's material is kept current, as `heph auth explain`
-/// predicts it (R-D13).
+/// predicts it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RefreshMode {
     /// A presented file is rewritten ahead of expiry.
     FileRewrite,
-    /// A helper fetches on each call (D6).
+    /// A helper fetches on each call.
     OnDemand,
     /// What the target starts with is what it keeps.
     Snapshot,
@@ -382,14 +383,15 @@ pub enum RefreshMode {
 pub enum PlanReason {
     /// The material reports no expiry, so there is nothing to refresh ahead of.
     NoExpiry,
-    /// No presented file carries the material (an env-only presentation, R-I9).
+    /// No presented file carries the material, for example when the presentation
+    /// only sets environment variables.
     NoQualifyingFile,
-    /// The life is under four floors: refreshes are paced by the floor (R-D8).
+    /// The life is under four floors: refreshes are paced by the floor.
     ShortLifetime,
 }
 
-/// What [`refresh_plan`] is told about a presentation: the facts arm-time
-/// qualification (R-I2) establishes.
+/// What [`refresh_plan`] is told about a presentation: the facts a run
+/// establishes, by qualifying its files, when it arms its timer.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct PresentationShape {
     /// At least one presented file's bytes depend on the material.
@@ -406,12 +408,13 @@ pub struct RefreshPlan {
     /// How far ahead of expiry the file is rewritten, before jitter.
     pub lead: Option<Duration>,
     /// When: the expiry less the lead, [`refresh_point`]. A run's timer
-    /// moves it earlier by its jitter, never later (R-I3).
+    /// moves it earlier by its jitter, never later.
     pub point: Option<SystemTime>,
 }
 
 /// The prediction `heph auth explain` prints, from the same point the timer
-/// uses (R-D13). A prediction, not a guarantee (R-E3, R-E4).
+/// uses. A prediction, not a guarantee: for example, an exec runner may keep
+/// the files the target started with.
 pub fn refresh_plan(
     material: &Material,
     acquired_at: SystemTime,
@@ -453,7 +456,7 @@ pub fn refresh_plan(
 
 /// Under this much remaining life (or the target's timeout, if longer), an
 /// environment variable holding expiring material is reported as a snapshot
-/// at first present (R-I9).
+/// when the credential is first presented.
 pub const SNAPSHOT_WARN: Duration = Duration::from_secs(15 * 60);
 
 /// Unix seconds, 0 before the epoch.
@@ -471,13 +474,14 @@ struct Timed {
     /// The store entry's stamp when the memory was set: a move re-arms.
     stamp: Option<SystemTime>,
     last_attempt: Option<tokio::time::Instant>,
-    /// The run's exec runner was found to keep the files, and the log said
-    /// so: once per credential (R-E3).
+    /// The run's exec runner keeps the files the target started with, and the
+    /// log said so. It says so once per credential.
     warned_runner_pins: bool,
 }
 
-/// What the run's task tells: per credential, its counts, the last outcome
-/// it emitted (repeats collapse, R-D12) and a failure not since mended.
+/// What the run's task reports for one credential: its counts, the last
+/// outcome it emitted (repeats collapse) and a failure that no later refresh
+/// repaired.
 #[derive(Debug, Default)]
 struct Tally {
     credential: String,
@@ -486,7 +490,7 @@ struct Tally {
     refreshed: u32,
     failed: u32,
     last: Option<Repeat>,
-    /// The last refresh's failure, until one mends it, and its sign-in
+    /// The last refresh's failure, until one succeeds, and its sign-in
     /// remedy (argv, empty when signing in would not help).
     failure: Option<(RefreshFailReason, Vec<String>)>,
     /// The held material's expiry, Unix seconds.
@@ -509,7 +513,7 @@ struct Shared {
     consumer: String,
     tallies: parking_lot::Mutex<Vec<Tally>>,
     /// The events emitted so far, the last [`REFRESH_EVENTS_CAP`]: what a
-    /// failure's record keeps (R-D12).
+    /// failure's record keeps.
     ///
     /// [`REFRESH_EVENTS_CAP`]: hcore::failure::REFRESH_EVENTS_CAP
     emitted: parking_lot::Mutex<std::collections::VecDeque<CredentialRefreshData>>,
@@ -522,7 +526,7 @@ impl Shared {
     /// Emit `data` for credential `i`, filling its names in. An attempt
     /// identical to the one emitted last for `i` (same outcome, reason and
     /// payload other than time and the attempt count) is not emitted again;
-    /// `refreshed` always is, since each carries its new expiry (R-D12).
+    /// `refreshed` always is, since each carries its new expiry.
     /// Nothing but `stopped` itself is emitted once the run stopped.
     fn emit(&self, i: usize, mut data: CredentialRefreshData, collapse: bool) {
         {
@@ -563,10 +567,9 @@ impl Shared {
     }
 }
 
-/// A run's refresh-ahead task (R-I1, R-I14): one per run with any
-/// qualifying file, a deadline heap over its credentials. Owned by the run's
-/// teardown, which aborts it after closing the files and then reports
-/// `stopped`.
+/// A run's refresh-ahead task: one per run with any qualifying file, a
+/// deadline heap over its credentials. Owned by the run's teardown, which
+/// stops it before it closes the files ([`stop`](Self::stop)).
 #[derive(Debug)]
 pub(crate) struct RunRefresher {
     task: tokio::task::JoinHandle<()>,
@@ -657,21 +660,21 @@ impl RunRefresher {
         Some(Self { task, shared })
     }
 
-    /// The failure-report hints for a run that failed (R-I8): one per
-    /// credential whose last refresh failed and was not mended since.
+    /// The failure-report hints for a run that failed: one per credential
+    /// with a failed refresh that no later refresh repaired.
     pub(crate) fn failure_hints(&self, now: SystemTime) -> Vec<Hint> {
         failure_hints(&self.shared.tallies.lock(), now)
     }
 
     /// The events emitted so far, oldest first: what the failure's record
-    /// keeps (R-D12). `stopped` is not among them: teardown reports it after
-    /// the failure is made.
+    /// keeps. `stopped` is not among them: teardown reports it after the
+    /// failure is made.
     pub(crate) fn emitted(&self) -> Vec<CredentialRefreshData> {
         self.shared.emitted.lock().iter().cloned().collect()
     }
 
     /// Stop the task and report `stopped` for each credential. Teardown
-    /// calls it first, before the files are closed and removed (R-I1).
+    /// calls it first, before the files are closed and removed.
     pub(crate) fn stop(&self) {
         self.task.abort();
         let counts: Vec<(u32, u32, u32)> = {
@@ -718,9 +721,10 @@ fn fail_reason_name(r: &RefreshFailReason) -> &'static str {
     }
 }
 
-/// [`RunRefresher::failure_hints`] over `tallies`: the credential, its
-/// files, the old expiry (RFC 3339), before or after it the target ended,
-/// what failed (an exit code included) and the reason's own next action.
+/// [`RunRefresher::failure_hints`] over `tallies`. A hint holds the
+/// credential, its files, the old expiry (RFC 3339) and whether the target
+/// ended before or after it. It also holds what failed (an exit code included)
+/// and the reason's own next action.
 fn failure_hints(tallies: &[Tally], now: SystemTime) -> Vec<Hint> {
     let now = unix(now);
     tallies
@@ -869,15 +873,16 @@ fn planned(t: &Timed, now: SystemTime, timing: &Timing) -> Option<SystemTime> {
 /// refresh or sleep again. Ends when every credential has stopped; the
 /// run's teardown aborts it otherwise.
 ///
-/// Each due refresh runs as its own task in `in_flight`: a slow nested
+/// Each due refresh runs as its own task in `in_flight`. A slow nested
 /// refresh (a login helper, up to its timeout) must not hold another
 /// credential of the run past its expiry. Polled inside this task, it would:
-/// a source command's wait parks its worker in `block_in_place` on macOS,
-/// and the timer with it. The process semaphore (`REFRESH_CLI_MAX`) still
-/// bounds the source runs. A credential in flight is out of the heap until
-/// its attempt is recorded, so it never has two. Aborting this task drops
-/// `in_flight`, which aborts every attempt still running, as dropping its
-/// future did when the attempts were polled here.
+/// on macOS a source command's wait parks its worker in `block_in_place`, and
+/// the timer with it. The process semaphore (`REFRESH_CLI_MAX`) still bounds
+/// the source runs.
+///
+/// A credential in flight is out of the heap until its attempt is recorded,
+/// so it never has two attempts. Aborting this task drops `in_flight`, which
+/// aborts every attempt still running.
 async fn run_timer(shared: Arc<Shared>, mut timed: Vec<Timed>, timing: Timing) {
     use std::cmp::Reverse;
     let mut heap = std::collections::BinaryHeap::new();
@@ -896,8 +901,7 @@ async fn run_timer(shared: Arc<Shared>, mut timed: Vec<Timed>, timing: Timing) {
             Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
                 let (i, attempt, outcome, stamp) = match joined {
                     Ok(done) => done,
-                    // A panicking attempt ends the timer, as it did when the
-                    // attempts were polled inside it.
+                    // An attempt that panics ends the timer.
                     Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
                     // Cancelled: only `in_flight`'s drop aborts an attempt.
                     Err(_) => continue,
@@ -905,9 +909,9 @@ async fn run_timer(shared: Arc<Shared>, mut timed: Vec<Timed>, timing: Timing) {
                 let Some(t): Option<&mut Timed> = timed.get_mut(i) else {
                     continue;
                 };
-                // Read only once the memory `record` sets is remembered or
-                // still current; set on every outcome, it is the stamp the
-                // memory is held against.
+                // The stamp that the memory set by `record` is compared with.
+                // It is set on every outcome, but read only when that memory
+                // is `Remembered` or `StillCurrent`.
                 t.stamp = stamp;
                 if record(&shared, i, t, attempt, outcome, &timing) {
                     heap.push(Reverse((t.live.clock().mono(), i)));
@@ -970,8 +974,8 @@ async fn run_timer(shared: Arc<Shared>, mut timed: Vec<Timed>, timing: Timing) {
 }
 
 /// Fold one attempt's `outcome` into `t` and the tally, and emit its event.
-/// Whether the timer goes on timing `t`. `t.stamp` is the caller's: the
-/// entry's stamp after the attempt, read off the runtime's workers.
+/// Returns whether the timer goes on timing `t`. The caller sets `t.stamp`:
+/// the entry's stamp after the attempt, read on the blocking pool.
 fn record(
     shared: &Shared,
     i: usize,
@@ -981,8 +985,8 @@ fn record(
     timing: &Timing,
 ) -> bool {
     // An attempt that finished after teardown closed the run: the run has
-    // reported `stopped`, and nothing is counted or emitted after it
-    // (R-I16). The timer's abort is lazy, so this does happen.
+    // reported `stopped`, and nothing is counted or emitted after it. This
+    // does happen, because the abort lands only at the timer's next poll.
     if t.live.is_closed() {
         return false;
     }
@@ -1008,8 +1012,8 @@ fn record(
             if matches!(written, Some(FilesWritten::Closed)) {
                 return false;
             }
-            // R-E3: the files were rewritten, but the runner keeps the ones
-            // the target started with, so this is not a refresh it sees.
+            // The files were rewritten, but the runner keeps the ones the
+            // target started with, so the target does not see this refresh.
             // That covers a file a rename was refused for too.
             let runner_pins = matches!(
                 written,
@@ -1079,12 +1083,13 @@ fn record(
             reason, message, ..
         } => {
             t.memory = match reason {
-                // Never remembered (D30); the new material was held, and
-                // only a presenter failed: retried at its own point.
+                // A cancellation is never remembered. After a failed render the
+                // run holds the new material and only a presenter failed, so
+                // the next attempt is at that material's own point.
                 FailReason::Cancelled | FailReason::RenderFailed => Memory::None,
-                // The new material was held and its files failed to write:
-                // not the source's answer, so not remembered, and retried
-                // after the floor.
+                // The run holds the new material, but its files failed to
+                // write. That is not the source's answer, so it is not
+                // remembered, and it is retried after the floor.
                 FailReason::WriteFailed => Memory::Retry,
                 FailReason::SourceExit { .. }
                 | FailReason::LoginRequired { .. }
@@ -1165,15 +1170,15 @@ fn record(
 }
 
 /// The moment before which an expiry makes an environment variable holding
-/// the material a snapshot to report (R-I9): `max(SNAPSHOT_WARN, timeout)`
-/// from `now`.
+/// the material a snapshot to report: `max(SNAPSHOT_WARN, timeout)` from
+/// `now`.
 pub(crate) fn snapshot_by(now: SystemTime, timeout: Option<Duration>) -> SystemTime {
     now + timeout.map_or(SNAPSHOT_WARN, |t| t.max(SNAPSHOT_WARN))
 }
 
-/// One credential an environment variable of the run holds a snapshot of
-/// (R-I9): its material expires before [`snapshot_by`], and the values of
-/// `vars` moved between the two dummy renders R-I2 qualifies files with.
+/// One credential that environment variables of the run hold a snapshot of. Its
+/// material expires before [`snapshot_by`], and the values of `vars` depend on
+/// it: they differ between the two dummy renders that also qualify the files.
 #[derive(Debug)]
 pub(crate) struct EnvSnapshot<'a> {
     pub(crate) addr: &'a Addr,
@@ -1182,8 +1187,8 @@ pub(crate) struct EnvSnapshot<'a> {
     pub(crate) vars: &'a std::collections::BTreeSet<String>,
 }
 
-/// R-I9: report each credential in `snapshots`: one `snapshot_only{env}`
-/// event and one `warn!` each, at first present. The presentation found
+/// Report each credential in `snapshots` when it is first presented: one
+/// `snapshot_only{env}` event and one `warn!` each. The presentation found
 /// them ([`Engine::present_credentials`](crate::engine::Engine)); `now` is
 /// the moment it read to find them, for the time left in the warning.
 pub(crate) fn warn_env_snapshots<'a>(
@@ -1237,16 +1242,16 @@ pub(crate) fn warn_env_snapshots<'a>(
 
 impl crate::engine::Engine {
     /// What `heph auth explain` predicts for `addr` holding `material`
-    /// through the presentation of the source that acquired it (R-D13):
-    /// [`refresh_plan`] over the shape a run's arm-time qualification would
-    /// find (R-I2), established the same way, by rendering the two dummy
-    /// materials through each presenter call. Writes nothing and calls no
-    /// source. A prediction, not a guarantee (R-E3, R-E4).
+    /// through the presentation of the source that acquired it. It is
+    /// [`refresh_plan`] over the shape a run would find when it arms its timer.
+    /// The shape is found the same way, by rendering the two dummy materials
+    /// through each presenter call. Writes nothing and calls no source. A
+    /// prediction, not a guarantee.
     ///
-    /// A presentation naming a deferred value is rendered with none: the
-    /// values are a build's to resolve, and `explain` builds nothing. One
-    /// that cannot render without it is an error the caller reports as "not
-    /// predicted".
+    /// A presentation that names a deferred value is rendered without it: only
+    /// a build resolves such values, and `explain` builds nothing. When the
+    /// presentation cannot render without the value, this is an error, which
+    /// the caller reports as "not predicted".
     pub async fn predict_refresh(
         &self,
         addr: &Addr,
@@ -1499,7 +1504,7 @@ mod tests {
                 Memory::None,
                 Sleep(secs(15), Wake::Floor),
             ),
-            // Still current (R-D4): halfway to the usable end, never inside the floor.
+            // Still current: halfway to the usable end, never inside the floor.
             (
                 "still current, before halfway",
                 point + secs(10),
@@ -1548,7 +1553,7 @@ mod tests {
                 still(point, true),
                 Sleep(secs(15), Wake::Floor),
             ),
-            // Busy (R-I6): floor plus jitter, not remembered.
+            // Busy: floor plus jitter, not remembered.
             (
                 "busy, just tried",
                 point,
@@ -1557,7 +1562,7 @@ mod tests {
                 Sleep(secs(22), Wake::BusyRetry),
             ),
             ("busy, long ago", point, long_ago, Memory::Busy, Refresh),
-            // Remembered (R-I7): only a moved stamp re-arms.
+            // Remembered: only a moved stamp re-arms.
             (
                 "remembered, stamp unchanged",
                 end + secs(600),
@@ -1579,7 +1584,6 @@ mod tests {
                 Memory::Remembered { stamp_moved: true },
                 Sleep(secs(15), Wake::Floor),
             ),
-            // Cannot refresh (R-I5).
             (
                 "cannot refresh",
                 point,
@@ -1718,11 +1722,11 @@ mod tests {
         );
     }
 
-    /// R-D13: what `heph auth explain` prints is the timer's own schedule.
-    /// For each life, the predicted point is the timer's point before its
-    /// jitter, the lead is the distance to the expiry, a short life is the
-    /// one the timer paces by the floor, and the timer refreshes at the
-    /// jittered point and not a second before it.
+    /// What `heph auth explain` prints is the timer's own schedule. For each
+    /// life, the predicted point is the timer's point before its jitter, and
+    /// the lead is the distance to the expiry. A short life is one the timer
+    /// paces by the floor. The timer refreshes at the jittered point and not a
+    /// second before it.
     #[test]
     fn auth_explain_refresh_prediction_matches_the_timer() {
         let t = Timing::default();
@@ -1763,7 +1767,7 @@ mod tests {
                 "{life}: and not before it"
             );
         }
-        // Material the timer would not arm for (R-I2) is predicted as such.
+        // Material the timer would not arm for is predicted as a snapshot.
         assert!(Schedule::new(&Material::default(), t0, "run", "//auth:t").is_none());
         let none = refresh_plan(&Material::default(), t0, files, &t);
         assert_eq!((none.mode, none.point), (RefreshMode::Snapshot, None));

@@ -3,22 +3,20 @@
 //! A scratch cache is declared as a target (`driver = "scratch"`) and referenced
 //! by addr from the targets that use it. The reference arrives as an [`Input`]
 //! with `hashed: false, runtime: false`, marked by
-//! [`SCRATCH_ANNOTATION`](hdriver_support::scratch::SCRATCH_ANNOTATION) — see that
-//! module for why the settings travel on the declaration's spec rather than on
-//! the edge.
+//! [`SCRATCH_ANNOTATION`](hdriver_support::scratch::SCRATCH_ANNOTATION). That
+//! module says why the settings travel on the declaration's spec and not on the
+//! edge.
 //!
-//! This module owns the part the engine must decide: **which declaration a
-//! reference resolves to, and whether the set of them a target holds is
-//! coherent**. Everything that gives a resolved reference an effect — the slot
-//! store, mounting, locking, the lineage — builds on top of this.
+//! This module decides **which declaration a reference resolves to, and whether
+//! the references of one target fit together**. The slot store, mounting,
+//! locking and the lineage build on top of this.
 //!
 //! # Why validation is here and not in the driver
 //!
-//! A driver sees its own target's config and nothing else. The properties that
-//! matter across a *set* of references — two of them wanting the same environment
-//! variable, two of them mounting over each other — are only visible once each
-//! addr has been resolved to a declaration, which is a host operation. Doing it
-//! here also means every driver gets the checks, not just pluginexec.
+//! A driver sees only the config of its own target. Two references can want the
+//! same environment variable, or mount over each other. That is visible only
+//! once each addr is resolved to a declaration, which the host does. Checking
+//! here also gives the checks to every driver, not only to pluginexec.
 
 use crate::engine::Engine;
 use crate::engine::cache_credential::CacheNeed;
@@ -48,29 +46,26 @@ pub struct ResolvedScratch {
 impl ResolvedScratch {
     /// Stable id for this cache's storage slot.
     ///
-    /// The identity is `(addr, version)` — see
-    /// `docs/SCRATCH.md`, "Identity", for what is deliberately *absent*: `path`, `env`,
-    /// `access`, `remote` and `max_size` are all policy about how a cache is used
-    /// rather than what is in it, and changing one must not throw the contents
-    /// away.
+    /// The identity is `(addr, version)`. `path`, `env`, `access`, `remote` and
+    /// `max_size` are left out on purpose: they say how a cache is used, not
+    /// what is in it, and changing one must not throw the contents away. See
+    /// `docs/SCRATCH.md`, "Identity".
     ///
-    /// `SLOT_FORMAT` is folded in so a layout change orphans old slots instead of
-    /// misreading them. Bump it whenever the on-disk shape changes.
+    /// `SLOT_FORMAT` is part of the hash, so a layout change abandons old slots
+    /// instead of misreading them. Bump it whenever the on-disk shape changes.
     pub fn slot(&self) -> String {
         use std::hash::{Hash as _, Hasher as _};
         /// On-disk layout version for a slot directory.
         const SLOT_FORMAT: u32 = 1;
 
-        // Addr and `version`, and nothing else. heph contributes no dimension of
-        // its own: what a cache's contents depend on is the author's statement,
-        // not heph's guess. A closed enum over the host's os/arch — the obvious
-        // alternative — cannot express a toolchain release, a target triple or a
-        // set of build tags, and for a cross-compiled toolchain it would key on
-        // the *host* while the contents depend on the *target*.
+        // Only the addr and `version`: the author states what the contents depend
+        // on, and heph adds nothing. The host's os and arch would not be enough.
+        // They cannot express a toolchain release, a target triple or a set of
+        // build tags. For a cross-compiled toolchain they would key on the
+        // *host* while the contents depend on the *target*.
         //
-        // `heph.core.os()` and `heph.core.arch()` are Starlark builtins, so a
-        // host-specific cache says so in userland; an empty `version` means
-        // portable.
+        // A host-specific cache puts `heph.core.os()` and `heph.core.arch()` in
+        // its `version`. An empty `version` means portable.
         let mut h = xxhash_rust::xxh3::Xxh3Default::new();
         SLOT_FORMAT.hash(&mut h);
         self.addr.format().hash(&mut h);
@@ -81,19 +76,18 @@ impl ResolvedScratch {
 
 /// The per-slot cross-process lock guarding a scratch directory.
 ///
-/// A [`KeyedFileLock`] rather than the transformable lock `result_lock` uses: a
-/// scratch is only ever taken for read (`access = "shared"`) or write
-/// (`access = "exclusive"`) and never upgraded mid-run, so the extra machinery
-/// would buy nothing.
+/// A [`KeyedFileLock`] is enough, without the transformable lock that
+/// `result_lock` uses. A scratch is taken for read (`access = "shared"`) or
+/// write (`access = "exclusive"`), and never upgraded during a run.
 ///
-/// Its files are `<home>/lock/scratch/<slot>.scratch.lock`: mutually exclusive
-/// across processes on the same machine — which is the point, since two `heph`
-/// invocations share one slot directory.
+/// Its files are `<home>/lock/scratch/<slot>.scratch.lock`. They exclude other
+/// processes on the same machine, because two `heph` invocations share one slot
+/// directory.
 pub struct ScratchLock(KeyedFileLock);
 
 /// An opaque RAII guard on a slot. Held for the target's execute and dropped
-/// after; the concrete guard type is erased because a target may hold a mix of
-/// read and write guards and this code only ever holds and drops them.
+/// after. The concrete guard type is erased because a target may hold both read
+/// and write guards, and this code only holds and drops them.
 pub type ScratchGuard = KeyedFileGuard;
 
 impl ScratchLock {
@@ -117,30 +111,27 @@ impl ScratchLock {
 
     /// A process holding `slot` exclusively right now, when one can be named.
     ///
-    /// Best-effort by nature, and in exactly the two ways the result lock's
-    /// probe is: it is a snapshot (the holder may release the instant after),
-    /// and a pid is a hint for a human, never something the engine acts on.
+    /// Best-effort, as the result lock's probe is. It is a snapshot: the holder
+    /// may release right after. The pid is a hint for a human, and the engine
+    /// never acts on it.
     ///
     /// `None` for a slot held by *readers*: `flock(2)` shared holders are not
-    /// stamped and `FLock::is_path_held` reports them as unheld. That leaves the
-    /// case worth naming — one `exclusive` consumer, very often in another
-    /// `heph` process, blocking everyone else — which is the whole reason a
-    /// waiter cannot answer this question by looking inward.
+    /// stamped and `FLock::is_path_held` reports them as unheld. What remains is
+    /// the useful case: one `exclusive` consumer, often in another `heph`
+    /// process, that blocks everyone else.
     ///
-    /// Our own pid is never named: many targets sharing one `exclusive` cache is
-    /// the dominant shape, and the fix for that is the `access` on the
-    /// declaration, not a rogue process.
+    /// Our own pid is never named. The usual cause is many targets of one build
+    /// that share an `exclusive` cache. The fix for that is the `access` on the
+    /// declaration, and a pid would make the reader look for another process.
     fn holder_pid(&self, slot: &str) -> Option<u32> {
         self.0.holder_pid(slot)
     }
 }
 
-/// What preparing a scratch directory actually did, as it rides to
-/// `ScratchPrepareEnd`.
+/// What preparing a scratch directory did, as `ScratchPrepareEnd` reports it.
 ///
-/// Ordered by how it reads to a user rather than by how the code reaches it:
-/// [`Warm`](Prepared::Warm) is the happy path and everything else is a reason
-/// this target is about to do more work than it did last time.
+/// Every variant except [`Warm`](Prepared::Warm) is a reason why this target may
+/// do more work than it did last time.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Prepared {
     /// The lineage was already there. Nothing was copied or fetched.
@@ -172,10 +163,10 @@ impl Prepared {
     }
 }
 
-/// The outcome of one prepare, as it rides to `ScratchPrepareEnd`.
+/// The outcome of one prepare, as `ScratchPrepareEnd` reports it.
 ///
-/// `prepared` is `None` until some step commits to an answer, which is what lets
-/// a cancelled span be reported as interrupted rather than as a finished prepare.
+/// `prepared` is `None` until some step commits to an answer. A cancelled span
+/// is then reported as interrupted, not as a finished prepare.
 #[derive(Debug, Clone, Default)]
 struct PrepareOutcome {
     prepared: Option<Prepared>,
@@ -185,34 +176,20 @@ struct PrepareOutcome {
     path_mismatch: bool,
 }
 
-/// Wire spelling for a prepare that never reached an outcome — the span was
-/// cancelled, almost always by a Ctrl-C during a long transfer.
+/// Wire spelling for a prepare that never reached an outcome because the span
+/// was cancelled, almost always by a Ctrl-C during a long transfer.
 const INTERRUPTED: &str = "interrupted";
 
-/// Resolve which lineage to use, and seed it if it is new.
+/// Drop a lineage that is larger than its declaration's `max_size`.
 ///
-/// The behaviour is *try this branch, then fall back* — the current scope first,
-/// then each configured `restore_scopes` entry in order. Returns the directory to
-/// mount, always inside the **current** scope: a fallback is a place to copy
-/// *from*, never a place to write to, and that asymmetry is the whole of the
-/// isolation. A PR build cannot advance `master`'s cache, and a broken experiment
-/// on a branch cannot corrupt the one you go back to.
+/// Best-effort: an unparseable cap or a failed delete leaves a cache that is too
+/// big, never a failed build. The cap is a string on the spec, so it is parsed
+/// at each acquisition. `pluginscratch::parse_declaration` rejects a malformed
+/// one, so only a spec that bypassed it reaches the `Err` arm here.
 ///
-/// Seeding is the only copy in this design. It happens once per (slot, scope) —
-/// on the first build after a branch switch — and is measured against a cold
-/// rebuild, not against nothing. `scratch.seedOnFork: false` turns it off for a
-/// large slot on a filesystem without reflink, at the cost of every new branch
-/// Drop a lineage that has outgrown its declaration's `max_size`.
-///
-/// Best-effort in both directions: an unparseable cap and a failed delete are
-/// both a cache that is merely too big, never a failed build. The cap is parsed
-/// per acquisition rather than at declaration time because it is a string on the
-/// spec; `pluginscratch::parse_declaration` rejects a malformed one up front, so
-/// reaching the `Err` arm here means a spec that bypassed it.
 /// Returns whether the cache was dropped, so the caller can report that as the
-/// prepare outcome — "your 12 GiB cache was deleted and this build runs cold" is
-/// the single most consequential thing this module does, and it is not something
-/// a user should have to find in a log at `info`.
+/// prepare outcome. The user must learn that a large cache was deleted and that
+/// this build runs cold without searching a log at `info`.
 async fn enforce_max_size(dir: &Path, max: Option<&str>, addr: &Addr) -> bool {
     let Some(max) = max else { return false };
     let cap = match hcore::units::parse_size(max) {
@@ -233,15 +210,25 @@ async fn enforce_max_size(dir: &Path, max: Option<&str>, addr: &Addr) -> bool {
     );
     let d = dir.to_path_buf();
     if let Err(err) = hcore::blocking::run(move || std::fs::remove_dir_all(&d)).await {
-        // A cache that could not be dropped is a cache that is too big, which is
-        // exactly the state we were already in. Nothing else is at risk.
+        // The cache stays too big, as it already was. Nothing else is at risk.
         tracing::warn!(%addr, error = %err, "could not drop oversized scratch cache");
         return false;
     }
     true
 }
 
-/// starting cold.
+/// Resolve which lineage to use, and seed it if it is new.
+///
+/// Tries the current scope first, then each configured `restore_scopes` entry in
+/// order. The returned directory to mount is always inside the **current**
+/// scope: a fallback is only copied *from*, never written to. So a PR build
+/// cannot advance `master`'s cache, and a broken experiment on a branch cannot
+/// corrupt the cache of another branch.
+///
+/// Seeding copies once per (slot, scope), on the first build after a branch
+/// switch, and saves a cold rebuild. `scratch.seedOnFork: false` turns it off,
+/// for a large slot on a filesystem without reflink. Every new branch then
+/// starts cold.
 async fn resolve_scope_dir(
     home: &Path,
     slot: &str,
@@ -280,10 +267,9 @@ async fn resolve_scope_dir(
                     );
                     return Ok((own, Prepared::Seeded));
                 }
-                // A failed seed is a cold cache, never a failed build: by the
-                // scratch contract, losing one is a slowdown and nothing more.
-                // Leave no partial tree behind for the next run to mistake for a
-                // warm one.
+                // A failed seed is a cold cache, never a failed build: losing a
+                // scratch only makes a build slower. Leave no partial tree
+                // behind, or the next run mistakes it for a warm one.
                 Err(err) => {
                     tracing::debug!(
                         %addr, slot, error = %format!("{err:#}"),
@@ -301,11 +287,9 @@ async fn resolve_scope_dir(
 /// Recursively copy `src` to `dst`, following no symlinks out of the tree
 /// ([`hcore::fsutil::copy_tree`]).
 ///
-/// Deliberately plain: it has to be correct on every filesystem first.
-/// Symlinks are recreated as symlinks rather than followed, so a slot that has
-/// acquired a link to somewhere else does not silently duplicate that
-/// somewhere else into the new scope; a fifo or socket left in a slot is
-/// skipped.
+/// A plain copy, so that it is correct on every filesystem. Symlinks are
+/// recreated as symlinks. Following one would duplicate a tree from outside the
+/// slot into the new scope. A fifo or socket left in a slot is skipped.
 fn copy_tree(src: &Path, dst: &Path) -> anyhow::Result<()> {
     hcore::fsutil::copy_tree(src, dst, |from, to| std::fs::copy(from, to).map(drop))
 }
@@ -341,10 +325,10 @@ fn cold_after_local_seed(
 
 impl Engine {
     /// Whether `consumer`'s run would restore a scratch from a remote cache
-    /// whose credential is not fetched yet: what makes a target that looks in
-    /// no remote cache (`cache = False`, `--force`, an entrypoint) fetch it
-    /// all the same, at its pre-lock point. By the time the run prepares its
-    /// scratch it holds locks a fetch could wait on.
+    /// whose credential is not fetched yet. If so, even a target that looks in
+    /// no remote cache (`cache = False`, `--force`, an entrypoint) fetches the
+    /// credential, before it takes its locks. By the time the run prepares its
+    /// scratch, it holds locks that a fetch could wait on.
     ///
     /// A prediction, read with no slot lock held: another process can fill or
     /// drop the slot in between. Being wrong costs a fetch nobody needed, or
@@ -371,7 +355,7 @@ impl Engine {
         {
             return false;
         }
-        // What does not resolve is the run's to report.
+        // The run reports a reference that does not resolve.
         let Ok(resolved) = self.resolve_scratch(rs, consumer, inputs).await else {
             return false;
         };
@@ -394,14 +378,12 @@ impl Engine {
 
     /// Resolve every scratch reference on a def, and reject an incoherent set.
     ///
-    /// Returns them in the order the target declared them, which is the order the
-    /// locks are *not* taken in — lock ordering is by addr, deliberately, so two
-    /// targets referencing the same pair in different orders cannot deadlock.
+    /// Returns them in the order the target declared them. The locks are taken in
+    /// another order, by slot (see [`acquire_scratch`](Self::acquire_scratch)).
     ///
-    /// Cheap on the overwhelmingly common path: a target with no scratch
-    /// references returns immediately without resolving anything, and one with
-    /// references pays a `get_spec` each — memoized per request, and never a
-    /// `get_def`, because a declaration's config is all that is needed.
+    /// A target with no scratch references returns at once. One with references
+    /// pays a `get_spec` for each, memoized per request. It never pays a
+    /// `get_def`, because the declaration's config is enough.
     pub(crate) async fn resolve_scratch(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -436,10 +418,10 @@ impl Engine {
                 }
             };
 
-            // A reference to the wrong kind of target is a BUILD-file mistake
-            // that would otherwise surface much later as a mount that does
-            // nothing. Name both ends: the author is looking at the consumer, and
-            // the problem is the thing it named.
+            // Without this check, a reference to the wrong kind of target shows
+            // up much later, as a mount that does nothing. The error names both
+            // targets: the author looks at the consumer, and the problem is the
+            // target it references.
             if spec.driver != DRIVER_NAME {
                 anyhow::bail!(
                     "{consumer} lists {addr} under `scratch`, but {addr} is a `{}` target — \
@@ -461,21 +443,21 @@ impl Engine {
 
     /// A throwaway directory standing in for a slot's head, for this run only.
     ///
-    /// `--no-scratch` withholds *carried-over state*, not the cache itself: the
-    /// target still gets a directory at the usual mount point, announced through
-    /// the usual variable, locked the usual way. Only its contents start empty.
+    /// `--no-scratch` withholds the state of earlier runs, not the cache itself.
+    /// The target still gets a directory at the usual mount point, with the
+    /// usual variable and the usual lock. Only its contents start empty.
     ///
-    /// Per **process**, not per target, so targets sharing a declaration still
-    /// share a directory within the run and `access` still means what it says.
-    /// Per process rather than per slot-lineage so a concurrent ordinary build
-    /// cannot see it, and an audit cannot see that build's state.
+    /// There is one per engine and slot, not one per target. Targets that share
+    /// a declaration still share a directory within the run, and `access` keeps
+    /// its meaning. It is outside the slot's lineages, so a concurrent ordinary
+    /// build and an audit cannot see each other's state.
     async fn scratch_audit_dir(self: &Arc<Self>, slot: &str) -> anyhow::Result<PathBuf> {
         let root = self
             .scratch_audit_ready
             .get_or_try_init(|| {
                 let root = crate::engine::scratch_store::audit_root(&self.home);
                 // One directory per engine, not per process: see
-                // `audit_run_dir`. The counter is process-wide and only ever
+                // `audit_run_dir`. The counter is process-wide and only
                 // increments, so two engines never collide.
                 static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
                 let seq = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -487,8 +469,8 @@ impl Engine {
                 async move {
                     let m = mine.clone();
                     hcore::blocking::run(move || {
-                        // A killed run cannot clean up after itself, so sweep
-                        // any pid directory that is not a live process before
+                        // A killed run cannot clean up after itself, so remove
+                        // the directory of every process that is gone before
                         // creating ours.
                         crate::engine::scratch_store::sweep_dead_audit_dirs(&root);
                         std::fs::create_dir_all(&m)
@@ -508,27 +490,23 @@ impl Engine {
     ///
     /// # Lock ordering
     ///
-    /// Guards are acquired in **sorted slot order**, not the order the target
-    /// declared its references. Two targets naming the same pair in opposite
-    /// orders would otherwise deadlock, each holding what the other waits for;
-    /// sorting is the standard fix and costs one `sort_unstable` on a list that is
-    /// essentially always ≤ 2.
+    /// Guards are acquired in **sorted slot order**, not in the order the target
+    /// declared its references. Otherwise two targets that name the same pair in
+    /// opposite orders would deadlock, each holding what the other waits for.
     ///
     /// # Where this sits in `execute`
     ///
     /// **After dependency resolution and credential acquisition, and before
-    /// the worker permit.** Each part matters, and each mirrors a rule
-    /// `execute` already follows:
+    /// the worker permit.** Each part matters:
     ///
-    /// * After deps, because holding a slot across dep resolution has the same
-    ///   shape as the diamond deadlock the worker permit is already ordered to
-    ///   avoid — a dep needing the same slot could never get it.
+    /// * After deps, because a dep that needs the same slot could never get it
+    ///   while its consumer holds it.
     /// * After credentials, for the same reason: a credential's producer is a
     ///   build of its own, and it may declare the same slot.
     /// * Before the permit, like the approval gate, so a target queued on a
-    ///   contended slot holds no worker. Since the lock is always taken first, no
-    ///   permit holder is ever blocked on a slot, so a slot holder always
-    ///   eventually gets a permit: the wait is bounded, not circular.
+    ///   contended slot holds no worker. The lock is always taken first, so no
+    ///   permit holder ever waits for a slot. A slot holder therefore always
+    ///   gets a permit in the end, and the wait cannot be circular.
     pub(crate) async fn acquire_scratch(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -554,15 +532,14 @@ impl Engine {
                 .with_context(|| format!("acquire scratch lock for {}", r.addr))?;
             guards.push(guard);
 
-            // Resolved, created and warmed under the guard, so two processes
-            // racing a cold lineage cannot both decide it is absent and seed it
-            // twice. Every step in there is idempotent, which is what makes the
-            // shared-access case safe.
+            // Resolved, created and warmed under the guard. Otherwise two
+            // processes that race for a cold lineage could both decide it is
+            // absent and seed it twice. Every step in there is idempotent, which
+            // makes the shared-access case safe.
             //
-            // Wrapped in one span rather than instrumented step by step: the
-            // steps share a guard, run in a fixed order, and a user cannot act
-            // on them separately. What they *can* act on is the outcome, which
-            // is why the detail rides on the end of the span.
+            // One span covers all the steps: they share a guard, run in a fixed
+            // order, and a user cannot act on them separately. A user can act on
+            // the outcome, so the end of the span carries it.
             let (dir, prepared) = self
                 .prepare_scratch_dir(rs, &consumer_str, &slot, r, no_scratch)
                 .await
@@ -604,16 +581,15 @@ impl Engine {
 
 /// How long a scratch slot may be contended before the wait is announced.
 ///
-/// The same five seconds the result lock uses, and for the same reason: below
-/// it, contention is normal scheduling and a notice would be noise; above it,
-/// the user is waiting and deserves to know what for.
+/// The same as the result lock's threshold, for the same reason. A shorter wait
+/// is normal scheduling, and a notice would be noise. In a longer one, the user
+/// needs to know what the build waits for.
 #[cfg(not(test))]
 const SCRATCH_LOCK_NOTICE: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Shortened under `cfg(test)` so the contended path can be exercised without
-/// putting a five-second sleep in a suite that runs on every push. The gate
-/// itself — that an immediate acquire stays silent and a blocked one does not —
-/// is what the tests assert; the threshold is a product decision, fixed above.
+/// Shorter in tests, so that a test of the contended path does not wait five
+/// seconds. The tests assert that an immediate acquire is silent and a blocked
+/// one is not. They do not assert the length of the threshold.
 #[cfg(test)]
 const SCRATCH_LOCK_NOTICE: std::time::Duration = std::time::Duration::from_millis(50);
 
@@ -622,10 +598,9 @@ impl Engine {
     /// [`SCRATCH_LOCK_NOTICE`]. The notice is informational; the wait continues
     /// until the slot is acquired or the request is cancelled.
     ///
-    /// Gated on the threshold rather than emitted unconditionally because an
-    /// uncontended acquire is the overwhelmingly common case and must stay
-    /// silent — hundreds of targets sharing one cache would otherwise emit two
-    /// events each saying only "nothing was wrong".
+    /// An uncontended acquire is by far the most common case and must stay
+    /// silent. Otherwise hundreds of targets that share one cache would each
+    /// emit two events that report no problem.
     async fn acquire_slot_with_notice(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -670,14 +645,14 @@ impl Engine {
     /// Seed a locally-cold lineage from the remote, if there is anything to seed
     /// from.
     ///
-    /// Never fails a build. A remote that is down, a head that will not decode, a
-    /// transfer that dies halfway — every one of them means "cold", which by the
-    /// scratch contract is a slowdown and nothing more. A partial unpack is
-    /// cleared rather than left for the next run to mistake for a warm cache.
-    /// `Some((bytes, path_mismatch))` when a snapshot was actually restored;
-    /// `None` when the lineage was already warm, there was nothing to pull, or
-    /// the pull failed — all three of which mean "cold", which by the scratch
-    /// contract is a slowdown and nothing more.
+    /// Never fails a build. A remote that is down, a head that does not decode or
+    /// a transfer that dies halfway leaves the cache cold, which only makes the
+    /// build slower. A partial unpack is deleted, or the next run mistakes it for
+    /// a warm cache.
+    ///
+    /// Returns `Some((bytes, path_mismatch))` when a snapshot was restored. `None`
+    /// means that the lineage was already warm, that there was nothing to pull,
+    /// or that the pull failed.
     async fn pull_if_cold(&self, slot: &str, dir: &Path, addr: &Addr) -> Option<(u64, bool)> {
         // Unreadable counts as cold: if the directory cannot be listed, nothing
         // useful is in it either way.
@@ -692,17 +667,15 @@ impl Engine {
 
         match self.scratch_pull(&head, dir).await {
             Ok(bytes) => {
-                // A cache whose entries embed absolute paths restores fine at a
-                // different path and is then inert — present, and useless, which
-                // looks exactly like a hit. Naming both paths is what makes that
-                // diagnosable rather than mysterious.
+                // A cache whose entries embed absolute paths restores without an
+                // error at a different path, but is then useless. That looks
+                // like a hit, so the message names both paths.
                 //
-                // At `warn`, not `debug`: this is the most expensive failure in
-                // the module. The transfer reported success, the bytes are
-                // already spent, and every future run still builds cold — with
-                // nothing anywhere else in the stream to distinguish it from a
-                // hit. It also rides out on `ScratchPrepareEnd::path_mismatch`,
-                // so a machine reader does not have to scrape this line.
+                // At `warn`, not `debug`, because this failure is expensive: the
+                // transfer succeeded and is paid for, and every future run still
+                // builds cold. `ScratchPrepareEnd::path_mismatch` carries the
+                // same fact, so a machine reader does not have to parse this
+                // line.
                 let path_mismatch = head.meta.produced_at != dir.to_string_lossy();
                 if path_mismatch {
                     tracing::warn!(
@@ -740,10 +713,10 @@ impl Engine {
     /// create the directory, and pull from the remote when it is still cold.
     /// Returns the directory and what preparing it did.
     ///
-    /// Emitted as a span unconditionally rather than past a threshold, unlike
-    /// the lock wait. It runs only on an execute — a fully cached run emits
-    /// none of these — and the renderer already drops sub-second spans, so the
-    /// warm case costs two events and shows nothing.
+    /// The span is always emitted, without the threshold of the lock wait. This
+    /// runs only on an execute, so a fully cached run emits none. The renderer
+    /// drops spans under a second, so the warm case costs two events and shows
+    /// nothing.
     async fn prepare_scratch_dir(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -754,12 +727,12 @@ impl Engine {
     ) -> anyhow::Result<(PathBuf, Prepared)> {
         // The outcome, shared between the span body and the closure that builds
         // the end event: `emit_scope`'s `make_end` is `'static` and cannot borrow
-        // anything the body computed, so the two meet here.
+        // anything the body computed.
         //
-        // Seeded `None`, not `Cold`. `make_end` also fires when the body future
-        // is *dropped* — a Ctrl-C mid-pull — and a seed of `Cold` would report
-        // that interrupted transfer as a completed prepare that found nothing to
-        // restore, which is a different and reassuring claim.
+        // It starts as `None`, not `Cold`. `make_end` also fires when the body
+        // future is *dropped*, for example by a Ctrl-C during a pull. `Cold`
+        // would report that interrupted transfer as a completed prepare that
+        // found nothing to restore.
         let cell = Arc::new(parking_lot::Mutex::new(PrepareOutcome::default()));
 
         let (addr, scratch) = (consumer.to_string(), r.addr.format());
@@ -782,13 +755,11 @@ impl Engine {
                 }
             },
             async {
-                // The audit (`--no-scratch`) takes the other branch: everything
-                // is set up exactly as normal — resolved, locked, created,
-                // mounted, announced through the env var — and only the
-                // *carried-over state* is withheld. That is what makes it an
-                // audit of the contract rather than of the target's shell: "the
-                // same outputs from a cold cache", not "survives having its
-                // cache ripped out".
+                // The audit (`--no-scratch`) takes the other branch. The scratch
+                // is resolved, locked, created, mounted and named in the env var
+                // as usual, and only the state of earlier runs is withheld. So
+                // the audit checks that a cold cache gives the same outputs, not
+                // that the target survives without a cache directory.
                 let dir = if !no_scratch {
                     let (dir, prepared) =
                         resolve_scope_dir(&self.home, slot, &self.cfg.scratch, &r.addr)
@@ -805,18 +776,17 @@ impl Engine {
 
                 // Over its declared cap? Drop it whole and start cold.
                 //
-                // Whole, not trimmed, because heph does not know which of a
-                // foreign tool's entries are hot — evicting a guess would
-                // degrade the cache while claiming to manage it. Dropping is
-                // honest and self-correcting: the next run refills it.
+                // Whole, not trimmed, because heph does not know which entries
+                // the tool still uses, and evicting the wrong ones would degrade
+                // the cache. After a drop, the next run refills it.
                 //
-                // Before the `create_dir_all` below, not after: dropping removes
-                // the directory itself, and a consumer whose env var points at a
-                // path that does not exist fails at its first write rather than
+                // This must come before the `create_dir_all` below. Dropping
+                // removes the directory itself, and a consumer whose env var
+                // points at a missing path fails at its first write instead of
                 // starting cold.
                 //
-                // Skipped for an audit: that directory is fresh by construction,
-                // so there is nothing over a cap and nothing to drop.
+                // Skipped for an audit, whose directory starts empty in this
+                // run.
                 let dropped =
                     !no_scratch && enforce_max_size(&dir, r.def.max_size.as_deref(), &r.addr).await;
                 if dropped {
@@ -829,21 +799,19 @@ impl Engine {
                     .with_context(|| format!("create scratch dir {dir:?} for {}", r.addr))?;
 
                 // Still cold after the local fallbacks? Try the remote lineage.
-                // This is the CI case and the reason `remote` exists: a fresh
-                // runner is cold in every lineage, so without it every job
-                // starts from nothing.
+                // `remote` exists for CI, where a fresh runner is cold in every
+                // lineage and every job would start from nothing.
                 //
-                // Pull is automatic — and safe to be, because it is read-only,
-                // costs one list plus one fetch, and every way it can fail
-                // degrades to a cold build. Publishing is the opposite on all
-                // three counts and is therefore a command
-                // (`heph tool scratch push`), never a side effect of building.
-                // Not after a cap drop, and this is the whole reason `dropped`
-                // is threaded down here. The pull would see the freshly-emptied
-                // directory, decide it is cold, and fetch back the very snapshot
-                // that was just judged too big — so every run would drop,
-                // re-pull and drop again, paying the egress forever while
-                // reporting `pulled` and never once surfacing the drop.
+                // A pull is safe to do automatically: it only reads, it costs
+                // listings, small metadata reads and one snapshot download, and
+                // every failure leaves a cold build. Publishing has none of these
+                // properties, so it is a command (`heph tool scratch push`) and
+                // never a side effect of a build.
+                //
+                // Never pull after a cap drop. The pull would find the directory
+                // empty and fetch back the snapshot that was just too big. Every
+                // run would then drop and download it again, and report `pulled`
+                // instead of the drop.
                 if r.def.remote
                     && !no_scratch
                     && !dropped
@@ -867,13 +835,11 @@ impl Engine {
 
 /// Reject two references that would claim the same environment variable.
 ///
-/// The default name is derived from the target *name* alone (so packages do not
-/// disambiguate it) through a deliberately lossy sanitizer, which makes
-/// `//a:go-cache` and `//b:go.cache` collide — and an explicit `env` on two
-/// declarations collides outright. Either way one of two real caches becomes
-/// unreachable, silently, which is exactly the failure worth spending an error
-/// on. The fix is on a *declaration*, not here, because the reference configures
-/// nothing.
+/// The default name comes from the target *name* alone, without the package, and
+/// its sanitizer is lossy: `//a:go-cache` and `//b:go.cache` collide. Two
+/// declarations can also set the same explicit `env`. Without this check, one of
+/// the two caches would silently become unreachable. The fix is on a
+/// *declaration*, because the reference configures nothing.
 fn check_env_collisions(consumer: &Addr, resolved: &[ResolvedScratch]) -> anyhow::Result<()> {
     for (i, a) in resolved.iter().enumerate() {
         for b in resolved.iter().skip(i + 1) {
@@ -894,16 +860,16 @@ fn check_env_collisions(consumer: &Addr, resolved: &[ResolvedScratch]) -> anyhow
 
 /// Reject two references whose mount points overlap.
 ///
-/// Mounting one scratch inside another means the outer one's directory contains a
-/// symlink to the inner, so whatever writes the outer cache also writes into the
-/// inner — two caches, one set of bytes, with lifetimes and eviction policies that
-/// disagree. Equal paths are the degenerate case of the same thing.
+/// When one scratch is mounted inside another, the outer directory contains a
+/// symlink to the inner one. Whatever writes the outer cache then also writes
+/// into the inner. The two caches share bytes but have different lifetimes and
+/// eviction policies. Equal paths have the same problem.
 fn check_mount_overlaps(consumer: &Addr, resolved: &[ResolvedScratch]) -> anyhow::Result<()> {
     for (i, a) in resolved.iter().enumerate() {
         for b in resolved.iter().skip(i + 1) {
             // An env-var-only cache is never placed in the tree, so it cannot
-            // overlap anything — `paths_overlap` defines an empty path as
-            // colliding with nothing, so this needs no guard of its own.
+            // overlap anything. Its path is empty, and `paths_overlap` returns
+            // false for an empty path.
             if hcore::paths::paths_overlap(&a.def.path, &b.def.path) {
                 anyhow::bail!(
                     "{consumer} references two scratches whose mount points overlap: {} at {:?} \
@@ -938,8 +904,8 @@ mod scope_tests {
         }
     }
 
-    /// Two lineages of one slot are two directories. Without this, "branch
-    /// isolation" is a word rather than a behaviour.
+    /// Two lineages of one slot are two directories. Without this, one branch
+    /// writes into the cache of another.
     #[test]
     fn scopes_are_separate_directories() {
         let home = Path::new("/h");
@@ -967,8 +933,8 @@ mod scope_tests {
         assert!(!d.to_string_lossy().contains("feature/x"), "{d:?}");
     }
 
-    /// The empty scope is still a directory name — it is the default (one shared
-    /// lineage), so it cannot resolve to the slot dir itself.
+    /// The empty scope is the default, one shared lineage. It needs a directory
+    /// of its own and cannot resolve to the slot dir itself.
     #[test]
     fn the_empty_scope_has_a_directory_of_its_own() {
         let d = head_dir(Path::new("/h"), "abc", "");
@@ -986,8 +952,8 @@ mod scope_tests {
         assert_eq!(prepared, Prepared::Cold);
     }
 
-    /// The branch-switch story: `master` is warm, `feat` has never been built, so
-    /// `feat` starts from a copy of `master` rather than from nothing.
+    /// A branch switch: `master` is warm and `feat` has never been built, so
+    /// `feat` starts from a copy of `master`.
     #[tokio::test]
     async fn a_new_scope_seeds_from_its_fallback() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1005,8 +971,8 @@ mod scope_tests {
             std::fs::read(got.join("sub").join("f")).expect("read seeded"),
             b"warm"
         );
-        // The copy is the reason this build is slower than the last one, so it
-        // has to be reportable and not merely correct.
+        // The copy makes this build slower than the last one, so the outcome has
+        // to report it.
         assert_eq!(prepared, Prepared::Seeded);
     }
 
@@ -1043,8 +1009,9 @@ mod scope_tests {
         assert_eq!(prepared, Prepared::Cold);
     }
 
-    /// The prediction a target's pre-lock point makes, against what preparing
-    /// the scratch then finds: they must agree in every shape of the store.
+    /// Before it takes its locks, a target predicts whether its scratch is cold.
+    /// The prediction must agree with what preparing the scratch then finds, in
+    /// every shape of the store.
     #[tokio::test]
     async fn the_cold_prediction_agrees_with_the_prepared_directory() {
         // `None`: no directory; `Some(false)`: an empty one; `Some(true)`: warm.
@@ -1078,7 +1045,8 @@ mod scope_tests {
         }
     }
 
-    /// An already-warm lineage is used as-is; nothing re-seeds over live work.
+    /// A warm lineage is used as it is. Seeding again would overwrite its
+    /// contents.
     #[tokio::test]
     async fn a_warm_scope_is_never_reseeded() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1095,9 +1063,8 @@ mod scope_tests {
         assert_eq!(prepared, Prepared::Warm);
     }
 
-    /// Fallbacks are ordered, so a three-level convention works without
-    /// special-casing — and an entry naming a lineage that never existed is
-    /// skipped rather than erroring.
+    /// Fallbacks are ordered, so a convention with three levels works. An entry
+    /// that names a lineage that never existed is skipped, not an error.
     #[tokio::test]
     async fn fallbacks_are_tried_in_order_and_missing_ones_are_skipped() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1117,8 +1084,8 @@ mod scope_tests {
         assert_eq!(prepared, Prepared::Seeded);
     }
 
-    /// A slot listing its own scope as a fallback must not try to seed from
-    /// itself — that is a no-op at best and a self-copy at worst.
+    /// A slot that lists its own scope as a fallback must not copy itself onto
+    /// itself.
     #[tokio::test]
     async fn a_scope_does_not_seed_from_itself() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1190,8 +1157,8 @@ mod tests {
             msg.contains("//build:a") && msg.contains("//build:b"),
             "{msg}"
         );
-        // The fix is on a declaration; say so, because the author is looking at
-        // the consumer and there is nothing to change there.
+        // The message must say that the fix is on a declaration: the author looks
+        // at the consumer, where there is nothing to change.
         assert!(msg.contains("declarations"), "{msg}");
     }
 
@@ -1211,8 +1178,8 @@ mod tests {
         }
     }
 
-    /// A string `starts_with` would call these an overlap and emit an error the
-    /// author cannot act on, because there is nothing wrong.
+    /// A string `starts_with` would call these an overlap, and the author would
+    /// get an error with nothing to fix.
     #[test]
     fn a_shared_name_prefix_is_not_an_overlap() {
         for (x, y) in [
@@ -1233,8 +1200,8 @@ mod tests {
         assert!(hcore::paths::paths_overlap("a/b", "a"));
     }
 
-    /// Records every event a run emits, so a test can assert on the stream the
-    /// TUI, the GHA hook and the stall watchdog all actually consume.
+    /// Records every event a run emits, so a test can assert on the stream that
+    /// the TUI, the GHA hook and the stall watchdog consume.
     #[derive(Default)]
     struct Rec {
         seen: parking_lot::Mutex<Vec<crate::engine::event::BuildEventKind>>,
@@ -1279,9 +1246,9 @@ mod tests {
 
     /// The prepare span reaches the event stream with an outcome on it.
     ///
-    /// This is what the stall watchdog counts as work and what the CI view turns
-    /// into its one line; without the pair, a build warming a multi-GB cache
-    /// looks idle to both.
+    /// The stall watchdog counts this span as work, and the CI view prints one
+    /// line for it. Without the start and end events, a build that warms a
+    /// multi-GB cache looks idle to both.
     #[tokio::test]
     async fn preparing_a_scratch_emits_a_span_carrying_its_outcome() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1340,10 +1307,8 @@ mod tests {
         assert_eq!(prepared, Prepared::Warm);
     }
 
-    /// Dropping a cache for exceeding its cap is reported as an outcome, not
-    /// only as a log line. It is the most consequential thing this module does —
-    /// the next build runs cold — and a report that cannot see it cannot explain
-    /// why.
+    /// Dropping a cache that exceeds its cap is reported as an outcome, not only
+    /// as a log line. Otherwise a report cannot explain why the build ran cold.
     #[tokio::test]
     async fn dropping_an_oversized_cache_is_reported_as_an_outcome() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1368,8 +1333,7 @@ mod tests {
         assert!(!dir.join("f").exists(), "the oversized contents are gone");
     }
 
-    /// An audit is exempt from the cap: its directory is fresh by construction,
-    /// so there is nothing over a cap and nothing to drop.
+    /// An audit is exempt from the cap: its directory starts empty in this run.
     #[tokio::test]
     async fn an_audit_is_not_subject_to_the_cap() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1386,9 +1350,8 @@ mod tests {
         assert_eq!(prepared, Prepared::Audit);
     }
 
-    /// `--no-scratch` is an audit, and says so on the stream. Without the
-    /// outcome, a run with no cache reuse is indistinguishable from a broken
-    /// cache — the report would read as an outage rather than a deliberate run.
+    /// `--no-scratch` is an audit, and the stream says so. Without that outcome,
+    /// a run that reuses no cache on purpose looks like a broken cache.
     #[tokio::test]
     async fn the_audit_reports_itself_rather_than_looking_like_a_cold_cache() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1405,23 +1368,21 @@ mod tests {
         assert!(dir.is_dir(), "the audit still gets a real, empty directory");
     }
 
-    /// A prepare cancelled mid-flight reports that it was interrupted, not that
-    /// it completed and found nothing.
+    /// A prepare that is cancelled while it runs reports that it was interrupted,
+    /// not that it completed and found nothing.
     ///
-    /// `emit_scope`'s guard fires when the body future is *dropped* — Ctrl-C
-    /// during a multi-GB pull — so the end event carries whatever the body had
-    /// committed to. Reporting `cold` there would tell an operator the remote
-    /// had nothing for them, which is both false and reassuring.
+    /// `emit_scope`'s guard fires when the body future is *dropped*, for example
+    /// by a Ctrl-C during a multi-GB pull. The end event then carries whatever
+    /// the body had committed to. `cold` would falsely say that the remote had
+    /// nothing to restore.
     ///
-    /// The mid-flight park is *manufactured*, not hoped for. Every step of the
-    /// prepare is a `hcore::blocking::run`, and a `spawn_blocking` job that
-    /// finishes before its `JoinHandle` is first polled leaves that await
-    /// ready — win that race at each step and the whole prepare completes in
-    /// one poll, which is a cancellation of nothing. It flaked exactly that way
-    /// on `linux/arm64`. So the test runs on a private runtime whose blocking
-    /// pool is one thread, occupied for the duration: the pool is at its cap
-    /// and FIFO, so the prepare's first job cannot start and the first poll is
-    /// pending by construction.
+    /// The test must make sure that the prepare is still pending when it is
+    /// dropped. Every step of the prepare is a `hcore::blocking::run`. If each
+    /// `spawn_blocking` job finishes before its `JoinHandle` is first polled,
+    /// the whole prepare completes in one poll and nothing is cancelled. So the
+    /// test uses a private runtime whose blocking pool is one thread, occupied
+    /// for the whole test. The pool is at its cap and FIFO, so the prepare's
+    /// first job cannot start and the first poll is always pending.
     #[test]
     fn a_cancelled_prepare_is_not_reported_as_a_finished_one() {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -1445,9 +1406,9 @@ mod tests {
             let rs = engine.new_state_with_events(true, None);
             let r = resolved(Access::Shared);
 
-            // Poll once so the span opens and the end-guard arms, then drop the
-            // future mid-flight — the shape a Ctrl-C produces. The poll parks on
-            // the lineage probe, so nothing has committed to an outcome yet.
+            // Poll once so the span opens and the end guard arms, then drop the
+            // pending future, as a Ctrl-C does. The poll waits on the lineage
+            // probe, so nothing has committed to an outcome yet.
             let slot = r.slot();
             {
                 let mut fut =
@@ -1473,15 +1434,15 @@ mod tests {
         });
         assert_eq!(outcome, INTERRUPTED);
 
-        // Let the occupier go, so the runtime can be torn down.
+        // Free the blocking thread, so the runtime can shut down.
         drop(release);
     }
 
     /// An uncontended acquire emits nothing.
     ///
-    /// The notice is threshold-gated because the quiet case is overwhelmingly
-    /// the common one: hundreds of targets sharing a cache would otherwise emit
-    /// two events each saying "nothing was wrong".
+    /// This is by far the most common case. Without the threshold, hundreds of
+    /// targets that share a cache would each emit two events that report no
+    /// problem.
     #[tokio::test]
     async fn an_uncontended_slot_emits_no_wait_notice() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1505,13 +1466,12 @@ mod tests {
         );
     }
 
-    /// A slot that is genuinely held announces the wait, names the cache, and
-    /// closes the span on acquire.
+    /// A held slot announces the wait, names the cache, and closes the span on
+    /// acquire.
     ///
-    /// This is the whole point: before it, a build serialized on a shared cache
-    /// showed only an open `result` span — indistinguishable from a target
-    /// queued for a worker — and neither the TUI nor the stall report could say
-    /// what it was waiting for.
+    /// Without this, a build serialized on a shared cache shows only an open
+    /// `result` span, like a target queued for a worker. Neither the TUI nor the
+    /// stall report can then say what it waits for.
     #[tokio::test]
     async fn a_contended_slot_announces_the_wait_and_names_the_cache() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1570,9 +1530,9 @@ mod tests {
 
     /// Contention *within* one process reports no holder pid.
     ///
-    /// The stamp is this process's own, so naming it would point the reader at a
-    /// rogue process when the fix is the `access` on the declaration. The
-    /// renderer falls back to naming the access mode instead.
+    /// The stamp is this process's own. Naming it would make the reader look for
+    /// another process, when the fix is the `access` on the declaration. The
+    /// renderer names the access mode instead.
     #[tokio::test]
     async fn self_contention_names_no_holder_process() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -1605,9 +1565,9 @@ mod tests {
         Snapshot,
     }
 
-    /// A remote that accepts requests and, from `at` on, never answers them —
-    /// the shape of a cache behind a dead VPN, where a request is neither
-    /// refused nor served.
+    /// A remote that accepts requests and, from `at` on, never answers them. A
+    /// cache behind a dead VPN behaves like this: a request is neither refused
+    /// nor served.
     struct WedgedRemote {
         at: WedgeAt,
         meta: Vec<u8>,
@@ -1643,19 +1603,18 @@ mod tests {
         }
     }
 
-    /// A remote that has stopped answering costs a cold scratch, after a bounded
-    /// wait — never a prepare that hangs while holding the slot.
+    /// A remote that has stopped answering costs a cold scratch after a bounded
+    /// wait. The prepare never hangs while it holds the slot.
     ///
-    /// The prepare runs under the slot's lock, so a hung remote read here wedges
-    /// every target sharing the cache and everything downstream of them. In the
-    /// field that was a 45-minute stall with every worker idle, behind a cache
-    /// whose artifact reads had already timed out and tripped the breaker: the
-    /// scratch path went around both.
+    /// The prepare runs under the slot's lock. A remote read that hangs here
+    /// blocks every target that shares the cache, and everything downstream of
+    /// them. If the scratch path skips the timeout and the breaker that artifact
+    /// reads have, the build stalls with every worker idle.
     ///
-    /// Paused time, so the bound is checked without waiting it out: the clock
-    /// jumps to the next timer whenever the runtime is idle. Without a bound on
-    /// the remote read the only timer left is the guard's, and the test fails
-    /// on it instead of hanging.
+    /// Time is paused, so the test does not wait for the bound: the clock jumps
+    /// to the next timer whenever the runtime is idle. Without a bound on the
+    /// remote read, the only timer left is the guard's, and the test fails on it
+    /// instead of hanging.
     #[tokio::test(start_paused = true)]
     async fn a_wedged_remote_starts_the_scratch_cold_instead_of_hanging() {
         for at in [WedgeAt::List, WedgeAt::Meta, WedgeAt::Snapshot] {

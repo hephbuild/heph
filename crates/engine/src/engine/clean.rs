@@ -1,45 +1,39 @@
-//! Targeted cache eviction — the `heph tool clean` command.
+//! Targeted cache eviction: the `heph tool clean` command.
 //!
-//! Where [`Engine::gc_all`](crate::engine::Engine::gc_all) decides *for* the
-//! user (drop what no longer resolves, trim the rest to `cache.history`),
-//! `clean` does exactly what it is told: every cached revision of every target
-//! the matcher selects is deleted, whether or not the target still resolves and
-//! regardless of its history budget. It is the "I don't trust this cache entry,
-//! throw it away" lever.
+//! [`Engine::gc_all`](crate::engine::Engine::gc_all) decides for the user: it
+//! drops what no longer resolves and trims the rest to `cache.history`. `clean`
+//! deletes every cached revision of every target the matcher selects, whether or
+//! not the target still resolves, and whatever its history budget. It is for a
+//! user who does not trust a cache entry.
 //!
-//! The selection surface is `run`'s and `query`'s — an address, a
-//! `<label> <package matcher>` pair, or a `-e` expression — so a target set is
-//! written the same way whichever verb consumes it. What differs is how the
-//! selection is *evaluated*, and the difference is worth a paragraph:
+//! The selection is written as for `run` and `query`: an address, a
+//! `<label> <package matcher>` pair, or a `-e` expression. It is evaluated in
+//! one of two ways:
 //!
-//! - **An addr-only selection resolves nothing.** `//pkg:name`, `all //pkg/...`,
-//!   `-e '//a/... && !//vendor/...'` — every one of these is decidable from an
-//!   address alone, so `clean` evaluates the matcher straight against the cache's
-//!   own keys. No provider walk, no `Driver::parse`, no Starlark. This is the
-//!   common case and it is the fast one. It is also the *only* path that can
-//!   reach an entry whose `BUILD` file has since been deleted — precisely the
-//!   state a rename leaves behind, and precisely when you want the entry gone.
+//! - **An addr-only selection resolves nothing.** `//pkg:name`, `all //pkg/...`
+//!   and `-e '//a/... && !//vendor/...'` can all be decided from an address
+//!   alone, so `clean` evaluates the matcher against the cache's own keys. No
+//!   provider walk, no `Driver::parse`, no Starlark. This is the common case and
+//!   the fast one. It is also the *only* path that can reach an entry whose
+//!   `BUILD` file is deleted, which is what a rename leaves behind.
 //! - **`label()` / `tree_output()` need the graph**, because a label set and a
 //!   target's output paths exist only after resolution. There, `clean` walks
-//!   [`Engine::query`] — the same walk `heph run <label> <pkg>` performs, so the
-//!   selection means exactly what it means there. A target the graph no longer
-//!   defines cannot be selected this way; that is inherent to asking a question
-//!   only its definition can answer, and the addr-only forms remain the way to
-//!   reach it.
+//!   [`Engine::query`], as `heph run <label> <pkg>` does, so the selection means
+//!   the same in both. A target that the graph does not define cannot be
+//!   selected this way. The addr-only forms can still reach it.
 //!
-//! The addr-only path never materializes its selection: the cache enumeration is
-//! streamed straight into a delete loop bounded by `fan_out`, so `all //...`
-//! over a cache of any size costs a fixed number of in-flight addrs rather than
-//! one `Addr` per match. The graph path cannot do the same, and the reason is a
-//! deadlock rather than a convenience — see [`Engine::resolve_selection`]. It
-//! holds the matched addrs, which is bounded by the *selection*, never by the
-//! cache.
+//! The addr-only path never holds its whole selection in memory. It streams the
+//! cache enumeration into a delete loop bounded by `fan_out`, so `all //...`
+//! over a cache of any size costs a fixed number of in-flight addrs. The graph
+//! path cannot stream, because it would deadlock: see
+//! [`Engine::resolve_selection`]. It holds the matched addrs, which is bounded
+//! by the *selection*, never by the cache.
 //!
 //! Either way a revision is deleted under its target's gateway and its own write
 //! lock ([`ResultLock`](crate::engine::result_lock::ResultLock)), exactly as in
-//! GC's phase 2, so `clean` can never pull a revision out from under a
-//! concurrent reader or builder in this or another process. Unlike GC it waits
-//! for those readers, and it holds no lock while it does.
+//! GC's phase 2. So `clean` can never delete a revision that a concurrent reader
+//! or builder uses, in this or another process. Unlike GC it waits for those
+//! readers, and it holds no lock while it does.
 
 use crate::engine::Engine;
 use crate::engine::discovery::Discovery;
@@ -56,13 +50,10 @@ use std::time::Duration;
 
 /// Outcome of an [`Engine::clean`] run.
 ///
-/// Deliberately carries no "targets matched" count. The two selection paths
-/// enumerate opposite sides — cache keys vs graph addrs — so such a count would
-/// mean a different population on each, and the only question a caller actually
-/// asks of it ("did my selection hit anything?") is answered by
-/// `targets_cleaned == 0 && errored == 0`. Keeping it out is also what lets the
-/// addr-only path stream: a matched-but-uncached target is dropped the moment its
-/// entry list comes back empty, never tallied and never retained.
+/// It deliberately has no "targets matched" count. One selection path enumerates
+/// cache keys and the other graph addrs, so the count would mean something
+/// different on each. A caller that asks "did my selection hit anything?" gets
+/// the answer from `targets_cleaned == 0 && errored == 0`.
 #[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct CleanStats {
     /// Targets that lost at least one revision.
@@ -71,9 +62,9 @@ pub struct CleanStats {
     pub revisions_removed: usize,
     /// Total bytes freed (summed from the manifests of the deleted revisions).
     pub bytes_removed: u64,
-    /// Selected targets with a revision that could not be deleted, one this heph
-    /// cannot read included. Each is logged and the run keeps going — one unwritable entry never aborts the
-    /// rest, and what else the target lost is in the counts above.
+    /// Selected targets with a revision that could not be deleted, including one
+    /// this heph cannot read. Each is logged and the run continues with the rest.
+    /// What else the target lost is in the counts above.
     pub errored: usize,
     /// `<home>/runs/<id>/` run-log directories of hephs that ended without
     /// removing them (their `lock` was free). Swept whatever the selection:
@@ -101,26 +92,24 @@ impl Engine {
     /// Pass `//...` ([`Matcher::PackagePrefix`] of the root package) to clean the
     /// whole local cache.
     ///
-    /// The selection is evaluated against the cache's own keys when the matcher
-    /// is decidable from an address ([`Matcher::is_addr_only`]), and against the resolved
-    /// graph otherwise — see the module docs for why, and for what each path can
-    /// reach. Only [`MatchResult::MatchYes`] selects on the addr-only path: a
-    /// `MatchShrug` is unreachable there today, and skipping rather than guessing
-    /// keeps that safe if a new matcher variant lands, since this code deletes.
+    /// The selection is evaluated against the cache's own keys when an address is
+    /// enough to decide the matcher ([`Matcher::is_addr_only`]), and against the
+    /// resolved graph otherwise. The module docs say why, and what each path can
+    /// reach. Only [`MatchResult::MatchYes`] selects on the addr-only path. A
+    /// `MatchShrug` cannot occur there. If a new matcher variant returned one, the
+    /// target is skipped, because this code deletes and must not guess.
     ///
-    /// The addr-only path streams: the cache enumeration is fed straight into a
-    /// delete loop bounded by `fan_out`, so `all //...` costs a fixed number
-    /// of in-flight addrs whatever the cache's size. The graph path must finish
-    /// resolving before it deletes — [`Engine::resolve_selection`] explains why
-    /// that is forced — and so holds its matched addrs.
+    /// The addr-only path streams the cache enumeration into a delete loop bounded
+    /// by `fan_out`, so `all //...` costs a fixed number of in-flight addrs
+    /// whatever the cache's size. The graph path must finish resolving before it
+    /// deletes, so it holds its matched addrs: see [`Engine::resolve_selection`].
     ///
-    /// Per-target failures are logged and counted in
-    /// [`CleanStats::errored`] — the run never aborts partway and leaves the user
-    /// wondering which half of their cache is gone.
+    /// Per-target failures are logged and counted in [`CleanStats::errored`]. They
+    /// never stop the run partway.
     ///
     /// `discovery` applies to the graph path only. Under
-    /// [`Discovery::KeepGoing`] its skips land in the caller's sink, not in the
-    /// private request the walk runs on, so the command can report the clean as
+    /// [`Discovery::KeepGoing`] its skips go to the caller's sink, not to the
+    /// private request the walk runs on. The command can then report the clean as
     /// partial after that request is gone.
     pub async fn clean(
         self: Arc<Self>,
@@ -129,21 +118,19 @@ impl Engine {
         discovery: Discovery,
     ) -> Result<CleanStats> {
         let mut stats = if matcher.is_addr_only() {
-            // Drive off the cache's own enumeration: the only targets that can
-            // possibly be cleaned are the ones it names, and the matcher decides
-            // each from its addr. A listing that fails mid-way still cleans
-            // what was already seen rather than throwing it away — a partial
-            // clean is still a clean, and the error is surfaced.
+            // Only targets that the cache's own enumeration names can be
+            // cleaned, and the matcher decides each from its addr. A listing that
+            // fails partway still cleans what it already named, and the error is
+            // reported.
             let addrs = self
                 .cached_addrs("clean", "cleaning")
                 .context("clean: listing cache targets")?
                 .filter(|addr| matcher.matches_addr(addr) == MatchResult::MatchYes);
             Arc::clone(&self).clean_addrs(&rs, addrs).await
         } else {
-            // The cache cannot answer `label(...)`, so the graph does — and that
-            // has to finish before a single delete starts. See
-            // `resolve_selection`: the walk holds read locks that the deletes
-            // would deadlock against.
+            // The cache cannot answer `label(...)`, so the graph does. The walk
+            // must finish before the first delete starts: it holds read locks
+            // that the deletes would deadlock against. See `resolve_selection`.
             let addrs = Arc::clone(&self)
                 .resolve_selection(&rs, matcher, discovery)
                 .await?;
@@ -155,9 +142,9 @@ impl Engine {
         Ok(stats)
     }
 
-    /// Clean every one of `addrs`, at most `fan_out` at a time — on the
-    /// addr-only path, the run's whole memory footprint, since `addrs` is
-    /// pulled only as a slot frees up.
+    /// Clean every one of `addrs`, at most `fan_out` at a time. The next addr is
+    /// taken only when a slot is free, so on the addr-only path at most
+    /// `fan_out` addrs are in memory.
     async fn clean_addrs(
         self: Arc<Self>,
         rs: &Arc<RequestState>,
@@ -185,32 +172,28 @@ impl Engine {
     /// Walk the graph for a selection the cache keys cannot decide, returning
     /// every addr it matched.
     ///
-    /// This is [`Engine::query`] — the same walk `heph query` and `heph run
-    /// <label> <pkg>` drive — so `label(...)` selects here exactly what it
-    /// selects there.
+    /// This is [`Engine::query`], the walk that `heph query` and `heph run
+    /// <label> <pkg>` use, so `label(...)` selects the same targets here.
     ///
-    /// **It must complete before the first delete, and that is why this one path
-    /// materializes.** Resolution executes shared uncacheable deps, and each such
-    /// execution leaves a riding *read* lock in the request state that performed
-    /// it, released only when that state drops. A delete takes the addr's *write*
-    /// lock. Interleave the two on one request state and a selected target whose
-    /// read the walk is still holding deadlocks against its own write — the same
-    /// inversion [`Engine::gc_all`] splits into two phases to avoid, and the
-    /// reason this borrows gc's shape: resolve under a dedicated state, let it
-    /// drop, then delete. The addr-only path has no such constraint (it resolves
-    /// nothing) and streams.
+    /// **It must complete before the first delete, so this path holds the whole
+    /// selection.** Resolution executes shared uncacheable deps. Each such
+    /// execution leaves a *read* lock in the request state that performed it,
+    /// released only when that state drops. A delete takes the addr's *write*
+    /// lock. If both ran on one request state, a selected target whose read lock
+    /// the walk still holds would deadlock against its own delete.
+    /// [`Engine::gc_all`] has two phases for the same reason. So: resolve under a
+    /// dedicated state, drop it, then delete. The addr-only path resolves
+    /// nothing, so it can stream.
     ///
-    /// The dedicated state also suppresses deferred trims, for gc's reason: the
-    /// executions the walk performs would otherwise queue post-write trims that
-    /// fire when it drops — concurrently with the write locks the deletes are
-    /// taking.
+    /// The dedicated state also suppresses deferred trims, as in GC. Otherwise
+    /// the executions of the walk would queue trims that run when the state
+    /// drops, at the same time as the deletes take their write locks.
     ///
-    /// Under [`Discovery::Complete`] an error propagates instead of cleaning the
-    /// prefix that resolved. A half-walked selection can only *under*-delete,
-    /// which is safe but silent — and "I ran clean and it kept some entries" is a
-    /// far worse thing to debug than a run that says it failed. Under
-    /// [`Discovery::KeepGoing`] it is no longer silent: what the walk skipped is
-    /// in the caller's sink, and the command reports the clean as partial.
+    /// Under [`Discovery::Complete`] an error propagates, and nothing that did
+    /// resolve is cleaned. A partial selection could only delete too little, which
+    /// is safe but silent, and a silent partial clean is hard to debug. Under
+    /// [`Discovery::KeepGoing`] it is not silent: what the walk skipped is in the
+    /// caller's sink, and the command reports the clean as partial.
     async fn resolve_selection(
         self: Arc<Self>,
         rs: &Arc<RequestState>,
@@ -221,9 +204,8 @@ impl Engine {
 
         let mut addrs = Vec::new();
         {
-            // Scoped so the stream — which holds its own `resolve_rs` handle —
-            // is dropped before the explicit release below, rather than at the
-            // end of the function.
+            // The stream holds its own `resolve_rs` handle. This scope drops it
+            // before the explicit release below.
             let stream = Arc::clone(&self).query(resolve_rs.clone(), matcher, discovery);
             tokio::pin!(stream);
             while let Some(addr) = stream
@@ -234,10 +216,9 @@ impl Engine {
                 addrs.push(addr);
             }
         }
-        // The release point every write lock the caller takes depends on. Explicit
-        // rather than left to end-of-scope: it is the ordering constraint this
-        // whole function exists to satisfy, and an implicit drop is exactly the
-        // kind of thing a later edit reorders without noticing.
+        // This releases the read locks of the walk. Every write lock the caller
+        // takes depends on it. The drop is explicit so that a later edit does
+        // not move it by accident.
         drop(resolve_rs);
         Ok(addrs)
     }
@@ -245,11 +226,11 @@ impl Engine {
     /// Delete every revision of one target, waiting for the readers of those in
     /// use.
     ///
-    /// Cheap unlocked pre-check first, mirroring
+    /// A cheap check without the lock comes first, as in
     /// [`gc_apply`](Engine::gc_apply): a target with no entries has nothing to
-    /// delete, so it never pays for the lock's file open/`unlink`/close. Skipping
-    /// deletes nothing, so it needs no lock to be correct; the authoritative
-    /// enumeration is re-taken under the lock below.
+    /// delete, so it skips the open, `unlink` and close of the lock file. The
+    /// check deletes nothing, so it needs no lock. The authoritative enumeration
+    /// is taken again under the lock.
     ///
     /// A revision that cannot be deleted does not keep the others. What was
     /// deleted is added to `total`, on an error too.
@@ -281,9 +262,9 @@ impl Engine {
         total.add(&pass.outcome);
 
         // An explicit clean deletes what it was asked to, so it waits for the
-        // readers of a revision in use, but holding nothing: a reader may itself
-        // wait for this target's gateway before it lets go. One notice covers
-        // the whole wait.
+        // readers of a revision in use. It holds no lock while it waits: a reader
+        // may itself wait for this target's gateway before it releases the
+        // revision. One notice covers the whole wait.
         while let Some(in_use) = pass.in_use.take() {
             let retried = async {
                 let mut backoff = BUSY_BACKOFF_MIN;
@@ -299,8 +280,9 @@ impl Engine {
                         .lock_target(addr, rs.ctoken())
                         .await
                         .with_context(|| format!("locking {addr} to clean it"))?;
-                    // Its failure is not one to acquire a lock, which is the
-                    // context the notice adds to an `Err`.
+                    // The pass's result is returned inside `Ok`. The notice adds
+                    // the context of a failed lock to an `Err`, and a failed pass
+                    // is not a failed lock.
                     let pass = Arc::clone(&self).clean_pass(&rs, addr, target).await;
                     match &pass {
                         // Still the same reader, as far as the notice says.
@@ -315,19 +297,19 @@ impl Engine {
                 .await??;
             total.add(&pass.outcome);
         }
-        // The last pass tried every revision still there, so an earlier one's
-        // failure that did not last is not reported.
+        // The last pass tried every revision still there. A failure of an
+        // earlier pass that did not happen again is not reported.
         pass.failed.map_or(Ok(()), Err)
     }
 
-    /// List `addr`'s revisions and delete each one nothing reads. Never waits
-    /// for a reader, and lets go of `target` when it returns.
+    /// List `addr`'s revisions and delete each one that nothing reads. It never
+    /// waits for a reader, and it releases `target` when it returns.
     ///
-    /// One blocking job: `LocalCache::delete` parks its thread until the sqlite
-    /// writer commits, and `limit` of these run at once, which on runtime
-    /// workers would take the reactor, the timer wheel and the TUI with them.
-    /// The guards move in, so they span the deletes even if the caller is
-    /// dropped meanwhile.
+    /// It is one blocking job, because `LocalCache::delete` blocks its thread
+    /// until the sqlite writer commits. Up to `fan_out` of these run at once. On
+    /// runtime workers they would also block the reactor, the timers and the TUI.
+    /// The guards move into the job, so they cover the deletes even if the caller
+    /// is dropped meanwhile.
     async fn clean_pass(
         self: Arc<Self>,
         rs: &Arc<RequestState>,
@@ -430,8 +412,8 @@ fn jittered(d: Duration) -> Duration {
 
 /// Fold one finished clean task into `stats`. Per-target errors and task
 /// panics are logged and counted, never propagated. Emits one `GcTargetSwept`
-/// per target — including failures — so the TUI's explored count advances in
-/// step with the work.
+/// per target, failures included, so the TUI's explored count follows the
+/// work.
 fn fold_clean_outcome(
     joined: std::result::Result<(Addr, TargetOutcome, Result<()>), tokio::task::JoinError>,
     rs: &RequestState,
@@ -468,15 +450,15 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::time::Duration;
 
-    /// `//...` — the no-argument selection.
+    /// `//...`, the selection without arguments.
     fn everything() -> Matcher {
         Matcher::PackagePrefix(PkgBuf::from(""))
     }
 
     #[tokio::test]
     async fn cleans_every_revision_of_the_selected_target() {
-        // Not just the ones GC would trim: `clean` ignores `cache.history`
-        // entirely, so even the newest revision goes.
+        // `clean` ignores `cache.history`, so it deletes even the newest
+        // revision, which GC would keep.
         let (engine, _dir) = test_engine();
         let a = addr("t");
         write_revision(&engine, &a, "h1", 100, &["out_x.tar"]);
@@ -534,8 +516,9 @@ mod tests {
         assert_eq!(stats.errored, 1, "the failure is still reported");
     }
 
-    /// What this heph cannot read it keeps, and says so: it was asked to delete
-    /// it. An uncacheable run's leftovers are no cache entry, and no failure.
+    /// This heph keeps a revision it cannot read. It reports that, because it was
+    /// asked to delete it. The leftovers of an uncacheable run are not a cache
+    /// entry, so keeping them is not a failure.
     #[tokio::test]
     async fn an_unreadable_revision_is_kept_and_reported() {
         for (hashin, name, errored) in [
@@ -649,7 +632,7 @@ mod tests {
             "the variant is its own addr"
         );
 
-        // …and the package matcher does take both.
+        // The package matcher does take both.
         let rs = engine.new_state();
         let stats = Arc::clone(&engine)
             .clean(
@@ -687,9 +670,9 @@ mod tests {
 
     #[tokio::test]
     async fn is_idempotent() {
-        // Cleaning an already-clean selection is a success that removed nothing
-        // — the postcondition holds either way. It must not error, or every
-        // scripted `heph tool clean` would have to special-case its second run.
+        // Cleaning an already-clean selection is a success that removed nothing.
+        // If it were an error, every script that calls `heph tool clean` would
+        // need a special case for its second run.
         let (engine, _dir) = test_engine();
         let a = addr("t");
         write_revision(&engine, &a, "h1", 100, &["out.tar"]);
@@ -712,8 +695,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_matcher_selecting_nothing_is_not_an_error() {
-        // An all-zero `CleanStats` is what the CLI turns into "no cached entries
-        // match …" rather than a zero-shaped success.
+        // The CLI turns an all-zero `CleanStats` into "no cached entries
+        // match …".
         let (engine, _dir) = test_engine();
         write_revision(&engine, &addr("t"), "h1", 100, &["out.tar"]);
 
@@ -734,9 +717,9 @@ mod tests {
     #[tokio::test]
     async fn a_selection_needing_the_graph_is_answered_by_the_graph() {
         // This engine has no providers, so the graph is empty while the cache is
-        // not. A `label(...)` selection must therefore match nothing — and the
-        // package matcher over the very same cache must still clean, which is
-        // what proves the addr-only path never consults the graph at all.
+        // not. A `label(...)` selection must therefore match nothing. The package
+        // matcher over the same cache must still clean, which proves that the
+        // addr-only path never consults the graph.
         let (engine, _dir) = test_engine();
         let a = addr("t");
         write_revision(&engine, &a, "h1", 100, &["out.tar"]);
@@ -763,7 +746,7 @@ mod tests {
     }
 
     /// `clean` resolves a graph selection on a private request that is gone by
-    /// the time it returns. What that walk could not resolve lands in the
+    /// the time it returns. What that walk could not resolve goes to the
     /// caller's sink instead, and what did resolve is still cleaned.
     #[tokio::test]
     async fn clean_forwards_skips_to_the_callers_request() {
@@ -820,8 +803,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_nested_addr_only_matcher_still_skips_the_graph() {
-        // Same reasoning as above: this engine's graph is empty, so a selection
-        // that cleaned anything here provably never asked it.
+        // This engine's graph is empty, so a selection that cleans anything here
+        // did not consult it.
         let (engine, _dir) = test_engine();
         let keep = addr_in("vendor/x", "t");
         let drop = addr_in("app", "t");
@@ -846,9 +829,8 @@ mod tests {
     /// An engine with `fan_out == 2` whose cache records, at each step of the
     /// `list_targets` enumeration, how many clean tasks have started by then.
     ///
-    /// A clean task announces itself by its `list_target_entries` call, which is
-    /// the first thing `clean_addr` does — so the log is a direct read of
-    /// "enumeration progress vs work started".
+    /// The first thing `clean_addr` does is call `list_target_entries`, so each
+    /// such call means that one clean task started.
     fn test_engine_watching_enumeration() -> (Arc<Engine>, Arc<Mutex<Vec<usize>>>, tempfile::TempDir)
     {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -885,20 +867,18 @@ mod tests {
 
     #[tokio::test]
     async fn the_cache_selection_is_never_materialized() {
-        // The property, for the addr-only path — the one `all //...` takes, where
-        // the selection is as large as the cache: it streams into a delete loop
-        // bounded by `fan_out` instead of building the matched set first.
-        // (The graph path deliberately does not; see `resolve_selection`.)
+        // The addr-only path streams into a delete loop bounded by `fan_out`
+        // instead of building the matched set first. `all //...` takes that path,
+        // and its selection is as large as the cache. (The graph path
+        // deliberately does not stream; see `resolve_selection`.)
         //
-        // Observable because a bounded loop must *complete* work to free a slot
-        // before it can pull the next target — so the enumeration sees started
-        // deletes partway through its own run. A `collect()`-then-delete
-        // implementation passes every other test in this module and fails this
-        // one: it would drain all 12 steps with the counter still at 0. That is
-        // the regression this exists to catch, since the two are otherwise
-        // indistinguishable from the outside.
+        // A bounded loop must *complete* work to free a slot before it can take
+        // the next target, so the enumeration sees started deletes partway
+        // through its own run. An implementation that collects first and then
+        // deletes would do all 12 steps with the counter still at 0. No other
+        // test in this module would catch it.
         let (engine, observed, _dir) = test_engine_watching_enumeration();
-        // Comfortably more than the in-flight cap of 2.
+        // Well above the in-flight cap of 2.
         for i in 0..12 {
             write_revision(&engine, &addr(&format!("t{i}")), "h1", 100, &["out.tar"]);
         }
@@ -925,10 +905,9 @@ mod tests {
 
     #[tokio::test]
     async fn deleting_waits_for_a_concurrent_holder_of_the_write_lock() {
-        // `clean` deletes under the addr's write lock, so a revision another
-        // request is reading or rebuilding cannot vanish mid-flight. Held here
-        // by taking the lock first and releasing it only once `clean` is
-        // demonstrably parked on it.
+        // `clean` deletes under the addr's write lock, so it cannot delete a
+        // revision that another request is reading or rebuilding. The test takes
+        // the lock first and releases it only once `clean` waits for it.
         let (engine, _dir) = test_engine();
         let a = addr("t");
         write_revision(&engine, &a, "h1", 100, &["out.tar"]);
@@ -941,10 +920,10 @@ mod tests {
             async move { engine.clean(rs, &m, Discovery::Complete).await }
         });
 
-        // While the lock is held the revision must survive. A sleep is the only
-        // observation available (the block is the absence of an event); it
-        // cannot produce a false failure — a `clean` that wrongly deleted
-        // without the lock would have done so by now.
+        // While the lock is held the revision must survive. No event says that
+        // `clean` is blocked, so the test can only sleep. The sleep cannot cause
+        // a false failure: a `clean` that wrongly deletes without the lock does
+        // so within it.
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert!(
             present(&engine, &a, "h1"),
@@ -957,9 +936,9 @@ mod tests {
         assert!(!present(&engine, &a, "h1"));
     }
 
-    /// A clean that is dropped mid-run — a cancelled command — aborts its delete
-    /// tasks rather than detaching them: one parked on the write lock (the
-    /// gate) never deletes, even once the lock is free.
+    /// A clean that is dropped mid-run, as by a cancelled command, aborts its
+    /// delete tasks rather than detaching them. A task that waits for the write
+    /// lock (the gate) never deletes, even once the lock is free.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_dropped_clean_never_deletes_what_it_was_waiting_on() {
         let (engine, _dir) = test_engine();
@@ -990,10 +969,10 @@ mod tests {
         cleaner.abort();
         assert!(cleaner.await.expect_err("aborted").is_cancelled());
 
-        // Every delete task ends with the gate still shut. A detached one would
-        // stay parked on it. An abort only lands where its task next yields, so
-        // a gate opened before this wait could let a task that was mid-poll
-        // take the lock and delete.
+        // Every delete task ends while the gate is still held. A detached task
+        // would keep waiting for it. An abort only takes effect where its task
+        // next yields. So if the gate were released before this wait, a task in
+        // the middle of a poll could take the lock and delete.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
         while Arc::strong_count(&probe) > 1 {
             assert!(
@@ -1121,10 +1100,10 @@ mod tests {
         );
     }
 
-    /// A revision another command is reading — a long `heph run` riding it —
-    /// makes clean wait for that revision, and only that one: the idle revision
-    /// goes at once rather than staying write-locked behind the reader, and
-    /// both are gone once the reader lets go.
+    /// Clean waits for a revision that another command reads, such as a long
+    /// `heph run`, and only for that one. It deletes the idle revision at once
+    /// rather than keeping it write-locked behind the reader. Both are gone once
+    /// the reader releases its lock.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn clean_waits_for_a_read_revision_and_deletes_the_rest_meanwhile() {
         let (engine, _dir) = test_engine();

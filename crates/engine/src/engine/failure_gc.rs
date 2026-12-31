@@ -4,26 +4,26 @@
 //! those of targets nobody builds again: deleted, renamed, or simply not
 //! rebuilt. The sweep removes:
 //!
-//! - a slot whose address no longer resolves to a target — the same
-//!   `get_spec` → [`TargetNotFoundError`] test [`Engine::gc_all`] drops cache
-//!   revisions on. Any *other* resolution error keeps the slot: "can't resolve"
-//!   is not "dead";
+//! - a slot whose address does not resolve to a target. [`Engine::gc_all`]
+//!   uses the same test to drop cache revisions: `get_spec` returns a
+//!   [`TargetNotFoundError`]. Any *other* resolution error keeps the slot,
+//!   because it does not prove that the target is gone;
 //! - a slot older than the max age, measured from its manifest's `failed_at`.
 //!   An age of zero removes every slot;
 //! - litter: a slot with no manifest, a version this heph does not read (an
 //!   older heph's version-1 manifest included), a manifest for
 //!   another key, an unreadable directory, and leftover `.tmp-` directories of
 //!   a fill or clear that never finished. Litter is removed only once it is
-//!   older than [`LITTER_MIN_AGE`] by mtime, so a fill in flight — whose
-//!   temporary directory is renamed into place whole — is never taken.
+//!   older than [`LITTER_MIN_AGE`] by mtime. So a fill in flight, whose
+//!   temporary directory is renamed into place whole, is never taken.
 //!
-//! Nothing gc removes is removed by its name alone. Some writers hold no lock
+//! gc never removes an entry by its name alone. Some writers hold no lock
 //! gc can see (a claim that fails before its run, any source file's slot, in
 //! this process or another), and one may rename a fresh slot into the name
-//! after gc's last look. So gc moves the entry aside, checks that what it
+//! after gc's last look. So gc moves the entry aside and checks that what it
 //! moved is what it decided on (the same `failed_at` for a slot, the same
-//! inode for litter), and removes it only then. A fresh slot is moved back,
-//! or dropped when a newer one took the name meanwhile.
+//! inode for litter). Only then does it remove the entry. A fresh slot is
+//! moved back, or dropped when a newer one took the name meanwhile.
 //!
 //! A slot with a manifest is removed under its target's execute lock, taken
 //! without waiting: a run holding it is about to clear or refill the slot, so
@@ -33,8 +33,9 @@
 //! A source file's slot (its manifest's [`SlotFor::File`], keyed by
 //! [`file_key`]) is live while that file exists under the workspace root, and
 //! aged out like any other. A run clears it when a target of a package its
-//! manifest lists resolves ([`FailureSlots::clear`]). It has no execute lock: it is removed after its manifest is read again, kept
-//! when a fill replaced it since the scan.
+//! manifest lists resolves ([`FailureSlots::clear`]). It has no execute lock.
+//! gc reads its manifest again before it removes it, and keeps it when a fill
+//! replaced it since the scan.
 //!
 //! Never fatal: every error is a `warn!` and a count in [`FailureGcStats`].
 //!
@@ -56,8 +57,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// How old litter (a `.tmp-` directory, a slot without a valid manifest) must
 /// be before the sweep removes it. A fill builds its slot in a `.tmp-`
-/// directory and renames it into place within milliseconds; a minute leaves a
-/// wide margin for a slow disk.
+/// directory and renames it into place within milliseconds. A minute is long
+/// enough for a slow disk.
 pub const LITTER_MIN_AGE: Duration = Duration::from_secs(60);
 
 /// What one sweep of `<home>/failures/` did.
@@ -293,14 +294,16 @@ impl Engine {
 }
 
 /// Remove `dir`, which gc has just decided to remove, unless another slot
-/// has replaced it since. The execute lock does not order every writer: a
-/// claim that fails before its run builds its target's slot with none, and
-/// every source file's slot is written with none, in this process or
-/// another, by renaming a fresh slot into the name. So `dir` is moved aside
-/// first, and what was moved is removed only once `still` says it is what gc
-/// decided on. Anything else is a fresh slot, and is moved back; when a newer
-/// one has taken the name meanwhile, the moved one is older, and goes.
-/// Readers see no slot while it is aside, never a wrong one.
+/// has replaced it since.
+///
+/// The execute lock does not order every writer. A claim that fails before its
+/// run writes its target's slot without it, and so does every writer of a
+/// source file's slot, in this process or another. Each renames a fresh slot
+/// into the name. So `dir` is moved aside first, and what was moved is removed
+/// only once `still` says it is what gc decided on. Anything else is a fresh
+/// slot, and is moved back. When a newer one has taken the name meanwhile, the
+/// moved one is older, and is removed. Readers see no slot while it is aside,
+/// never a wrong one.
 fn remove_unless_replaced(
     stats: &mut FailureGcStats,
     dir: &Path,
@@ -712,9 +715,10 @@ mod tests {
         assert_eq!(stats.errored, 0, "{stats:?}");
     }
 
-    /// A released heph's version-1 slot is litter by its version: removed
-    /// once old enough by mtime, though its target still resolves and it
-    /// failed just now; a fresh one is left for a fill in flight's margin.
+    /// Older releases of heph wrote version-1 slots, which are litter by their
+    /// version. Such a slot is removed once it is old enough by mtime, although
+    /// its target still resolves and it failed just now. A fresh one stays,
+    /// because it could be a fill in flight.
     #[tokio::test]
     async fn gc_removes_a_version_1_slot_as_litter() {
         let (engine, _dir) = engine();
@@ -805,7 +809,7 @@ mod tests {
     }
 
     /// A source file's slot is not litter: it stays while the file exists,
-    /// however long gc's litter age is passed.
+    /// even when it is much older than gc's litter age.
     #[tokio::test]
     async fn gc_keeps_file_slot_while_file_exists() {
         let (engine, dir) = engine();
@@ -829,9 +833,9 @@ mod tests {
     }
 
     /// gc tells a target's slot from a file's by the manifest's typed field
-    /// alone: the target `//file:d` (its key reads `file_d-…`) is a target
-    /// that no longer resolves, and goes; the file at `file:d` (its manifest
-    /// spelled `file:file:d` once) still exists, and stays.
+    /// alone, never by its name. The target `//file:d` (its key reads
+    /// `file_d-…`) does not resolve, so its slot is removed. The file at
+    /// `file:d` exists, so its slot stays.
     #[tokio::test]
     async fn gc_classifies_a_slot_by_its_manifest() {
         let (engine, dir) = engine();
@@ -899,10 +903,10 @@ mod tests {
         drop(std::fs::remove_dir_all(&build));
     }
 
-    /// CQ MINOR (review round 2): a slot written with no lock held (a claim
-    /// that fails before the run, in another process) between gc's re-read
-    /// of the doomed slot and its removal. gc removes what it read, never the
-    /// slot that replaced it: before the fix it removed the fresh slot.
+    /// A claim that fails before its run, in another process, writes a slot
+    /// with no lock held. Here it does so between gc's second read of the
+    /// doomed slot and its removal. gc must remove what it read, never the
+    /// slot that replaced it, or the fresh failure is lost.
     #[tokio::test]
     async fn gc_keeps_a_slot_written_between_its_read_and_its_removal() {
         let (engine, _dir) = engine();

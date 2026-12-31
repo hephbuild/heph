@@ -1,7 +1,6 @@
 //! Command flights through the engine, with a fake component in place of
 //! `auth.exec`: what every waiter sees when a flight errors, panics or times
-//! out, and that the flight map is empty after each exit (design §7 C6, C7,
-//! T32).
+//! out, and that the flight map is empty after each exit.
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -25,13 +24,13 @@ enum Then {
     Secret,
     /// Fail with [`RunnerNotResolved`]: a runner the walk did not prepare.
     NoRunner,
-    /// Answer with material carrying an `env_digest` (so its key is not its
-    /// flight key), lapsing ten hours after the real time per run so far:
-    /// each run's lapses later than the one before.
+    /// Answer with material that carries an `env_digest`, so its key is not
+    /// its flight key. The material of run `n` lapses `n` times ten hours
+    /// after the real time, so each run's lapses later than the one before.
     Digest,
-    /// Answer with material lapsing ten hours after the real time per run
-    /// so far, with no `env_digest`: a test that moves the engine's wall
-    /// clock 15h on finds run 1's lapsed and run 2's usable.
+    /// Answer with material that has no `env_digest`. The material of run `n`
+    /// lapses `n` times ten hours after the real time. A test that moves the
+    /// engine's wall clock 15h on finds run 1's lapsed and run 2's usable.
     Lapsing,
 }
 
@@ -227,8 +226,8 @@ impl Harness {
     }
 
     async fn until_waiters(&self, n: usize) {
-        // A sleep, not a yield: on a paused clock a yield never lets time
-        // move, so a regression would spin here rather than fail.
+        // A sleep, not a yield. On a paused clock a yield never lets time
+        // move, so a regression would loop here forever instead of failing.
         while self.engine.credential_waiters_for_test(&self.addr) < n {
             tokio::time::sleep(std::time::Duration::from_millis(1)).await;
         }
@@ -243,8 +242,8 @@ impl Harness {
     }
 }
 
-/// C6: a flight that errors or panics fails each of its N = 3 waiters with
-/// that error, typed, from one run.
+/// A flight that errors or panics fails each of its three waiters with that
+/// typed error, from one run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flight_that_errors_or_panics_fails_every_waiter() {
     for then in [Then::Fail, Then::Panic] {
@@ -275,10 +274,9 @@ async fn a_flight_that_errors_or_panics_fails_every_waiter() {
     }
 }
 
-/// C7: the flight map is empty after every exit a command flight has on
-/// cred/1: success, error, panic, a cancelled sole waiter, and heph's bound.
-/// (`Busy` and a refresh's detach are part C's; `InputsLapsed` is covered by
-/// the lapse rows.)
+/// The flight map is empty after each of these exits of a command flight:
+/// success, error, panic, a cancelled sole waiter, and heph's bound. This test
+/// does not cover a refresh that detaches (`Busy`) or `InputsLapsed`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_flight_map_is_empty_after_every_exit() {
     for then in [Then::Material, Then::Fail, Then::Panic] {
@@ -325,12 +323,12 @@ async fn the_flight_map_is_empty_after_every_exit() {
     );
 }
 
-/// T32: a component's acquire is bounded by heph (D-W13), so a source that
-/// never answers ends the flight `SourceTimedOut` rather than hanging every
-/// waiter. On tokio's paused clock.
+/// heph bounds a component's acquire. So a source that never answers ends the
+/// flight with `SourceTimedOut` instead of hanging every waiter. The test runs
+/// on tokio's paused clock.
 ///
-/// (a) no `timeout`: the exec default plus the grace. (b) `timeout = "1s"`:
-/// one second plus the grace.
+/// With no `timeout`, the bound is the exec default plus the grace. With
+/// `timeout = "1s"`, it is one second plus the grace.
 #[tokio::test(start_paused = true)]
 async fn a_component_acquire_is_bounded_by_its_timeout() {
     let rows: [(&[(&str, hcore::htvalue::Value)], std::time::Duration); 2] = [
@@ -429,7 +427,7 @@ impl Harness {
     }
 }
 
-/// A command flight on `key` in `cell` that never ends, left in the air.
+/// Start a flight of `kind` on `key` in `cell` that never ends.
 fn seed_pending(cell: &CredentialCell, key: &str, kind: FlightKind) {
     let _ = cell.flights.join_or_create(key, kind, |_| {
         futures::future::pending::<FlightOutcome>().boxed().shared()
@@ -440,15 +438,14 @@ fn seed_pending(cell: &CredentialCell, key: &str, kind: FlightKind) {
 /// wait. Real time: these tests run on the real clock.
 const NO_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
-/// T12: a refresh joins the command flight already running on its key and
-/// waits for it however long its command takes (no 20s bound on cred/1),
-/// rather than starting a second run. On a paused clock: the fake's hour
-/// passes as soon as everything is idle.
+/// A refresh joins the command flight that already runs on its key, instead of
+/// starting a second run. It waits however long the command takes. On the
+/// paused clock, the fake's hour passes as soon as everything is idle.
 ///
-/// cred/4: a target's hold refreshing the same lapsed material (its timer,
-/// through `LiveCredential`, a top-level waiter bounded by `W` only while a
-/// flight waits on another process) joins the same flight with no permit,
-/// waits past `W`, and adopts the material.
+/// The timer of a target's hold refreshes the same lapsed material through
+/// `LiveCredential`. It is a top-level waiter, and `Engine::lapse_lock_wait`
+/// bounds it only while a flight waits on another process. So it joins the
+/// same flight with no permit, waits past that bound, and adopts the material.
 #[tokio::test(start_paused = true)]
 async fn refresh_waits_past_20s_for_an_in_process_command() {
     let h = Harness::new(Then::Slow, &[("timeout", s("2h"))]);
@@ -513,9 +510,9 @@ async fn refresh_waits_past_20s_for_an_in_process_command() {
     assert_eq!(h.engine.credential_flights_for_test(), 0);
 }
 
-/// T18: a refresh of a source that cannot re-run in place (an exec under a
-/// runner, a delegation, a producer) is `RefreshCannot` before it waits on
-/// anything, even with a flight in the air on its own key, and runs nothing.
+/// Some sources cannot run again in place: an exec under a runner, a
+/// delegation, a producer. A refresh of one is `RefreshCannot` before it waits
+/// on anything, even while a flight runs on its own key. It runs nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refresh_of_a_target_or_runner_source_is_cannot_before_any_wait() {
     let runner = Harness::new(Then::Material, &[("runner", s("//r:r"))]);
@@ -562,10 +559,11 @@ async fn refresh_of_a_target_or_runner_source_is_cannot_before_any_wait() {
     }
 }
 
-/// `refresh_nested`: with nothing usable, nothing stored and nothing kept it
-/// is `RefreshCannot { NotHeld }` at once. A producer flight on the key is
-/// never joined (it runs on its owner's request state), and a command flight
-/// on the key is: its material is the answer, and nothing runs here.
+/// `refresh_nested` with nothing usable, nothing stored and nothing kept is
+/// `RefreshCannot { NotHeld }` at once. It never joins a producer flight on the
+/// key, because that runs on its owner's request state. It does join a command
+/// flight on the key: the flight's material is the answer, and nothing else
+/// runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_nested_refresh_joins_only_a_command_flight() {
     let token = hcore::hasync::StdCancellationToken::new();
@@ -594,7 +592,7 @@ async fn a_nested_refresh_joins_only_a_command_flight() {
         assert_eq!(h.runs(), 0, "{seeded:?}");
     }
 
-    // A command flight in the air on the key: joined.
+    // A command flight that runs on the key is joined.
     let h = Harness::new(Then::Material, &[]);
     let joined = Acquired {
         memory_only: false,
@@ -631,7 +629,7 @@ async fn a_nested_refresh_joins_only_a_command_flight() {
     assert_eq!(got.key, "k");
     assert_eq!(h.runs(), 0, "joined, not run");
 
-    // Nothing in the air, but a kept resolution: refreshed from it, one run.
+    // No flight, but a kept resolution: it is refreshed from that, in one run.
     let h = Harness::new(Then::Material, &[]);
     h.open();
     let res = h.resolution("k2", h.component());
@@ -653,7 +651,7 @@ async fn a_nested_refresh_joins_only_a_command_flight() {
 }
 
 /// `refresh_nested` serves a usable store entry under the nested key, unless
-/// the nested credential is memory-only: an entry written before `persist =
+/// the nested credential is memory-only. An entry written before `persist =
 /// False` was declared is not its material, so it is refreshed from its kept
 /// resolution instead.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -711,8 +709,8 @@ async fn a_memory_only_nested_refresh_reads_no_store_entry() {
     }
 }
 
-/// Board r5 cq-2: a flight its last waiter killed before its task first ran
-/// runs no command and publishes nothing; its waiters see `FlightCancelled`.
+/// A flight that its last waiter killed before its task first ran runs no
+/// command and publishes nothing. Its waiters see `FlightCancelled`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flight_killed_before_it_starts_runs_no_command() {
     let h = Harness::new(Then::Material, &[]);
@@ -751,11 +749,10 @@ async fn a_flight_killed_before_it_starts_runs_no_command() {
     );
 }
 
-/// Board r5 cq-4: refresh mode scrubs, for the consumer, the nested
-/// credential it refreshes in place, as a first fetch does through
-/// `chain.consumer` (U20): a source command that echoes the nested
-/// credential's new token on stderr does not put it in the consumer's
-/// failure.
+/// A refresh scrubs, for the consumer, the nested credential that it refreshes
+/// in place, as a first fetch does through `chain.consumer`. Without this, a
+/// source command that echoes the nested credential's new token on stderr puts
+/// it in the consumer's failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_nested_credential_refreshed_in_place_is_scrubbed_for_the_consumer() {
     let h = Harness::new(Then::Secret, &[]);
@@ -768,7 +765,7 @@ async fn a_nested_credential_refreshed_in_place_is_scrubbed_for_the_consumer() {
         .credential_cache
         .cell(&parent_addr.format(), chain.keys());
     // The parent's source needs `h.addr`, which it refreshes from its kept
-    // resolution: nothing of it is in a cell, the store or the air.
+    // resolution: no cell and no store holds it, and no flight fetches it.
     let parent = Arc::new(Resolution {
         memory_only: false,
         derived_from: Vec::new().into(),
@@ -807,18 +804,19 @@ async fn a_nested_credential_refreshed_in_place_is_scrubbed_for_the_consumer() {
 }
 
 /// A source whose command asks, through its helper socket, for a refresh of
-/// `nested` (a [`Then::Hang`] fake), and exits 1 once that refresh's own
-/// command has started: the refresh never answers it. Its later runs answer
-/// with material.
+/// `nested` (a [`Then::Hang`] fake). It exits 1 once that refresh's own command
+/// has started, so the refresh never answers it. Its later runs answer with
+/// material.
 struct AsksThenFails {
     engine: std::sync::Weak<Engine>,
-    /// The flight's: what its helper socket's refreshes are recorded in.
+    /// The flight's own answers, where its helper socket's refreshes are
+    /// recorded.
     answers: Arc<crate::engine::credential_flight::NestedAnswers>,
     nested: NestedDecl,
     nested_fake: Arc<Fake>,
     runs: AtomicUsize,
-    /// Exit 1 once the refresh has answered, rather than once its command
-    /// started (T33: an answer with no material).
+    /// Exit 1 once the refresh has answered without material, not once its
+    /// command started.
     until_answered: bool,
 }
 
@@ -849,8 +847,8 @@ impl CredentialSource for AsksThenFails {
         if self.runs.fetch_add(1, Ordering::SeqCst) > 0 {
             return Ok(SourceAcquired::Material(fake_material()));
         }
-        // What the helper socket does for the command's request: the
-        // flight's slot holds the nested credential's LiveCredential, its
+        // This is what the helper socket does for the command's request. The
+        // flight's slot holds the nested credential's LiveCredential, whose
         // material lapsed, and records the answer on the flight.
         let engine = self.engine.upgrade().context("the engine is gone")?;
         let lapsed = Acquired {
@@ -896,15 +894,15 @@ impl CredentialSource for AsksThenFails {
                 }
             } => {}
         }
-        // The command exits, its socket closing on the refresh's wait.
+        // The command exits, which closes its socket while the refresh waits.
         anyhow::bail!("the source's command exited 1")
     }
 }
 
-/// Board r5 (A4): a source that fails while a nested refresh its command
-/// asked for is still pending (the command never received its answer) fails
-/// with `NestedNotMaterial` naming that credential, `Pending`. Never
-/// remembered: the next refresh runs the source again.
+/// A source fails while a nested refresh that its command asked for is still
+/// pending: the command never received its answer. The failure is
+/// `NestedNotMaterial`, which names that credential as `Pending`. It is never
+/// remembered, so the next refresh runs the source again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_source_failing_on_a_pending_nested_refresh_is_nested_not_material() {
     let h = Harness::new(Then::Hang, &[]);
@@ -937,8 +935,8 @@ async fn a_source_failing_on_a_pending_nested_refresh_is_nested_not_material() {
             sign_in: None,
         },
     });
-    // The parent's command flight as `command_flight` builds it, with its
-    // answers in the test's hands rather than a fresh default.
+    // The parent's command flight as `command_flight` builds it, except that
+    // the test supplies its answers.
     let flight = CommandFlight {
         fe: FlightEngine::of(&h.engine),
         cell: Arc::clone(&parent_cell),
@@ -998,10 +996,10 @@ async fn a_source_failing_on_a_pending_nested_refresh_is_nested_not_material() {
     );
 }
 
-/// Two `exec` sources over one component: the first's first probe answers,
-/// once the test's gate opens, with an error (its command was killed, as a
-/// stopped request's is); every later probe applies. Material names the
-/// source it came from.
+/// Two `exec` sources over one component. The first probe of the first source
+/// answers with an error once the test's gate opens, as if its command was
+/// killed because the request stopped. Every later probe applies. The material
+/// names the source that it came from.
 struct Pick {
     first: serde_json::Value,
     gate: tokio::sync::watch::Receiver<bool>,
@@ -1054,10 +1052,9 @@ impl CredentialSource for Pick {
     }
 }
 
-/// Board r5 cq-1: a request stopped while source 0's probe is pending fails
-/// as a stop. Its walk does not fall through to source 1: source 1 is
-/// never probed, the cell holds nothing of it, and the next request gets
-/// source 0's identity.
+/// A request stopped while source 0's probe is pending fails as a stop. Its
+/// walk does not continue to source 1: source 1 is never probed, the cell holds
+/// nothing of it, and the next request gets source 0's identity.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_during_the_walk_is_not_a_skip_to_the_next_source() {
     let dir = hcore::fsutil::tempdir().expect("tempdir");
@@ -1139,10 +1136,10 @@ async fn a_stop_during_the_walk_is_not_a_skip_to_the_next_source() {
     assert_eq!(got.source_index, 0, "the first source's identity");
 }
 
-/// Board r5 cq-7: a flight task the runtime dropped before its first poll
-/// (it was shutting down) never built its `RemoveOnExit`. Its waiters get
-/// `FlightCancelled`, from phase A again, and its entry is gone, rather
-/// than every later waiter joining a dead flight.
+/// A runtime that shuts down can drop a flight's task before its first poll,
+/// and then the task never built its `RemoveOnExit`. Its waiters still get
+/// `FlightCancelled` and its entry is removed. Otherwise every later waiter
+/// would join a dead flight.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_flight_task_dropped_before_it_ran_leaves_no_entry() {
     let h = Harness::new(Then::Material, &[]);
@@ -1174,26 +1171,25 @@ async fn a_flight_task_dropped_before_it_ran_leaves_no_entry() {
     assert_eq!(cell.flights.len(), 0, "the dead flight's entry is gone");
 }
 
-/// T19, I-W6: the D37 memory keeps only a refresh-started command's own
-/// source failure. A first fetch's failure, a refresh flight stopped by its
-/// own token (a cancel another request's waiter sees) and a
-/// `RunnerNotResolved` carry no marker; and the marker is the credential's
-/// own, not another credential's. A refresh's own failure, remembered, is
-/// the next refresh's answer from the real flight, with no second run.
+/// The memory of failures keeps only the source's own failure, from a command
+/// that a refresh started. These are not marked to be remembered: a first
+/// fetch's failure, a `RunnerNotResolved`, and a refresh flight stopped by its
+/// own token, which is how a waiter of another request sees a cancel. The
+/// marker belongs to one credential, not to another. A refresh's remembered
+/// failure is the next refresh's answer from the real flight, with no second
+/// run.
 ///
-/// No rows, by construction, for three failures the board asked about:
-/// - a `CycleError`: a cycle is found by the walk (phase B builds the
-///   graph), and a command flight reaches no engine edge (I-W1), so none
-///   can come out of one;
-/// - an approval refusal: approval gates a producer target, which runs in a
-///   producer flight, and only a command flight records a failure
-///   (`remember_flight_failure` is called from `CommandFlight::run` alone);
+/// Three failures have no case here, because they cannot be remembered:
+/// - A `CycleError`. The walk that resolves the source finds a cycle. A command
+///   flight reaches no engine edge, so it cannot return one.
+/// - An approval refusal. Approval gates a producer target, which runs in a
+///   producer flight, and only `CommandFlight::run` calls
+///   `remember_flight_failure`.
 ///   `credential::a_producer_failure_reaches_both_requests_and_is_not_kept`
-///   asserts a producer's failure is not kept on the real path;
-/// - another request's cancel: one waiter leaving does not stop the flight
-///   (its token is cancelled only when its last waiter leaves), so the
-///   remaining waiters see the source's own outcome; the flight being
-///   stopped is the row below.
+///   asserts on the real path that a producer's failure is not kept.
+/// - Another request's cancel. The flight's token is cancelled only when its
+///   last waiter leaves, so the remaining waiters see the source's own outcome.
+///   The case of a stopped flight is below.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_flight_failure_is_remembered_only_from_a_refresh_command() {
     // A refresh-started command's own failure: remembered, for this
@@ -1224,9 +1220,9 @@ async fn a_flight_failure_is_remembered_only_from_a_refresh_command() {
         "another credential's: {err:#}"
     );
     assert_eq!(h.runs(), 1);
-    // The next refresh finds no flight and the store unchanged: the real
-    // flight's memory (recorded before it left the map, read under the
-    // lock) is its answer, and the source does not run again.
+    // The next refresh finds no flight and the store unchanged. Its answer is
+    // the failure that the real flight recorded before it left the map, read
+    // under the lock. The source does not run again.
     let again = tokio::time::timeout(
         NO_WAIT,
         h.engine.refresh_from(
@@ -1286,10 +1282,10 @@ async fn a_flight_failure_is_remembered_only_from_a_refresh_command() {
     );
     assert!(!remembered_failure(&err, &h.addr), "runner: {err:#}");
 
-    // A refresh flight stopped by its own token: what every other waiter
-    // sees of one request's cancel. The fake ignores the token, so it fails
-    // once the gate opens, after the stop, as a command killed by the stop
-    // would. Not remembered.
+    // A refresh flight stopped by its own token, which is what every other
+    // waiter sees of one request's cancel: not remembered. The fake ignores
+    // the token. It fails once the gate opens, after the stop, as a command
+    // killed by the stop would.
     let h = Harness::new(Then::Fail, &[]);
     let flight_token = hcore::hasync::StdCancellationToken::new();
     let flight = CommandFlight {
@@ -1321,9 +1317,9 @@ async fn a_flight_failure_is_remembered_only_from_a_refresh_command() {
         .expect_err("the flight was stopped");
     assert!(!remembered_failure(&err, &h.addr), "cancel: {err:#}");
 
-    // cred/4, through a target's hold (`LiveCredential`, the cell's
-    // memory): a first fetch's failure is not remembered, so the hold's
-    // refresh runs the source; that refresh's own failure is, so the next
+    // The same through a target's hold (`LiveCredential`, the cell's memory).
+    // A first fetch's failure is not remembered, so the hold's refresh runs
+    // the source. That refresh's own failure is remembered, so the next
     // refresh runs nothing until the store changes.
     use crate::engine::live_credential::{FailReason, LiveRun, Outcome};
     let h = Harness::new(Then::Fail, &[]);
@@ -1365,13 +1361,13 @@ async fn a_flight_failure_is_remembered_only_from_a_refresh_command() {
     assert_eq!(h.runs(), 2, "the refresh's own failure was remembered");
 }
 
-/// T33, D-W14 (cq round 2, I-W6 a): C's command asks its helper to refresh N while
-/// another holder has N's credential lock, so the helper answers busy at `W`
-/// and the command exits 1. C's refresh-started flight ends
-/// `NestedNotMaterial { N, Busy }`, and nothing is remembered: once the lock
-/// is free, the next refresh runs C's command again and gets material. (A
-/// unit test rather than e2e: the fake stands in for the command's
-/// `heph __auth-helper` call, through the same `HelperHost::refresh`.)
+/// The command of credential C asks its helper to refresh credential N while
+/// another holder has N's lock. The helper answers busy after
+/// `Engine::lapse_lock_wait`, and the command exits 1. The flight, which a
+/// refresh of C started, ends with `NestedNotMaterial { N, Busy }`, and nothing
+/// is remembered. Once the lock is free, the next refresh runs C's command
+/// again and gets material. The fake replaces the command's
+/// `heph __auth-helper` call and goes through the same `HelperHost::refresh`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_nested_answer_that_is_not_material_is_not_remembered() {
     let h = Harness::new(Then::Material, &[]);
@@ -1502,9 +1498,9 @@ fn lapsed(res: &Arc<Resolution>) -> Acquired {
 }
 
 /// A credential command that presents N and, once its gate opens, asks its
-/// helper for N fresh: what the helper socket does for it, a hold of N's
-/// lapsed material in the slot its command flight handed it
-/// (`LiveRun::nested`, D-W10). Answers material once N's refresh did.
+/// helper for fresh material of N. The fake does what the helper socket would:
+/// it holds N's lapsed material in the slot that its command flight handed it
+/// (`LiveRun::nested`). It answers with material once N's refresh did.
 struct RefreshesNested {
     engine: std::sync::Weak<Engine>,
     n: NestedDecl,
@@ -1555,12 +1551,14 @@ impl CredentialSource for RefreshesNested {
     }
 }
 
-/// One row of T27: `n` permits, each held by a top-level refresh flight of a
-/// credential C1..Cn whose command asks its helper for N, lapsed (and, at
+/// One case of `nested_refreshes_under_every_refresh_cli_permit_complete`.
+///
+/// There are `n` permits. Each is held by the top-level refresh flight of one
+/// credential, whose command asks its helper for N, which lapsed. With
 /// `depth2`, N's own session M lapsed too, so N's refresh starts M's flight
-/// first: A1). A top-level refresh of N waits for a permit meanwhile. Every
-/// refresh finishes with material, N's command (and M's) runs once, and
-/// every permit is free afterwards.
+/// first. Meanwhile a top-level refresh of N waits for a permit. Every refresh
+/// finishes with material, N's command (and M's) runs once, and every permit is
+/// free afterwards.
 async fn nested_under_every_permit(n: usize, depth2: bool) {
     let h = Harness::new(Then::Material, &[]);
     h.open();
@@ -1690,12 +1688,11 @@ async fn nested_under_every_permit(n: usize, depth2: bool) {
     }
 }
 
-/// T27 (D-W10, A1): a credential command's nested refresh, through its
-/// helper slot, takes no permit, at any depth. Rows: one permit, every
-/// permit ([`REFRESH_CLI_MAX`]), and one permit with N's own session lapsed
-/// (depth 2). On a paused clock, so a refresh that waited on a permit held
-/// by its own caller would run into the 60s bound (before the commands' 5m)
-/// rather than pass after it.
+/// A credential command's nested refresh, through its helper slot, takes no
+/// permit, at any depth. The cases are one permit, every permit
+/// ([`REFRESH_CLI_MAX`]), and one permit with N's own session lapsed (depth 2).
+/// A refresh that waited on a permit held by its own caller would reach the 60s
+/// bound on the paused clock and fail, because the commands' own bound is 5m.
 ///
 /// [`REFRESH_CLI_MAX`]: crate::engine::live_credential::REFRESH_CLI_MAX
 #[tokio::test(start_paused = true)]
@@ -1706,13 +1703,13 @@ async fn nested_refreshes_under_every_refresh_cli_permit_complete() {
     }
 }
 
-/// T27 row (c), D-W11, A6: a top-level refresh flight that finds another
-/// process holding its credential lock (a lock the test holds) gives its
-/// permit back before it waits, while its phase is `AwaitingOtherProcess`.
-/// So with every permit's flight waiting on another process, one more
-/// top-level refresh takes a permit and finishes; and each waiting flight,
-/// once the lock is free, runs its command without taking one again.
-/// Rows: one permit, and every permit ([`REFRESH_CLI_MAX`]).
+/// A top-level refresh flight can find that another process holds its
+/// credential lock (here the test holds it). It gives its permit back before it
+/// waits, while its phase is `AwaitingOtherProcess`. So when every permit's
+/// flight waits on another process, one more top-level refresh takes a permit
+/// and finishes. Once the lock is free, each waiting flight runs its command
+/// without taking a permit again. The cases are one permit and every permit
+/// ([`REFRESH_CLI_MAX`]).
 ///
 /// [`REFRESH_CLI_MAX`]: crate::engine::live_credential::REFRESH_CLI_MAX
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -1778,8 +1775,8 @@ async fn a_flight_waiting_on_another_process_holds_no_refresh_permit() {
         assert_eq!(h.runs(), 1, "n={n}");
         assert_eq!(permits.available_permits(), n, "n={n}");
 
-        // Every permit held elsewhere while the lock frees: a flight that
-        // took one again before its command would never finish.
+        // The test holds every permit while the lock frees. A flight that took
+        // a permit again before its command would never finish.
         let taken = permits
             .try_acquire_many(u32::try_from(n).expect("n fits"))
             .expect("every permit is free");
@@ -1803,11 +1800,11 @@ async fn a_flight_waiting_on_another_process_holds_no_refresh_permit() {
     }
 }
 
-/// T26 (cq 9): material whose source folds an `env_digest` into its key is
-/// refreshed through the flight on its pre-digest key, the key the first
-/// fetch's flight runs on: a target's hold refreshing it while a first
-/// fetch of the same resolution is in flight joins it, and the command runs
-/// once for both.
+/// Some sources add an `env_digest` to the key of their material. Such material
+/// is refreshed through the flight on its key without the digest, which is the
+/// key that a first fetch's flight runs on. So a target's hold that refreshes
+/// it joins a first fetch of the same resolution, and the command runs once
+/// for both.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refresh_joins_under_the_pre_digest_key() {
     let h = Harness::new(Then::Digest, &[]);
@@ -1821,7 +1818,7 @@ async fn a_refresh_joins_under_the_pre_digest_key() {
     assert_ne!(first.key, first.flight_key, "the key folds the env digest");
     assert_eq!(h.runs(), 1);
 
-    // The material lapses; the next fetch's flight holds at the gate.
+    // The material lapses, and the next fetch's flight waits at the gate.
     h.open.send_replace(false);
     h.engine
         .advance_wall_clock(std::time::Duration::from_secs(11 * 3600));
@@ -1855,16 +1852,18 @@ async fn a_refresh_joins_under_the_pre_digest_key() {
     assert_eq!(h.engine.credential_flights_for_test(), 0);
 }
 
-/// Board r5 F4a: the code-quality findings' tests.
+/// Nested refreshes that answer without material, a remembered failure that a
+/// first fetch takes, and a waiter for a permit that joins a flight.
 mod r5_f4a {
     use super::*;
     use crate::engine::credential_flight::{FLIGHT_ANSWERS, NestedNotMaterial};
     use crate::engine::live_credential::{LiveCredential, LiveRun};
 
-    /// A credential command that asks its helper for `nested`, lapsed, as
-    /// the helper socket does for a real command: a hold in the slot its
-    /// own flight handed it (`LiveRun::nested`), the ask recorded on that
-    /// flight. It exits 1 when the answer is not material, else answers.
+    /// A credential command that asks its helper for `nested`, which lapsed.
+    /// The fake does what the helper socket does for a real command: it holds
+    /// `nested` in the slot that its own flight handed it (`LiveRun::nested`),
+    /// and records the ask on that flight. It exits 1 when the answer is not
+    /// material, and otherwise answers with material.
     struct AsksThrough {
         engine: std::sync::Weak<Engine>,
         nested: NestedDecl,
@@ -1921,13 +1920,14 @@ mod r5_f4a {
         }
     }
 
-    /// cq 1 (MAJOR), depth 2: C's command asks for N, whose command asks
-    /// for M while another holder has M's lock. M's refresh answers busy at
-    /// `W`, so N's flight ends `NestedNotMaterial { M, Busy }`; that error
-    /// reaches C's ask typed through N's hold (`LiveCredential::current`),
-    /// so C's refresh-started flight ends `NestedNotMaterial { N, Cannot }`
-    /// and is not remembered. Once M's lock is free, C's next refresh runs
-    /// its command again and gets material.
+    /// Credential C's command asks for N, whose command asks for M while
+    /// another holder has M's lock. M's refresh answers busy after
+    /// `Engine::lapse_lock_wait`, so N's flight ends with
+    /// `NestedNotMaterial { M, Busy }`. N's hold (`LiveCredential::current`)
+    /// passes that typed error to C's ask. So the flight that C's refresh
+    /// started ends with `NestedNotMaterial { N, Cannot }`, which is not
+    /// remembered. Once M's lock is free, C's next refresh runs its command
+    /// again and gets material.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_depth_2_nested_answer_that_is_not_material_is_not_remembered() {
         let h = Harness::new(Then::Material, &[]);
@@ -2027,10 +2027,10 @@ mod r5_f4a {
         .expect("every flight ends");
     }
 
-    /// cq 2, D37: a first fetch that passed A before a refresh F failed,
-    /// and creates its flight in C after F recorded its failure, takes the
-    /// remembered failure as its answer under the lock: its flight runs no
-    /// second command. (The fetch's flight is built as C builds it.)
+    /// A first fetch checks the cell (phase A) before a refresh fails, and
+    /// creates its flight after that refresh recorded its failure. The flight
+    /// takes the remembered failure as its answer under the lock and runs no
+    /// second command. The test builds the flight as a real fetch does.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn a_first_fetch_flight_takes_a_failure_remembered_since_a() {
         let h = Harness::new(Then::Fail, &[]);
@@ -2080,14 +2080,14 @@ mod r5_f4a {
         assert_eq!(h.runs(), 1, "the fetch's flight ran no second command");
     }
 
-    /// cq 3: with no permit free, a top-level refresh queued for one wakes
-    /// when an exempt first fetch creates the flight on its key, joins it,
-    /// and gets its material with no permit. On a paused clock: each sleep
-    /// lets everything run until it waits.
+    /// No permit is free, and a top-level refresh waits for one. It wakes when
+    /// a first fetch, which needs no permit, creates the flight on its key. It
+    /// joins that flight and gets its material with no permit. On the paused
+    /// clock, each sleep lets everything run until it waits.
     #[tokio::test(start_paused = true)]
     async fn a_waiter_queued_for_a_permit_joins_a_flight_created_on_its_key() {
         let h = Harness::new(Then::Material, &[]);
-        // None free, ever: the refresh gets material only by joining.
+        // No permit is ever free: the refresh gets material only by joining.
         h.engine.set_refresh_permits_for_test(0);
         let rs = h.engine.new_state();
         let res = Arc::new(
@@ -2167,10 +2167,10 @@ fn top_level_refresh(
     })
 }
 
-/// D-W10, on the real flights (board r5 fq 2): with two permits, six
-/// top-level refreshes on six keys run two commands at a time. On a paused
-/// clock, the first sleep returns only once every refresh is as far as it
-/// can get: two commands at the gate, four waiting for a permit.
+/// With two permits, six top-level refreshes on six keys run two commands at a
+/// time. On the paused clock, the first sleep returns only once no refresh can
+/// continue: two commands are at the gate, and four refreshes wait for a
+/// permit.
 #[tokio::test(start_paused = true)]
 async fn top_level_refresh_flights_never_run_more_commands_than_permits() {
     let h = Harness::new(Then::Material, &[]);
@@ -2205,9 +2205,9 @@ async fn top_level_refresh_flights_never_run_more_commands_than_permits() {
     assert_eq!(h.engine.credential_flights_for_test(), 0);
 }
 
-/// `refresh_permit`'s deadline (board r5 fq 3, D-W5): the cache client,
-/// behind no free permit, gives up at its `W` as `Busy`, having created no
-/// flight and run nothing.
+/// `refresh_permit` has a deadline. When no permit is free, the cache client
+/// stops waiting after `Engine::lapse_lock_wait` and is `Busy`. It creates no
+/// flight and runs nothing.
 #[tokio::test(start_paused = true)]
 async fn a_cache_client_waiting_for_a_permit_is_busy_at_its_bound() {
     let h = Harness::new(Then::Material, &[]);
@@ -2237,8 +2237,8 @@ async fn a_cache_client_waiting_for_a_permit_is_busy_at_its_bound() {
     assert_eq!(h.engine.credential_flights_for_test(), 0);
 }
 
-/// `refresh_permit`'s cancel (board r5 fq 3): a top-level refresh parked on
-/// a permit ends cancelled when its token is, having run nothing.
+/// A top-level refresh that waits for a permit ends as cancelled when its token
+/// is cancelled. It runs nothing.
 #[tokio::test(start_paused = true)]
 async fn a_wait_for_a_refresh_permit_ends_on_its_cancel() {
     let h = Harness::new(Then::Material, &[]);
@@ -2246,7 +2246,7 @@ async fn a_wait_for_a_refresh_permit_ends_on_its_cancel() {
     let permits = h.engine.set_refresh_permits_for_test(0);
     let token = hcore::hasync::StdCancellationToken::new();
     let task = top_level_refresh(&h, "k", token.clone());
-    // Idle on a paused clock: the refresh is parked on the permit.
+    // On the paused clock, this returns once the refresh waits for the permit.
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
     assert!(!task.is_finished(), "nothing should have let it through");
     token.cancel();
@@ -2264,12 +2264,13 @@ async fn a_wait_for_a_refresh_permit_ends_on_its_cancel() {
     assert_eq!(h.engine.credential_flights_for_test(), 0);
 }
 
-/// D-W20 (board r5 fq 5): a first fetch over a store entry that lapsed is a
-/// refresh, and waits for a permit before it creates its flight; with no
-/// entry it is a first fetch and takes none. The once-per-process sweep
-/// runs before the entry is seeded, so it cannot remove the entry before
-/// the fetch peeks at it: on a paused clock a sleep returns only once the
-/// sweep's blocking task has finished.
+/// A first fetch over a store entry that lapsed counts as a refresh: it waits
+/// for a permit before it creates its flight. With no entry it takes no permit.
+///
+/// The store is swept once per process. That sweep runs before the test seeds
+/// the entry, so it cannot remove the entry before the fetch looks at it. On
+/// the paused clock, a sleep returns only once the sweep's blocking task has
+/// finished.
 #[tokio::test(start_paused = true)]
 async fn a_first_fetch_over_a_lapsed_store_entry_takes_a_refresh_permit() {
     for seeded in [false, true] {
@@ -2326,10 +2327,10 @@ async fn a_first_fetch_over_a_lapsed_store_entry_takes_a_refresh_permit() {
     }
 }
 
-/// A credential command run as a real subprocess, presented N: it
-/// publishes N's helper argv (`${helper:args}`, in `$H`) to `out` and
-/// waits for `go`, as a command calling `heph __auth-helper` would wait on
-/// it; then prints `c`, its token.
+/// A credential command that runs as a real subprocess and is presented N. It
+/// writes N's helper argv (`${helper:args}`, in `$H`) to `out` and waits for
+/// `go`, as a command that calls `heph __auth-helper` would wait for the
+/// answer. Then it prints `c`, its token.
 struct AsksItsHelper {
     out: std::path::PathBuf,
     go: std::path::PathBuf,
@@ -2390,14 +2391,16 @@ impl Drop for ReleaseOnDrop {
     }
 }
 
-/// Board r5 BLOCKER (D-W10, the production wiring): C's top-level refresh
-/// flight holds the only permit while its command, a real subprocess, is
-/// presented N through C's real present path (the helper slot a command
-/// flight hands, `HelperOwner::Flight`), and N lapses meanwhile. The
-/// command's helper call for N, through the real socket entry, refreshes N
-/// without a permit and answers; C then finishes. Were the slot's hold a
-/// top-level one, N's refresh would wait for the permit C holds until C's
-/// command gave up: the ask below would hang into its bound.
+/// Credential C's top-level refresh flight holds the only permit. Its command,
+/// a real subprocess, is presented N the way production does it: through the
+/// helper slot that a command flight hands over (`HelperOwner::Flight`). N
+/// lapses while the command runs. The command's helper call for N, through the
+/// real socket entry, refreshes N without a permit and answers. Then C
+/// finishes.
+///
+/// If the slot's hold were a top-level one, N's refresh would wait for the
+/// permit that C holds until C's command gave up. The ask below would then
+/// hang until its bound.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_credential_commands_helper_refreshes_its_nested_credential_without_a_permit() {
     use super::rewrite_tests::{FIXTURE_PLUGIN, FixtureHelper};
@@ -2521,8 +2524,8 @@ async fn a_credential_commands_helper_refreshes_its_nested_credential_without_a_
     // N lapses while C's command runs: the helper call must refresh it.
     h.engine
         .advance_wall_clock(std::time::Duration::from_secs(15 * 3600));
-    // Off the runtime, on a thread of its own, as the helper process asks:
-    // a hung ask must not hold the runtime's shutdown.
+    // The ask runs on its own thread, outside the runtime, as the helper
+    // process asks. An ask that hangs must not block the runtime's shutdown.
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::spawn(move || {
         let _ = tx.send(crate::engine::credential_socket::ask(
@@ -2555,11 +2558,11 @@ async fn a_credential_commands_helper_refreshes_its_nested_credential_without_a_
     assert_eq!(h.engine.credential_flights_for_test(), 0);
 }
 
-/// Board r5 F4c (hermeticity 2): two holds of the same source under two
-/// keys in one cell (a later first fetch resolved it again) each refresh
-/// their own resolution: the second's refresh never runs the first's and
-/// adopts its material. The later hold's refresher replaces the installed
-/// one (D-W18: until the next first fetch); the earlier keeps its own.
+/// One cell can have two holds of the same source under two keys, when a later
+/// first fetch resolved the source again. Each hold refreshes its own
+/// resolution. The second hold's refresh never runs the first's resolution or
+/// adopts its material. The later hold's refresher replaces the installed one
+/// until the next first fetch, and the earlier hold keeps its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hold_under_another_key_refreshes_its_own_resolution() {
     use crate::engine::live_credential::{LiveRun, Outcome};
@@ -2595,10 +2598,10 @@ async fn a_hold_under_another_key_refreshes_its_own_resolution() {
     );
 }
 
-/// Board r5 code-quality, round 2: a refresher with no kept resolution (material
-/// built outside a fetch) is shared by no holder. A hold that has one
-/// replaces it and refreshes through its own, rather than failing
-/// `NotHeld` through a refresher that has nothing to re-run.
+/// No other holder shares a refresher that has no kept resolution, which is the
+/// case for material built outside a fetch. A hold that has a resolution
+/// replaces that refresher and refreshes through its own. Otherwise it would
+/// fail with `NotHeld`, because the shared refresher has nothing to run again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refresher_with_no_resolution_gives_way_to_one_that_has_it() {
     use crate::engine::live_credential::{LiveRun, Outcome, Refresher};

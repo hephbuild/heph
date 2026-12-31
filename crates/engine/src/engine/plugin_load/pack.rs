@@ -1,11 +1,11 @@
 //! `heph tool plugin pack`: a development manifest's `local` assets
 //! published as files beside an all-`url` manifest, ready to upload
-//! together (D21, D44).
+//! together.
 //!
 //! - Each `local` variant becomes one file named
-//!   `plugin-<plugin>-<asset>[_<os>_<arch>].<ext>`: a directory as `tar+zstd` (or
-//!   `tar`), held to every tree rule, a file as `zstd` with `executable` from
-//!   its mode.
+//!   `plugin-<plugin>-<asset>[_<os>_<arch>].<ext>`. A directory becomes a
+//!   `tar+zstd` (or `tar`) and is held to every tree rule. A file becomes a
+//!   `zstd`, with `executable` from its mode.
 //! - The published manifest is `plugin-<plugin>.json`, with relative urls
 //!   (absolute ones under `--base-url`), encodings and checksums filled in,
 //!   at `manifest: 1`; its own checksum goes to `plugin-<plugin>.json.sha256`.
@@ -14,8 +14,8 @@
 //! - `host` and `entries` are copied as written, so an entry keeps its form.
 //!   The `requires` of `core.native` may be left out: it is read from this
 //!   platform's library, which also has to agree with one that is written.
-//! - A key this heph does not know is refused, at any level: a loader ignores
-//!   it, so here is where its author hears of a misspelled one.
+//! - A key this heph does not know is refused, at any level. A loader ignores
+//!   it, so only `pack` can tell the author about a misspelled one.
 //! - Everything is checked before the first file is written: the parse, the
 //!   publisher's lists ([`Manifest::check_publishable`]), the tree rules, the
 //!   output names, what the library requires, and the published manifest
@@ -106,8 +106,8 @@ pub struct Packed {
     /// Publisher warnings on the published manifest: plain `http`, and a
     /// `requires` that the library was not asked about.
     pub warnings: Vec<String>,
-    /// The full names of the hosts it runs on but the engine's own, sorted:
-    /// nothing here has looked at what it `requires` of them.
+    /// The full names of the hosts it runs on, except the engine's own, sorted.
+    /// `pack` does not check what the plugin `requires` of them.
     pub other_hosts: Vec<String>,
 }
 
@@ -162,11 +162,12 @@ struct Planned {
     bytes: u64,
 }
 
-/// What `pack` compresses with. The first 1 % that level 19 is smaller costs a
-/// quarter more time. A plugin is packed once and fetched by everybody.
+/// What `pack` compresses with. The level is high because a plugin is packed
+/// once and fetched by everybody. Level 19 saves about 1 % more, but takes a
+/// quarter more time.
 ///
-/// The window covers all of `bytes`, up to the most that heph decodes, and is
-/// no larger: heph needs its size in memory to load the plugin.
+/// The window covers all of `bytes`, up to the most that heph decodes. It is
+/// no larger, because heph needs its size in memory to load the plugin.
 fn compression(bytes: u64) -> archive::Zstd {
     // 2^10 is zstd's smallest window, and 2^27 the largest that decoders take
     // by default.
@@ -312,15 +313,16 @@ pub fn pack(manifest_path: &Path, opts: &PackOptions) -> anyhow::Result<Packed> 
 }
 
 /// Writes what a native plugin's library requires into the hosts of `raw` that
-/// run it. The library is opened, which runs code of its. A `requires` that is
-/// there already has to be the library's; the warning returned says that it
+/// run it. Opening the library runs code from it. A `requires` that is already
+/// there has to equal the library's. The returned warning says that the two
 /// could not be compared.
 fn fill_requires(
     m: &Manifest,
     manifest_path: &Path,
     raw: &mut Map<String, Value>,
 ) -> anyhow::Result<Option<String>> {
-    // Its entries all name one library, and say one `requires`.
+    // The parser ensures that all entries on `core.native` name one library and
+    // have one `requires`, so the first entry stands for all.
     let Some(entry) = m.entries.iter().find(|e| e.host.name == CORE_NATIVE) else {
         return Ok(None);
     };
@@ -363,8 +365,8 @@ fn fill_requires(
              {why}. Pack on {pack_on}",
             prefix(m)
         ),
-        // The version of the interface before the protocol, or no `requires`
-        // at all: no heph loads what it says.
+        // A version string, from before the plugin protocol, or something else
+        // that is no `requires`. No heph loads such a manifest.
         LibraryRequires::NotOpened { why, pack_on } if written_requires.is_none() => anyhow::bail!(
             "{}: host.requires is {written}, which is not what heph reads there, and pack cannot \
              read it from the library: {why}. Leave requires out, and pack on {pack_on}",
@@ -408,8 +410,8 @@ fn fill_requires(
 }
 
 /// Every output, in asset and platform order, with its tree listed and
-/// checked; refuses a url that is not absolute `https`, a variant set mixing
-/// files and directories, and two outputs with one file name.
+/// checked. Refuses a url that is not absolute `https`, an asset whose variants
+/// mix files and directories, and two outputs with one file name.
 fn plan(
     m: &Manifest,
     manifest_path: &Path,
@@ -523,8 +525,8 @@ impl From<std::io::Error> for ListError {
     }
 }
 
-/// Lists the directory `root`, never following a link, leaving out
-/// `excluded` (canonical paths), and checks it against the tree rules and
+/// Lists the directory `root` without following links, and leaves out
+/// `excluded` (canonical paths). Checks the tree against the tree rules and
 /// the asset caps. Returns its files, sorted by relpath, and their size.
 fn list_tree(
     root: &Path,
@@ -633,8 +635,8 @@ fn write_asset(p: &Planned, path: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The published manifest: `host` and `entries` as written, every asset
-/// as its planned files with `checksum(i)` for the `i`th, then its urls.
+/// The published manifest. `host` and `entries` are as written. Each asset has
+/// its planned files, with `checksum(i)` for the `i`th, and then its urls.
 fn published<'c>(
     raw: &Map<String, Value>,
     plan: &[Planned],
@@ -677,8 +679,8 @@ fn published<'c>(
     Ok(text)
 }
 
-/// The published manifest parsed back as a `path:` manifest at `at` and
-/// held to the publisher's lists: its warnings.
+/// Parses the published manifest back as a `path:` manifest at `at`, and holds
+/// it to the publisher's lists. Returns the warnings.
 fn check_published(text: &str, at: &Path) -> anyhow::Result<Vec<String>> {
     let shown = at.display().to_string();
     let m = manifest::parse_manifest_bytes(text.as_bytes(), &shown, ManifestOrigin::Path)?;

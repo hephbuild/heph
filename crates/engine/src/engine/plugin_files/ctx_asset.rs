@@ -1,13 +1,14 @@
 //! The host side of a native plugin's `ctx.asset(name)`: one reader per
 //! plugin instance, answering for that plugin's assets only.
 //!
-//! - **A start-up asset** answers from the plugin's tree, with no fetch.
+//! - **A start-up asset** is read from the plugin's tree, with no fetch.
 //! - **A lazy stored asset** goes through the engine's [`AssetFetches`]: at
-//!   most one fetch per engine per store key, shared by concurrent callers, a
-//!   failure not kept, held until the engine ends (I5). The fetch runs off the
-//!   async workers.
-//! - **A `local` asset** is walked in place on every call, every listing held
-//!   to the tree rules; its digests are the plugin's to compute (empty here).
+//!   most one fetch per engine per store key, shared by concurrent callers. A
+//!   failure is not kept. A fetched asset is held until the engine ends, so no
+//!   `gc` removes it before then. The fetch runs off the async workers.
+//! - **A `local` asset** is walked in place on every call, and every listing
+//!   must follow the tree rules. Its digests are empty here: the plugin
+//!   computes them.
 //!
 //! The reader holds the engine's state weakly: a handle the plugin keeps past
 //! the engine's end answers with an error, and keeps nothing alive.
@@ -117,8 +118,8 @@ impl HostAssets for PluginAssetReader {
 }
 
 /// A stored asset as the plugin sees it: an archive's directory and its
-/// recorded files, or a file asset's one file, named by the asset rather
-/// than by the store's fixed token (the entry stays name-free).
+/// recorded files, or a file asset's one file. That file is named by the
+/// asset, because the store entry holds only a fixed token for it.
 fn stored_tree(held: &HeldAsset, name: &str) -> HostAssetTree {
     let file = |relpath: String, f: &hplugin_store::DecodedFile| HostAssetFile {
         relpath,

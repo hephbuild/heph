@@ -1,15 +1,15 @@
-//! Whose a name is, when heph and a loaded plugin both want it.
+//! Who owns a name that heph and a loaded plugin both claim.
 //!
-//! A plugin that was built once is loaded by every later heph, so a later heph
-//! may not refuse one for a name that heph has only just taken. Two rules hold
-//! that up, for the variables, files and kinds of material of a presenter and for
-//! the schemes and hosts of a cache backend:
-//! - the names reserved for heph are a fixed set, with those in it that its
-//!   builtins claimed when plugins were first built for good. Every later name of
-//!   heph's own is within `HEPH_*` or `heph*`, which no plugin may claim
-//!   ([`ReservedClaim`]), or it is not reserved;
-//! - any other name that a builtin claims gives way to a loaded plugin's claim to
-//!   it, whichever of the two registers first.
+//! Every later heph loads a plugin that was built once. So a later heph must not
+//! refuse a plugin because heph itself started to use a name. Two rules ensure
+//! this. They cover the variables, files and kinds of material of a presenter,
+//! and the schemes and hosts of a cache backend:
+//! - The names reserved for heph are a fixed set. It includes the names that the
+//!   builtins claimed when the plugin protocol became permanent. A name that heph
+//!   takes later is within `HEPH_*` or `heph*`, which no plugin may claim
+//!   ([`ReservedClaim`]), or it is not reserved.
+//! - For any other name that a builtin claims, a loaded plugin's claim wins,
+//!   whichever of the two registers first.
 //!
 //! `builtins_claim_the_fixed_names_and_no_other`, among the tests of the binary's
 //! bootstrap, compares the set with what the builtins claim.

@@ -59,16 +59,16 @@ impl PackageScan {
     }
 }
 
-/// End a package walk that is failing: flag it as abandoning, which ends the
+/// End a package walk that is failing: flag it as abandoned, which ends the
 /// [`Engine::package_scans`] source so nothing further is spawned, then join
-/// the scans already running. Called before the error propagates.
+/// the scans already running. Call it before the error propagates.
 ///
-/// Not optional, and not replaceable by `?`: inside `try_stream!` that yields
-/// the error and *returns*, leaving up to K-1 package tasks running with an
-/// `Arc<RequestState>` each. They would finish and release it — spawning means
-/// they are no longer strandable — but not before `Engine::result` has
-/// returned, so the request would deregister late and `drain_bg`, which waits
-/// on `bg_pending` rather than on detached tasks, would race it.
+/// A plain `?` cannot replace it. Inside `try_stream!`, `?` yields the error
+/// and *returns*, which leaves up to K-1 package tasks running with an
+/// `Arc<RequestState>` each. Those tasks do finish and release it, but only
+/// after `Engine::result` has returned. The request would then deregister late
+/// and race with `drain_bg`, which waits on `bg_pending` and not on detached
+/// tasks.
 async fn abandon<S: Stream>(stop: &std::sync::atomic::AtomicBool, mut per_pkg: Pin<&mut S>) {
     stop.store(true, std::sync::atomic::Ordering::Relaxed);
     while per_pkg.next().await.is_some() {}
@@ -87,19 +87,22 @@ pub(crate) struct Candidate {
 /// knows it and they agree, unknown otherwise.
 ///
 /// Any provider that lists the addr's name in the package may be the one that
-/// resolves it, so each one's description counts: a provider that lists the
-/// exact addr describes it with that listing; one that lists the name only
-/// with other args describes it with all of those, because its `get` may
-/// answer the name whatever the args — the buildfile provider resolves go's
-/// `test@<variant>` with the BUILD file's `test` where one is defined. Keyed on
-/// the full addr alone, go's facts would decide for the BUILD target. Keyed on
-/// the name alone, a provider's own differently-argued targets would blur into
-/// one another: go's bare `build` is a `group` and every `build@<variant>` a
-/// `bash` link, and every one of them would read as unknown.
+/// resolves it, so each one's description counts:
+/// - A provider that lists the exact addr describes it with that listing.
+/// - A provider that lists the name only with other args describes it with all
+///   of those listings, because its `get` may answer the name whatever the
+///   args. For example, the buildfile provider resolves go's `test@<variant>`
+///   with the BUILD file's `test` where one is defined.
 ///
-/// Per addr, so every listing of one addr gets the same facts. Never reorders,
-/// drops or dedups a candidate — the query-target walk folds the sequence into
-/// a def hash — and the result is independent of provider and listing order.
+/// With the full addr alone as the key, go's facts would decide for the BUILD
+/// target. With the name alone as the key, the targets that one provider lists
+/// under different args would be merged. Go's bare `build` is a `group` and
+/// every `build@<variant>` a `bash` link, so all of them would be unknown.
+///
+/// Every listing of one addr gets the same facts, and the result does not depend
+/// on the order of the providers or of the listings. It never reorders, drops or
+/// dedups a candidate, because the query-target walk turns the sequence into the
+/// deps of a group.
 pub(crate) fn reconcile_by_name(candidates: &mut [Candidate]) {
     let mut by_name: FxHashMap<(&str, &str), Vec<usize>> = FxHashMap::default();
     for (i, c) in candidates.iter().enumerate() {
@@ -109,9 +112,9 @@ pub(crate) fn reconcile_by_name(candidates: &mut [Candidate]) {
             .push(i);
     }
     // A name can have hundreds of listings (go lists `build`, `_golist`… once
-    // per universe variant), so a group is never scanned pairwise: each
+    // per universe variant), so a group is never scanned pairwise. Each
     // lister's listings are folded once, and each addr then costs one lookup
-    // per lister — O(group × listers).
+    // per lister: O(group × listers).
     let mut merged: Vec<Option<ListedFacts>> = vec![None; candidates.len()];
     for group in by_name.values() {
         let mut listers: Vec<ListerView<'_>> = Vec::new();
@@ -139,8 +142,8 @@ pub(crate) fn reconcile_by_name(candidates: &mut [Candidate]) {
             let Some(c) = candidates.get(i) else { continue };
             let facts = by_addr.entry(&c.addr).or_insert_with(|| {
                 // A lister that lists this exact addr describes it by that
-                // listing; one that lists the name only otherwise, by all of
-                // its listings of the name.
+                // listing. One that lists the name only with other args
+                // describes it by all of its listings of the name.
                 let mut described = listers
                     .iter()
                     .map(|v| v.exact.get(&c.addr).unwrap_or(&v.whole));
@@ -170,9 +173,10 @@ struct ListerView<'a> {
     whole: ListedFacts,
 }
 
-/// What one package's listings say about families, for a walk that skips
-/// them (I2) but reads no other fact: whether [`reconcile_by_name`] is worth
-/// its cost there. Allocation-free, one pass.
+/// What one package's listings say about families (targets with a required
+/// param), for a walk that skips families but reads no other fact. It decides
+/// whether [`reconcile_by_name`] is worth its cost there. Computed in one pass,
+/// with no allocation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FamilyListing {
     /// Some listing says `family: true`: reconcile to know which addrs it
@@ -181,9 +185,9 @@ pub(crate) enum FamilyListing {
     /// Every listing says `family: false`, so every reconciled answer would
     /// too: no candidate here is a family, and nothing needs reconciling.
     NoFamily,
-    /// No listing says `true`, but one does not say: reconciling could only
-    /// turn some answers into `false`, so each candidate's is unknown and
-    /// the walk asks its spec where it must.
+    /// No listing says `true`, but at least one says nothing. Reconciling could
+    /// only turn some answers into `false`, so each candidate's answer is
+    /// unknown and the walk asks its spec where it must.
     Unknown,
 }
 
@@ -222,9 +226,9 @@ pub(crate) fn merge_listings(mut candidates: Vec<Candidate>) -> Vec<Candidate> {
     candidates
 }
 
-/// The advisory half of Invariant 6: a candidate whose listed facts did not
-/// decide was resolved anyway, so compare what is known with what it resolved
-/// to. Logs, never fails — `heph validate` is where a mismatch is an error.
+/// Compares a candidate's listed facts with the target it resolved to. The facts
+/// did not decide the match, so the target was resolved anyway. A mismatch is
+/// only logged here; `heph validate` reports it as an error.
 fn warn_listed_mismatch(
     addr: &Addr,
     facts: &ListedFacts,
@@ -261,34 +265,41 @@ struct Skip {
 impl Engine {
     /// Every target matching `m`, streamed.
     ///
-    /// `discovery` decides what a candidate that cannot be resolved costs the
-    /// walk — see [`Discovery`]. Under [`Discovery::KeepGoing`] the six places a
-    /// walk can fail (a provider's package listing, a package's probe, a
-    /// provider's `list`, and a candidate's spec or def where the matcher needs
-    /// them, plus `query_spec`'s spec) record into the sink and the walk
-    /// carries on. Never skipped, in either mode: cancellation, a panicked
-    /// package task, and a candidate that was never there (`TargetNotFound`, a
-    /// cycle back to the caller), which is silently dropped as before.
+    /// `discovery` decides what the walk does with a candidate that cannot be
+    /// resolved; see [`Discovery`]. Under [`Discovery::KeepGoing`], a failure in
+    /// one of these six places is recorded into the sink and the walk goes on:
+    /// - a provider's package listing;
+    /// - a package's probe;
+    /// - a provider's `list`;
+    /// - a candidate's spec, where the matcher needs it;
+    /// - a candidate's def, where the matcher needs it;
+    /// - the spec that `query_spec` resolves.
     ///
-    /// The nested walk behind query targets
-    /// (`EngineProviderExecutor::query`) is a different function and is never
-    /// parameterized: its output reaches a def hash, so it is always complete.
+    /// In both modes, a cancellation or a panicked package task ends the walk.
+    /// In both modes, a candidate that was never there (`TargetNotFound`, a
+    /// cycle back to the caller) is silently dropped, with no record.
+    ///
+    /// The nested walk behind query targets (`EngineProviderExecutor::query`) is
+    /// a different function and takes no `discovery`. It is always complete: its
+    /// answer becomes a target's deps, and an incomplete one would build the
+    /// wrong thing.
     ///
     /// Listed facts decide where they can, under the request's
-    /// [`ListedFactsTrust`](crate::engine::listed::ListedFactsTrust): a
-    /// candidate whose facts — merged across every listing of its name — rule
-    /// it out is dropped without resolving it, and one they rule in is
-    /// yielded. Like every addr a selector yields, that match may turn out not
-    /// to exist (a listing is a candidate set; see [`skip_unresolvable`]); the
-    /// consumers that act on one confirm it. Facts that do not decide leave
-    /// the spec, then the def, to decide, as before. Under KeepGoing, a
-    /// package whose listings are incomplete decides nothing from facts.
-    /// `heph validate` holds every listed fact to its target.
+    /// [`ListedFactsTrust`](crate::engine::listed::ListedFactsTrust). A
+    /// candidate's facts are merged across every listing of its name. A
+    /// candidate they rule out is dropped without resolving it, and one they
+    /// rule in is yielded. Like every addr a selector yields, that match may not
+    /// exist, because a listing is a candidate set (see [`skip_unresolvable`]).
+    /// The consumers that act on a match confirm it. When the facts do not
+    /// decide, the spec does, then the def. Under KeepGoing, a package whose
+    /// listings are incomplete decides nothing from facts. `heph validate`
+    /// checks every listed fact against its target.
     ///
-    /// A family (I2) is yielded like any target: `heph query` lists it. A
-    /// match only its def decides is not, since a family has no def, unless
-    /// the matcher names it ([`Matcher::names_addr`](htmatcher::Matcher::names_addr)):
-    /// then it is yielded, and a build of it refuses it with `FamilyUnbound`.
+    /// A family (a target with a required param) is yielded like any target, so
+    /// `heph query` lists it. A family has no def, so a match that only a def
+    /// can decide does not yield it. The exception is a family that the matcher
+    /// names ([`Matcher::names_addr`](htmatcher::Matcher::names_addr)): it is
+    /// yielded, and a build of it refuses it with `FamilyUnbound`.
     pub fn query<'a>(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -302,7 +313,7 @@ impl Engine {
     /// [`Engine::query`], with whether each match is a family when the walk
     /// knows it: from its resolved meta, or from its listed `family` fact.
     /// `family_facts` reconciles the listings for that fact even when the
-    /// matcher reads none, as a selection that skips families wants.
+    /// matcher reads no fact. A selection that skips families needs this.
     pub(crate) fn query_families<'a>(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -312,19 +323,19 @@ impl Engine {
     ) -> impl Stream<Item = anyhow::Result<(Addr, Option<bool>)>> + 'a {
         // Merging costs a few map entries and a facts clone (reference-count
         // bumps) per candidate, plus an `Addr` clone per candidate for the
-        // selection dedup: only worth it for a walk that will read a fact. A
-        // walk that reads only `family` pays it only in a package where some
-        // listing says `family: true` ([`FamilyListing`]).
+        // selection dedup. Only a walk that reads a fact needs it. A walk that
+        // reads only `family` merges only in a package where some listing says
+        // `family: true` ([`FamilyListing`]).
         let trusts = rs.listed_facts_trust().trusts();
         let reads_facts = trusts && m.reads_listed_facts();
         let family_facts = trusts && family_facts;
-        // A whole-graph selector (`//...` — a `PackagePrefix` rooted at the empty
+        // A whole-graph selector (`//...`, a `PackagePrefix` rooted at the empty
         // package) enumerates every target, so its final match count is the total
-        // graph size. Recorded for telemetry only when the stream is driven to
-        // completion with nothing skipped: an early-dropped, errored or
-        // incomplete stream never saw the full graph. Centralized here so every
-        // whole-graph caller (query, unscoped validate) is covered without
-        // per-command code.
+        // graph size. It is recorded for telemetry only when the stream is driven
+        // to completion with nothing skipped: a stream that is dropped early,
+        // fails or is incomplete never saw the full graph. Recording it here
+        // covers every whole-graph caller (query, unscoped validate) without
+        // code in each command.
         let whole_graph = m.is_whole_graph();
         async_stream::try_stream! {
             // The walk can build: a provider resolves targets to answer it.
@@ -337,82 +348,73 @@ impl Engine {
             let mut seen: FxHashSet<Addr> = FxHashSet::default();
             // A provider whose package listing failed covers every package this
             // walk visits (its prefix is the matcher's), so its listings are
-            // missing from all of them: a gap must mean "results missing",
-            // never a fact decided without a co-lister's say.
+            // missing from all of them. No package may then decide from facts:
+            // a gap must only mean missing results, never a decision without
+            // another provider's listing.
             let (pkgs, packages_gap) = self.walk_packages(m, &rs, gaps.as_deref()).await?;
             skipped_any |= packages_gap;
 
-            // Set when the walk is abandoning; see `package_scans`.
+            // Set when the walk is abandoned; see `package_scans`.
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
-            // Discovery splits in two, and the split is not cosmetic.
+            // The walk has two parts: enumeration is concurrent, matcher
+            // evaluation is not.
             //
-            // **Enumeration** — `probe` + `list` per package — is overlapped, `K
-            // ≈ 2 * cores` packages in flight. `list` is a whole-package
-            // Starlark evaluation for the buildfile provider, the single
-            // heaviest synchronous unit in a build, and it was the producer for
-            // the entire pipeline running strictly one package at a time.
+            // **Enumeration** (`probe` and `list` per package) overlaps, with
+            // `K = 2 * cores` packages in flight. For the buildfile provider,
+            // `list` is a Starlark evaluation of the whole package. That is the
+            // heaviest synchronous unit in a build, and the rest of the
+            // pipeline waits for it.
             //
-            // **Matcher evaluation** stays strictly serial, below, and this is
-            // load-bearing rather than incidental. The `MatchShrug` arm
-            // resolves a candidate's spec/def on a *speculative*
-            // `RequestState`, and a speculative chain detects cycles by walking
-            // its own breadcrumb list rather than the shared `DepDag`
-            // (`RequestState::speculative`). Two concurrent chains are mutually
-            // invisible. A hang between them is broken by giving a look up
-            // (`look_at`), and a cycle of one is not the other's answer
-            // (`RequestState::memoized`), but the matches can then depend on
-            // timing (two looks in one cycle, or cycles that share a look).
-            // One more consequence is left, and it reaches a build
-            // definition: `mem_spec`/`mem_def` are shared
-            // across chains and keyed by addr alone, and the memoized closure
-            // captures whichever chain created the cell. `get_spec_inner`
-            // skips a provider whose `get` cycles and falls through to the next
-            // one, so a chain-dependent cycle means the *winning* chain decides
-            // which provider resolves the addr — and `hashin` folds
-            // `def.driver`. Whoever wins the race would pick the cache key.
+            // **Matcher evaluation**, below, must stay strictly serial. The
+            // `MatchShrug` arm resolves a candidate's spec/def on a
+            // *speculative* `RequestState`. A speculative chain finds cycles in
+            // its own breadcrumb list and not in the shared `DepDag`
+            // (`RequestState::speculative`), so two concurrent chains cannot
+            // see each other. This has two results:
+            // - The matches can depend on timing. The engine breaks a hang
+            //   between two chains by giving up one look (`look_at`), and a
+            //   cycle of one chain is not the other's answer
+            //   (`RequestState::memoized`). But two looks in one cycle, or
+            //   cycles that share a look, can end in more than one way.
+            // - The cache key can depend on timing. `mem_spec` and `mem_def`
+            //   are shared across chains and keyed by addr alone, and the
+            //   memoized closure captures the chain that created the cell.
+            //   `get_spec_inner` skips a provider whose `get` cycles and asks
+            //   the next one. So the chain that wins the race decides which
+            //   provider resolves the addr, and `hashin` folds `def.driver`.
             //
-            // What guarantees one chain at a time is *structural*, not a claim
-            // about which matchers reach the arm: the arm lives in the consumer
-            // of the fan-out, inside this one linear generator body, so while it
-            // awaits `get_spec`/`get_def` the stream below is not polled at all.
-            // (Do not weaken this to "the shrug arm is rare". It is not —
-            // `Matcher::Label` shrugs for every candidate whose provider did
-            // not list its labels, or whose providers listed it differently; and
-            // `Matcher::TreeOutputTo` shrugs at both the addr and the spec
-            // level, so `heph validate`, `heph tool gen-gitignore` and
-            // `heph query 'tree_output()'` drive `get_spec` *and* `get_def` for
-            // every target in the workspace through it.)
+            // The structure of the code guarantees one chain at a time: the arm
+            // is in the consumer of the fan-out, inside this one linear
+            // generator body. While the arm awaits `get_spec`/`get_def`, the
+            // stream below is not polled at all. Do not rely on the arm being
+            // rare instead. `Matcher::Label` shrugs for every candidate whose
+            // provider did not list its labels, or whose providers listed it
+            // differently. `Matcher::TreeOutputTo` shrugs at both the addr and
+            // the spec level, so `heph validate` and `heph query 'tree_output()'`
+            // drive `get_spec` *and* `get_def` through the arm for every target
+            // in the workspace.
             //
-            // The guarantee is per **walk**, not per engine: `heph validate`
-            // runs three `Engine::query` walks concurrently on one
-            // `RequestState` (`src/commands/validate.rs`), two of them with
-            // `TreeOutputTo`, so speculative chains from different walks can
-            // still overlap. That exposure predates this change — the loops here
-            // neither create nor close it — but it is the reason widening the
-            // arm needs the speculative cycle check to become shared state
-            // first, which is a separate change.
+            // The guarantee is per **walk**, not per engine: two walks at once
+            // on one `RequestState` can still have speculative chains that
+            // overlap. `heph validate` therefore runs its walks one after the
+            // other (`src/commands/validate.rs`). To run the arm concurrently,
+            // first make the speculative cycle check shared state.
             //
-            // `buffered`, never `buffer_unordered`: the emission order is what
-            // `heph query` prints and the order `Engine::result` admits targets
-            // in, and it must not depend on which BUILD file the OS scheduler
-            // finished first. `buffered` yields in submission order, so the
-            // sequence — and every candidate's position in it — is exactly the
-            // one the serial loop produced. (The nested walk in
-            // `EngineProviderExecutor::query` makes the same choice for a
-            // stronger reason: its order carries through `pluginquery`'s `deps`
-            // into `plugingroup`, which folds them in order into a def hash.)
-            //
-            // Each package is its own spawned task (`package_scans` says why),
-            // and `buffered` over those `JoinHandle`s still yields in
-            // submission order, so the emitted sequence is unchanged.
+            // `buffered`, never `buffer_unordered`: `heph query` prints the
+            // addrs in this order, and `Engine::result` admits targets in it.
+            // It must not depend on which BUILD file finished first. Each
+            // package is its own spawned task (`package_scans` says why), and
+            // `buffered` over the `JoinHandle`s yields in submission order. The
+            // nested walk in `EngineProviderExecutor::query` does the same,
+            // because its order becomes the order of a query group's deps.
             let per_pkg = Arc::clone(&self)
                 .package_scans(rs.clone(), pkgs, keep_going, Arc::clone(&stop))
                 .buffered(crate::engine::fanout::discovery_concurrency());
             futures::pin_mut!(per_pkg);
 
-            // Every way out of the walk on an error goes through this one value,
-            // never through `?` straight out, so it can be `abandon`ed first.
+            // Every error that ends the walk goes through this one value and
+            // never directly through `?`, so the walk can be `abandon`ed first.
             let fatal: Option<anyhow::Error> = 'walk: loop {
                 let mut scan = match per_pkg.next().await {
                     None => break 'walk None,
@@ -423,8 +425,8 @@ impl Engine {
                     skipped_any |= scan.record_skips(&rs, gaps);
                 }
                 // Every provider's listing of a package is in this one scan, so
-                // this is where they are reconciled. Not worth an `Addr` clone
-                // per candidate when the matcher never reads a fact.
+                // this is where they are reconciled. That costs an `Addr` clone
+                // per candidate, so skip it when the matcher never reads a fact.
                 let complete = !packages_gap && !scan.listing_gap;
                 let family_listing = if complete && family_facts && !reads_facts {
                     FamilyListing::of(&scan.candidates)
@@ -453,12 +455,11 @@ impl Engine {
                         }
                         MatchResult::MatchNo => {}
                         MatchResult::MatchShrug => {
-                            // Speculative inspection: resolve the candidate's spec/def only
-                            // to evaluate the matcher, on a speculative rs so a rejected
-                            // candidate records no edge in the shared dep DAG (which would
-                            // otherwise close a false cycle later). One chain at a time
-                            // *within this walk* — see the note above the fan-out, which
-                            // also records the engine-level exposure across walks.
+                            // Resolve the candidate's spec/def only to evaluate the matcher,
+                            // on a speculative rs. A rejected candidate then records no edge
+                            // in the shared dep DAG, where it would close a false cycle
+                            // later. Only one such chain runs at a time *within this walk*;
+                            // the note above the fan-out covers several walks at once.
                             let spec_rs = rs.speculative();
                             let spec = match look_at(&addr, Arc::clone(&self).get_spec(spec_rs.clone(), &addr)).await {
                                 Ok(spec) => spec,
@@ -491,11 +492,11 @@ impl Engine {
                                     if seen.insert(addr.clone()) { yield (addr, Some(family)); }
                                 }
                                 MatchResult::MatchNo => {}
-                                // A family has no def to decide on (I2). One
-                                // the matcher names is yielded all the same,
-                                // so its build refuses it with `FamilyUnbound`
-                                // rather than the selection running nothing,
-                                // as on every other matcher shape.
+                                // A family has no def to decide on. One that the
+                                // matcher names is yielded all the same, as for
+                                // every other matcher shape. Its build then
+                                // refuses it with `FamilyUnbound`; otherwise the
+                                // selection would run nothing.
                                 MatchResult::MatchShrug if family => {
                                     if m.names_addr(&addr) && seen.insert(addr.clone()) {
                                         yield (addr, Some(true));
@@ -504,8 +505,8 @@ impl Engine {
                                 MatchResult::MatchShrug => {
                                     let def = match look_at(&addr, Arc::clone(&self).get_def(spec_rs.clone(), &addr)).await {
                                         Ok(def) => def,
-                                        // Cycle means this candidate transitively depends on the
-                                        // query caller — it cannot be a result. Skip it.
+                                        // A cycle means that this candidate transitively depends
+                                        // on the caller of the query, so it cannot be a result.
                                         Err(e) if only_cycles(&e) => continue,
                                         Err(e) => match &gaps {
                                             Some(gaps) if !is_cancellation(&rs, &e) => {
@@ -547,7 +548,7 @@ impl Engine {
 
     /// The packages a walk over `m` scans: [`Engine::packages`], or under
     /// keep-going (`gaps`) [`Engine::packages_keep_going`]. The `bool` is
-    /// whether a provider's package listing was skipped — then its listings
+    /// whether a provider's package listing was skipped. If so, its listings
     /// are missing from every package the walk visits.
     async fn walk_packages(
         &self,
@@ -566,56 +567,43 @@ impl Engine {
     /// order, each a spawned [`Engine::scan_package`] task. The caller picks
     /// `buffered` (order matters) or `buffer_unordered` and consumes the scans.
     ///
-    /// `stop` is set by the caller when the walk is abandoning. `Buffered`
-    /// refills its queue from the underlying iterator on every poll, so a
-    /// drain would still *visit* all N packages — what the flag removes is the
-    /// cost of each: it ends the source, and a package that has not started
-    /// falls straight through instead of paying a whole-package Starlark
-    /// evaluation for a walk whose answer nobody wants.
+    /// The caller sets `stop` when it abandons the walk. `Buffered` refills its
+    /// queue from the underlying iterator on every poll, so a plain drain would
+    /// still scan all the packages. The flag ends the source, and a package that
+    /// has not started returns at once. Otherwise each would pay a Starlark
+    /// evaluation of the whole package for an answer that nobody reads.
     ///
-    /// No package-scope prune here: `pkgs` (from [`Engine::walk_packages`])
-    /// holds only packages `m` can match, whatever the provider did with
-    /// `ListPackagesRequest::prefix`. That matters because `list` is a
-    /// whole-package Starlark evaluation for the buildfile provider — a scoped
+    /// This does not filter packages by scope: `pkgs` (from
+    /// [`Engine::walk_packages`]) holds only packages `m` can match, whatever
+    /// the provider did with `ListPackagesRequest::prefix`. For the buildfile
+    /// provider, `list` is a Starlark evaluation of the whole package. A scoped
     /// selector (`//foo/...`, `label(l) && //foo/...`, a bare `//foo:bar`) must
-    /// not pay to evaluate every BUILD file in the repo only to throw the
-    /// results away at the addr check.
+    /// not evaluate every BUILD file in the repo and then drop the results at
+    /// the addr check.
     ///
-    /// Each package runs as its own task, not merely as a future inside the
-    /// buffer. That is what makes `query`'s serial consumer safe.
+    /// Each package runs as its own task, not only as a future inside the
+    /// buffer. Both walks must therefore be polled inside a tokio runtime.
     ///
-    /// Both walks must be polled inside a tokio runtime because of it. Every
-    /// caller today is (the commands, `Engine::result`'s walk task,
-    /// `pluginquery::get`, and a loaded plugin's `executor.query`, which
-    /// `plugin-runtime` spawns) — but the surrounding code is otherwise
-    /// runtime-agnostic, so state the precondition rather than leave it to be
-    /// rediscovered.
-    ///
-    /// `pluginbuildfile::probe`/`list` reach `run_pkg`, which takes a
-    /// `PKG_EVAL_SLOTS` permit (a global semaphore sized `cores`). When `query`
-    /// was written the permit was held across `run_pkg`'s
-    /// `blocking::run(..).await`, and as plain futures the holders advanced
-    /// only when the consumer polled the stream — while `query`'s consumer
-    /// stops polling it the moment it awaits `get_spec`/`get_def` in the
-    /// `MatchShrug` arm, which itself can need a permit for another package.
-    /// `Semaphore` is FIFO: the consumer queued behind `cores` futures that
-    /// could not advance. Deadlock. `run_pkg` has since moved the permit
-    /// *into* the blocking job (released on the pool thread, no poll required —
-    /// see its comment), which makes that specific wedge impossible on its
-    /// own. Spawning stays as the structural half of the fix: `run_pkg` is
-    /// reachable from arbitrary provider code, and the walk cannot know what
-    /// those bodies acquire and hold across an await — spawned, they are
-    /// polled by the runtime regardless of what the consumer is doing, so no
-    /// such resource can wedge the walk again. It also keeps packages
-    /// progressing while the consumer parks in the `MatchShrug` arm.
+    /// The tasks make `query`'s serial consumer safe. The consumer stops polling
+    /// the stream while it awaits `get_spec`/`get_def` in the `MatchShrug` arm.
+    /// A plain future in the buffer would then not advance, and would keep
+    /// whatever it holds across an await. If the consumer needs the same
+    /// resource, it waits forever. A semaphore permit is the example: `Semaphore`
+    /// is FIFO, so the consumer queues behind futures that cannot advance. The
+    /// runtime polls a spawned task whatever the consumer does. The walk cannot
+    /// know what a provider's code acquires, so it always spawns. Packages also
+    /// make progress while the consumer waits.
     /// `discovery_fanout_does_not_starve_the_matcher_consumer` models the
-    /// original shape.
+    /// deadlock.
     ///
-    /// `spawn_with_cycle_ctx`, not bare `tokio::spawn`, for the reason
-    /// `Engine::result` uses it one level up: the body calls
-    /// `Memoizer::once`, and without the inherited frame those calls get no
-    /// wait-for edge, so a cycle through them hangs instead of reporting
-    /// `MemoizerCycleError`.
+    /// The buildfile provider's own semaphore, `PKG_EVAL_SLOTS`, is safe without
+    /// this too: `run_pkg` moves the permit into its blocking job, which
+    /// releases it without a poll.
+    ///
+    /// `spawn_with_cycle_ctx`, not bare `tokio::spawn`, for the same reason as in
+    /// `Engine::result`: the body calls `Memoizer::once`. Without the inherited
+    /// frame those calls get no wait-for edge, so a cycle through them hangs
+    /// instead of reporting `MemoizerCycleError`.
     fn package_scans(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -624,11 +612,11 @@ impl Engine {
         stop: Arc<std::sync::atomic::AtomicBool>,
     ) -> impl Stream<Item = impl Future<Output = anyhow::Result<PackageScan>> + Send> + Send + use<>
     {
-        // Callback surface handed to each `list` so a provider can gather
-        // config beyond the package ancestry (e.g. the go module variant
-        // universe via `states_under`). `for_list`, so a reentrant
-        // `executor.query()` called from inside a `list()` is caught rather
-        // than silently nested — see its doc comment in `result.rs`.
+        // The callbacks handed to each `list`, so a provider can gather config
+        // beyond the package ancestry (e.g. the go module variant universe via
+        // `states_under`). `for_list`, so that an `executor.query()` called
+        // from inside a `list()` is caught and not silently nested; see its doc
+        // comment in `result.rs`.
         let executor: Arc<dyn hplugin::provider::ProviderExecutor> =
             Arc::new(crate::engine::result::EngineProviderExecutor::for_list(
                 Arc::downgrade(&self),
@@ -636,34 +624,33 @@ impl Engine {
             ));
         futures::stream::iter(
             pkgs.into_iter()
-                // Ends the source once the walk is abandoning, rather than
-                // letting the buffer keep refilling from it. It pulls a
+                // Ends the source once the walk is abandoned. The buffer pulls a
                 // replacement on every poll, and each pull *spawns*, so a plain
-                // drain over a 20k-package workspace would spawn 20k tasks just
-                // to have each one bail. Ending the iterator makes the drain
-                // await only the <=K handles already spawned.
+                // drain over a 20k-package workspace would spawn 20k tasks only
+                // for each one to return at once. When the iterator ends, the
+                // drain awaits only the <=K handles already spawned.
                 .take_while(
                     enclose!((stop) move |_| !stop.load(std::sync::atomic::Ordering::Relaxed)),
                 )
                 .map(move |pkg_str| {
                     let pkg = PkgBuf::from(pkg_str);
-                    // Spawned here rather than through a later `.map()`:
-                    // handing the async block to a generic fn through a
-                    // combinator makes its captured lifetimes late-bound and
-                    // trips "implementation of `FnOnce` is not general enough".
+                    // Spawned here and not through a later `.map()`: handing the
+                    // async block to a generic fn through a combinator makes its
+                    // captured lifetimes late-bound, and the compiler reports
+                    // "implementation of `FnOnce` is not general enough".
                     hcore::hmemoizer::spawn_with_cycle_ctx(
                         enclose!((self => engine, rs, executor, stop) async move {
-                            // An abandoned walk must not start evaluating packages
-                            // it has not reached yet — that is what keeps the
-                            // callers' drains (and `Engine::result`'s) to a cheap
-                            // poll per remaining package instead of a package
-                            // evaluation per remaining package.
+                            // An abandoned walk must not evaluate a package it has
+                            // not started. The drains of the callers (and of
+                            // `Engine::result`) then cost one cheap poll per
+                            // spawned package and not one evaluation.
                             //
                             // `Err`, never `Ok` with nothing in it: an empty
                             // package and a package the walk never looked at must
-                            // not read the same. Under `KeepGoing` a package that
-                            // could not be scanned is a recorded skip the command
-                            // reports; a cancelled one is neither, it ends the walk.
+                            // not look the same. Under `KeepGoing`, a package that
+                            // could not be scanned is a recorded skip that the
+                            // command reports. A cancelled one is not recorded: it
+                            // ends the walk.
                             if rs.ctoken().is_cancelled()
                                 || stop.load(std::sync::atomic::Ordering::Relaxed)
                             {
@@ -758,15 +745,15 @@ impl Engine {
     }
 
     /// Every candidate a provider lists for an address-decidable `m`, one per
-    /// addr, with its merged listed facts, and **without resolving any of
-    /// them**: a listed candidate may not exist. This is the walk behind the
-    /// fast `heph inspect labels`, which reads each candidate's listed labels
-    /// instead of its spec.
+    /// addr, with its merged listed facts. It resolves **none of them**, so a
+    /// listed candidate may not exist. The fast `heph inspect labels` uses this
+    /// walk: it reads each candidate's listed labels instead of its spec.
     ///
     /// A candidate's facts are [`ListedFacts::UNKNOWN`] when they cannot be
-    /// trusted: the request ignores listed facts (`HEPH_NO_LISTED_FACTS=1`), or
-    /// a provider's package listing or its `list` of this package was skipped
-    /// under keep-going, so a co-lister that could disagree is missing.
+    /// trusted. Either the request ignores listed facts
+    /// (`HEPH_NO_LISTED_FACTS=1`), or a provider's package listing or its `list`
+    /// of this package was skipped under keep-going. Then a listing that could
+    /// disagree is missing.
     ///
     /// `m` must be decidable from an addr ([`htmatcher::Matcher::is_addr_only`]),
     /// or the stream is a single error before anything is listed; a candidate
@@ -795,11 +782,11 @@ impl Engine {
             let mut skipped_any = packages_gap;
             let mut yielded: u64 = 0;
 
-            // Spawned like `query`'s packages, and on an error raised inside
-            // this walk, joined before it propagates: a package task must not
-            // outlive the walk holding the request state. (A consumer that
-            // drops the stream early detaches the tasks in flight, as it does
-            // for `query`'s.)
+            // Spawned like `query`'s packages. On an error raised inside this
+            // walk, the tasks are joined before it propagates, because a package
+            // task holds the request state and must not outlive the walk. (A
+            // consumer that drops the stream early detaches the tasks in
+            // flight, as it does for `query`'s.)
             let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let per_pkg = Arc::clone(&self)
                 .package_scans(rs.clone(), pkgs, keep_going, Arc::clone(&stop))
@@ -842,8 +829,8 @@ impl Engine {
 
     /// The spec of a candidate [`Engine::query`] or
     /// [`Engine::listed_candidates`] yielded, or `None` when it does not exist
-    /// (see [`skip_unresolvable`]) or, under keep-going, cannot be resolved —
-    /// then the failure is recorded in `gaps`.
+    /// (see [`skip_unresolvable`]) or, under keep-going, cannot be resolved. In
+    /// the second case the failure is recorded in `gaps`.
     pub(crate) async fn resolve_candidate_spec(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -874,8 +861,8 @@ impl Engine {
     /// `gaps`. The `bool` is whether anything was recorded.
     ///
     /// Reads the same memoized per-provider cells and never writes a short list
-    /// into them, so `states_under` — which reaches a def hash — still sees the
-    /// failure as an `Err`.
+    /// into them. `states_under`, whose answer can reach a def hash, therefore
+    /// still sees the failure as an `Err`.
     async fn packages_keep_going(
         &self,
         m: &htmatcher::Matcher,
@@ -898,29 +885,28 @@ impl Engine {
         Ok((merge_packages(m, &listed), skipped))
     }
 
-    /// [`Engine::query`] one tier up: the **spec** of every target matching `m`,
-    /// with the candidates that don't resolve already dropped (see
+    /// The **spec** of every target that [`Engine::query`] matches for `m`. The
+    /// candidates that do not resolve are already dropped (see
     /// [`skip_unresolvable`]).
     ///
-    /// This is what a walk that reads specs should use. Resolving `query`'s
-    /// addrs by hand is the same four lines of `TargetNotFoundError` downcast at
-    /// every call site, and getting them wrong turns one unresolvable candidate
-    /// into a failed walk.
+    /// A walk that reads specs should use this. A caller that resolves `query`'s
+    /// addrs itself must handle `TargetNotFoundError` correctly, or one
+    /// unresolvable candidate fails its whole walk.
     ///
-    /// Specs are resolved off the addr stream with a bounded in-flight set and
-    /// yielded in completion order, so nothing is materialized in bulk: a
-    /// whole-graph selector can be many thousands of addrs.
+    /// A bounded number of specs is resolved at once, and they are yielded in
+    /// completion order. Nothing is collected in bulk, because a whole-graph
+    /// selector can match many thousands of addrs.
     ///
     /// Under [`Discovery::KeepGoing`] a matched candidate whose spec fails is
-    /// recorded and dropped like any other skip, rather than ending the stream.
+    /// recorded and dropped like any other skip. It does not end the stream.
     pub fn query_spec<'a>(
         self: Arc<Self>,
         rs: Arc<RequestState>,
         m: &'a htmatcher::Matcher,
         discovery: Discovery,
     ) -> impl Stream<Item = anyhow::Result<Arc<EngineTargetSpec>>> + 'a {
-        // Cap in-flight spec resolutions; the engine's own semaphores gate the
-        // real work, this just bounds the orchestration set held off the stream.
+        // The engine's own semaphores limit the real work. This limits only how
+        // many resolutions are held in memory at once.
         let concurrency = crate::engine::fanout::discovery_concurrency();
         let gaps = discovery.gaps().cloned();
 
@@ -933,11 +919,11 @@ impl Engine {
             .try_filter_map(|spec| std::future::ready(Ok(spec)))
     }
 
-    /// [`Engine::query`], keeping only the targets that exist: every match is
+    /// [`Engine::query`], keeping only the targets that exist. Every match is
     /// resolved, whether a listed fact, the spec or the addr alone selected
-    /// it, and a candidate that does not resolve is dropped as
+    /// it. A candidate that does not resolve is dropped as
     /// [`Engine::confirm_match`] drops one. A candidate the walk rules out is
-    /// never resolved here, so a listed No still costs no `get`.
+    /// never resolved here, so one that a listed fact rules out costs no `get`.
     ///
     /// Yields in the walk's order (`try_buffered`), resolving as many matches
     /// at once as `heph r` confirms.
@@ -961,36 +947,35 @@ impl Engine {
     /// Whether an addr `query` yielded for `m` exists, for a caller that must
     /// not act on one that does not: `Some(addr)` if it does, `None` to drop it.
     ///
-    /// Every match is resolved but one the selection names outright
+    /// Every match is resolved, except one that the selection names
     /// ([`Matcher::names_addr`](htmatcher::Matcher::names_addr)). A provider
-    /// may list a candidate `get` declines (go lists `test` in every package,
-    /// and `build` for every variant of a library, and only `go list` knows
-    /// which of them exist), and neither a label selection nor a package
-    /// selection (`//pkg/...`) may fail on it. A named addr (`//a:x`) passes
-    /// through untouched, so a missing target asked for by name still errors
-    /// where it always did.
+    /// may list a candidate that `get` declines: go lists `test` in every
+    /// package, and `build` for every variant of a library, and only `go list`
+    /// knows which of them exist. Neither a label selection nor a package
+    /// selection (`//pkg/...`) may fail on such a candidate. A named addr
+    /// (`//a:x`) is returned without a check, so a missing target asked for by
+    /// name fails in its build.
     ///
-    /// Resolving a package selection's matches here costs nothing extra:
-    /// each survivor is built by this request, and its spec is memoized.
+    /// Resolving a package selection's matches here costs nothing extra: this
+    /// request builds each target that stays, and its spec is memoized.
     ///
-    /// Only a not-found naming *this* addr drops it (see
-    /// [`skip_unresolvable`]): one naming a dependency is a real missing
-    /// dependency and fails. A match the addr decides is selected whatever
-    /// else its spec does, so any other failure is left to its build. A match
-    /// selected on what its spec says drops what the walk's serial arm drops
-    /// for the same candidate — a cycle back through it, and under
+    /// Only a not-found that names *this* addr drops it (see
+    /// [`skip_unresolvable`]). One that names a dependency is a real missing
+    /// dependency and fails. A match that the addr decides is selected whatever
+    /// else its spec does, so any other failure is left to its build. For a
+    /// match that its spec decides, this drops what the walk's serial arm drops
+    /// for the same candidate: a cycle back through it, and under
     /// [`Discovery::KeepGoing`] a spec failure, recorded as a skip.
     ///
-    /// A family (I2) the matcher does not name is skipped, before anything
-    /// asks whether it is an entrypoint: on its listed `family` fact
-    /// (`listed_family`, from [`Engine::query_families`]) when known, else
-    /// on its spec's meta. A family the matcher names (`//p:t`, one of
-    /// `//a //b`, or `//p:t` under an `and` with a label filter or a
-    /// predicate only a def decides) is kept,
-    /// and its build refuses it with `FamilyUnbound` and the bind hint
-    /// rather than the selection running nothing. A spec that does not
-    /// resolve while only the family question asked for it is kept too: its
-    /// build reports the failure, as before.
+    /// A family (a target with a required param) that the matcher does not name
+    /// is skipped, before anything asks whether it is an entrypoint. Its listed
+    /// `family` fact (`listed_family`, from [`Engine::query_families`]) decides
+    /// when known, else its spec's meta. A family that the matcher names is
+    /// kept: `//p:t`, one of `//a //b`, or `//p:t` under an `and` with a label
+    /// filter or a predicate only a def decides. Its build then refuses it with
+    /// `FamilyUnbound` and the bind hint; otherwise the selection would run
+    /// nothing. A spec that does not resolve while only the family question
+    /// asked for it is kept too, and its build reports the failure.
     pub(crate) async fn confirm_match(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -1017,10 +1002,9 @@ impl Engine {
             });
         }
         // Selected by its addr, so selected whatever its spec says: the only
-        // question is whether it exists. Any other failure is the target's own
-        // and its build reports it (per target, under `--no-fail-fast`), as it
-        // did before this check; the spec is memoized, so it is not resolved
-        // twice.
+        // question is whether it exists. Any other failure is the target's own,
+        // and its build reports it (per target, under `--no-fail-fast`). The
+        // spec is memoized, so it is not resolved twice.
         Ok(
             match skip_unresolvable(&addr, self.get_spec(rs, &addr).await) {
                 Ok(None) => {
@@ -1045,13 +1029,14 @@ impl Engine {
     }
 
     /// A def walk's `get_def`: `None` for a candidate that does not resolve
-    /// standalone ([`skip_unresolvable`]) and for a family (I2), which has no
-    /// def to walk — `get_def` would refuse it with `FamilyUnbound`, and a
-    /// walk over a selection is no request to bind one. `heph validate`'s
-    /// link check and the codegen walks resolve defs through this.
+    /// standalone ([`skip_unresolvable`]) and for a family (a target with a
+    /// required param). A family has no def to walk: `get_def` would refuse it
+    /// with `FamilyUnbound`, and a walk over a selection does not ask to bind
+    /// one. `heph validate`'s link check and the codegen walks resolve defs
+    /// through this.
     ///
-    /// A spec that fails to resolve is left to `get_def`, so the error a
-    /// walk reports is the one it reported before families existed.
+    /// A spec that fails to resolve is left to `get_def`, so the walk reports
+    /// the error of `get_def`.
     pub async fn walk_def(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -1100,9 +1085,9 @@ impl Engine {
 }
 
 impl Engine {
-    /// Record one package's listings reconciled by a walk: the witness a
-    /// test reads through [`Engine::listing_merges`]. Nothing outside the
-    /// test build.
+    /// Count one package whose listings a walk reconciled. A test reads the
+    /// count through [`Engine::listing_merges`]. Does nothing outside the test
+    /// build.
     #[cfg_attr(
         not(any(test, feature = "test-support")),
         expect(clippy::unused_self, reason = "counts only in the test build")
@@ -1128,7 +1113,8 @@ impl Engine {
     }
 }
 
-/// Silent to the user by design; here for "why wasn't X selected?".
+/// The user sees nothing of this drop, on purpose. The debug log answers "why
+/// wasn't X selected?".
 fn dropped_unresolved(addr: &Addr) {
     tracing::debug!(
         addr = %addr.format(),
@@ -1143,35 +1129,35 @@ pub(crate) enum Confirmed {
     Selected(Addr),
     /// Never there: dropped silently.
     Dropped,
-    /// A family the selection skips (I2), counted in its summary.
+    /// A family the selection skips, counted in its summary.
     Family(Addr),
 }
 
 /// Drop a [`Engine::query`] candidate that cannot be resolved standalone.
 ///
-/// A provider's `list` is a **candidate** set, not a target list: it may
-/// advertise an addr `get` declines — go's per-package target set, for one, is
-/// only known once `go list` has run, so `list` emits the superset and `get`
-/// narrows it. A walk over query results must expect that and skip such a
-/// candidate rather than fail: it is not a broken target, it is a target that
-/// was never there.
+/// A provider's `list` is a **candidate** set, not a target list: it may list
+/// an addr that `get` declines. For example, go knows the targets of a package
+/// only once `go list` has run, so `list` emits a superset and `get` narrows it.
+/// A walk over query results must skip such a candidate and not fail on it. The
+/// target is not broken: it was never there.
 ///
 /// Only a `TargetNotFound` naming **this same addr** counts. One naming a
-/// *different* addr came from resolving a dependency of this target — a real
-/// missing dependency, which still propagates.
+/// *different* addr comes from resolving a dependency of this target. That is a
+/// real missing dependency, and it propagates.
 ///
-/// So does a refusal of **this same addr's** args
-/// ([`ParamError::UndeclaredArg`](crate::engine::params::ParamError::UndeclaredArg)):
-/// the target that answers the name takes no such arg, so the address is
-/// not a target either. That is a provider listing a name under args (go's
-/// `build@v=…`) that another provider's target answers first. Named outright
-/// it is never dropped here ([`Engine::confirm_match`]), and its build
-/// reports the refusal; `heph validate` reports the listing
+/// A refusal of **this same addr's** args
+/// ([`ParamError::UndeclaredArg`](crate::engine::params::ParamError::UndeclaredArg))
+/// drops the candidate too. The target that answers the name takes no such arg,
+/// so the address is not a target either. This happens when a provider lists a
+/// name under args (go's `build@v=…`) that another provider's target answers
+/// first. An addr that the selection names is never dropped here
+/// ([`Engine::confirm_match`]), and its build reports the refusal.
+/// `heph validate` reports the listing
 /// ([`ListedFactMismatch::ArgsRefused`](crate::engine::listed::ListedFactMismatch::ArgsRefused)).
 ///
-/// [`Engine::query_spec`] applies this already; call it directly only where the
-/// resolution isn't stream-shaped (a `join_all_failable` fan-out that must
-/// report every failure, or a def-tier walk):
+/// [`Engine::query_spec`] applies this already. Call it directly only where the
+/// resolution is not a stream: a `join_all_failable` fan-out that must report
+/// every failure, or a walk that resolves defs.
 ///
 /// ```ignore
 /// let Some(def) = skip_unresolvable(&addr, engine.get_def(rs, &addr).await)? else {
@@ -1235,9 +1221,9 @@ mod tests {
             out
         }
 
-        /// C19–C21: whatever order the providers and their listings come in,
-        /// each addr merges to the same facts — known only where every listing
-        /// that could describe it knows the field and they agree — and
+        /// Whatever order the providers and their listings come in, each addr
+        /// merges to the same facts. A field is known only where every listing
+        /// that could describe the addr knows it and they agree.
         /// `reconcile_by_name` neither reorders nor drops a candidate.
         ///
         /// Provider 0 is go-like (`test@v=…`, a bare `build` group and a
@@ -1268,7 +1254,7 @@ mod tests {
                     ListedFacts::default().with_labels(["test"])
                 }
                 "//p:lib" => fact(&[], "go_compile"),
-                // One provider's own targets do not blur into one another.
+                // One provider's own targets are not merged with one another.
                 "//p:build" => fact(&[], "group"),
                 "//p:build@v=1" => fact(&[], "bash"),
                 _ => unknown.clone(),
@@ -1294,9 +1280,9 @@ mod tests {
             }
         }
 
-        /// C31: one provider listing one addr twice, differently, is unknown;
-        /// twice the same way is that value. The selection view keeps one
-        /// candidate per addr.
+        /// When one provider lists one addr twice with different facts, the
+        /// facts are unknown. Listed twice the same way, they are that value.
+        /// The selection view keeps one candidate per addr.
         #[test]
         fn duplicate_listing_with_different_facts_is_unknown() {
             let a = ListedFacts::default().with_labels(["test"]);
@@ -1316,9 +1302,10 @@ mod tests {
             );
         }
 
-        /// The rule `reconcile_by_name` implements, stated pairwise: a
-        /// candidate agrees with every listing of its name that is either of
-        /// its own addr, or by a lister that does not list its addr exactly.
+        /// The rule of `reconcile_by_name`, applied pair by pair. A candidate's
+        /// facts are what it and each of these listings of its name agree on:
+        /// those of its own addr, and those by a lister that does not list its
+        /// addr exactly.
         fn reconcile_pairwise(cs: &[Candidate]) -> Vec<ListedFacts> {
             let exact: FxHashSet<(usize, &Addr)> = cs.iter().map(|c| (c.lister, &c.addr)).collect();
             cs.iter()
@@ -1377,7 +1364,8 @@ mod tests {
             assert_eq!(facts_of("//p:t@v=2"), Some(fact("exec")));
             // Both list it exactly and disagree on the driver.
             assert_eq!(facts_of("//p:t@v=10"), Some(labels_only.clone()));
-            // Provider 1 lists the name only otherwise: all of its listings count.
+            // Provider 1 lists the name only with other args, so all of its
+            // listings count.
             assert_eq!(facts_of("//p:t@v=1"), Some(labels_only.clone()));
             assert_eq!(facts_of("//p:t"), Some(labels_only));
             // Another name is untouched by this one.
@@ -1409,9 +1397,9 @@ mod tests {
         Ok(Arc::new(engine))
     }
 
-    /// A provider that lists one addr per package and can `get` none of them —
-    /// the shape every real provider has some corner of (go's `list` is a
-    /// candidate set narrowed at `get` time by what `go list` reports).
+    /// A provider that lists one addr per package and can `get` none of them.
+    /// Real providers do this for some addrs: go's `list` is a candidate set
+    /// that `get` narrows by what `go list` reports.
     struct PhantomLister;
 
     impl crate::engine::provider::Provider for PhantomLister {
@@ -1484,11 +1472,11 @@ mod tests {
         }
     }
 
-    /// `list` is a candidate set: a provider may advertise an addr no provider
-    /// can resolve. `query_spec` is where that gets absorbed — one phantom
-    /// sibling must not take a whole-graph walk down with `target not found`,
-    /// and every consumer that resolves query results (`labels`, `validate`,
-    /// `revdeps`, the gitignore walk) leans on it.
+    /// `list` is a candidate set: a provider may list an addr that no provider
+    /// can resolve. `query_spec` drops such an addr. Without this, one of them
+    /// fails a whole-graph walk with `target not found`, in every consumer that
+    /// resolves query results (`labels`, `validate`, `revdeps`, the gitignore
+    /// walk).
     #[tokio::test]
     async fn query_spec_skips_candidates_that_cannot_be_resolved() -> anyhow::Result<()> {
         let root = tempdir()?;
@@ -1835,7 +1823,8 @@ mod tests {
     }
 
     /// A provider over a fixed package set that records every package `list`
-    /// was actually asked for — the cost a scoped query must not pay.
+    /// is asked for. A scoped query must not pay for a package outside its
+    /// scope.
     struct ListSpy {
         pkgs: Vec<&'static str>,
         listed: Arc<std::sync::Mutex<Vec<String>>>,
@@ -1962,8 +1951,9 @@ mod tests {
     #[tokio::test]
     async fn scoped_query_does_not_list_packages_outside_its_scope() -> anyhow::Result<()> {
         // `label(lint) && //foo/...`: the label arm can never prune, but the
-        // package arm must keep `list` (a whole-package Starlark evaluation
-        // for the buildfile provider) off every package outside `foo`.
+        // package arm must prevent a `list` of any package outside `foo`. For
+        // the buildfile provider, `list` is a Starlark evaluation of the whole
+        // package.
         let listed = listed_packages_for(Matcher::And(vec![
             Matcher::Label("lint".to_string()),
             Matcher::PackagePrefix(PkgBuf::from("foo")),
@@ -1971,7 +1961,7 @@ mod tests {
         .await?;
         assert_eq!(listed, vec!["foo".to_string(), "foo/deep".to_string()]);
 
-        // Arm order must not change what gets paid for.
+        // The order of the arms must not change which packages are listed.
         let flipped = listed_packages_for(Matcher::And(vec![
             Matcher::PackagePrefix(PkgBuf::from("foo")),
             Matcher::Label("lint".to_string()),
@@ -1995,7 +1985,7 @@ mod tests {
 
     #[tokio::test]
     async fn unprunable_matcher_still_scans_everything() -> anyhow::Result<()> {
-        // A bare label has no package information — pruning must not invent any.
+        // A bare label has no package information, so nothing may be pruned.
         // The always-on built-in `fs` provider contributes `@heph/fs`, and every
         // provider is listed for every surviving package.
         let listed = listed_packages_for(Matcher::Label("lint".to_string())).await?;
@@ -2150,13 +2140,12 @@ mod tests {
         Ok((Arc::new(engine), root))
     }
 
-    /// Discovery is the producer for the whole pipeline and used to be strictly
-    /// serial — `for pkg { probe; for provider { list } }` — so a workspace's
-    /// wall-clock discovery time was the *sum* of every package's evaluation.
+    /// The whole pipeline waits for discovery. Without this overlap, the
+    /// discovery time of a workspace is the *sum* of every package's evaluation.
     ///
-    /// The assertion is on observed concurrency, not only elapsed time: a serial
-    /// loop peaks at one in-flight `list` on any machine, so this cannot pass
-    /// against it however fast or slow the host is.
+    /// The test asserts the observed concurrency, not only the elapsed time. A
+    /// serial loop peaks at one in-flight `list` on any machine, so it fails this
+    /// test however fast or slow the host is.
     #[tokio::test]
     async fn query_overlaps_per_package_listing() -> anyhow::Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -2189,21 +2178,19 @@ mod tests {
 
         let k = crate::engine::fanout::discovery_concurrency();
         let peak = peak.load(SeqCst);
-        // A serial `for pkg { … list.await … }` peaks at exactly one in-flight
-        // `list`, on every machine — that is what this cannot pass against.
-        // Not asserted as an equality: `min(N, K)` only holds if the runtime
-        // polls all K before the first sleep expires, which a descheduled
-        // worker on a loaded runner can break. The exact cap is asserted in
-        // `query_keeps_at_most_k_packages_in_flight`, where it is the point.
+        // This is not an equality: the peak is `min(N, K)` only if the runtime
+        // polls all K before the first sleep expires, and a descheduled worker
+        // on a loaded runner can prevent that.
+        // `query_keeps_at_most_k_packages_in_flight` asserts the exact cap.
         assert!(peak > 1, "package listings must overlap; serial peaks at 1");
         assert!(
             peak <= k,
             "in-flight listings must stay within K={k}, saw {peak}"
         );
-        // Wall clock, derived from the actual K rather than a fixed fraction:
-        // the serial cost is `N * delay`, the overlapped cost about
-        // `ceil(N/K) * delay`. Allowing 2x that still fails against serial for
-        // every K >= 2, which is the floor `discovery_concurrency()` can return.
+        // The time limit comes from the actual K, not from a fixed fraction. The
+        // serial cost is `N * delay`, the overlapped cost about
+        // `ceil(N/K) * delay`. A limit of 2x that still fails a serial loop for
+        // every K >= 2, the lowest value `discovery_concurrency()` can return.
         let waves = N.div_ceil(k.max(1)) as u32;
         assert!(
             elapsed < delay * waves * 2,
@@ -2214,10 +2201,10 @@ mod tests {
         Ok(())
     }
 
-    /// The in-flight *cap* is the memory half of the change — what keeps a
-    /// 20k-package workspace from holding 20k live package futures. The test
-    /// above cannot see it, because `K >= N` on most dev machines. Here N is a
-    /// multiple of K, so the bound is the thing being measured.
+    /// The in-flight *cap* limits memory: without it, a 20k-package workspace
+    /// holds 20k live package futures. The test above cannot see the cap,
+    /// because `K >= N` on most dev machines. Here N is a multiple of K, so this
+    /// test measures the cap.
     #[tokio::test]
     async fn query_keeps_at_most_k_packages_in_flight() -> anyhow::Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
@@ -2254,15 +2241,14 @@ mod tests {
         Ok(())
     }
 
-    /// The addr sequence `query` emits is a build input: it carries through
-    /// `pluginquery`'s `deps` into `plugingroup`, which folds `deps` in order
-    /// into its def hash. Overlapping the packages must therefore keep the
-    /// *submission* order (`buffered`) and never adopt completion order
-    /// (`buffer_unordered`), or a query group's identity becomes a function of
-    /// which BUILD file the scheduler happened to finish first.
+    /// `heph query` prints the addrs in the order `query` emits them, and
+    /// `Engine::result` admits targets in it. The packages overlap, but the walk
+    /// must emit them in *submission* order (`buffered`) and never in completion
+    /// order (`buffer_unordered`). Otherwise the order would depend on which
+    /// BUILD file finished first.
     ///
-    /// The delays here invert completion order relative to package order, so a
-    /// `buffer_unordered` implementation returns the exact reverse.
+    /// The delays here make the packages complete in the reverse of their order,
+    /// so a `buffer_unordered` implementation returns the exact reverse.
     #[tokio::test]
     async fn query_emits_packages_in_listing_order_not_completion_order() -> anyhow::Result<()> {
         use std::sync::atomic::AtomicUsize;
@@ -2353,9 +2339,9 @@ mod tests {
                 let provider = pluginstatictarget::Provider::new(healthy)?;
                 engine.register_provider(move |_| Box::new(provider))?;
             }
-            // These tests are about the walk's resolving arm — a candidate whose
-            // spec or def fails while the matcher needs it. A label decides from
-            // the listing without resolving, so the faulty provider lists none.
+            // These tests cover the walk's resolving arm: a candidate whose spec
+            // or def fails while the matcher needs it. A listed label decides
+            // without resolving, so the faulty provider lists no facts.
             let faults = Faults {
                 facts_unknown: true,
                 ..faults
@@ -2432,10 +2418,10 @@ mod tests {
             Ok(())
         }
 
-        /// `Complete` keeps today's answer — the first error fails the walk —
-        /// and, from the label-check arm too, joins the package tasks already
-        /// running before it returns, so none outlives the walk holding the
-        /// request.
+        /// Under `Complete`, the first error fails the walk. From the
+        /// label-check arm too, the walk joins the package tasks already running
+        /// before it returns. Otherwise a task would outlive the walk and hold
+        /// the request.
         #[tokio::test]
         async fn complete_mode_fails_on_the_first_error_and_drains() -> anyhow::Result<()> {
             let (engine, _root) = faulty_engine(
@@ -2549,9 +2535,10 @@ mod tests {
             Ok(())
         }
 
-        /// `heph validate`'s listed-facts check and its walks share one sink:
-        /// a package whose probe fails is the probe skip the walk records,
-        /// once, never also a listing skip (EVAL-11's "2 skipped").
+        /// `heph validate`'s listed-facts check and its walks share one sink. A
+        /// package whose probe fails is recorded once, as the walk's probe skip,
+        /// and never also as a listing skip. Otherwise one broken package counts
+        /// as "2 skipped".
         #[tokio::test]
         async fn listed_facts_skip_a_failed_probe_as_the_walk_does() -> anyhow::Result<()> {
             let (engine, _root) = faulty_engine(
@@ -2597,16 +2584,16 @@ mod tests {
                 groups(&gaps.report()),
                 [g(Stage::Packages, "faulty", 1, &["all packages"])]
             );
-            // `Engine::packages` itself never answers short: it reads the same
-            // memoized cell and still fails, so `states_under` cannot hash a
-            // partial package set.
+            // `Engine::packages` itself never returns a partial list: it reads
+            // the same memoized cell and still fails. So `states_under` cannot
+            // answer from a partial package set, and no def hash can hold one.
             let rs = engine.new_state();
             assert!(engine.packages(&m, &rs).await.is_err());
             Ok(())
         }
 
-        /// Point 6: `//...` decides every candidate from its address, so the
-        /// walk itself resolves no spec — `query_spec` does, after the match.
+        /// `//...` decides every candidate from its address, so the walk itself
+        /// resolves no spec. `query_spec` does, after the match.
         #[tokio::test]
         async fn query_spec_keeps_going_past_a_matched_candidate_whose_spec_fails()
         -> anyhow::Result<()> {
@@ -2640,10 +2627,11 @@ mod tests {
         }
 
         /// A call cancelled with two dependencies in flight fails with a
-        /// `MultiError` the typed downcast does not look inside; the request
-        /// token says what it is. At every stage that can record a skip, it
-        /// ends the walk instead, unrecorded — otherwise Ctrl-C would turn into
-        /// thousands of skips and an "incomplete selection".
+        /// `MultiError` that the typed downcast does not look inside, so the
+        /// request token tells that it is a cancellation. At every stage that
+        /// can record a skip, a cancellation ends the walk and is not recorded.
+        /// Otherwise Ctrl-C would give thousands of skips and an "incomplete
+        /// selection".
         #[tokio::test]
         async fn cancellation_is_never_recorded() -> anyhow::Result<()> {
             for (stage, at) in [
@@ -2685,9 +2673,9 @@ mod tests {
             Ok(())
         }
 
-        /// The sixth point: a candidate whose spec resolves but whose def does
-        /// not, under a matcher that needs the def (`tree_output()`). Grouped
-        /// under the provider that produced the spec.
+        /// A candidate whose spec resolves but whose def does not, under a
+        /// matcher that needs the def (`tree_output()`), is skipped. The skip is
+        /// grouped under the provider that produced the spec.
         #[tokio::test]
         async fn keep_going_skips_a_candidate_whose_def_fails() -> anyhow::Result<()> {
             let codegen = |name: &str, driver: &str| pluginstatictarget::Target {
@@ -2759,7 +2747,7 @@ mod tests {
         }
 
         /// `probe_segments` probes a package's ancestors, so one broken
-        /// `a/BUILD` takes every package under `a` with it — each counted once.
+        /// `a/BUILD` skips every package under `a`. Each is counted once.
         #[tokio::test]
         async fn an_ancestor_probe_failure_skips_every_package_under_it() -> anyhow::Result<()> {
             let (engine, _root) = faulty_engine(
@@ -2833,9 +2821,9 @@ mod tests {
             Ok(())
         }
 
-        /// `heph validate` runs several walks on one request into one sink: a
-        /// candidate every walk fails on counts once, and the report is the
-        /// same however the runs went.
+        /// `heph validate` runs several walks on one request into one sink. A
+        /// candidate that every walk fails on counts once, and the report does
+        /// not depend on the order of the walks.
         #[tokio::test]
         async fn three_walks_report_each_skip_once_and_deterministically() -> anyhow::Result<()> {
             let mut reports = Vec::new();
@@ -2879,13 +2867,13 @@ mod tests {
         }
     }
 
-    /// A listed candidate whose target refuses its args (a target that
-    /// declares no params, under a name another provider lists with args) is
-    /// skipped by every selection, as one nobody answers is: on the listed
-    /// facts (the static provider's), on the spec (a provider listing none),
-    /// and by `query_spec`. Named outright, it is selected, and resolving it
-    /// is the refusal. `heph validate` reports the listing, with facts or
-    /// without.
+    /// A target can declare no params under a name that another provider lists
+    /// with args. The target refuses those args, so every selection skips the
+    /// listed candidate, like one that no provider answers. This holds when the
+    /// listed facts decide (the static provider's), when the spec decides (a
+    /// provider that lists no facts), and for `query_spec`. An addr that the
+    /// selection names is selected, and resolving it gives the refusal.
+    /// `heph validate` reports the listing, with facts or without.
     #[tokio::test]
     async fn listed_candidate_refused_by_args_is_skipped() -> anyhow::Result<()> {
         use crate::engine::fault_provider::{FaultProvider, Faults};

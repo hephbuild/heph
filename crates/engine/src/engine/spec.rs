@@ -3,18 +3,17 @@ use serde::{Serialize, Serializer};
 use std::ops::Deref;
 use std::sync::Arc;
 
-/// Engine-owned wrapper around `provider::TargetSpec`. The provider trait yields
-/// a `TargetSpec` it built itself; the engine stamps additional bookkeeping it
-/// alone controls (currently the producing provider's name, used to skip that
-/// provider when resolving the spec's query inputs).
+/// A provider's `TargetSpec`, with what only the engine records about it: the
+/// spec's `meta`, and the name of the provider that returned it. The engine
+/// skips that provider when it resolves the spec's query inputs.
 ///
-/// `Deref` to `TargetSpec` so existing callsites that read `spec.driver`,
-/// `spec.config`, `spec.addr`, etc. keep working unchanged.
+/// Derefs to `TargetSpec`, so a caller reads `spec.driver` or `spec.addr`
+/// directly.
 pub struct EngineTargetSpec {
     pub spec: Arc<TargetSpec>,
     /// The provider's `GetResponse::meta`, memoized beside the spec and never
-    /// handed to a driver (I1). Not serialized: the spec dump stays what a
-    /// driver sees.
+    /// handed to a driver. Not serialized: the spec dump shows what a driver
+    /// sees.
     pub meta: Option<Arc<hplugin::provider::TargetMeta>>,
     /// Name of the provider that returned `spec` from `Provider::get`. Empty if
     /// the spec was constructed without going through a registered provider

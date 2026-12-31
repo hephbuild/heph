@@ -1,12 +1,12 @@
-//! Remote cache backends the registered plugins provide, by URI scheme (D16).
+//! Remote cache backends the registered plugins provide, by URI scheme.
 //!
 //! A plugin's [`CacheBackendFactory`] declares the schemes it serves; each
 //! scheme belongs to exactly one plugin. Core keeps its own schemes
 //! ([`CORE_SCHEMES`]) and refuses a plugin that claims one. The engine knows no
 //! backend by name: a scheme no plugin declares is [`MissingCacheBackend`] at
-//! startup (D23), whatever the scheme is.
+//! startup, whatever the scheme is.
 //!
-//! A backend also declares the `https://` hosts its store answers on (G9);
+//! A backend also declares the `https://` hosts its store answers on;
 //! an `https://` cache on one of them is refused as [`CloudHostUri`], with
 //! the URI the backend writes it as. The engine knows no such host itself:
 //! with the plugin absent, the URI is a plain HTTP cache.
@@ -224,7 +224,7 @@ impl std::fmt::Display for DuplicateBackendScheme {
 
 impl std::error::Error for DuplicateBackendScheme {}
 
-/// A configured remote cache whose scheme no registered plugin provides (D23).
+/// A configured remote cache whose scheme no registered plugin provides.
 /// Raised when the engine starts, never at config parse.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MissingCacheBackend {
@@ -293,7 +293,7 @@ impl MissingCacheBackend {
 }
 
 /// What building the remote caches does with a [`MissingCacheBackend`]. The
-/// command that builds the engine chooses (D23).
+/// command that builds the engine chooses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MissingBackend {
     /// Refuse to start: every command that builds, runs or fetches.
@@ -417,10 +417,10 @@ impl CacheBackendRegistry {
     }
 
     /// The refusal of the `https://` cache `uri` when a registered backend
-    /// claims its host: the backend whose claimed suffix is longest says
-    /// what the URI is written as, of two with one suffix the loaded plugin's. `None` for a host no backend claims, a
-    /// plain HTTP cache — whatever store answers there, when its plugin is
-    /// not configured.
+    /// claims its host. The backend whose claimed suffix is longest says what
+    /// the URI is written as; of two with the same suffix, the loaded plugin's
+    /// does. `None` for a host no backend claims, which is a plain HTTP cache.
+    /// The host of a store whose plugin is not configured is one of these.
     pub(crate) fn claim_https(&self, uri: &str, url: &url::Url) -> Option<CloudHostUri> {
         if url.scheme() != "https" {
             return None;
@@ -460,9 +460,9 @@ pub(crate) struct RemoteCacheSlot {
     home: PathBuf,
     allow_http: bool,
     pub(crate) cache_backends: CacheBackendRegistry,
-    /// Every registered material kind, which a cache's credential is
-    /// checked against (I14). Kept in step with the presenters' as plugins
-    /// register.
+    /// Every registered material kind. A cache with a credential is refused
+    /// when its backend accepts a kind that is not one of these. Kept in step
+    /// with the presenters' as plugins register.
     pub(crate) kinds: Vec<MaterialKindDecl>,
 }
 
@@ -964,7 +964,7 @@ pub(crate) mod tests {
         assert!(build(&anonymous, &[]).is_ok());
     }
 
-    /// G9: an `https://` cache on a host a backend claims is refused at
+    /// An `https://` cache on a host a backend claims is refused at
     /// startup, typed, with the URI and options that backend writes it as.
     #[test]
     fn a_claimed_https_host_is_refused_with_the_backends_rewrite() {

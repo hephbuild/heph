@@ -1,4 +1,5 @@
-//! The host seam, through fake hosts a test builtin registers (I14, I23).
+//! How the engine uses plugin hosts, tested with fake hosts that a test builtin
+//! registers.
 
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -538,8 +539,9 @@ fn only_unknown_kinds_load_as_an_empty_plugin() {
     assert_eq!(calls[0].plugin, "y");
 }
 
-/// Neither a kind that this heph does not know nor one that is off on the
-/// connection is missed. Of those that are on, every one that differs is named.
+/// A kind that this heph does not know, or that is off on the connection, is not
+/// reported as missing. Of the kinds that are on, every one that differs is
+/// named.
 #[test]
 fn kinds_compared_over_on() {
     use ComponentKind::Hooks;
@@ -614,8 +616,8 @@ fn returned_parts_exact_both_ways() {
     assert!(!f.registered("x"));
 }
 
-/// The credential and cache-backend kinds are held to their entries exactly
-/// as the others: returned and unlisted is refused, listed and not returned
+/// The credential and cache-backend kinds must match their entries exactly, as
+/// the others must: returned and unlisted is refused, listed and not returned
 /// is refused, listed and returned loads.
 #[test]
 fn returned_parts_exact_both_ways_credential_and_cache_kinds() {
@@ -746,8 +748,8 @@ fn a_checked_plugin_claims_its_names_and_leaves_none_behind() {
     assert!(f.engine.remote_caches.cache_backends.get("fake").is_none());
 }
 
-/// All or nothing, also for a plugin that comes once the exec runners were given
-/// away and those of the functions were not.
+/// A plugin is registered entirely or not at all, also when it comes after the
+/// exec runners were handed out but before the functions were.
 #[test]
 fn a_plugin_that_is_too_late_leaves_nothing_behind() {
     use ComponentKind::Runners;
@@ -762,7 +764,7 @@ fn a_plugin_that_is_too_late_leaves_nothing_behind() {
         assert_eq!(err, why);
         drop(given_away);
         assert!(!f.registered("x"));
-        // So there is nothing in its way now.
+        // The refused plugin left nothing, so the same name registers.
         let again = f
             .engine
             .register_plugin("x", |_| Ok(parts(&[Functions, Runners], None)));
@@ -790,8 +792,8 @@ fn a_host_has_a_local_name() {
     }
 }
 
-/// A plugin from a manifest is a loaded one, whatever host runs it, and what
-/// it may not claim a builtin may.
+/// A plugin from a manifest counts as a loaded one, whatever host runs it. It
+/// may not claim a name that is heph's, but a builtin may.
 #[test]
 fn a_manifest_plugin_may_not_claim_a_name_of_hephs() {
     let backend = || {
@@ -833,7 +835,7 @@ fn instantiate_error_context() {
     );
 }
 
-/// Two entries on one host: one `instantiate`, holding both kinds (I23).
+/// Two entries on one host: one `instantiate`, holding both kinds.
 #[test]
 fn host_runs_once_per_plugin() {
     let h = FakeHost::echo("a.s", &[Drivers, Functions]);
@@ -857,7 +859,7 @@ fn host_runs_once_per_plugin() {
 }
 
 /// Host A returns a kind its entries don't give it, though host B's do; host
-/// B returns none of its kind. Both refused, nothing registered (I14).
+/// B returns none of its kind. Both are refused, and nothing is registered.
 #[test]
 fn per_host_exact_kinds() {
     let entries = json!({
@@ -897,7 +899,8 @@ fn per_host_exact_kinds() {
 }
 
 /// Host A succeeds, host B fails: nothing of the plugin is visible, and the
-/// error names B. Both failing: name order decides, every run (I23).
+/// error names B. When both fail, name order decides which one is reported, so
+/// every run reports the same one.
 #[test]
 fn second_host_failure_registers_nothing() {
     let fails = |msg: &'static str| -> Returns { Box::new(move |_| anyhow::bail!(msg)) };
@@ -1099,7 +1102,7 @@ fn host_order_bytewise() {
 }
 
 /// Plain-path entries run on the top-level host, object entries on their
-/// own; each host receives exactly its entries (D42, I23).
+/// own. Each host receives exactly its entries.
 #[test]
 fn entry_host_default_and_override() {
     let a = FakeHost::echo("a.s", &[Providers, Drivers, Functions]);

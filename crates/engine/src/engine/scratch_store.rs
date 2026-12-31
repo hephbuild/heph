@@ -1,26 +1,24 @@
 //! Inspecting and reclaiming the scratch store.
 //!
 //! The store is `<home>/scratch/<slot>/<scope>/head`, plus a small `slot.meta`
-//! per slot recording which declaration produced it. Everything here is about
-//! answering "what is in there and what can go", which is a different question
-//! from resolving and locking a slot for a build (`scratch.rs`).
+//! per slot recording which declaration produced it. This module lists what the
+//! store holds and removes it. `scratch.rs` resolves and locks a slot for a
+//! build.
 //!
 //! # Why a meta file
 //!
-//! A slot id is a hash, so without one, `heph tool scratch ls` could only print
-//! hashes — or would have to resolve the whole graph to map them back. Writing 100
-//! bytes once per slot buys a listing that works with no BUILD files read at all,
-//! which is the same property `heph tool clean` has for addr-only matchers and for
-//! the same reason: a cache should stay inspectable when the targets that made it
-//! have been deleted.
+//! A slot id is a hash. Without a meta file, `heph tool scratch ls` could print
+//! only hashes, or would have to resolve the whole graph to map them back. With
+//! it, the listing reads no BUILD files, so a cache stays inspectable after the
+//! targets that made it are deleted. `heph tool clean` has the same property for
+//! addr-only matchers.
 //!
 //! # Nothing bounds a slot but this
 //!
-//! There is no `hashin` to age out and no `cache.history` to trim against — a
-//! scratch is mutable state keyed by a declaration, so it grows until something
-//! removes it. That makes eviction a requirement rather than a nicety, and it is
-//! why the sweep is wired into `heph tool gc` rather than living behind a flag
-//! nobody sets.
+//! A scratch is mutable state keyed by a declaration. It has no `hashin` to age
+//! out and no `cache.history` to trim against, so it grows until something
+//! removes it. That is why `heph tool gc` always runs the sweep, with no flag to
+//! enable it.
 
 use crate::engine::Engine;
 use anyhow::Context as _;
@@ -29,8 +27,8 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 /// On-disk format version for [`SlotMeta`]. A slot whose meta does not
-/// deserialize is reported as unknown rather than failing the command — it is a
-/// cache, and a listing that dies on one bad file is worse than one that says so.
+/// deserialize is reported as unknown: one bad file must not fail the whole
+/// listing.
 const SLOT_META_FORMAT: u32 = 1;
 
 const SLOT_META_FILE: &str = "slot.meta";
@@ -39,10 +37,9 @@ const SLOT_META_FILE: &str = "slot.meta";
 /// describe itself.
 #[derive(Debug, Clone, PartialEq, Eq, BorshSerialize, BorshDeserialize)]
 pub struct SlotMeta {
-    /// On-disk format. Set by [`SlotMeta::new`] — never write it by hand: both
-    /// production call sites once hardcoded it, so bumping the constant would
-    /// make them write a meta nothing can read back, and the slot would list as
-    /// an orphan. A constructor is the only place this number belongs.
+    /// On-disk format. Only [`SlotMeta::new`] sets it. A caller that hardcodes
+    /// the number writes a meta that nothing can read back once the constant
+    /// changes, and the slot then lists as an orphan.
     pub format: u32,
     /// The declaring target, formatted (`//build:gocache`).
     pub addr: String,
@@ -84,23 +81,24 @@ impl SlotMeta {
 #[derive(Debug, Clone)]
 pub struct SlotEntry {
     pub slot: String,
-    /// `None` when the meta is missing or unreadable — an orphan from a previous
-    /// format, or a partially-created slot. Still listable, still removable.
+    /// `None` when the meta is missing or unreadable: an orphan from a previous
+    /// format, or a partially created slot. Such a slot can still be listed and
+    /// removed.
     pub meta: Option<SlotMeta>,
     /// Lineages present, by sanitized scope directory name.
     pub scopes: Vec<String>,
     /// Total bytes across every lineage.
     pub bytes: u64,
-    /// Most recent modification across every lineage — what LRU eviction orders
-    /// by. `None` if nothing could be stat'd.
+    /// Most recent modification across every lineage. LRU eviction orders by it.
+    /// `None` if nothing could be stat'd.
     pub last_used: Option<SystemTime>,
 }
 
 // ── on-disk layout ──────────────────────────────────────────────────────────
 //
-// One place derives it, because a layout spelled out at several call sites is a
-// layout that drifts: a scope sanitized here and not there puts a branch's cache
-// in two directories, and neither the store nor the sweeper would notice.
+// Only the functions below derive a path of the store. If one call site
+// sanitized a scope and another did not, a branch's cache would be in two
+// directories, and neither the store nor the sweeper would notice.
 //
 //     <home>/scratch/                     store_root
 //                   /<slot>/              slot_dir
@@ -119,9 +117,9 @@ pub fn slot_dir(home: &Path, slot: &str) -> PathBuf {
     store_root(home).join(slot)
 }
 
-/// One slot's lineage. **The only place a scope is sanitized** — a branch name
-/// like `feature/x` would otherwise nest an extra directory level, and a caller
-/// that forgot would address a different lineage than one that remembered.
+/// One slot's lineage. **The only place a scope is sanitized.** Without that, a
+/// branch name like `feature/x` would nest an extra directory level, and a
+/// caller that did not sanitize would address a different lineage.
 pub fn lineage_dir(home: &Path, slot: &str, scope: &str) -> PathBuf {
     slot_dir(home, slot).join(crate::engine::config::sanitize_scope(scope))
 }
@@ -129,13 +127,12 @@ pub fn lineage_dir(home: &Path, slot: &str, scope: &str) -> PathBuf {
 /// The directory actually mounted into a sandbox: a slot's contents, for one
 /// lineage.
 ///
-/// Scope-structured, so a branch's work stays on that branch: two scopes of one
-/// slot are two directories, and nothing a feature branch does can reach the one
-/// `master` builds from.
+/// Two scopes of one slot are two directories, so nothing a feature branch does
+/// can reach the directory `master` builds from.
 ///
-/// A level below the lineage so bookkeeping can sit beside it without ever
-/// appearing inside the cache — anything written next to `head` is heph's, and
-/// anything inside it is the tool's.
+/// `head` is one level below the lineage, so that heph's bookkeeping never
+/// appears inside the cache. What is next to `head` belongs to heph, and what is
+/// inside it belongs to the tool.
 pub fn head_dir(home: &Path, slot: &str, scope: &str) -> PathBuf {
     lineage_dir(home, slot, scope).join("head")
 }
@@ -149,25 +146,24 @@ pub fn head_meta_path(home: &Path, slot: &str, scope: &str) -> PathBuf {
 /// Root of the **audit** store: where `--no-scratch` puts its throwaway
 /// directories.
 ///
-/// Deliberately a sibling of [`store_root`], never inside it. The store walk
-/// treats every child of `store_root` as a slot, so an audit directory living
-/// there would list as an orphan slot, be swept by the GC, and be reported by
-/// `heph tool scratch ls` as if it were real state.
+/// It is a sibling of [`store_root`], never inside it. The store walk treats
+/// every child of `store_root` as a slot, so `heph tool scratch ls` would list
+/// an audit directory there as an orphan slot, and the GC would sweep it.
 ///
-/// Keyed by pid so two concurrent audits do not share a directory, and swept of
-/// abandoned pids on first use — a killed run cannot clean up after itself.
+/// Its directories are keyed by pid, so two concurrent audits do not share one.
+/// The first use removes the directories of dead pids, because a killed run
+/// cannot clean up after itself.
 pub fn audit_root(home: &Path) -> PathBuf {
     home.join("scratch-audit")
 }
 
 /// The directory one run's throwaway audit slots live under.
 ///
-/// Named `<pid>-<seq>`, not just `<pid>`. The pid is what
-/// [`sweep_dead_audit_dirs`] probes for liveness; `seq` distinguishes engines
-/// within one process, so two audits sharing a process do not share a
-/// directory. That is invisible to the CLI (one run per process) and load-
-/// bearing anywhere an engine is reused — an audit that inherited the previous
-/// audit's writes would not be a cold cache at all.
+/// Named `<pid>-<seq>`. [`sweep_dead_audit_dirs`] probes the pid for liveness.
+/// `seq` separates the engines of one process, so two audits in one process do
+/// not share a directory: an audit that inherited the writes of the previous one
+/// would not start from a cold cache. The CLI has one run per process, so there
+/// it makes no difference.
 pub fn audit_run_dir(home: &Path, pid: u32, seq: u64) -> PathBuf {
     audit_root(home).join(format!("{pid}-{seq}"))
 }
@@ -175,21 +171,20 @@ pub fn audit_run_dir(home: &Path, pid: u32, seq: u64) -> PathBuf {
 /// Remove audit directories belonging to processes that are gone, reporting
 /// what was reclaimed.
 ///
-/// An audit directory is pure garbage the moment its process ends: nothing reads
-/// it, and `--no-scratch` never reuses one. So this is unconditional — it is not
-/// eviction under a budget, it is picking up litter. A *live* pid is left alone,
-/// which is what lets two concurrent audits coexist.
+/// Nothing reads an audit directory after its process ends, and `--no-scratch`
+/// never reuses one. So the sweep takes no size or age budget. It leaves the
+/// directory of a *live* pid alone, so two concurrent audits can coexist.
 ///
-/// Best-effort and never fatal: a leftover directory costs disk, and failing a
-/// build or a `gc` over one would be worse than the disk.
+/// Best-effort and never fatal: a leftover directory costs only disk, which is
+/// no reason to fail a build or a `gc`.
 pub(crate) fn sweep_dead_audit_dirs(root: &Path) -> (usize, u64) {
     let (mut removed, mut freed) = (0usize, 0u64);
     let Ok(entries) = std::fs::read_dir(root) else {
         return (removed, freed);
     };
     for entry in entries.flatten() {
-        // `<pid>-<seq>`; the pid is the part that answers "is that run still
-        // alive?". A name that does not start with one is not ours — leave it.
+        // `<pid>-<seq>`; the pid says whether that run is still alive. A name
+        // that does not start with one is not heph's, so leave it.
         let name = entry.file_name();
         let name = name.to_string_lossy();
         let Ok(pid) = name.split('-').next().unwrap_or_default().parse::<i32>() else {
@@ -213,9 +208,9 @@ fn meta_path(home: &Path, slot: &str) -> PathBuf {
 
 /// Record what a slot came from, if it is not already recorded.
 ///
-/// Best-effort by design: this is a diagnostic, and failing a build because a
-/// descriptive file could not be written would trade a listing for a build.
-/// Idempotent, so the common (warm) path does one `exists` and stops.
+/// Best-effort: only the listing needs this file, so a failure to write it must
+/// not fail a build. Idempotent, so the common (warm) path does one `exists` and
+/// stops.
 pub fn write_slot_meta(home: &Path, slot: &str, meta: &SlotMeta) {
     let path = meta_path(home, slot);
     if path.exists() {
@@ -245,9 +240,9 @@ fn read_slot_meta(home: &Path, slot: &str) -> Option<SlotMeta> {
 
 /// Recursive size and newest mtime of a directory tree.
 ///
-/// Walks rather than caching: a size is only ever asked for by `ls`, `gc` and
-/// the per-slot cap, none of which is on a build's hot path, and a cached total
-/// would be wrong the moment a target wrote into the slot — which is constantly.
+/// The size is not cached, because a target that writes into the slot would make
+/// a cached total wrong. Only `ls`, `gc` and the per-slot cap ask for it, and
+/// none of them is on a build's hot path.
 pub(crate) fn measure(dir: &Path) -> (u64, Option<SystemTime>) {
     let (mut bytes, mut newest) = (0u64, None::<SystemTime>);
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -260,9 +255,9 @@ pub(crate) fn measure(dir: &Path) -> (u64, Option<SystemTime>) {
             bytes += b;
             newest = newest.max(t);
         } else if let Ok(md) = entry.metadata() {
-            // Symlinks contribute their own size, not their target's — a scratch
-            // may contain links out of the tree and following them would both
-            // over-count and, on a cycle, never finish.
+            // A symlink adds no bytes and is not followed. A scratch may contain
+            // links out of the tree: following them would over-count and, on a
+            // cycle, never finish.
             if !ft.is_symlink() {
                 bytes += md.len();
             }
@@ -280,7 +275,7 @@ impl Engine {
     pub fn scratch_slots(&self) -> anyhow::Result<Vec<SlotEntry>> {
         let root = store_root(&self.home);
         let Ok(dir) = std::fs::read_dir(&root) else {
-            // No store yet is not an error — it is an empty one.
+            // A store that does not exist yet is an empty one, not an error.
             return Ok(Vec::new());
         };
 
@@ -292,11 +287,9 @@ impl Engine {
             let slot = entry.file_name().to_string_lossy().into_owned();
             let slot_dir = entry.path();
 
-            // Measured per *scope*, not over the whole slot dir, so `bytes` is
-            // the cache's own footprint and not that plus heph's bookkeeping.
-            // A user asking how big a cache is does not mean `slot.meta`, and a
-            // size that silently included it would make every eviction threshold
-            // slightly wrong in a way nobody could see.
+            // Measured per *scope*, not over the whole slot dir, so `bytes`
+            // leaves out `slot.meta`. Counting it would make the reported size
+            // and every eviction threshold slightly wrong.
             let (mut scopes, mut bytes, mut last_used) = (Vec::new(), 0u64, None);
             if let Ok(inner) = std::fs::read_dir(&slot_dir) {
                 for s in inner.flatten() {
@@ -318,17 +311,16 @@ impl Engine {
                 last_used,
             });
         }
-        // Newest first: the interesting ones are the ones in use.
+        // Newest first: the slots in use are the ones a reader looks for.
         out.sort_by(|a, b| b.last_used.cmp(&a.last_used).then(a.slot.cmp(&b.slot)));
         Ok(out)
     }
 
     /// Drop slots whose declaring addr matches `addr`, or all of them when `None`.
     ///
-    /// Returns how many went and how many bytes came back. A slot with no readable
-    /// meta matches only the `None` (everything) selection — it cannot be named,
-    /// so naming must not silently miss it, and clearing everything must not
-    /// silently leave it.
+    /// Returns how many slots were removed and how many bytes that freed. A slot
+    /// with no readable meta has no addr to match, so only `None` (everything)
+    /// removes it.
     pub fn scratch_remove(&self, addr: Option<&str>) -> anyhow::Result<(usize, u64)> {
         let (mut removed, mut bytes) = (0usize, 0u64);
         for slot in self.scratch_slots()? {
@@ -351,20 +343,19 @@ impl Engine {
     /// Reclaim scratch storage: drop anything older than `max_age`, then drop
     /// least-recently-used slots until the store fits `max_bytes`.
     ///
-    /// **Whole slots, never partial trims.** heph cannot know which of a foreign
-    /// tool's entries are hot, and guessing would quietly degrade a cache while
-    /// claiming to manage it. Dropping is honest and self-correcting: the next
-    /// build repopulates what it actually needs.
+    /// **Whole slots, never partial trims.** heph cannot know which entries of
+    /// another tool's cache are in use, and a wrong guess would silently degrade
+    /// that cache. After a whole slot is dropped, the next build repopulates what
+    /// it needs.
     pub fn scratch_sweep(
         &self,
         max_bytes: Option<u64>,
         max_age: Option<std::time::Duration>,
     ) -> anyhow::Result<(usize, u64)> {
         let mut slots = self.scratch_slots()?;
-        // Audit leftovers first, and regardless of the budgets: a directory
-        // whose process is gone is litter, not a cache competing for space.
-        // Swept here as well as on the next audit's first use, because a machine
-        // that never audits again would otherwise keep them forever.
+        // Audit directories of dead processes go first, whatever the budgets:
+        // nothing reads them. The next audit's first use sweeps them too, but a
+        // machine that never audits again would otherwise keep them forever.
         let (mut removed, mut freed) = sweep_dead_audit_dirs(&audit_root(&self.home));
         let now = SystemTime::now();
 
@@ -407,19 +398,18 @@ impl Engine {
 mod tests {
     use super::*;
 
-    /// `gc` reclaims a dead audit directory, and leaves a live one alone.
+    /// `gc` reclaims a dead audit directory whatever the size and age budgets, and
+    /// leaves a live one alone.
     ///
-    /// Unconditionally, and regardless of the size and age budgets: an audit
-    /// directory whose process is gone is litter. It is also why the audit root
-    /// is a *sibling* of the store — if it lived inside, this sweep and the slot
-    /// sweep would be fighting over the same tree.
+    /// The audit root is a *sibling* of the store. Inside it, this sweep and the
+    /// slot sweep would both remove from the same tree.
     #[test]
     fn the_sweep_reclaims_dead_audit_dirs_and_spares_live_ones() {
         let tmp = tempfile::tempdir().expect("tempdir");
         let root = audit_root(tmp.path());
 
-        // pid 1 always exists; a very high pid almost certainly does not, and
-        // `kill(_, 0)` is what decides — not this number.
+        // pid 1 always exists, and a very high pid almost certainly does not.
+        // `kill(_, 0)` decides which one is alive.
         let dead = 4_000_000;
         for pid in [1u32, dead] {
             let d = audit_run_dir(tmp.path(), pid, 0).join("slot").join("head");
@@ -438,9 +428,9 @@ mod tests {
         );
     }
 
-    /// Two runs in one process get two directories, so the second audit is a
-    /// genuinely cold cache rather than an inheritance of the first one's
-    /// writes. Both still sweep on the same pid.
+    /// Two runs in one process get two directories, so the second audit starts
+    /// from a cold cache and does not see the writes of the first. The sweep
+    /// checks the same pid for both.
     #[test]
     fn two_runs_in_one_process_do_not_share_an_audit_directory() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -450,7 +440,7 @@ mod tests {
             audit_run_dir(tmp.path(), pid, 1),
         );
 
-        // …and a dead process's directories still sweep, whatever the sequence.
+        // The sweep removes a dead process's directories, whatever the sequence.
         for d in [
             audit_run_dir(tmp.path(), 4_000_000, 0),
             audit_run_dir(tmp.path(), 4_000_000, 7),
@@ -461,13 +451,7 @@ mod tests {
         assert_eq!(removed, 2, "the pid is parsed out of `<pid>-<seq>`");
     }
 
-    /// The layout, stated once so a change to it is a change to this test.
-    ///
-    /// It used to be spelled out at three call sites, two of which applied
-    /// `sanitize_scope` and one of which re-derived `<home>/scratch` on its own.
-    /// A layout duplicated like that drifts silently: a scope sanitized here and
-    /// not there puts one branch's cache in two directories, and neither the
-    /// store listing nor the sweeper would see anything wrong.
+    /// Pins the on-disk layout, so a change to it is a change to this test.
     #[test]
     fn the_layout_nests_the_way_the_store_expects() {
         let home = Path::new("/h");
@@ -488,7 +472,7 @@ mod tests {
     }
 
     /// A branch name with a `/` must not nest an extra level, and the sanitizing
-    /// must happen in exactly one place — otherwise two callers address two
+    /// must happen in exactly one place. Otherwise two callers address two
     /// different directories for one lineage.
     #[test]
     fn a_slash_in_a_scope_stays_one_component() {
@@ -497,7 +481,7 @@ mod tests {
             lineage_dir(home, "s1", "feature/x"),
             Path::new("/h/scratch/s1/feature_x")
         );
-        // And every deeper path inherits it, because they are all built from it.
+        // Every deeper path is built from it, so it is sanitized too.
         assert!(head_dir(home, "s1", "feature/x").starts_with(lineage_dir(
             home,
             "s1",
@@ -540,8 +524,8 @@ mod tests {
         assert_eq!(read_slot_meta(tmp.path(), "s2"), None);
     }
 
-    /// Writing is idempotent, so the warm path never rewrites and a slot's
-    /// recorded origin cannot drift.
+    /// The warm path never rewrites the meta, so a slot's recorded origin does
+    /// not change.
     #[test]
     fn writing_meta_twice_keeps_the_first() {
         let tmp = tempfile::tempdir().expect("tempdir");
@@ -592,8 +576,9 @@ mod tests {
         assert_eq!(by_addr["//build:gocache"].scopes, vec!["_".to_string()]);
     }
 
-    /// Every lineage of a slot counts toward it — the store is bounded per slot,
-    /// not per branch, or a developer with many branches would never hit a cap.
+    /// Every lineage of a slot counts toward its size. The store is bounded per
+    /// slot, not per branch: otherwise a developer with many branches would never
+    /// reach a cap.
     #[test]
     fn a_slots_size_spans_all_its_scopes() {
         let (engine, _tmp) = crate::engine::cache_test_support::test_engine();
@@ -624,8 +609,8 @@ mod tests {
         assert_eq!(left[0].meta.as_ref().expect("meta").addr, "//build:cargo");
     }
 
-    /// A slot whose meta is unreadable cannot be *named*, so naming must not
-    /// silently miss it — and clearing everything must not silently leave it.
+    /// A slot whose meta is unreadable has no addr to match, so a removal by addr
+    /// leaves it. Clearing everything must remove it.
     #[test]
     fn an_unnameable_slot_survives_a_named_removal_and_dies_with_the_rest() {
         let (engine, _tmp) = crate::engine::cache_test_support::test_engine();

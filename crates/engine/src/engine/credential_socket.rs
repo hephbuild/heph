@@ -1,45 +1,54 @@
-//! The credential helper's host socket (D6, D26).
+//! The host socket of the credential helper.
 //!
-//! A tool that takes a credential *helper* (a cloud CLI's credential process,
-//! a registry client's credential helpers, git `credential.helper`, a cluster
-//! config's `exec`, an executable-sourced service account) runs `heph __auth-helper` inside the target's
-//! sandbox every time it wants a credential. That helper holds no material and
-//! loads no engine or plugin: it forwards the calling tool's request here, to
-//! a Unix socket the run's engine frame opens for its consumer, and passes the
-//! answer through byte for byte. Nothing material for a helper presentation is
-//! written to disk.
+//! Some tools take a credential *helper*: a cloud CLI's credential process, a
+//! registry client's credential helpers, git `credential.helper`, a cluster
+//! config's `exec`, an executable-sourced service account. Such a tool runs
+//! `heph __auth-helper` inside the target's sandbox every time it wants a
+//! credential.
+//!
+//! That helper holds no material and loads no engine or plugin. It forwards
+//! the calling tool's request here, to a Unix socket that the run's engine
+//! frame opens for its consumer. It passes the answer through byte for byte.
+//! No material of a helper presentation is written to disk.
 //!
 //! # Lifetime
 //!
-//! One socket per consumer run that presents at least one helper credential,
-//! bound lazily by the run's [`CredentialTeardown`] and owned by it: when the
-//! run's frame lets go — the run exited, was cancelled, or was abandoned on a
-//! timeout — the accept task and every in-flight handler are aborted and the
-//! file is unlinked. Its path is short and in this user's private directory
-//! from `execrunner::session` (`sun_path` is 104 bytes on macOS, 108 on Linux;
-//! the smaller is the budget everywhere, and `$TMPDIR` is never consulted).
+//! A consumer run that presents at least one helper credential has one
+//! socket. The run's [`CredentialTeardown`] binds it lazily and owns it. When
+//! the run exits, is cancelled, or is abandoned on a timeout, the accept task
+//! and every in-flight handler are aborted and the file is unlinked.
+//!
+//! The socket's path is short, in this user's private directory from
+//! `execrunner::session`. `sun_path` is 104 bytes on macOS and 108 on Linux,
+//! so 104 is the limit everywhere. `$TMPDIR` is never used.
 //!
 //! # Who may ask
 //!
-//! The peer must run as this process's uid, and must present the token one of
-//! this socket's credentials was given, compared in constant time. A token
-//! names one credential of one consumer: another consumer's token is unknown
-//! here, since that consumer has a socket of its own.
+//! The peer must run as this process's uid. It must also present the token
+//! that one of this socket's credentials was given, which is compared in
+//! constant time. A token names one credential of one consumer. Another
+//! consumer's token is unknown here, because that consumer has its own socket.
 //!
 //! # What it answers with
 //!
-//! The current material: the credential's cache cell when it holds usable
-//! material from the same source, else what was presented, else a refresh
-//! from the source the host chose (one at a time per credential). A failed
-//! refresh is replayed to every later call until the material store changes,
-//! as `heph auth login` changes it (D37). Readers never wait on a fetch, so
-//! valid material is served while another frame fetches.
-//! A refresh starts from the resolution that produced the presented material
-//! and walks nothing: it joins or creates the command flight on that
-//! resolution's key, so one source run serves the process, and a source that
-//! only a walk can run again is refused as `RefreshCannot`. The owning
-//! presenter renders the answer (`respond`); request
-//! matching is the presenter's.
+//! The current material, which is the first of:
+//!
+//! 1. the credential's cache cell, when it holds usable material from the
+//!    same source;
+//! 2. what was presented, while it is still usable;
+//! 3. a refresh from the source the host chose, one at a time per credential.
+//!
+//! A failed refresh is replayed to every later call until the material store
+//! changes, for example by `heph auth login`. Readers never wait on a fetch,
+//! so valid material is served while another frame fetches.
+//!
+//! A refresh starts from the resolution that produced the presented material,
+//! and walks no chain. It joins or creates the command flight on that
+//! resolution's key, so one source run serves the process. A source that only
+//! a walk can run again is refused as `RefreshCannot`.
+//!
+//! The owning presenter matches the request and renders the answer
+//! (`respond`).
 //!
 //! [`CredentialTeardown`]: crate::engine::credential::CredentialTeardown
 
@@ -102,12 +111,12 @@ pub(crate) struct HelperEntry {
     component: String,
     /// Its slice of the declaration, which it matches requests against.
     config: serde_json::Value,
-    /// The run's hold on the material (R-D2): what was presented, or
-    /// adopted since; a refresh re-runs the source the host chose and no
-    /// other, and its failure is remembered on the cell (D37, R-I7).
+    /// The run's hold on the material: what was presented, or adopted since.
+    /// A refresh runs the source the host chose again, and no other. Its
+    /// failure is remembered on the cell.
     live: Arc<LiveCredential>,
-    /// A command flight's record of the refreshes its own command asked
-    /// for (A4); `None` for a consumer's run.
+    /// A command flight's record of the refreshes that its own command asked
+    /// for. `None` for a consumer's run.
     nested: Option<Arc<NestedAnswers>>,
 }
 
@@ -117,8 +126,9 @@ pub(crate) struct NewEntry {
     pub(crate) component: String,
     pub(crate) config: serde_json::Value,
     pub(crate) live: Arc<LiveCredential>,
-    /// Set when the socket is a command flight's: each answer is recorded
-    /// on the flight, so its failure can be put down to a nested refresh.
+    /// Set when the socket is a command flight's. Each answer is recorded on
+    /// the flight, so that a nested refresh can be named as the cause of its
+    /// failure.
     pub(crate) nested: Option<Arc<NestedAnswers>>,
 }
 
@@ -147,9 +157,9 @@ impl HelperSocket {
         Self::bind_at(path, host)
     }
 
-    /// Bind at `path`, replacing whatever stale file is there: the directory
-    /// is this user's and private, so a file at a name this process is about
-    /// to use is left from a process that died with the same pid.
+    /// Bind at `path`, and replace a stale file there. The directory is this
+    /// user's and private, so a file with this name was left by a dead process
+    /// that had the same pid.
     fn bind_at(path: PathBuf, host: Arc<dyn HelperHost>) -> anyhow::Result<Self> {
         match std::fs::symlink_metadata(&path) {
             Ok(meta) if !meta.is_dir() => std::fs::remove_file(&path)
@@ -189,9 +199,8 @@ impl HelperSocket {
 }
 
 impl Drop for HelperSocket {
-    /// Closes each entry's live hold too: a helper-only run keeps no files,
-    /// so nothing else tells a refresh still in flight that the run is gone
-    /// (R-I16).
+    /// Closes each entry's live hold too. A helper-only run keeps no files, so
+    /// nothing else tells a refresh still in flight that the run has ended.
     fn drop(&mut self) {
         self.task.abort();
         for entry in self.entries.read().iter() {
@@ -201,7 +210,8 @@ impl Drop for HelperSocket {
     }
 }
 
-/// Short and unique in this process: `sun_path` is the budget.
+/// Short, because `sun_path` limits the path's length, and unique in this
+/// process.
 fn socket_name() -> String {
     use std::sync::atomic::{AtomicU64, Ordering};
     static SEQ: AtomicU64 = AtomicU64::new(0);
@@ -240,8 +250,9 @@ fn check_peer(peer_uid: Option<u32>, own_uid: u32) -> Result<(), &'static str> {
     }
 }
 
-/// The credential `token` names. Every entry's token is compared, whichever
-/// matches, so the time taken says nothing about which one or how close.
+/// The credential that `token` names. Every entry's token is compared, even
+/// after a match, so the time taken does not show which one matched or how
+/// close a wrong token was.
 fn find_token<'a>(
     token: &str,
     entries: &'a [Arc<HelperEntry>],
@@ -272,7 +283,8 @@ async fn serve(
         let stream = match listener.accept().await {
             Ok((stream, _)) => stream,
             Err(e) => {
-                // Out of descriptors, most likely: back off rather than spin.
+                // Most likely out of descriptors: wait, so that this loop does
+                // not use a whole CPU.
                 tracing::debug!(error = %e, "credential helper socket: accept failed");
                 tokio::time::sleep(Duration::from_millis(50)).await;
                 continue;
@@ -315,8 +327,8 @@ async fn answer(
     host: &dyn HelperHost,
     uid: u32,
 ) -> anyhow::Result<Vec<u8>> {
-    // The uid before anything is read: another user's process is refused
-    // without being heard.
+    // Check the uid first, so that nothing is read from another user's
+    // process.
     check_peer(stream.peer_cred().ok().map(|c| c.uid()), uid).map_err(anyhow::Error::msg)?;
     let hello = tokio::time::timeout(HELLO_TIMEOUT, read_hello(stream))
         .await
@@ -346,8 +358,8 @@ async fn answer(
     } else {
         String::new()
     };
-    // A flight's command: the answer is recorded, and a wait dropped with
-    // the socket stays pending.
+    // For a flight's command, the answer is recorded. If the wait is dropped
+    // with the socket, its record stays pending.
     let ask = entry.nested.as_ref().map(|n| n.begin(entry.addr.clone()));
     let material = entry.live.current().await;
     if let Some(ask) = ask {
@@ -365,8 +377,8 @@ async fn answer(
             },
         )
         .await;
-    // The run may have ended while the presenter answered: teardown closes
-    // the live hold, and no answer made from it is sent after.
+    // The run may have ended while the presenter answered. Teardown closes the
+    // live hold, and no answer made from it may be sent after that.
     if entry.live.is_closed() {
         anyhow::bail!(
             "credential {}: the run it was presented to has ended",
@@ -376,8 +388,8 @@ async fn answer(
     out
 }
 
-/// One byte over the presenter's bound, so the host's check sees an
-/// oversized request as oversized rather than as one cut to size.
+/// One byte over the presenter's bound, so that the host's check refuses an
+/// oversized request instead of accepting a truncated one.
 fn max_body() -> u32 {
     u32::try_from(HELPER_STDIN_MAX + 1).unwrap_or(u32::MAX)
 }
@@ -401,10 +413,10 @@ async fn read_frame(stream: &mut tokio::net::UnixStream, max: u32) -> anyhow::Re
 
 /// The helper's side: ask the socket and return the calling tool's stdout.
 ///
-/// Synchronous and std-only, since the helper is a short callback process that
-/// must not start a runtime. `stdin` is read only when the presenter asks for
-/// a body, bounded one byte over [`HELPER_STDIN_MAX`] so the host can refuse an
-/// oversized one as such.
+/// Synchronous and std-only, because the helper is a short callback process
+/// that must not start a runtime. `stdin` is read only when the presenter asks
+/// for a body. The read stops one byte over [`HELPER_STDIN_MAX`], so that the
+/// host can refuse an oversized request.
 pub fn ask(
     socket: &Path,
     token: &str,

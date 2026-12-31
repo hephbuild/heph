@@ -30,8 +30,8 @@ pub(super) fn load(
 }
 
 /// What the library requires and the parts of its plugin, for a manifest that
-/// is yet to be written. What the user holds back of this heph is not: the
-/// manifest is for every heph.
+/// is yet to be written. This ignores what the user holds back of this heph,
+/// because the manifest is for every heph.
 pub(super) fn probe(
     init: &PluginInit,
     library: &Path,
@@ -52,8 +52,8 @@ pub(crate) enum LibraryRequires {
     NotOpened { why: String, pack_on: String },
 }
 
-/// What the library at `library` requires. What is no plugin that this heph
-/// could load is an error, wherever it runs.
+/// What the library at `library` requires. A library that is not a plugin this
+/// heph could load is an error, on every machine.
 pub(crate) fn library_requires(library: &Path) -> anyhow::Result<LibraryRequires> {
     let why = match load::required(library) {
         Ok(requires) => return Ok(LibraryRequires::Says(requires)),
@@ -73,8 +73,8 @@ pub(crate) fn library_requires(library: &Path) -> anyhow::Result<LibraryRequires
     Ok(LibraryRequires::NotOpened { why, pack_on })
 }
 
-/// Whether this heph has what an object `requires` asks for, before the library
-/// is there. `None`: it is not written as one.
+/// Whether this heph has what an object `requires` asks for, checked before the
+/// library is fetched. `None` if the object does not have the right form.
 pub(super) fn check_requires(
     requires: &serde_json::Map<String, serde_json::Value>,
     switches: &Switches,
@@ -95,7 +95,7 @@ pub(super) fn speaks(switches: &Switches) -> String {
 }
 
 /// What a plugin's author holds back of this heph, to try the plugin against an
-/// older one. While something is, heph says so, once. A value that is wrong is
+/// older one. If anything is held back, heph warns of it once. A wrong value is
 /// an error that names its variable.
 pub(crate) fn protocol_switches() -> anyhow::Result<Switches> {
     static SAID: Once = Once::new();
@@ -136,8 +136,8 @@ mod tests {
         kind.feature()
     }
 
-    /// What `engine` says to whoever asks it for the plugin `toy`'s component of
-    /// `kind`, none of which is there. `None`: nobody can ask.
+    /// The error of `engine` for a lookup of the plugin `toy`'s component of
+    /// `kind`, none of which is there. `None` if the kind has no lookup.
     fn asked(engine: &crate::engine::Engine, kind: ComponentKind) -> Option<anyhow::Error> {
         let runner = || {
             let json = r#"{"version": 1, "fingerprint": "f", "runner": "its", "config": {}}"#;
@@ -164,13 +164,13 @@ mod tests {
         }
     }
 
-    /// What `f` warns of, a line each.
+    /// The result of `f` and its warnings, one per line.
     fn warnings<T>(f: impl FnOnce() -> T) -> (T, String) {
         use std::io::{Read as _, Seek as _};
         let mut log = tempfile::tempfile().expect("a file");
         let writer = log.try_clone().expect("the same file");
-        // A second one keeps tracing from asking only the first that saw a
-        // callsite.
+        // With a second subscriber, tracing does not ask only the first one that
+        // saw a callsite.
         let _second = hcore::blocking::set_default(&tracing_subscriber::registry().into());
         let guard = hcore::blocking::set_default(
             &tracing_subscriber::fmt()
@@ -188,7 +188,7 @@ mod tests {
         (done, text)
     }
 
-    /// And to nobody else: neither of another kind, nor without a kind left out.
+    /// A lookup of any other kind does not give this reason.
     #[test]
     fn a_kind_that_is_off_says_why_to_whoever_asks() {
         let of_kind = ComponentKind::ALL.iter().copied();
@@ -230,9 +230,9 @@ mod tests {
         }
     }
 
-    /// By the plugin, for what heph holds back
-    /// (`a_kind_that_heph_lacks_is_left_out_and_told` in `plugin-runtime`).
-    /// Whoever names one still reads why.
+    /// For a kind that heph holds back, the plugin already warns
+    /// (`a_kind_that_heph_lacks_is_left_out_and_told` in `plugin-runtime`). So
+    /// heph does not warn again, but it keeps the reason for a later lookup.
     #[test]
     fn what_was_told_is_not_told_again() {
         let kind = ComponentKind::Drivers;
@@ -257,8 +257,9 @@ mod tests {
         }
     }
 
-    /// Which side lacks the kind is kept for each that the manifest lists, and
-    /// a kind that it does not list is nobody's loss.
+    /// For each kind that is off and that the manifest lists, the reason says
+    /// which side lacks it. A kind that the manifest does not list is not
+    /// reported.
     #[test]
     fn a_kind_that_is_listed_and_off_is_left_out() {
         let mut of = Vec::new();

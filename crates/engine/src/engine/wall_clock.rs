@@ -1,10 +1,10 @@
-//! The engine's wall clock: what stamps a local cache entry's `written_at` and
-//! a root request's start, so the age `max_age_local` measures is read off one
-//! clock (D27).
+//! The engine's wall clock. It stamps both the `written_at` of a local cache
+//! entry and the start of a root request, so `max_age_local` measures an age on
+//! one clock.
 //!
 //! It is [`SystemTime::now`] in a binary. Under `test-support` it carries an
-//! offset a test moves forward ([`WallClock::advance`]), so a test can age an
-//! entry past its max age without waiting.
+//! offset that a test moves forward ([`WallClock::advance`]), so a test can age
+//! an entry past its max age without waiting.
 
 #[cfg(any(test, feature = "test-support"))]
 use std::time::Duration;

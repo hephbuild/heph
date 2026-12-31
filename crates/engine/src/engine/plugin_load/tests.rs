@@ -49,7 +49,8 @@ fn manifest_label_hides_secrets() {
     }
 }
 
-/// The old URL-keyed dylib cache goes, whole; a missing one is no error.
+/// The dylib cache of older hephs, keyed by url, is removed whole. A missing one
+/// is no error.
 #[test]
 fn legacy_plugin_cache_removed() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -466,8 +467,9 @@ fn a_plugin_from_before_the_protocol_says_what_to_do() {
 }
 
 /// Four entries that fail at four stages (a builtin, reading, checking, loading)
-/// and two good ones: one error, in the config's order whatever the stage, and
-/// the good ones went on. An engine that leaves refused plugins out has them.
+/// and two good ones give one error, in the config's order whatever the stage,
+/// and the good ones still load. An engine that leaves refused plugins out has
+/// the good ones.
 #[test]
 fn every_stage_is_in_one_error_and_the_good_go_on() {
     let mut e = env();
@@ -599,9 +601,9 @@ fn plugin_id(name: &str) -> hplugin_abi::agree::PluginId {
     }
 }
 
-/// The plugin that has the host is refused, so the one that runs on it is too,
-/// for that, whichever is listed first. A host of nobody stays the fault of who
-/// names it.
+/// The plugin that has the host is refused, so the one that runs on it is refused
+/// for that reason, whichever is listed first. A host that no plugin has stays
+/// the fault of the plugin that names it.
 #[test]
 fn a_plugin_on_a_refused_host_says_whose_fault_it_is() {
     let mut e = env();
@@ -624,7 +626,8 @@ fn a_plugin_on_a_refused_host_says_whose_fault_it_is() {
     let providers = format!("{:#}", all.0[1]);
     assert!(providers.contains("needs protocol 900"), "{providers}");
 
-    // `tool plugin add` and `list`, which are the way out, go on.
+    // `tool plugin add` and `list`, which the user repairs the config with, still
+    // work.
     e.next_run(1);
     e.engine.leave_out_refused_plugins();
     e.load(&entries).expect("both are left out");
@@ -697,7 +700,7 @@ fn provider_plugins(engine: &Engine) -> Vec<String> {
 }
 
 /// With `[n1 on a.n, s on b.s, n2 on a.n]`, the first listed instantiating
-/// slowest, the plugins still insert in `.hephconfig` order (I15).
+/// slowest, the plugins are still registered in `.hephconfig` order.
 #[test]
 fn registration_order_is_config_order() {
     let mut e = env();
@@ -918,7 +921,7 @@ fn startup_counters_two_hosts() {
 }
 
 /// A `url:` manifest answered by a redirect: its relative asset resolves
-/// against the url `.hephconfig` pins, never the redirect target (I24).
+/// against the url `.hephconfig` pins, never the redirect target.
 #[test]
 fn relative_url_base_is_pinned_url() {
     let mut e = env();

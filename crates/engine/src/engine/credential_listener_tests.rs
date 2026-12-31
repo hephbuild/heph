@@ -214,8 +214,8 @@ fn status(response: &str) -> u16 {
         .unwrap_or_else(|| panic!("no status line: {response:?}"))
 }
 
-/// It listens on loopback, hands the presenter the method, path, query, the
-/// declared headers only and the held material, and writes back exactly the
+/// It listens on loopback and hands the presenter the method, path, query,
+/// held material and only the declared headers. It writes back exactly the
 /// status, headers and body the presenter answered.
 #[tokio::test]
 async fn listener_forwards_a_request_and_writes_back_the_answer() {
@@ -252,10 +252,11 @@ async fn listener_forwards_a_request_and_writes_back_the_answer() {
     );
 }
 
-/// Lapsed material whose refresh fails reaches the presenter as the reason,
-/// not as material; a presenter error, an answer over the bound, and an
-/// answer that is no HTTP response (a status out of range, a header name
-/// with a space) are each a 500 naming the credential and the presenter.
+/// When the refresh of lapsed material fails, the presenter gets the reason
+/// and no material. Three failures are each a 500 naming the credential and
+/// the presenter: a presenter error, an answer over the bound, and an answer
+/// that is no HTTP response (a status out of range, a header name with a
+/// space).
 #[tokio::test]
 async fn listener_reports_a_failed_refresh_and_a_failed_answer() {
     let listener = bind(lapsed());
@@ -292,9 +293,9 @@ async fn listener_reports_a_failed_refresh_and_a_failed_answer() {
     assert_eq!(res.status().as_u16(), 299);
 }
 
-/// A request naming any host but the listener's own address (a page that
-/// rebound its name to 127.0.0.1), or none, is refused before any material
-/// is fetched: the lapsed material's source is never run for it.
+/// A request that names no host, or any host but the listener's own address
+/// (a page that rebound its name to 127.0.0.1), is refused. No material is
+/// fetched for it: the lapsed material's source is never run.
 #[tokio::test]
 async fn listener_refuses_a_request_naming_another_host() {
     let (calls, done) = (Arc::default(), Arc::default());
@@ -407,10 +408,10 @@ fn get_with(path: &str, address: &str, wanted: &str) -> String {
 }
 
 /// A request the presenter does not admit is answered with its refusal at
-/// once, and the run's lapsed material is not refreshed for it: the source
-/// (one that would never finish) is never started, and `serve` never
-/// called. An `admit` that fails is a 500 naming the presenter, also
-/// fetching nothing.
+/// once, and the run's lapsed material is not refreshed for it. The source,
+/// which would never finish, is never started, and `serve` is never called.
+/// An `admit` that fails is a 500 naming the presenter, and also fetches
+/// nothing.
 #[tokio::test]
 async fn an_unadmitted_request_starts_no_refresh() {
     let calls = Arc::default();
@@ -444,7 +445,7 @@ async fn an_unadmitted_request_starts_no_refresh() {
 }
 
 /// A request carrying the secret is admitted, and served the material
-/// refreshed for it, as before the judgement existed.
+/// refreshed for it.
 #[tokio::test]
 async fn an_admitted_request_is_served_refreshed_material() {
     let (calls, done) = (Arc::default(), Arc::default());
@@ -485,11 +486,10 @@ fn gated(calls: &Arc<AtomicUsize>, gate: &Arc<tokio::sync::Semaphore>) -> FakeRu
     })
 }
 
-/// While an admitted request's refresh is running, a flood of requests the
-/// presenter refuses, twice [`MAX_CONNECTIONS`], is answered without
-/// waiting on it, so it holds no slot: a second admitted request sent amid
-/// the flood still gets one, and both admitted requests are served the one
-/// refresh once it ends.
+/// While an admitted request's refresh runs, the presenter refuses twice
+/// [`MAX_CONNECTIONS`] requests. They are answered without waiting on the
+/// refresh, so they hold no slot. A second admitted request sent among them
+/// still gets a slot, and one refresh serves both admitted requests.
 #[tokio::test]
 async fn a_flood_of_unadmitted_requests_does_not_starve_an_admitted_one() {
     let calls = Arc::default();
@@ -508,8 +508,8 @@ async fn a_flood_of_unadmitted_requests_does_not_starve_an_admitted_one() {
     .await
     .expect("the admitted request started no refresh");
 
-    // Twice the slots, on either side of the second admitted request: kept
-    // under a default macOS descriptor limit of 256.
+    // One batch before the second admitted request and one after it: twice
+    // the slots, which stays under the default macOS limit of 256 descriptors.
     let flood = MAX_CONNECTIONS;
     let refused = get("/token", &address);
     let mut tasks: Vec<_> = (0..flood)
@@ -789,9 +789,9 @@ async fn a_body_that_never_comes_times_out_and_releases_its_slot() {
     assert_eq!(echoed(&answer)["len"], 2, "{answer}");
 }
 
-/// A body cut short (the client closes its side after part of it) is
-/// refused (400) or the connection closed, without waiting out the body
-/// timeout, the presenter is never called, and the slot is given back.
+/// The client closes its side after part of the body. The listener answers
+/// 400 or closes the connection, without waiting out the body timeout. The
+/// presenter is never called, and the slot is given back.
 #[tokio::test]
 async fn a_body_cut_mid_stream_is_refused_and_releases_its_slot() {
     let limits = Limits {
@@ -913,8 +913,7 @@ async fn an_answered_connection_releases_its_slot() {
     drop(kept);
 }
 
-/// Dropped with its run's frame, it releases the port: nothing answers there
-/// any more.
+/// Dropping the listener releases its port: nothing answers there after it.
 #[tokio::test]
 async fn listener_closes_when_dropped() {
     let listener = bind(token("tok", None));
@@ -928,8 +927,8 @@ async fn listener_closes_when_dropped() {
     assert_refuses(&address).await;
 }
 
-/// Nothing accepts at `address` any more, within a bound: the abort lands at
-/// the task's next poll.
+/// `address` stops accepting within a bound: the abort lands at the task's
+/// next poll.
 async fn assert_refuses(address: &str) {
     let mut closed = false;
     for _ in 0..500 {
@@ -1008,10 +1007,10 @@ fn frame_listen(teardown: &mut CredentialTeardown, calls: &Arc<AtomicUsize>) -> 
         .address
 }
 
-/// The run's frame owns the listener: when the run exits, when it is
-/// cancelled (its task aborted) and when it is abandoned on a timeout, a
-/// request parked in a refresh and an idle connection are both cut, and the
-/// port no longer accepts.
+/// The run's frame owns the listener. The run exits, is cancelled (its task
+/// is aborted) or is abandoned on a timeout. In each case a request parked in
+/// a refresh and an idle connection are both cut, and the port stops
+/// accepting.
 #[tokio::test]
 async fn listener_is_closed_on_exit_cancel_and_timeout() {
     // Exit: the frame returns.

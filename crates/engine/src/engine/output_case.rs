@@ -1,16 +1,17 @@
-//! On a Mac, what a run made has no two paths that are one file there
-//! ([`hcore::case_clash`]), over all its output groups and its support files:
-//! whoever takes the whole target gets them into one directory. Checked once
-//! per run, whatever the driver, before anything reads the artifacts. On Linux
-//! they are two files, and nothing is checked.
+//! Two paths can differ on Linux and be one file on a Mac
+//! ([`hcore::case_clash`]). On a Mac, heph refuses a run that made such a pair.
+//! The check covers all output groups and the support files together, because a
+//! consumer of the whole target gets them in one directory. It runs once per
+//! run, for every driver, before anything reads the artifacts. On Linux the
+//! paths are two files, and nothing is checked.
 //!
 //! So a remote cache can hold an entry with such a pair, made on Linux. A Mac
-//! checks each blob once, as it downloads it ([`check_downloaded`]), and stores
-//! none that has one: what its local cache holds has been checked. Two blobs of
-//! an entry can still hold one name each. Whoever writes several into one
-//! directory looks for that itself, over the paths it lists anyway: the
-//! write-back of generated files with [`check_restored`], and `heph run
-//! --copy-out` for what it copies.
+//! checks each blob once, when it downloads it ([`check_downloaded`]), and does
+//! not store a blob that has a pair. So every blob in its local cache is
+//! checked. The two paths can still be in two blobs of one entry. Code that
+//! writes several blobs into one directory checks for that itself, over the
+//! paths that it lists anyway. The write-back of generated files does it with
+//! [`check_restored`], and `heph run --copy-out` does it for what it copies.
 
 use crate::engine::cache_codec;
 use crate::engine::driver::RunResponse;
@@ -23,7 +24,7 @@ use hmodel::htaddr::Addr;
 use hplugin::diagnostic::{Boundary, StageContext as _};
 use std::os::unix::ffi::{OsStrExt as _, OsStringExt as _};
 
-/// Fail an `Ok` run that made such a pair, on a Mac.
+/// On a Mac, fail an `Ok` run that made two paths that are one file there.
 pub async fn fail_on_clash(
     addr: &Addr,
     run: anyhow::Result<RunResponse>,
@@ -36,8 +37,9 @@ pub async fn fail_on_clash(
 
 const NOT_YOURS: &str = "keep one of them out of the outputs";
 
-/// Fail for a blob of `addr` downloaded to `blob`, an archive that `encoding`
-/// encodes, if it has such a pair. For a Mac: on Linux both files are wanted.
+/// Fail if `blob`, a downloaded archive of `addr`, holds two paths that are one
+/// file on a Mac. `encoding` is how the archive is encoded. Call it on a Mac
+/// only: on Linux both files are wanted.
 pub(crate) fn check_downloaded(
     addr: &Addr,
     blob: &std::path::Path,
@@ -45,7 +47,8 @@ pub(crate) fn check_downloaded(
 ) -> anyhow::Result<()> {
     match downloaded_paths(blob, encoding) {
         Ok(paths) => check_restored(addr, paths.iter().map(|p| p.as_os_str().as_bytes())),
-        // Nobody can unpack it either, and whoever tries says why.
+        // A blob that cannot be listed cannot be unpacked either, and the code
+        // that unpacks it reports why.
         Err(e) => {
             tracing::debug!(%addr, error = ?e, "a downloaded blob cannot be listed");
             Ok(())
@@ -53,20 +56,20 @@ pub(crate) fn check_downloaded(
     }
 }
 
-/// From the headers alone.
+/// The paths in `blob`, from the headers alone.
 fn downloaded_paths(
     blob: &std::path::Path,
     encoding: &ManifestArtifactEncoding,
 ) -> anyhow::Result<Vec<std::path::PathBuf>> {
     let file = std::fs::File::open(blob).with_context(|| format!("opening {blob:?}"))?;
     let tar = cache_codec::decode_seekable(Box::new(file), encoding)?;
-    // Gzip, which heph reads nowhere.
+    // `None` is gzip, which heph never reads.
     let tar = tar.context("its encoding is not read")?;
     Ok(TarIndex::build(tar)?.entry_paths())
 }
 
-/// Fail for `paths` of `addr`'s cache entry if two of them are one on a Mac. Of a
-/// run that this Mac made none are, so the entry is one of Linux.
+/// Fail if two of `paths`, from `addr`'s cache entry, are one file on a Mac. A
+/// Mac refuses a run that makes such a pair, so the entry was made on Linux.
 pub(crate) fn check_restored<'a>(
     addr: &Addr,
     paths: impl Iterator<Item = &'a [u8]> + Clone,
@@ -81,11 +84,12 @@ pub(crate) fn check_restored<'a>(
     }
 }
 
-/// [`fail_on_clash`] where it applies.
+/// The check of [`fail_on_clash`], without the test for a Mac.
 ///
-/// An `fs` glob is not cached, so it comes here on every build, with an
-/// artifact per file. Artifacts of one path each are checked right here, over
-/// the paths they have; only one that has to be listed first is worth a thread.
+/// An `fs` glob is not cached, so every build checks it, with one artifact per
+/// file. So artifacts that hold one path each are checked on the current
+/// thread. The check moves to a blocking thread only if an artifact must be
+/// listed first.
 async fn fail_on_clash_on_a_mac(
     addr: &Addr,
     run: anyhow::Result<RunResponse>,
@@ -117,7 +121,7 @@ fn has_a_listing(artifact: &OutputArtifact) -> bool {
         && matches!(artifact.content, Content::View(_) | Content::TarPath(_))
 }
 
-/// The paths in an artifact that [`has_a_listing`]; of another, none.
+/// The paths in an artifact that [`has_a_listing`]. Empty for any other.
 fn listed(artifact: &OutputArtifact) -> anyhow::Result<Vec<Vec<u8>>> {
     if artifact.r#type == Type::Log {
         return Ok(Vec::new());
@@ -142,13 +146,15 @@ fn own_path(artifact: &OutputArtifact) -> Option<&[u8]> {
         Content::File(file) => Some(file.out_path.as_bytes()),
         Content::Raw(raw) => Some(raw.path.as_bytes()),
         Content::View(_) | Content::TarPath(_) => None,
-        // Not from a run's own files, and one no reader knows yet.
+        // `InProcess` is not from a run's own files, and nothing reads
+        // `CpioPath`.
         Content::InProcess(_) | Content::CpioPath(_) => None,
     }
 }
 
-/// `listed` has what each of `artifacts` lists, or is empty if none does. For
-/// `not_yours` see [`hcore::case_clash::CaseClash::held_in`].
+/// `listed` holds the listed paths of each of `artifacts`, in the same order. It
+/// is empty if no artifact has a listing. For `not_yours` see
+/// [`hcore::case_clash::CaseClash::held_in`].
 fn check(
     artifacts: &[OutputArtifact],
     listed: &[Vec<Vec<u8>>],
@@ -195,7 +201,7 @@ fn archive_paths(path: &str) -> anyhow::Result<Vec<Vec<u8>>> {
     let mut archive = tar::Archive::new(file);
     for entry in archive.entries_with_seek().context("reading it")? {
         let mut path = entry.context("reading an entry")?.path_bytes().into_owned();
-        // A directory's.
+        // The path of a directory ends in `/`.
         if path.last() == Some(&b'/') {
             path.pop();
         }
@@ -225,7 +231,8 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Hands over `artifacts`, each path of which it also declares.
+    /// A driver whose run returns `artifacts`, and that declares each of their
+    /// paths.
     struct HandsOver {
         artifacts: Vec<OutputArtifact>,
         cache: CacheConfig,
@@ -388,7 +395,7 @@ mod tests {
         artifact
     }
 
-    /// One that ends in `/` is a directory.
+    /// An archive with these paths. A path that ends in `/` is a directory.
     fn archive(dir: &Path, group: &str, paths: &[&str]) -> OutputArtifact {
         let mut archive = tar::Builder::new(Vec::new());
         for path in paths {
@@ -464,7 +471,8 @@ mod tests {
                 "unnamed output group",
                 "q/X and q/x",
             ),
-            // A pair in two artifacts of one group, another's between them.
+            // A pair in two artifacts of one group, with an artifact of another
+            // group between them.
             (
                 vec![
                     archive(dir, "g", &["p/A.h"]),
@@ -483,7 +491,7 @@ mod tests {
                 "unnamed support files group",
                 "p/B.so and p/b.so",
             ),
-            // Whoever takes the whole target gets both into one directory.
+            // A consumer of the whole target gets both in one directory.
             (
                 vec![raw("a", "p/A.h"), raw("b", "p/a.h")],
                 "target",
@@ -510,14 +518,14 @@ mod tests {
                  they are two files, and this works. To build it on a Mac too, rename one, or, if \
                  they are not yours to rename, keep one of them out of the outputs"
             );
-            // A Mac's answer, on either system.
+            // What a Mac answers. This runs on Linux too.
             let run = RunResponse {
                 artifacts: artifacts.clone(),
                 ..Default::default()
             };
             let failed = fail_on_clash_on_a_mac(&Built::addr(), Ok(run)).await;
             let mut refusals = vec![failed.err().expect("a refusal")];
-            // This system's, for a whole build.
+            // What the current system answers, for a whole build.
             match build(&artifacts).await {
                 Err(failed) if hcore::case_clash::refused_here() => refusals.push(failed),
                 Err(failed) => panic!("Linux takes both: {failed:#}"),
@@ -531,7 +539,7 @@ mod tests {
         }
     }
 
-    /// Two groups of an entry that Linux made, each fine by itself.
+    /// Two groups of an entry made on Linux. Each group alone has no clash.
     #[test]
     fn a_name_in_two_restored_artifacts_is_refused_on_a_mac() {
         let check = |paths: &[&str]| {
@@ -544,7 +552,8 @@ mod tests {
         assert_eq!(check(&["p/A.h", "p/b.h"]), Ok(()));
     }
 
-    /// The files of a glob are named by whoever wrote them, not by the target.
+    /// A glob does not choose the names of its files, so the message says how to
+    /// exclude one.
     #[tokio::test]
     async fn a_glob_says_how_to_leave_one_out() {
         let addr = hbuiltins::pluginfs::glob_addr("p/*.h", &[]);
@@ -582,7 +591,8 @@ mod tests {
         }
     }
 
-    /// It is the target that fails: with its log, and nothing of it kept.
+    /// The clash is a failure of the target: its log is kept, and nothing is
+    /// cached.
     #[tokio::test(flavor = "multi_thread")]
     #[cfg_attr(target_os = "linux", ignore = "Linux takes such names")]
     async fn it_is_a_failure_of_the_target() {
@@ -603,7 +613,7 @@ mod tests {
         }
     }
 
-    /// Of a target that a Mac refuses; Linux writes both.
+    /// A Mac refuses the target, so it writes neither file. Linux writes both.
     #[tokio::test(flavor = "multi_thread")]
     async fn no_generated_file_is_written_back() {
         let written = async |paths: [&str; 2]| {

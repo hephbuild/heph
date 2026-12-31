@@ -1,9 +1,9 @@
 //! The bytes that a cache key is the hash of, format `k4`.
 //!
 //! `docs/CACHE_KEYS.md` has the table. Every number is 8 bytes, the lowest
-//! first; every text and every list is behind its length, so no two keys
-//! write the same bytes. A change of any byte here moves every key of every
-//! user: it is a new format, with a new [`KEY_FORMAT_NAME`].
+//! first. The length of every text and every list is written before it, so no
+//! two keys write the same bytes. A change of any byte here moves every key of
+//! every user: it is a new format, with a new [`KEY_FORMAT_NAME`].
 
 use super::keyed_entries;
 use crate::engine::driver::TargetAddr;
@@ -57,21 +57,21 @@ fn put_opt(buf: &mut Vec<u8>, text: Option<&str>) {
     }
 }
 
-/// What a key holds of its target itself, all but the records of its inputs,
-/// as the key holds it: sorted, and without what is in no key.
+/// What a key holds of its target itself, without the records of its inputs.
+/// It is sorted as in the key, and leaves out what is in no key.
 ///
 /// [`write_key`](super::write_key) is given this and no def, and
-/// [`KeyReport`](crate::engine::key_record::KeyReport) takes it apart field by
-/// field. So a fact that a key is to hold becomes a field here, and does not
-/// compile until `heph inspect hashin --inputs` shows it.
+/// [`KeyReport`](crate::engine::key_record::KeyReport) destructures it. So a
+/// new fact in a key must be a field here, and does not compile until
+/// `heph inspect hashin --inputs` shows it.
 #[derive(Debug)]
 pub(crate) struct KeyParts<'a> {
     pub driver: &'a str,
     pub def_hash: &'a [u8],
     /// Each kind of reference in the target's options, by the word its author
-    /// wrote. A set: it says which kinds this heph resolves there, and one
-    /// that takes `${word://…}` for text writes other bytes. How often one is
-    /// there, and where, the def hash and the records say.
+    /// wrote. The set says which kinds this heph resolves there, so a heph
+    /// that reads `${word://…}` as plain text writes other bytes. How often a
+    /// reference is there, and where, is in the def hash and the records.
     pub references: BTreeSet<ReferencePart<'a>>,
     /// The paths of each output group, by the group's name. A group that
     /// several outputs share is one list.
@@ -82,7 +82,7 @@ pub(crate) struct KeyParts<'a> {
 /// A reference, ordered by its word, then its text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ReferencePart<'a> {
-    /// As the key spells `kind`.
+    /// The text of `kind` in the key.
     pub word: &'static str,
     /// Empty for one that names a target.
     pub text: &'a str,
@@ -118,10 +118,10 @@ impl<'a> KeyParts<'a> {
     }
 
     /// Part 8: the fields that the format did not have when it was made. There
-    /// are none today, so all are named here as written elsewhere.
+    /// are none, so every field is ignored here: another part writes it.
     ///
-    /// What a later part says of an input is missing in the key of a credential
-    /// ([`LaterPart`]).
+    /// The key of a credential does not hold what a later part says of an
+    /// input ([`LaterPart`]).
     pub(super) fn later(&self) -> Vec<LaterPart> {
         let Self {
             driver: _,
@@ -135,10 +135,10 @@ impl<'a> KeyParts<'a> {
 }
 
 impl<'a> ReferencePart<'a> {
-    /// A new kind does not compile until it has its word here, and its side:
-    /// one that names a target has no text, since the text holds the address
-    /// and renaming a producer moves no key. What it brings is in its input's
-    /// record.
+    /// A new kind does not compile until it has its word here, and a decision
+    /// on its text. A kind that names a target has no text: the text holds the
+    /// address, and renaming a producer must move no key. The content it
+    /// brings is in its input's record.
     fn of(reference: &'a Reference) -> Self {
         use KeyReferenceKind as Kind;
         let (word, text, kind) = match reference.kind() {
@@ -155,8 +155,8 @@ impl<'a> ReferencePart<'a> {
 impl<'a> PathPart<'a> {
     fn of(path: &'a Path) -> Self {
         // Destructured, so that a new field is decided on here. The codegen
-        // mode says what heph does with a file afterwards, by the def it has
-        // then.
+        // mode is in no key: it says what heph does with a file after the run,
+        // and heph reads it from the def it has then.
         let Path {
             content,
             codegen_tree: _,
@@ -232,15 +232,15 @@ pub(super) fn put_paths(buf: &mut Vec<u8>, paths: &[PathPart<'_>]) {
 /// part had before, and its bytes. Only a target that uses the fact has it, so
 /// the keys of all others stay.
 ///
-/// **A `hashin` alone has these.** The key of a credential is made of the
+/// **Only a `hashin` has these.** The key of a credential is made of the
 /// records of its producer's inputs ([`key_record`](super::key_record)) and
-/// of no later part. So a part that says something of an input has to be
-/// written there too (`ProducerInputKey` in `credential.rs`), or a credential
-/// is served that was made without it.
+/// of no later part. So a part that says something of an input must be written
+/// there too (`ProducerInputKey` in `credential.rs`). Otherwise heph serves a
+/// credential that was made without it.
 pub(super) type LaterPart = (&'static str, Vec<u8>);
 
-/// Part 8, behind the last record. Nothing counts these: the number in front
-/// of the records says where those end.
+/// Part 8, after the last record. Their number is not written: the number
+/// before the records says where the records end.
 pub(super) fn put_later_parts(buf: &mut Vec<u8>, mut parts: Vec<LaterPart>) {
     parts.sort_unstable();
     for (name, content) in &parts {
@@ -256,15 +256,15 @@ pub(super) struct RecordScratch<'a> {
     entries: Vec<&'a ArtifactMeta>,
 }
 
-/// What a key holds of an input itself, all but its producer's entries.
+/// What a key holds of an input itself, without its producer's entries.
 ///
-/// Like [`KeyParts`]: [`put_record`] writes these fields and nothing else of
-/// the input, and [`KeyRecord`](crate::engine::key_record::KeyRecord) takes
-/// them apart field by field, so a new one does not compile until it is shown.
+/// As with [`KeyParts`], [`put_record`] writes these fields and nothing else of
+/// the input. [`KeyRecord`](crate::engine::key_record::KeyRecord) destructures
+/// them, so a new field does not compile until it is shown.
 pub(crate) struct InputParts<'a, Own> {
     pub origin_id: &'a str,
-    /// All of it is in the key when `source_map`, its package for a tool, and
-    /// otherwise nothing.
+    /// The key holds the whole address when `source_map` is true, only the
+    /// package for a tool, and otherwise nothing.
     pub producer: &'a Addr,
     pub source_map: bool,
     pub staged: bool,
@@ -308,7 +308,8 @@ pub(crate) fn input_parts(
         source_map: facts.source_map,
         staged: *staged,
         mode,
-        // Not said is copied: the run gets the same files.
+        // An input that does not say is keyed as copied: the run gets the same
+        // files.
         staging: facts.staging.unwrap_or(Staging::Copied),
         unpack_root: facts.unpack_root,
         role: facts.role,
@@ -358,8 +359,8 @@ pub(super) fn put_record<'a>(
         InputMode::Standard => buf.push(MODE_STANDARD),
         InputMode::Link => buf.push(MODE_LINK),
         InputMode::Tool => {
-            // The run is told where its package begins, and no content hash
-            // says it.
+            // The run is told where the tool's package begins, and no content
+            // hash holds that.
             buf.push(MODE_TOOL);
             put_bytes(buf, producer.package.as_str().as_bytes());
         }

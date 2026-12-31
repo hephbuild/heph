@@ -1,11 +1,12 @@
 //! What ending an engine does to the processes its plugins started, with a
-//! real library: two engines that load it share one copy of its code, but each
-//! has its own record of what it started for that one.
+//! real library. Two engines that load the library share one copy of its code,
+//! but the library records separately what it started for each engine.
 //!
 //! The library is `fixture/process_plugin.rs`, an example of this crate. Cargo
 //! builds it when all of the crate's tests are run, but not for
-//! `--test library_end` alone: `cargo build -p engine --example process_plugin`
-//! first, and after a change to it.
+//! `--test library_end` alone. In that case, run
+//! `cargo build -p engine --example process_plugin` first, and again after each
+//! change to it.
 
 mod support;
 
@@ -45,9 +46,9 @@ struct Loaded {
     _root: hcore::fsutil::TempDir,
 }
 
-/// The language server's case: it opens its next engine before it ends the one
-/// that runs. Each engine has a connection of its own to the library, which
-/// reports what it starts over the one it starts it for.
+/// The language server opens its next engine before it ends the current one. Each
+/// engine has its own connection to the library. The library reports a process
+/// over the connection of the engine that it started the process for.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugins_processes_end_with_the_engine_that_loaded_it() {
     let _alone = ONE_AT_A_TIME.lock().await;
@@ -64,14 +65,14 @@ async fn a_plugins_processes_end_with_the_engine_that_loaded_it() {
     drop(second.engine);
     second.process.assert_ended();
 
-    // The code is still loaded, and starts over with the next engine.
+    // The library's code is still loaded, and must work for a new engine.
     let mut third = load(&plugin, None);
     assert!(third.process.answers());
     drop(third.engine);
     third.process.assert_ended();
 }
 
-/// An engine with a host of `plugin` and a guest on that, and the process that each started.
+/// An engine with a host of `plugin` and a guest on that host, and the process that each started.
 fn with_a_guest(plugin: &Plugin, root: &Path) -> (Engine, [Process; 2]) {
     let mut engine = Engine::new(Config::for_tests(root)).expect("engine");
     let ((by_host, host_fd), (by_guest, guest_fd)) = (socket(), socket());
@@ -98,8 +99,8 @@ fn with_a_guest(plugin: &Plugin, root: &Path) -> (Engine, [Process; 2]) {
     (engine, [by_guest, by_host].map(Process))
 }
 
-/// The close of an engine ends the processes of its host and its guest, although the engine is still there
-/// and has both. Those of another engine go on, and its guest answers.
+/// Closing an engine ends the processes of its host and its guest, even while the engine still exists
+/// and holds both. The processes of another engine keep running, and its guest answers.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_engines_have_two_guests() {
     let _alone = ONE_AT_A_TIME.lock().await;
@@ -124,8 +125,8 @@ async fn two_engines_have_two_guests() {
     drop((first, second));
 }
 
-/// A hook handles its last events after its engine is gone, and may need what
-/// its plugin started for that.
+/// A hook handles its last events after its engine is gone, and may need the
+/// processes that its plugin started to do so.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_plugins_processes_live_until_its_hook_is_done() {
     let _alone = ONE_AT_A_TIME.lock().await;

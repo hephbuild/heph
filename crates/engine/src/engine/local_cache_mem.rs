@@ -68,9 +68,9 @@ impl LocalCacheMem {
 
 /// Only an entry whose name stands for its bytes forever is kept
 /// ([`LocalName::is_identity`]). Another process can replace a manifest, or a
-/// blob under an older heph's name, and nothing tells this tier: a resident
-/// copy would go on answering for what the durable tier no longer holds. Those
-/// are always read from the inner backend.
+/// blob under an older heph's name, and nothing tells this tier. A resident
+/// copy would then answer for bytes that the durable tier does not hold. Those
+/// names are always read from the inner backend.
 impl LocalCache for LocalCacheMem {
     fn reader(&self, addr: &Addr, hashin: &str, name: &str) -> Result<SizedReader> {
         // Never resident: what inserts, here and in `read_now`, asks the same.
@@ -154,12 +154,12 @@ impl LocalCache for LocalCacheMem {
         self.inner.read_stamped(addr, hashin, name)
     }
 
-    /// Forwarded, so the tier below can still take the file — but only after the
-    /// same invalidation `writer` does, and at the same point: before the new
-    /// bytes land, so a reader arriving mid-adopt misses here and falls through
-    /// to the inner backend rather than being served the superseded copy. A
-    /// declined adoption evicted an entry the `writer` call right behind it would
-    /// have evicted anyway.
+    /// Forwarded, so the tier below can still take the file. The entry is
+    /// invalidated first, as `writer` does, before the new bytes land. A reader
+    /// that arrives during the adoption then misses here and asks the inner
+    /// backend, and does not get the superseded copy. When the adoption is
+    /// declined, the eviction costs nothing: the `writer` call that follows
+    /// would evict the entry anyway.
     fn adopt_file(
         &self,
         addr: &Addr,
@@ -183,12 +183,12 @@ impl LocalCache for LocalCacheMem {
     }
 
     fn existence(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Existence> {
-        // Must mirror `exists`, not just delegate. A resident entry is readable
-        // from this tier alone, and the durable row behind it can disappear
-        // without this process's `writer`/`delete` seeing it — another `heph`
-        // GC'ing the shared sqlite DB. Delegating blind would then answer absent
-        // for a key `exists` (and `reader`) still serve, and
-        // `artifacts_from_manifest` would silently degrade a hit to a rebuild.
+        // Must do what `exists` does, and not only delegate. A resident entry is
+        // readable from this tier alone. The durable row behind it can disappear
+        // without a `writer` or `delete` call in this process, when another
+        // `heph` runs GC on the shared sqlite DB. Delegating would then answer
+        // "absent" for a key that `exists` and `reader` still serve, and
+        // `artifacts_from_manifest` would silently turn a hit into a rebuild.
         if self.resident(addr, hashin, name).is_some() {
             return Ok(Existence::Committed(true));
         }
@@ -196,9 +196,9 @@ impl LocalCache for LocalCacheMem {
     }
 
     fn exists_committed(&self, addr: &Addr, hashin: &str, name: &str) -> Result<bool> {
-        // Mirrors `exists`/`existence`, peek included: a resident entry is
-        // served by `reader` from this tier alone, so it is committed as far as
-        // any caller is concerned, whatever the durable backend's queue says.
+        // Checks the resident entry first, like `exists` and `existence`.
+        // `reader` serves a resident entry from this tier alone, so it is
+        // committed for any caller, whatever the durable backend's queue says.
         if self.resident(addr, hashin, name).is_some() {
             return Ok(true);
         }
@@ -235,8 +235,8 @@ impl LocalCache for LocalCacheMem {
     }
 
     fn list_targets(&self) -> Result<TargetStream> {
-        // Enumeration is authoritative at the durable backend; the mem layer
-        // only fronts reads, so delegate.
+        // Only the durable backend has every target: this tier holds copies of
+        // what was read.
         self.inner.list_targets()
     }
 
@@ -254,36 +254,29 @@ impl LocalCache for LocalCacheMem {
         hashin: &str,
         name: &str,
     ) -> Result<Option<Box<dyn hartifactcontent::ReadSeek + Send>>> {
-        // Cache hit: serve a Cursor over the cached Arc<[u8]>. Read+Seek+Send.
         if let Some(buf) = self.cache.get(&KeyRef(addr, hashin, name)) {
             return Ok(Some(Box::new(io::Cursor::new(buf))));
         }
-        // Miss: delegate. Inner cache (SQLite) returns a connection-bound
-        // blob; FS cache returns a File. We don't populate the mem cache
-        // here — FUSE reads are random-access and may target only a
-        // fraction of the artifact, so draining the whole blob would waste
-        // memory. The next `reader()` call will populate the cache for
-        // streaming consumers.
+        // Miss: delegate, and do not populate the mem cache. FUSE reads are
+        // random-access and may need only a part of the artifact, so reading
+        // the whole blob would waste memory. The next `reader()` call populates
+        // the cache.
         self.inner.seekable_reader(addr, hashin, name)
     }
 
-    /// Delegated unconditionally, unlike every other read path here: this tier
-    /// only *fronts* reads — `writer` forwards to the durable backend — so a
-    /// resident entry is a copy of a durable one, never the only copy. Residency
-    /// therefore cannot answer "is there a file?", and delegating is not an
-    /// optimization to skip but the only way to get the answer.
+    /// Always delegated, also for a resident entry. `writer` forwards to the
+    /// durable backend, so a resident entry is a copy of a durable one. Only the
+    /// durable backend knows whether that one is a file.
     ///
-    /// It is not free. Under the production stack `inner` is [`LocalCacheSpill`],
-    /// which goes straight to the FS blob store, so this costs one `stat` that
-    /// misses for anything under the spill threshold — i.e. for every entry this
-    /// tier can hold. Paid on the seam hand-off path only, and worth it against
-    /// naming a file that is not there.
+    /// In production `inner` is [`LocalCacheSpill`], which asks the FS blob store
+    /// first. For an entry under the spill threshold, so for every entry this
+    /// tier can hold by default, the call costs one `stat` that finds nothing.
+    /// Only the hand-off of an artifact to a plugin pays for it.
     ///
-    /// The two tiers are disjoint *while* `per_entry_bytes` ≤ the spill
-    /// threshold (16 KiB vs 8 MiB by default) — both user-tunable, with nothing
-    /// enforcing the ordering. Above that an entry is both mem-resident and an FS
-    /// file, and `reader` (the mem copy) and `file_path` (the file) become two
-    /// sources for one key.
+    /// An entry is never both resident and an FS file while `per_entry_bytes` is
+    /// at most the spill threshold (16 KiB and 8 MiB by default). The user can
+    /// set both, and nothing enforces that order. Otherwise `reader` (the mem
+    /// copy) and `file_path` (the file) are two sources for one key.
     ///
     /// [`LocalCacheSpill`]: crate::engine::local_cache_spill::LocalCacheSpill
     fn file_path(&self, addr: &Addr, hashin: &str, name: &str) -> Option<std::path::PathBuf> {
@@ -300,12 +293,11 @@ mod tests {
     use std::io::{Read, Write};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// In-memory LocalCache backing used to instrument call counts.
-    /// Internals are wrapped in Arcs so writer closures can capture them
-    /// without needing back-references to the outer cache.
-    /// The double's own key, by formatted address like the durable backends.
+    /// The key of [`CountingCache`], by formatted address like the durable backends.
     type StoreKey = (String, String, String);
 
+    /// An in-memory `LocalCache` that counts its calls. Its fields are `Arc`s, so
+    /// that a writer can hold them without a reference to the cache.
     #[derive(Default, Clone)]
     struct CountingCache {
         store: Arc<Mutex<HashMap<StoreKey, Vec<u8>>>>,
@@ -392,7 +384,7 @@ mod tests {
             Ok(self.store.lock().contains_key(&key))
         }
 
-        // In-memory map, committed the instant the writer drops.
+        // A commit writes to the map at once, so there is no queue.
         fn existence(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Existence> {
             Ok(Existence::Committed(self.exists(addr, hashin, name)?))
         }
@@ -455,11 +447,10 @@ mod tests {
         w.commit().expect("commit");
     }
 
-    /// This tier sits at the top of the cacheable stack, so a method left to the
-    /// trait default here is that method switched off for every cached artifact
-    /// in the product. It only *fronts* reads — writes go straight through — so
-    /// whether a durable file exists is the durable backend's question, and
-    /// residency must not change the answer.
+    /// This tier is the top one for cacheable targets. A method left to the trait
+    /// default here is switched off for every cached artifact. Only the durable
+    /// backend knows whether a file exists, so a resident entry must not change
+    /// the answer.
     #[test]
     fn file_path_delegates_to_the_durable_backend() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -482,10 +473,9 @@ mod tests {
         assert_eq!(std::fs::read(&path).expect("read"), b"blob bytes");
     }
 
-    /// An adopted blob arrives without passing through `writer`, so this tier's
-    /// invalidation has to hang off `adopt_file` too. Miss it and a key that was
-    /// read once keeps serving the bytes it had before the rewrite, from memory,
-    /// for the life of the process.
+    /// An adopted blob does not pass through `writer`, so `adopt_file` must
+    /// invalidate too. Without this, a key that was read once keeps serving the
+    /// bytes from before the rewrite, from memory, until the process exits.
     #[test]
     fn adopt_invalidates_the_resident_entry() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -579,15 +569,14 @@ mod tests {
         let _ = drain(dec.reader(&addr, "h1", K).expect("first read").reader);
         let _ = drain(dec.reader(&addr, "h1", K).expect("second read").reader);
 
-        // Both reads fall through to inner — no caching.
+        // Both reads go to inner: nothing was cached.
         assert_eq!(inner.reader_calls.load(Ordering::Relaxed), 2);
     }
 
-    // FUSE sandbox path needs random-access reads; LocalCacheMem must
-    // expose seekable_reader for both cache hits (Cursor over the cached
-    // Arc<[u8]>) and misses (passthrough to inner). Regression: if it
-    // defaults to None, the bridge can't mount and `fuse: on` errors with
-    // "no seekable reader" even when the underlying backend supports it.
+    // The FUSE sandbox needs random-access reads, so `seekable_reader` must
+    // answer for a hit (from memory) and for a miss (from the inner backend).
+    // With the trait's default of `None`, the bridge cannot mount, and `fuse: on`
+    // fails with "no seekable reader" even when the backend below supports it.
     #[test]
     fn seekable_reader_serves_cache_hit() {
         use std::io::{Read, Seek, SeekFrom};
@@ -620,7 +609,7 @@ mod tests {
         let addr = make_addr();
 
         write_blob(&dec, &addr, K, b"abcdef");
-        // No prior reader() call — cache cold.
+        // No reader() call before this one, so nothing is resident.
         let mut sk = dec
             .seekable_reader(&addr, "h1", K)
             .expect("ok")
@@ -641,7 +630,7 @@ mod tests {
         let r = dec.reader(&addr, "h1", K).expect("rA");
         assert_eq!(drain(r.reader), b"A"); // populates
 
-        // Overwrite — must invalidate.
+        // The overwrite must invalidate.
         write_blob(&dec, &addr, K, b"BB");
 
         let r = dec.reader(&addr, "h1", K).expect("rB");
@@ -686,7 +675,7 @@ mod tests {
     }
 
     /// An entry another process can replace is read from the durable tier every
-    /// time: this tier would never hear of the replacement.
+    /// time, because nothing tells this tier of the replacement.
     #[test]
     fn a_replaceable_name_is_never_resident() {
         let inner = Arc::new(CountingCache::default());
@@ -786,28 +775,27 @@ mod tests {
 
     /// **The mem tier must never answer `exists` for a key it has just written.**
     ///
-    /// `exists` short-circuits on a resident entry, which is only safe because
-    /// `writer` *invalidates* the key instead of populating it — so the sole way
-    /// an entry becomes resident is through `reader`, which has already waited on
-    /// the inner backend's write queue. Populating the cache from `writer` with
-    /// the bytes it already holds is an obvious optimization, and it would quietly
-    /// turn `exists` into a non-barrier: `Engine::try_trim_after_write` would stop
-    /// being ordered against its own write, `cache.history` would go unenforced,
-    /// and every test of the trim itself would stay green.
+    /// `exists` answers from a resident entry without asking the inner backend.
+    /// That is safe only because `writer` *invalidates* the key and does not
+    /// populate it. An entry becomes resident only through a read, which has
+    /// already waited for the inner backend's write queue.
     ///
-    /// This is that invariant, pinned where it lives.
+    /// If `writer` populated the cache with the bytes it holds, `exists` would not
+    /// wait for the queued write. `Engine::try_trim_after_write` could then run
+    /// before its own write lands and leave `cache.history` unenforced. The tests
+    /// of the trim itself would not fail.
     #[test]
     fn exists_delegates_after_a_write_with_no_intervening_read() {
         let inner = Arc::new(CountingCache::default());
         let dec = LocalCacheMem::new(inner.clone(), 1024, 64 * 1024);
         let addr = make_addr();
 
-        // A read first, to make the key resident and prove the short-circuit is
-        // otherwise live (see `exists_short_circuits_on_cache_hit`).
+        // A read first, to make the key resident: `exists` would then answer from
+        // memory (see `exists_short_circuits_on_cache_hit`).
         write_blob(&dec, &addr, K, b"v");
         let _ = drain(dec.reader(&addr, "h1", K).expect("r").reader);
 
-        // Now rewrite it, with no read in between.
+        // Then rewrite it, with no read in between.
         write_blob(&dec, &addr, K, b"v2");
 
         let before = inner.exists_calls.load(Ordering::Relaxed);

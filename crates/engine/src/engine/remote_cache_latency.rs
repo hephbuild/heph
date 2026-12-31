@@ -1,12 +1,11 @@
 //! Latency-based ordering of remote caches. Reads probe caches one-by-one in
 //! ascending-latency order, so the fastest cache that holds an entry serves it.
 //!
-//! Probing every cache on every run would add a round-trip to startup, so the
-//! measured order is persisted to `<home>/cache/remote-latency.json` and reused
+//! Probing every cache on every run would add a round-trip to startup. So the
+//! measured order is stored in `<home>/cache/remote-latency.json` and reused
 //! until the cache definitions change. The file is keyed by a hash of the
-//! definitions; a mismatch (a cache added/removed/re-pointed) forces a
-//! re-measure, satisfying "measure once per repo, or when the definition
-//! changes".
+//! definitions. A mismatch (a cache added, removed or re-pointed) forces a new
+//! measurement.
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -27,10 +26,9 @@ fn latency_file(home: &Path) -> PathBuf {
     home.join("cache").join("remote-latency.json")
 }
 
-/// Load a previously-measured order if it matches `config_hash`. Returns the
-/// stored name ordering, or `None` when absent/stale/unreadable (any failure
-/// just triggers a fresh measurement — the file is a cache, not a source of
-/// truth).
+/// Load the stored order of names if it matches `config_hash`. Returns `None`
+/// when the file is absent, stale or unreadable. Any failure only causes a new
+/// measurement, because the file is a cache, not a source of truth.
 pub(crate) fn load_order(home: &Path, config_hash: &str) -> Option<Vec<String>> {
     let bytes = std::fs::read(latency_file(home)).ok()?;
     let stored: StoredOrder = serde_json::from_slice(&bytes).ok()?;
@@ -41,18 +39,15 @@ pub(crate) fn load_order(home: &Path, config_hash: &str) -> Option<Vec<String>> 
     }
 }
 
-/// Persist a freshly-measured order. Best-effort: a write failure only costs a
-/// re-measure next run, so errors are swallowed by the caller.
+/// Store a newly measured order. A write failure only costs a new measurement
+/// on the next run, so the caller ignores errors.
 ///
-/// Written via temp-file-then-rename rather than a direct `fs::write`: two
-/// heph processes racing a re-measure at the same time would otherwise be
-/// able to interleave their writes into a corrupt (or silently
-/// last-writer-mixed) JSON file. `rename` within the same directory is
-/// atomic, so a concurrent reader always sees either the old or the new
-/// content, never a partial one. Using `tempfile::NamedTempFile` rather than
-/// a hand-named `fs::write` + `fs::rename` also gets crash safety for free:
-/// if the process is killed between the write and the rename, `Drop` unlinks
-/// the temp file instead of leaking it under `<home>/cache/` forever.
+/// Writes a temp file, then renames it, because two heph processes can measure
+/// at the same time. With a direct `fs::write` their writes could interleave
+/// into a corrupt or mixed JSON file. `rename` within the same directory is
+/// atomic, so a concurrent reader sees either the old or the new content, never
+/// a partial one. When the write or the rename fails, the drop of the
+/// `tempfile::NamedTempFile` removes the temp file.
 pub(crate) fn store_order(home: &Path, config_hash: &str, order: &[String]) -> anyhow::Result<()> {
     let file = latency_file(home);
     let parent = file
@@ -82,8 +77,8 @@ pub(crate) fn store_order(home: &Path, config_hash: &str, order: &[String]) -> a
     Ok(())
 }
 
-/// Sentinel for an unreachable cache during probing: sorts last so a flaky cache
-/// is tried after every healthy one rather than dropped.
+/// The latency given to a cache that a probe cannot reach. It sorts last, so a
+/// flaky cache is tried after every healthy one rather than dropped.
 pub(crate) const UNREACHABLE: Duration = Duration::from_secs(u64::MAX / 2);
 
 #[cfg(test)]
@@ -112,12 +107,10 @@ mod tests {
         assert!(load_order(home, "h2").is_none());
     }
 
-    /// Concurrent writers must never leave the file in a torn/interleaved
-    /// state — each `store_order` call is temp-file-then-rename, so a
-    /// racing reader always observes one writer's complete content, never a
-    /// byte-level mix of two. A plain `fs::write` from two processes at once
-    /// could interleave and produce invalid JSON; this would surface as a
-    /// `load_order` parse failure below.
+    /// Concurrent writers never leave a mix of their contents in the file. Each
+    /// `store_order` call writes a temp file and renames it, so a reader sees
+    /// the complete content of one writer. With a plain `fs::write`, two writers
+    /// at once could produce invalid JSON, and `load_order` would fail below.
     #[test]
     fn concurrent_writers_never_produce_a_torn_file() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -136,9 +129,8 @@ mod tests {
             h.join().expect("writer thread panicked");
         }
 
-        // Whichever writer landed last, the file must parse cleanly and
-        // contain one writer's full, uninterleaved order — never a partial
-        // or mixed one.
+        // Whichever writer was last, the file must parse and hold the full
+        // order of one writer, never a partial or mixed one.
         let order = load_order(&home, "h1").expect("file parses and hash matches");
         assert_eq!(order.len(), 50, "order must be one writer's complete set");
         let prefix = order[0].rsplit_once('-').expect("cache-N-M").0;

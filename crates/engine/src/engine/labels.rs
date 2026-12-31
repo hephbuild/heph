@@ -11,9 +11,9 @@ use std::sync::Arc;
 pub enum LabelSource {
     /// A candidate's listed labels, when every provider that lists it agrees
     /// on them; its spec otherwise. A listed candidate is **not** confirmed
-    /// to exist, so the set may hold a label only a target that does not
-    /// resolve carries (go lists `test` in a package before `go list` knows
-    /// whether it has tests). In exchange, a target its provider describes in
+    /// to exist. So the set may hold a label that only a target that does not
+    /// resolve carries: go lists `test` in a package before `go list` knows
+    /// whether it has tests. In exchange, a target its provider describes in
     /// its listing costs no `get`: for a Go target that is a `_golist` run.
     #[default]
     Listed,
@@ -26,16 +26,16 @@ impl Engine {
     /// Collect the unique set of labels declared by the targets matching `m`.
     ///
     /// With [`LabelSource::Resolved`], or a matcher an addr cannot decide,
-    /// enumerates the matching targets via `query_spec` — so a listed candidate
-    /// that doesn't resolve is skipped rather than fatal — and folds each
-    /// spec's `labels`. With [`LabelSource::Listed`], folds each candidate's
-    /// listed labels and resolves only the candidates whose labels are
-    /// unknown (see [`LabelSource::Listed`]); `HEPH_NO_LISTED_FACTS=1` makes
-    /// every one unknown, which is the resolved answer.
+    /// enumerates the matching targets via `query_spec` and folds each spec's
+    /// `labels`. A listed candidate that does not resolve is then skipped, not
+    /// fatal. With [`LabelSource::Listed`], folds each candidate's listed
+    /// labels and resolves only the candidates whose labels are unknown (see
+    /// [`LabelSource::Listed`]). `HEPH_NO_LISTED_FACTS=1` makes every one
+    /// unknown, which gives the resolved answer.
     ///
-    /// Labels arrive off a bounded in-flight set and are dropped as they are
-    /// folded into a sorted `BTreeSet`, so only the label set — never the full
-    /// candidate or spec list — is held in memory.
+    /// Labels arrive from a bounded in-flight set and are dropped as they are
+    /// folded into a sorted `BTreeSet`. So only the label set is held in
+    /// memory, never the full candidate or spec list.
     pub async fn labels(
         self: Arc<Self>,
         rs: Arc<RequestState>,
@@ -256,8 +256,8 @@ mod tests {
             .collect())
     }
 
-    /// The point of the listed source: a target whose provider listed its
-    /// labels is never resolved. For a Go target that `get` is a `_golist`.
+    /// A target whose provider listed its labels is never resolved. For a Go
+    /// target, that saves a `_golist` run.
     #[tokio::test]
     async fn listed_labels_resolve_nothing() -> anyhow::Result<()> {
         let (engine, logs, _root) = fault_engine(
@@ -278,9 +278,9 @@ mod tests {
         Ok(())
     }
 
-    /// The trade-off, both ways: go lists `test` in a package before it
-    /// knows whether the package has tests. The listed source counts that
-    /// label; `--exact` drops the target that does not exist.
+    /// go lists `test` in a package before it knows whether the package has
+    /// tests. The listed source counts that label; `--exact` drops the target
+    /// that does not exist.
     #[tokio::test]
     async fn a_listed_target_that_does_not_resolve_counts_unless_resolved() -> anyhow::Result<()> {
         let (engine, _logs, _root) = fault_engine(
@@ -549,8 +549,8 @@ mod tests {
         Ok(())
     }
 
-    /// A cancelled walk is an error, never the labels it had found so far —
-    /// under keep-going too, where a cancellation is not a skip.
+    /// A cancelled walk is an error, never the labels it had found so far.
+    /// That holds under keep-going too, where a cancellation is not a skip.
     #[tokio::test]
     async fn a_cancelled_listed_walk_is_an_error() -> anyhow::Result<()> {
         let started = Arc::new(tokio::sync::Notify::new());

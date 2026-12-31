@@ -1,11 +1,11 @@
 //! Test-only: stub object stores written in the streaming shape (open a
 //! reader, open a writer), adapted to [`CacheBackend`].
 //!
-//! A test stub scripts what the store does at the moment bytes move — a reader
-//! that never yields, a writer that fails on its first part — which the
-//! path-based trait would make every stub re-implement. [`Streamed`] does the
-//! file handling once; [`IntoBackend`] lets the test constructors take either
-//! a stub or a real backend.
+//! A test stub scripts what the store does while bytes move: a reader that never
+//! yields, or a writer that fails on its first part. With the path-based trait,
+//! every stub would have to handle files itself. [`Streamed`] does that once.
+//! [`IntoBackend`] lets the test constructors take either a stub or a real
+//! backend.
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -34,8 +34,8 @@ pub(crate) struct Streamed<T: ?Sized>(pub(crate) Arc<T>);
 #[async_trait]
 impl<T: StreamStub + ?Sized + 'static> CacheBackend for Streamed<T> {
     async fn get_to_file(&self, key: &str, dest: &Path) -> anyhow::Result<Option<u64>> {
-        // Unbounded on purpose: a stub that never answers is what the host's
-        // download watchdog is for.
+        // No timeout, on purpose: the host's download watchdog must handle a
+        // stub that never answers.
         let Some(mut r) = self.0.open_read(key).await? else {
             return Ok(None);
         };

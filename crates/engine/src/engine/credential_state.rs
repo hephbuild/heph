@@ -1,12 +1,16 @@
 //! Per-user sign-in state: what a signing-in credential source keeps between
 //! `heph auth login`s, under `~/.heph/auth-state/<digest>/`.
 //!
-//! The host owns all of it: where a state lives (a digest of the component
-//! and the parts its declaration names, so nothing a BUILD file writes
-//! becomes a path component), the cross-process lock a login holds, the
-//! files only the host writes (`generation`, `choices.json`, `meta.json`),
-//! every path a source names (checked here, and walked without following a
-//! link), and the policy that answers a source's choice.
+//! The host owns all of it:
+//!
+//! - Where a state lives: a digest of the component and the parts its
+//!   declaration names. Nothing a BUILD file writes becomes a path component.
+//! - The cross-process lock a login holds.
+//! - The files only the host writes: `generation`, `choices.json` and
+//!   `meta.json`.
+//! - Every path a source names, checked here and walked without following a
+//!   link.
+//! - The policy that answers a source's choice.
 //!
 //! IO here is blocking and small; async callers run it through
 //! [`hcore::blocking::run`]. Nothing here logs a state file's contents, a
@@ -40,10 +44,10 @@ use std::sync::Arc;
 /// refused, never read as empty or downgraded.
 pub const STATE_FORMAT: u32 = 1;
 
-/// The state layout's version: in every digest's preimage, so changing it
-/// orphans every state (a loud re-login). Moving it is for what no migration
-/// can express (what a digest covers); a change to the host-owned files
-/// bumps [`STATE_FORMAT`] and adds a migration instead.
+/// The state layout's version. It is in every digest's preimage, so changing
+/// it orphans every state, and each user must log in again. Change it only
+/// for what no migration can express: what a digest covers. A change to the
+/// host-owned files bumps [`STATE_FORMAT`] and adds a migration instead.
 const STATE_LAYOUT: u32 = 1;
 
 /// The most a state file may hold, read or written.
@@ -81,17 +85,17 @@ const DIGEST_HEX_LEN: usize = 32;
 /// How many invalid answers a prompt takes before it fails.
 const MAX_ANSWERS: usize = 3;
 
-/// `~/.heph/auth-state`, for an already-read `HOME`. The user's heph
-/// directory, not a workspace's: one sign-in serves every checkout. An unset
-/// `HOME` is an error naming it; heph never guesses.
+/// `~/.heph/auth-state`, for an already-read `HOME`. It is in the user's heph
+/// directory, not a workspace's, so one sign-in serves every checkout. An
+/// unset `HOME` is an error that names the variable.
 pub fn state_root(home: Option<&OsStr>) -> anyhow::Result<PathBuf> {
     Ok(hcore::userdir::heph_user_dir_from(home)
         .context("locating the sign-in state")?
         .join(STATE_DIR_NAME))
 }
 
-/// `~/.heph/lock/auth-state`: where the state locks live, outside the tree
-/// a logout deletes, so a lock never sits on an inode logout can remove.
+/// `~/.heph/lock/auth-state`: where the state locks live. It is outside the
+/// tree a logout deletes, so a logout never removes the inode of a lock.
 pub fn state_lock_dir(home: Option<&OsStr>) -> anyhow::Result<PathBuf> {
     Ok(hcore::userdir::heph_user_dir_from(home)
         .context("locating the sign-in state locks")?
@@ -192,8 +196,8 @@ pub fn validate_rel(rel: &str) -> Result<(), HostRefusal> {
 
 /// The cross-process locks on sign-in states, one `flock(2)` file per state
 /// digest under [`state_lock_dir`]. A login holds its state's lock for the
-/// whole call, the human's time included; a logout holds it for one state's
-/// rename.
+/// whole call, including the time the user takes to answer. A logout holds it
+/// for one state's rename.
 pub struct StateLocks {
     lock: KeyedFileLock,
     /// Created before the first lock, for the file backend.
@@ -297,13 +301,13 @@ struct FormatProbe {
 #[derive(Serialize, Deserialize)]
 struct GenerationFile {
     format: u32,
-    /// The session's: moved by a login that may have changed whose session
-    /// it is, and so re-keying every credential on the state.
+    /// The session's generation. A login that may have changed whose session
+    /// it is moves it, which re-keys every credential on the state.
     generation: String,
-    /// Each choice scope's, moved by a login of a credential declaring it.
-    /// A scope no login has moved yet is absent. A file written before
-    /// scopes were kept has none, which reads as "no scope moved yet": safe,
-    /// since a move always writes a fresh value.
+    /// Each choice scope's generation, moved by a login of a credential that
+    /// declares the scope. A scope no login has moved yet is absent. A file
+    /// from an older heph may have no scopes at all, which reads as "no scope
+    /// moved yet". That is safe, since a move always writes a fresh value.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     scopes: BTreeMap<String, String>,
 }
@@ -311,9 +315,9 @@ struct GenerationFile {
 /// A state's generations, as one read of its `generation` file.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Generations {
-    /// The session's.
+    /// The session's generation.
     pub session: String,
-    /// Each choice scope's that a login has moved, by scope.
+    /// The generation of each choice scope that a login has moved, by scope.
     pub scopes: BTreeMap<String, String>,
 }
 
@@ -343,17 +347,18 @@ pub(crate) struct Migration {
         fn(name: &str, file: serde_json::Value) -> anyhow::Result<Option<serde_json::Value>>,
 }
 
-/// A format chain: the format it upgrades to and its steps, oldest first,
-/// each `from` one more than the last's and the last's `from + 1` equal to
-/// `current` (`host_chain_is_contiguous` holds [`HOST_CHAIN`] to it).
+/// A format chain: the format it upgrades to and its steps, oldest first.
+/// Each step's `from` is one more than that of the step before it, and
+/// `from + 1` of the final step is `current`. The test
+/// `host_chain_is_contiguous` checks this for [`HOST_CHAIN`].
 #[derive(Debug)]
 pub(crate) struct Chain {
     pub(crate) current: u32,
     pub(crate) steps: &'static [Migration],
 }
 
-/// Every migration of the host-owned files. Adding format N + 1 is one
-/// step `{ from: N, step }` here and `STATE_FORMAT` moved to N + 1.
+/// Every migration of the host-owned files. To add format N + 1, add one
+/// step `{ from: N, step }` here and set `STATE_FORMAT` to N + 1.
 const MIGRATIONS: &[Migration] = &[];
 
 /// The chain every reader and every lock holder runs.
@@ -375,8 +380,8 @@ pub(crate) enum Upgraded {
 impl Chain {
     /// `file` (the host-owned file `name`) at this chain's format. A newer
     /// format, a format older than any step starts from, or no format is
-    /// refused: a newer heph's state is never read as empty and then
-    /// overwritten, nor written back in an older format.
+    /// refused. Otherwise a newer heph's state could be read as empty and
+    /// then overwritten, or written back in an older format.
     pub(crate) fn upgrade(&self, name: &str, file: serde_json::Value) -> anyhow::Result<Upgraded> {
         let current = self.current;
         // An array would deserialize positionally into the probe.
@@ -493,8 +498,8 @@ fn open_for_removal(parent: BorrowedFd<'_>, name: &CStr) -> io::Result<Option<Ow
 
 /// Remove `name` in `parent`: a file or link (the link itself, never what it
 /// points at), or a whole directory tree. Each directory is made writable by
-/// its owner before its entries go, so a read-only tree a vendor CLI wrote
-/// is removed too. A missing entry is not an error.
+/// its owner before its entries are removed, so a read-only tree that a
+/// vendor CLI wrote is removed too. A missing entry is not an error.
 fn remove_entry_at(parent: BorrowedFd<'_>, name: &CStr) -> io::Result<()> {
     let stat = match rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => stat,
@@ -529,9 +534,9 @@ pub struct SignInState {
     parts: Vec<String>,
     /// The state's lock, when this value was made under it by
     /// [`holding`](Self::holding). Every clone keeps it, and every blocking
-    /// job that writes the state moves a clone in, so the lock is released
-    /// when the last of them ends, not when the future that started a job
-    /// is dropped: a cancelled login keeps it until its last write ends.
+    /// job that writes the state moves a clone in. The lock is released when
+    /// the last of them ends, not when the future that started a job is
+    /// dropped. So a cancelled login keeps the lock until its last write ends.
     #[expect(dead_code, reason = "held for its drop")]
     held: Option<Arc<StateGuard>>,
 }
@@ -592,10 +597,10 @@ impl SignInState {
 
     /// Take this state's lock (see [`StateLocks::lock`]), then bring its
     /// host-owned files of an older format up to [`STATE_FORMAT`] on disk
-    /// ([`Self::migrate_host_files`]), so a holder proceeds on a current
-    /// state. Upgrading takes no other lock, so it cannot wait on anyone.
-    /// The guard rides into the upgrade's job: a caller dropped mid-upgrade
-    /// detaches the job, and the lock is released only when it ends, so an
+    /// ([`Self::migrate_host_files`]), so a holder works on a current state.
+    /// Upgrading takes no other lock, so it cannot wait on anyone. The guard
+    /// moves into the upgrade's job. When a caller is dropped mid-upgrade, the
+    /// job continues, and the lock is released only when the job ends. So an
     /// upgrade never writes while another holder does.
     pub async fn lock(
         &self,
@@ -650,12 +655,12 @@ impl SignInState {
                 }
             }
         };
-        // Kept out of Time Machine backups (macOS; nothing on Linux): the
-        // vendor tools' sign-in files under it hold refresh tokens. Marked
-        // whenever it is opened unmarked, so a root an older heph made is too.
-        // A write also tags it (`CACHEDIR.TAG`, both OSes) for the backup
-        // tools that honour that, through the store root's own helper; a read
-        // never writes.
+        // Keep the root out of Time Machine backups (macOS; no effect on
+        // Linux): the vendor tools' sign-in files under it hold refresh
+        // tokens. Every open marks an unmarked root, so a root that an older
+        // heph made is marked too. A write also tags it (`CACHEDIR.TAG`, both
+        // OSes) for the backup tools that honour the tag. A read does not
+        // write the tag.
         crate::engine::credential_store::exclude_from_backup(&root_fd, root);
         if create {
             crate::engine::credential_store::write_cachedir_tag(&root_fd, root);
@@ -878,8 +883,8 @@ impl SignInState {
     /// format, each atomically ([`Self::write`]'s rename), or remove it when
     /// a step did. A file already current, of a newer format or unreadable
     /// is left as it is: its reader reports it, and a newer heph's file is
-    /// never downgraded. Only a lock holder calls this ([`Self::lock`]):
-    /// two upgrades never race, and a lockless reader upgrades in memory.
+    /// never downgraded. Only a lock holder calls this ([`Self::lock`]), so
+    /// two upgrades never race. A reader without the lock upgrades in memory.
     pub(crate) fn migrate_host_files(&self, chain: &Chain) -> anyhow::Result<()> {
         for name in HOST_OWNED {
             let Some(bytes) = self.read_at(name)? else {
@@ -934,15 +939,16 @@ impl SignInState {
             }))
     }
 
-    /// Write a fresh random session generation and return it: every
-    /// credential on the state re-keys. The scopes' are kept.
+    /// Write a fresh random session generation and return it. This re-keys
+    /// every credential on the state. The scopes' generations are kept.
     pub fn bump_generation(&self) -> anyhow::Result<String> {
         self.bump(true, &[])
     }
 
-    /// Move what a login moves, in one write: the session's generation when
-    /// `session` (or when the state has none: a sign-in starts a session),
-    /// and each of `scopes`'. Read-modify-write: the caller holds the state
+    /// Move the generations a login moves, in one write. The session's moves
+    /// when `session` is true, or when the state has none, since a sign-in
+    /// starts a session. The generation of each of `scopes` moves too. This
+    /// reads, changes and writes the file, so the caller must hold the state
     /// lock. Returns the session's generation.
     pub fn bump(&self, session: bool, scopes: &[String]) -> anyhow::Result<String> {
         let mut file = self
@@ -975,8 +981,9 @@ impl SignInState {
         Ok(self.read_choices()?.choices.remove(&choice_key(id, scope)))
     }
 
-    /// Store `chosen` as the answer to `id` among `scope`, stamped now.
-    /// Read-modify-write: the caller holds the state lock.
+    /// Store `chosen` as the answer to `id` among `scope`, with the current
+    /// time. This reads, changes and writes the file, so the caller must hold
+    /// the state lock.
     pub fn store_choice(&self, id: &str, scope: &str, chosen: &Chosen) -> anyhow::Result<()> {
         check_word("id", id, 32)?;
         check_word("scope", scope, SCOPE_MAX)?;
@@ -1026,8 +1033,8 @@ impl SignInState {
         self.remove_at(TMP_DIR)
     }
 
-    /// Empty the state directory and keep it: what a login does first to a
-    /// state with no `generation` (signed out, whatever else it holds).
+    /// Empty the state directory and keep it. A login does this first to a
+    /// state with no `generation`, which is signed out whatever else it holds.
     pub fn wipe_contents(&self) -> anyhow::Result<()> {
         let Some(state) = self.open_state(false)? else {
             return Ok(());
@@ -1186,9 +1193,9 @@ pub trait LoginTerminal: Send + Sync {
 }
 
 /// The one terminal, shared by a login's interactive commands and choices.
-/// Whoever drives the terminal holds a [`TerminalTurn`] for the whole of it,
-/// so two holds never overlap and the display is never resumed over a
-/// prompt still running.
+/// Code that uses the terminal holds a [`TerminalTurn`] the whole time. So
+/// two holds never overlap, and the display never resumes over a prompt that
+/// is still running.
 #[derive(Debug, Default)]
 pub struct TerminalMutex(tokio::sync::Mutex<()>);
 
@@ -1277,15 +1284,20 @@ fn pick<'o>(line: &str, options: &'o [String]) -> Option<&'o String> {
     options.iter().find(|o| o.as_str() == line)
 }
 
-/// Answer `req` by the host's policy: the variable, else the stored answer
-/// (not under `rechoose`, and dropped when no longer offered), else the
-/// only option, else a prompt at the terminal, else a typed
-/// [`HostRefusal::ChoiceUnavailable`]. Every new answer is stored with where
-/// it came from and when.
+/// Answer `req` by the host's policy. The first of these that applies wins:
+///
+/// 1. The variable.
+/// 2. The stored answer. It is not used under `rechoose`, and it is dropped
+///    when the request does not offer it.
+/// 3. The only option.
+/// 4. A prompt at the terminal.
+/// 5. A typed [`HostRefusal::ChoiceUnavailable`].
+///
+/// Every new answer is stored with where it came from and when.
 ///
 /// `_turn` is the caller's turn at the terminal, held for the whole choice.
 /// A cancel while asking ends with [`CancelledError`] and releases the
-/// terminal; the abandoned read ends with the process.
+/// terminal. The abandoned read ends with the process.
 pub async fn choose(
     cx: &ChoiceContext<'_>,
     _turn: &TerminalTurn<'_>,
@@ -1465,8 +1477,8 @@ fn is_digest(name: &str) -> bool {
 
 /// Why the root (`~/.heph/auth-state`) cannot hold sign-in state: it is a
 /// link, named with its target, or not a directory. Login and logout both
-/// refuse it, never follow it: a logout that skipped the link's target would
-/// say "signed out" over every session still in it.
+/// refuse it and never follow it. A logout that skipped the link's target
+/// would say "signed out" while every session in the target still exists.
 fn not_a_directory(root: &Path) -> anyhow::Error {
     let reason = match std::fs::read_link(root) {
         Ok(target) => format!(
@@ -1506,8 +1518,9 @@ fn logout_scan(root: &Path) -> anyhow::Result<Vec<String>> {
     let mut digests = Vec::new();
     for name in list_names(&fd).with_context(what)? {
         let Ok(text) = name.to_str() else { continue };
-        // A state moved aside, or a write's temporary a crash left; the
-        // tag itself, and anything else not a digest, is left alone.
+        // Remove a state that a logout moved aside, or a temporary file that
+        // a crash left. The tag itself, and anything else that is not a
+        // digest, is left alone.
         if text.starts_with(GONE_PREFIX) || text.starts_with(TEMP_PREFIX) {
             remove_entry_at(fd.as_fd(), &name)
                 .with_context(|| format!("removing {} in {}", text, root.display()))?;
@@ -1538,10 +1551,10 @@ fn logout_one(root: &Path, digest: &str) -> anyhow::Result<bool> {
     Ok(true)
 }
 
-/// Remove every sign-in state under `root`, each under its lock (waiting
-/// for a login in progress; `on_wait` is told which state). A missing root
-/// is fine; a symlinked root is refused, never followed. What an
-/// interrupted logout left is swept.
+/// Remove every sign-in state under `root`, each under its lock. This waits
+/// for a login in progress, and `on_wait` is told which state. A missing root
+/// is not an error. A symlinked root is refused, never followed. What an
+/// interrupted logout left is removed too.
 pub async fn logout_states(
     root: &Path,
     locks: &StateLocks,
@@ -1556,7 +1569,7 @@ pub async fn logout_states(
     for digest in digests {
         let guard = locks.lock(&digest, || on_wait(&digest), ctoken).await?;
         let (dir, d) = (root.to_path_buf(), digest.clone());
-        // The guard rides into the job: a cancelled logout keeps the lock
+        // The guard moves into the job, so a cancelled logout keeps the lock
         // until its rename has ended.
         if hcore::blocking::run(move || {
             let _guard = guard;
@@ -1574,11 +1587,11 @@ pub async fn logout_states(
     })
 }
 
-/// Remove one sign-in state, under its lock (waiting for a login in
-/// progress; `on_wait` is told). `false` when it was not there: signed out
-/// already. Every other state is left alone, and so is what an interrupted
-/// logout left (the next whole logout sweeps it). A symlinked root is
-/// refused, never followed.
+/// Remove one sign-in state, under its lock. This waits for a login in
+/// progress, and `on_wait` is told. `false` when the state was not there:
+/// signed out already. Every other state is left alone, and so is what an
+/// interrupted logout left (the next [`logout_states`] removes it). A
+/// symlinked root is refused, never followed.
 pub async fn logout_state(
     state: &SignInState,
     locks: &StateLocks,
@@ -1598,8 +1611,8 @@ pub async fn logout_state(
 }
 
 /// A pause in a state's next write, for a test that needs a blocking job
-/// caught mid-write: [`arm`](write_pause::arm) a state directory, and the
-/// next write to it (in whichever job) waits there until released.
+/// stopped mid-write. [`arm`](write_pause::arm) a state directory, and the
+/// next write to it, in any job, waits there until released.
 #[cfg(any(test, feature = "test-support"))]
 pub mod write_pause {
     use std::collections::HashMap;

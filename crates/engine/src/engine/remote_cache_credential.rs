@@ -1,11 +1,11 @@
-//! The half of a credentialed remote cache that meets its backend: whether a
+//! The backend side of a remote cache with a credential: whether the
 //! credential's material fits what the cache's backend accepts, and the
 //! connector that signs core's own `http(s)://` cache with it.
 //!
-//! What a scheme accepts is the backend's to declare (`BackendDecl::accepts`,
-//! D16): a plugin backend reads the material it was handed through its
-//! `BackendContext`, and core knows the field names of no vendor. The
-//! cache's credential state machine is [`super::cache_credential`].
+//! The backend declares what a scheme accepts (`BackendDecl::accepts`). A plugin
+//! backend reads the material it was handed through its `BackendContext`, and
+//! core knows the field names of no vendor. The cache's credential state machine
+//! is [`super::cache_credential`].
 
 use crate::engine::cache_credential::CacheCredentialCell;
 use crate::engine::credential::Material;
@@ -28,9 +28,9 @@ const BASIC: &str = "basic";
 pub(crate) const HTTP_ACCEPTS: &[&str] = &[BEARER, BASIC];
 
 /// What a cache's backend accepts: the kind names it declared, in its order,
-/// and the registered declaration of each (D4: a kind is registered by the
-/// plugin that knows it, never known to core). A name no plugin registered
-/// fits no material.
+/// and the registered declaration of each. The plugin that knows a kind
+/// registers it, and core never knows one. A name no plugin registered fits no
+/// material.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct Accepts {
     names: Vec<String>,
@@ -104,13 +104,13 @@ impl std::error::Error for UnregisteredCacheKind {}
 /// The material a cache's backend accepts did not come out of the credential.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KindMismatch {
-    /// What the backend accepts, e.g. `bearer or basic`; empty when it takes
-    /// no credential.
+    /// What the backend accepts, e.g. `bearer or basic`. Empty when it takes no
+    /// credential.
     pub accepts: String,
-    /// The field names the credential yielded, sorted; never their values.
+    /// The field names the credential yielded, sorted. Never their values.
     pub yielded: Vec<String>,
-    /// The first required field that is missing, when an accepted kind was
-    /// half there.
+    /// The first required field that is missing, when the material had some
+    /// fields of an accepted kind.
     pub missing: Option<String>,
 }
 
@@ -138,8 +138,8 @@ impl std::fmt::Display for KindMismatch {
 
 impl std::error::Error for KindMismatch {}
 
-/// The kind of `accepts`, in its order, that `material` is (I14): the check a
-/// cache's credential passes before its material reaches the backend.
+/// The first kind of `accepts`, in its order, that `material` fits. A cache's
+/// credential passes this check before its material reaches the backend.
 pub(crate) fn fit_kind<'a>(
     accepts: &'a Accepts,
     material: &Material,
@@ -148,7 +148,8 @@ pub(crate) fn fit_kind<'a>(
     if let Some(kind) = decls().find(|k| k.check(material).is_ok()) {
         return Ok(kind.name.as_str());
     }
-    // A kind half there is the likelier intent: name what it lacks.
+    // A kind with some of its fields present is probably the one meant, so name
+    // the field it lacks.
     let missing = decls().find_map(|k| {
         let half = k
             .fields
@@ -175,9 +176,9 @@ fn no_material(cell: &CacheCredentialCell, wanted: &str) -> object_store::Error 
     }
 }
 
-/// `http(s)://`: object_store's HTTP store signs nothing, so the connector
-/// wraps the client it would have built and sets `Authorization` on each
-/// request from the credential's current material.
+/// The connector of an `http(s)://` cache. The HTTP store of `object_store` signs
+/// nothing. So the connector wraps the client the store would have built, and
+/// sets `Authorization` on each request from the credential's current material.
 #[derive(Debug)]
 pub(crate) struct CellHttpConnector<C> {
     pub(crate) inner: C,
@@ -199,9 +200,9 @@ struct AuthorizingService {
     cell: Arc<CacheCredentialCell>,
 }
 
-/// The `Authorization` value for `material`, by `accepts`' order (the
+/// The `Authorization` value for `material`, in the order of `accepts` (the
 /// cell's, resolved from [`HTTP_ACCEPTS`]). Each field is read under the
-/// spellings its registered kind declares, as the kind check read it.
+/// spellings its registered kind declares, as in the kind check.
 fn authorization(accepts: &Accepts, material: &Material) -> Option<String> {
     let name = fit_kind(accepts, material).ok()?;
     let kind = accepts.decl(name)?;
@@ -223,8 +224,8 @@ fn authorization(accepts: &Accepts, material: &Material) -> Option<String> {
 #[async_trait]
 impl HttpService for AuthorizingService {
     async fn call(&self, mut req: HttpRequest) -> Result<HttpResponse, HttpError> {
-        // Not retried by the client (`Unknown`): a skip is not a transport
-        // failure.
+        // `Unknown`, so the client does not retry: a skipped operation is not a
+        // transport failure.
         let material = self
             .cell
             .material_for_op()
@@ -236,7 +237,7 @@ impl HttpService for AuthorizingService {
                 no_material(&self.cell, "bearer or basic"),
             ));
         };
-        // The parse error quotes nothing, but is dropped all the same: the
+        // The parse error quotes nothing, but it is dropped too, because the
         // value is material.
         let mut value = reqwest::header::HeaderValue::from_str(&value).map_err(
             |_invalid: reqwest::header::InvalidHeaderValue| {
@@ -267,9 +268,9 @@ mod tests {
         }
     }
 
-    /// I14, by what a backend declares: the first accepted kind the material
-    /// is wins, a half-there kind names its missing field, and a backend that
-    /// accepts nothing takes no credential.
+    /// The first accepted kind that the material fits wins. When only some
+    /// fields of a kind are there, the error names the missing one. A backend
+    /// that accepts nothing takes no credential.
     #[test]
     fn material_fits_the_first_kind_a_backend_accepts() {
         let pair = material(&[("access_key_id", "AK"), ("secret_access_key", "SK")]);
@@ -324,8 +325,9 @@ mod tests {
         assert_eq!(e.accepts, "unregistered");
     }
 
-    /// The kinds a host would hold: auth's, and a key pair whose plugin
-    /// declares PascalCase aliases (as a vendor's token service answers).
+    /// The kinds a host would hold: those of the auth plugin, and a key pair
+    /// whose plugin declares PascalCase aliases, the spelling that a vendor's
+    /// token service answers with.
     fn kinds() -> Vec<MaterialKindDecl> {
         vec![
             MaterialKindDecl::new(BEARER, &["token"], &[]),

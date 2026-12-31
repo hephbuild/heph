@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 const ALL: &[&str] = &["drivers", "functions", "providers"];
 
-/// The host's plugin `files`, and beside it the plugins that run on it.
+/// The plugin `files`, which provides the host. The plugins that run on it are in the same directory.
 struct Files(Plugin);
 
 impl Files {
@@ -27,7 +27,7 @@ impl Files {
         host.expect("the host's manifest")
     }
 
-    /// The guest `name`, which is `code` and has components of `kinds`.
+    /// The guest `name`, whose code is `code` and which has components of `kinds`.
     fn guest(
         &self,
         root: &Path,
@@ -67,7 +67,8 @@ fn loaded(root: &Path, plugins: &[PluginSpec]) -> Arc<Engine> {
     Arc::new(engine)
 }
 
-/// The guest is first in the config. A BUILD file calls its function, and its driver builds.
+/// The guest comes before its host in the config. A BUILD file calls the guest's function, and the
+/// guest's driver builds.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_guest_from_files_builds_and_is_cached() {
     let root = hcore::fsutil::tempdir().expect("tempdir");
@@ -85,11 +86,11 @@ async fn protocol_a_guest_from_files_builds_and_is_cached() {
     assert_eq!(ran(root.path()), "it ");
     assert_eq!(made(start("one"), "//p:it").await, first);
     assert_eq!(ran(root.path()), "", "it is cached");
-    // Its driver has the guest's code in the def hash.
+    // The guest's driver puts the guest's code in the def hash, so other code builds again.
     made(start("two"), "//p:it").await;
     assert_eq!(ran(root.path()), "it ");
 
-    // Its provider's targets too, and it lists them.
+    // The guest's provider lists its targets, and they build too.
     let engine = start("two");
     let all = Matcher::PackagePrefix(PkgBuf::from(""));
     let listed = (engine.clone()).query_existing(engine.new_state(), &all, Discovery::Complete);
@@ -102,7 +103,7 @@ async fn protocol_a_guest_from_files_builds_and_is_cached() {
     assert_eq!(ran(root.path()), "dep user ");
 }
 
-/// The first plugin that is named is the one to blame.
+/// The first plugin that a message names is the one at fault.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_failure_of_a_guest_names_its_host() {
     let root = hcore::fsutil::tempdir().expect("tempdir");
@@ -144,7 +145,7 @@ async fn protocol_a_failure_of_a_guest_names_its_host() {
     );
     let why = failed("one", json!(99), ALL);
     assert!(why.starts_with("plugin \"files\" test ("), "{why}");
-    // As `docs/PLUGINS.md` quotes it.
+    // `docs/PLUGINS.md` quotes this message.
     let says = ") is not a usable heph plugin: its host \"here\" did not say whether it can run \
                 the plugin \"every\": ";
     assert!(why.contains(says), "{why}");
@@ -154,7 +155,8 @@ async fn protocol_a_failure_of_a_guest_names_its_host() {
     assert_eq!(why, format!("{guest}: {says}"));
 }
 
-/// Its library was built without them. The plugin loads, and what runs on its host is told why it can't.
+/// A plugin whose library was built without hosts still loads. A guest that needs its host is refused,
+/// and the error says why.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_plugin_without_its_hosts_says_so_to_their_guests() {
     let root = hcore::fsutil::tempdir().expect("tempdir");
@@ -175,8 +177,8 @@ async fn protocol_a_plugin_without_its_hosts_says_so_to_their_guests() {
     assert_eq!(why.replace(&manifest, "<every>"), says);
 }
 
-/// The host reads the value that is in the manifest, whatever it is. `null` is none, and refused with
-/// the manifest.
+/// The host reads the value of `requires` exactly as the manifest has it. `null` counts as no value, and
+/// the manifest is refused.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_requires_is_passed_as_it_is() {
     let root = hcore::fsutil::tempdir().expect("tempdir");
@@ -197,8 +199,8 @@ async fn protocol_requires_is_passed_as_it_is() {
     }
 }
 
-/// The guest's targets run in its host's library, so the host stays until the guest has ended: an
-/// engine that is dropped with both ends without a hang, in each order of the config.
+/// The guest's targets run in its host's library, so the host stays until the guest has ended. An
+/// engine that is dropped with both must end without a hang, in each order of the config.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_host_outlives_its_guests() {
     for host_first in [true, false] {

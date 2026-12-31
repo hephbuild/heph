@@ -1,11 +1,11 @@
 //! [`FileTargets`] as JSON: the one document `heph inspect file --json` prints
 //! and `heph/fileTargets` returns, so the CLI and the editor cannot differ on
-//! the same bytes (I8). Each row goes through [`hplugin::lsp::RowView`], the
-//! rendering a lens's `heph.run` argument uses too.
+//! the same bytes. Each row goes through [`hplugin::lsp::RowView`], which also
+//! renders the `heph.run` argument of a lens.
 //!
-//! Lines are 1-based; an optional field is always present, as `null` when
-//! unset. Add fields; never change one (`inspect file`'s field snapshot pins
-//! them).
+//! Lines are 1-based. An optional field is always present, as `null` when
+//! unset. Add fields, and never change one: the field snapshot of
+//! `inspect file` pins them.
 
 use crate::engine::{Explain, ExplainReason, FileTargets, Skipped};
 use hattach::ScanSkip;
@@ -13,10 +13,10 @@ use hmodel::htaddr::Addr;
 use hplugin::lsp::RowView;
 use serde::Serialize;
 
-/// `inspect file --json`: the rows `heph/fileTargets` returns too (D9).
+/// `inspect file --json`: the rows `heph/fileTargets` returns too.
 #[derive(Debug, Serialize, output::Record)]
 pub struct FileView {
-    /// The file, relative to the workspace root, spelled as on disk (D17).
+    /// The file, relative to the workspace root, spelled as on disk.
     file: String,
     /// The line asked for, or null.
     line: Option<u32>,
@@ -192,16 +192,17 @@ impl From<&Skipped> for SkippedRow {
     }
 }
 
-/// A `list`/`get` failure as one text: its diagnostic alone when it has one
-/// (a refusal it restates is not said twice), else its frames, joined.
+/// A `list`/`get` failure as one text: its diagnostic alone when it has one,
+/// so that a refusal it restates is not said twice. Otherwise its frames,
+/// joined.
 pub fn failure_text(error: &anyhow::Error) -> String {
     hplugin::diagnostic::cause_frames(error).join(": ")
 }
 
 /// Whether [`failure_text`] of a `get` failure already starts with the
-/// target's address, so a line about that target does not say it again:
-/// the params refusals are diagnosed in their own words, which name the
-/// address first. Read from the typed refusal, never from the text.
+/// target's address, so that a line about that target does not say it again.
+/// The text of a refused param names the address first. This reads the typed
+/// refusal, never the text.
 pub fn failure_names_target(error: &anyhow::Error) -> bool {
     crate::engine::refusal::<crate::engine::ParamError>(error).is_some()
         || crate::engine::refusal::<hplugin::error::FamilyUnbound>(error).is_some()
@@ -267,7 +268,7 @@ mod tests {
     }
 
     /// Each skip's JSON reason is the engine's stable code, so the two lists
-    /// cannot drift.
+    /// stay equal.
     #[test]
     fn skip_reason_is_the_engine_code() {
         let addr = parse_addr("//a:b").unwrap();

@@ -5,38 +5,39 @@
 //!   blobs inline in the single `cache.db`, and
 //! - a **blob** store ([`LocalCacheFS`]) holding large blobs as plain files.
 //!
-//! Routing on write (the writer holds no buffer of its own — see [`SpillWriter`]):
-//! - A manifest ([`MANIFESTS`](crate::engine::local_cache::MANIFESTS)) *always* goes to the primary regardless of
-//!   size — GC enumerates revisions by manifest presence in the primary, so the
-//!   primary must remain the authoritative index.
-//! - Any other blob streams straight to the primary by default. The moment its
-//!   running size crosses `spill_threshold`, the prefix the primary writer has
-//!   staged so far is taken back uncommitted
-//!   ([`SqliteCacheWriter::into_staged`]) and copied into the FS blob store, and all
-//!   further bytes stream there; the prefix never lands in sqlite. Below
-//!   the threshold most artifacts stay in sqlite (fast indexed access, atomic,
-//!   mem-cacheable, and written with zero copies); genuinely large artifacts end
-//!   up on the filesystem where throughput wins and they don't bloat the DB / WAL.
+//! Routing on write (the writer holds no buffer of its own, see [`SpillWriter`]):
+//! - A manifest ([`MANIFESTS`](crate::engine::local_cache::MANIFESTS)) *always*
+//!   goes to the primary, whatever its size. GC finds revisions by their manifest
+//!   in the primary, so the primary must have all of them.
+//! - Any other blob streams to the primary first. When its running size crosses
+//!   `spill_threshold`, the prefix that the primary writer has staged is taken
+//!   back uncommitted ([`SqliteCacheWriter::into_staged`]) and copied into the FS
+//!   blob store. All further bytes stream there, and the prefix never lands in
+//!   sqlite.
 //!
-//! Routing on read/exists/delete: a given `(addr, hashin, name)` lives in
-//! exactly one backend, so reads try the primary first (manifests + the common
-//! small-blob case hit immediately) and fall back to the FS store on
-//! `NotFoundError`; deletes hit both (idempotent) so GC need not know where a
-//! blob landed.
+//! Most artifacts are below the threshold and stay in sqlite: indexed access,
+//! atomic, mem-cacheable, and written without a copy. Large artifacts go to the
+//! filesystem, which has the better throughput, and do not grow the DB or its WAL.
+//!
+//! Routing on read, exists and delete: a given `(addr, hashin, name)` lives in
+//! exactly one backend. Reads try the primary first, which has the manifests and
+//! the small blobs, and ask the FS store on `NotFoundError`. Deletes go to both,
+//! and do nothing where the blob is absent, so GC need not know where a blob
+//! landed.
 //!
 //! ## GC integration
 //!
 //! `Engine::gc_entry` lists a revision's entries
 //! ([`list_entry_names`](LocalCacheSpill::list_entry_names), over both
 //! backends), then calls [`LocalCache::delete_all`] for its blobs, then for its
-//! manifests. Because [`delete`](LocalCacheSpill::delete) and
-//! [`delete_all`](LocalCacheSpill::delete_all) remove from both backends and
-//! the FS backend prunes now-empty revision/target dirs, a trimmed or orphaned
-//! revision's large blobs are reclaimed from the filesystem exactly as its
-//! sqlite blobs are. [`list_target_entries`](LocalCacheSpill::list_target_entries)
+//! manifests. [`delete`](LocalCacheSpill::delete) and
+//! [`delete_all`](LocalCacheSpill::delete_all) remove from both backends, and
+//! the FS backend removes revision and target dirs that become empty. So GC
+//! frees the large blobs of a trimmed or orphaned revision as it frees its
+//! sqlite blobs. [`list_target_entries`](LocalCacheSpill::list_target_entries)
 //! covers both backends too. [`list_targets`](LocalCacheSpill::list_targets)
-//! asks the primary alone, since a directory name does not give an address
-//! back: large blobs of a target with no row at all wait for its next write.
+//! asks the primary alone, because a directory name does not give an address
+//! back. Large blobs of a target with no row at all stay until its next write.
 //!
 //! ## Rewritten keys
 //!
@@ -88,7 +89,7 @@ impl LocalCacheSpill {
 }
 
 /// Add to `out` what `more` has and it lacks. `more` is what the FS store
-/// lists, few names, mostly none.
+/// lists: few names, and mostly none, so a linear search is enough.
 fn union(out: &mut Vec<String>, more: Vec<String>) {
     for name in more {
         if !out.contains(&name) {
@@ -105,33 +106,32 @@ impl LocalCache for LocalCacheSpill {
         }
     }
 
-    /// What is spilled is not small.
+    /// Asks the primary alone: a spilled blob is not small.
     fn read_now(&self, addr: &Addr, hashin: &str, name: &str) -> Option<Arc<[u8]>> {
         self.primary.read_now(addr, hashin, name)
     }
 
     fn writer(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Box<dyn EntryWriter>> {
-        // The manifest is the GC index — keep it in the primary unconditionally.
+        // GC finds revisions by their manifest in the primary, so it always goes there.
         if Self::is_manifest(name) {
             return self.primary.writer(addr, hashin, name);
         }
-        // Drop any stale FS copy before writing, so this key ends up in exactly
-        // one backend — the invariant the module doc asserts and every read path
-        // relies on. It is not self-maintaining: `spill` drops any primary copy
-        // when a blob is promoted, but nothing deleted the FS copy
-        // when a rewrite of the same key stays *under* the threshold, which
-        // `cache.spillThresholdBytes` being user-tunable makes reachable. Dual
-        // residency would make `reader` (primary first) and `file_path` (FS only)
-        // resolve to different bytes for one key. Cheap and on the cold path: one
-        // `stat` per blob write, and an unlink only in the rare stale case.
+        // Drop any stale FS copy before writing, so that this key ends up in
+        // exactly one backend, which every read path relies on. `spill` drops the
+        // primary's copy when a blob is promoted. This is the other direction: a
+        // key that spilled before and is rewritten *under* the threshold, for
+        // example after the user raised `cache.spillThresholdBytes`. With a copy
+        // in both, `reader` returns the primary's bytes while the FS store still
+        // has the old ones. The cost is one `stat` per blob write, and an unlink
+        // only when there is a stale copy.
         if self.blobs.file_path(addr, hashin, name).is_some() {
             self.blobs
                 .delete(addr, hashin, name)
                 .with_context(|| format!("drop stale spilled blob for {addr} {name}"))?;
         }
-        // Stream to the primary by default; promote to FS on the first byte past
-        // the threshold. Opening the primary writer up front means small blobs
-        // (the common case) hit their final home with no buffering and no copy.
+        // Open the primary writer first, so that small blobs, the common case,
+        // go to their final place with no buffer and no copy. The first byte past
+        // the threshold promotes the blob to the FS store.
         let primary_writer = self
             .primary
             .entry_writer(addr, hashin, name)
@@ -151,12 +151,10 @@ impl LocalCache for LocalCacheSpill {
 
     /// Adopt only what would have spilled anyway.
     ///
-    /// The primary is sqlite — there is no file to rename into — so an adoption
-    /// can only land in the FS store, and routing a *small* artifact there
-    /// because it happened to arrive as a file would put it in a different
-    /// backend than the identical artifact packed from memory. Size decides,
-    /// against the same threshold and the same comparison [`SpillWriter`] uses,
-    /// so a blob's home does not depend on which way it was written.
+    /// The primary is sqlite and has no file to rename into, so an adoption can
+    /// only land in the FS store. A *small* artifact adopted there would be in
+    /// another backend than the same artifact packed from memory. So size
+    /// decides, with the threshold and the comparison that [`SpillWriter`] uses.
     fn adopt_file(
         &self,
         addr: &Addr,
@@ -164,7 +162,7 @@ impl LocalCache for LocalCacheSpill {
         name: &str,
         src: &std::path::Path,
     ) -> Result<bool> {
-        // The manifest is the GC index and always lives in the primary.
+        // GC finds revisions by their manifest in the primary.
         if Self::is_manifest(name) {
             return Ok(false);
         }
@@ -177,11 +175,9 @@ impl LocalCache for LocalCacheSpill {
         if !self.blobs.adopt_file(addr, hashin, name, src)? {
             return Ok(false);
         }
-        // The key now lives in the FS store, so drop anything the primary still
-        // holds for it — the same "exactly one backend" invariant `writer`
-        // maintains from the other side, seen from this one. The probe runs only
-        // for a genuinely large artifact, and finds nothing for the fresh
-        // revision that is the normal case.
+        // The FS store has the key, so drop any copy in the primary: a key lives
+        // in exactly one backend. The probe runs only for a large artifact. It
+        // finds nothing for a fresh revision, which is the normal case.
         if self
             .primary
             .exists_committed(addr, hashin, name)
@@ -226,10 +222,9 @@ impl LocalCache for LocalCacheSpill {
     }
 
     fn existence(&self, addr: &Addr, hashin: &str, name: &str) -> Result<Existence> {
-        // A queue reported by the primary settles it: the blob is on its way in
-        // and neither backend has a committed answer yet. Otherwise fall back to
-        // the two-sided probe — `blobs` is an FS cache and commits inline, so it
-        // never queues.
+        // When the primary reports a queued write, neither backend has a committed
+        // answer yet, so that is the answer. Otherwise ask both. `blobs` commits
+        // inline and never queues.
         match self.primary.existence(addr, hashin, name)? {
             queued @ Existence::Queued(_) => Ok(queued),
             Existence::Committed(true) => Ok(Existence::Committed(true)),
@@ -238,8 +233,8 @@ impl LocalCache for LocalCacheSpill {
     }
 
     fn exists_committed(&self, addr: &Addr, hashin: &str, name: &str) -> Result<bool> {
-        // Mirrors `exists`: a blob lives in exactly one backend and the caller
-        // does not know which, so both are asked. Neither wait on a queue.
+        // Like `exists`: a blob lives in exactly one backend and the caller does
+        // not know which, so both are asked. Neither call waits on a queue.
         Ok(self.primary.exists_committed(addr, hashin, name)?
             || self.blobs.exists_committed(addr, hashin, name)?)
     }
@@ -252,13 +247,13 @@ impl LocalCache for LocalCacheSpill {
     }
 
     fn delete(&self, addr: &Addr, hashin: &str, name: &str) -> Result<()> {
-        // A blob lives in exactly one backend, but the deleter (GC) doesn't know
-        // which — both deletes are no-ops on the absent side. The FS delete also
-        // prunes now-empty revision/target dirs.
+        // A blob lives in exactly one backend, and the caller (GC) does not know
+        // which. A delete does nothing where the blob is absent. The FS delete also
+        // removes revision and target dirs that become empty.
         //
-        // Both run whatever the first says, here and in the two below: on a
-        // full disk sqlite cannot commit, and unlinking the large blobs is
-        // what frees the space it needs.
+        // The second delete runs even when the first fails, here and in the two
+        // methods below. On a full disk sqlite cannot commit, and unlinking the
+        // large blobs frees the space it needs.
         let primary = self.primary.delete(addr, hashin, name);
         let blobs = self.blobs.delete(addr, hashin, name);
         primary.and(blobs)
@@ -271,8 +266,8 @@ impl LocalCache for LocalCacheSpill {
         primary.and(blobs)
     }
 
-    /// The primary's is queued. The FS store has no queue: its files are
-    /// unlinked here.
+    /// The primary queues its delete. The FS store has no queue, so its files
+    /// are unlinked here.
     fn queue_delete_all(&self, addr: &Addr, hashin: &str, names: &[&str]) -> Result<()> {
         let primary = self.primary.queue_delete_all(addr, hashin, names);
         let blobs = self.blobs.delete_all(addr, hashin, names);
@@ -310,35 +305,31 @@ impl LocalCache for LocalCacheSpill {
         }
     }
 
-    /// Only spilled blobs have a file: the primary is sqlite, whose blobs live in
-    /// rows. Ask the FS store first — it answers `Some` only for a path that
-    /// exists, and for anything under the threshold (nearly every artifact) that
-    /// single `stat` ends it.
+    /// Only spilled blobs have a file: the primary keeps its blobs in sqlite rows.
+    /// The FS store is asked first, and answers `Some` only for a path that
+    /// exists. For a blob under the threshold, so for nearly every artifact, that
+    /// one `stat` is the whole cost.
     ///
-    /// **Then confirm the primary does not also hold the key**, so this agrees
-    /// with [`reader`](Self::reader), which tries the primary *first*. The two
-    /// would otherwise resolve to different bytes for one key whenever both
-    /// backends hold it, and this method has no error to report it with — the
-    /// caller would just silently open the wrong blob.
+    /// **Then the primary must not hold the key too.** [`reader`](Self::reader)
+    /// tries the primary *first*. If both backends hold the key, the two methods
+    /// would give different bytes for it, and the caller would silently open the
+    /// wrong blob.
     ///
-    /// [`writer`](Self::writer) stops that state being *created*, but cannot
-    /// repair a cache that already has it: `spillThresholdBytes` is user-tunable
-    /// and nothing swept a still-live revision, so a directory written before
-    /// that fix can carry a superseded FS blob indefinitely — and GC only
-    /// reclaims trimmed or orphaned revisions, never audits a live one. Deferring
-    /// to the primary here makes the read side correct on those caches too,
-    /// without a migration.
+    /// [`writer`](Self::writer) never creates that state, but an older heph could,
+    /// when the user changed `spillThresholdBytes`. Such a cache can keep a
+    /// superseded FS blob for as long as the revision lives, because GC removes
+    /// only trimmed or orphaned revisions. This check makes reads correct on those
+    /// caches without a migration.
     ///
-    /// The probe costs nothing in the common case: it runs *only* when an FS blob
-    /// exists, which for a healthy cache means a genuinely spilled (large)
-    /// artifact, not the per-call sqlite query that asking primary-first would be.
+    /// The sqlite query runs *only* when an FS blob exists, so only for a large
+    /// artifact. Asking the primary first would cost a query on every call.
     fn file_path(&self, addr: &Addr, hashin: &str, name: &str) -> Option<std::path::PathBuf> {
         let path = self.blobs.file_path(addr, hashin, name)?;
         match self.primary.exists_committed(addr, hashin, name) {
-            // Sole resident: the ordinary spilled-blob case.
+            // Only the FS store holds it: the ordinary spilled blob.
             Ok(false) => Some(path),
-            // Both hold it. `reader` serves the primary, so this must not offer
-            // the FS copy; no direct-open beats a fast route to the wrong bytes.
+            // Both hold it. `reader` serves the primary, so the FS copy may hold
+            // other bytes and must not be offered.
             Ok(true) => {
                 tracing::debug!(
                     %addr, hashin, name,
@@ -346,7 +337,7 @@ impl LocalCache for LocalCacheSpill {
                 );
                 None
             }
-            // Cannot establish it is the only copy — decline rather than guess.
+            // It may not be the only copy, so decline.
             Err(e) => {
                 tracing::debug!(%addr, hashin, name, error = %e, "probe primary for spilled blob");
                 None
@@ -355,13 +346,11 @@ impl LocalCache for LocalCacheSpill {
     }
 }
 
-/// Streams a blob to the primary, promoting it to the FS store the moment its
-/// running size crosses `threshold`. Holds no buffer of its own: the in-flight
-/// bytes live in whichever backend writer is currently open. Small blobs (never
-/// cross the threshold) reach their final home in sqlite with zero copies; a
-/// blob that does cross has the prefix its primary writer staged (and never
-/// committed) copied into a fresh FS writer once — and only large blobs pay
-/// that.
+/// Streams a blob to the primary, and promotes it to the FS store when its
+/// running size crosses `threshold`. It holds no buffer of its own: the bytes
+/// are in the backend writer that is open. A small blob reaches sqlite without a
+/// copy. For a blob that crosses the threshold, the prefix that the primary
+/// writer staged, and never committed, is copied once into a new FS writer.
 struct SpillWriter {
     primary: Arc<LocalCacheSQLite>,
     blobs: Arc<LocalCacheFS>,
@@ -399,11 +388,11 @@ impl SpillWriter {
         io::copy(&mut prefix, &mut blob_writer)?;
         drop(prefix);
 
-        // The blob is headed for the FS store, so drop any copy an earlier write
-        // of this key left in the primary, so a reader resolves to exactly one
-        // backend. `exists`, not `exists_committed`: it waits out a write to the
-        // key still queued, which would otherwise land after this check. A fresh
-        // revision, the normal case, has nothing there and queues no delete.
+        // The blob goes to the FS store, so drop any copy that an earlier write
+        // of this key left in the primary: a key lives in exactly one backend.
+        // `exists`, not `exists_committed`, because it waits for a queued write of
+        // the key, which would otherwise land after this check. A fresh revision,
+        // the normal case, has nothing there and queues no delete.
         if self
             .primary
             .exists(&self.addr, &self.hashin, &self.name)
@@ -452,16 +441,17 @@ impl io::Write for SpillWriter {
 
 impl EntryWriter for SpillWriter {
     fn commit(mut self: Box<Self>) -> Result<()> {
-        // Whichever backend writer is open owns the bytes; committing it makes
-        // the blob durable in its final home. Nothing is staged in `self`.
-        // Dropped without commit, that same writer discards its staging — an
-        // abandoned blob lands in neither backend.
+        // The open backend writer owns the bytes, and committing it makes the blob
+        // durable. Nothing is staged in `self`. When it is dropped without a
+        // commit, that writer discards its staging, so an abandoned blob lands in
+        // neither backend.
         let (w, backend): (Box<dyn EntryWriter>, _) =
             match (self.blob_writer.take(), self.primary_writer.take()) {
                 (Some(w), _) => (w, "spilled"),
                 (None, Some(w)) => (w, "primary"),
-                // `spill` always leaves exactly one backend writer open, and commit
-                // consumes `self` — so this is unreachable short of a logic bug.
+                // A successful `spill` leaves exactly one backend writer open, and
+                // `commit` consumes `self`. Only a commit after a failed `spill`
+                // gets here.
                 (None, None) => anyhow::bail!(
                     "spill writer for {} {} has no open backend writer to commit",
                     self.addr,
@@ -489,9 +479,8 @@ mod tests {
         )
     }
 
-    /// Build a spill cache over a real sqlite primary + fs blob store, with a
-    /// small threshold so tests can exercise both routes cheaply. Returns the
-    /// spill plus the raw backends so tests can assert *where* a blob landed.
+    /// A spill cache over a real sqlite primary and FS blob store. Returns the two
+    /// backends as well, so that a test can check *where* a blob landed.
     fn spill(
         dir: &std::path::Path,
         threshold: usize,
@@ -529,8 +518,8 @@ mod tests {
         out
     }
 
-    /// A revision's entries are listed from both backends, once each, writes
-    /// still queued included. A killed writer's temp file is no entry, and a
+    /// A revision's entries are listed from both backends, once each, and queued
+    /// writes are included. The temp file of a killed writer is not an entry. A
     /// revision with only large blobs is found.
     #[test]
     fn lists_the_entries_of_both_backends() {
@@ -589,10 +578,10 @@ mod tests {
         assert!(cache.exists(&a, "h", "large").expect("ex"));
     }
 
-    /// Adoption follows the same routing as `writer`, on the same threshold: a
-    /// file large enough to spill is taken by the FS store (and is gone from
-    /// where it was), a small one is declined so the caller copies it into
-    /// sqlite. A blob's home must not depend on which way it was written.
+    /// Adoption routes as `writer` does, on the same threshold. The FS store takes
+    /// a file large enough to spill, and the file is gone from where it was. A
+    /// small one is declined, so the caller copies it into sqlite. The backend of a
+    /// blob must not depend on how it was written.
     #[test]
     fn adopt_routes_on_the_same_threshold_as_writer() {
         let dir = tempdir().expect("tempdir");
@@ -626,17 +615,16 @@ mod tests {
         assert_eq!(read(&cache, &a, "large"), vec![2u8; 256]);
     }
 
-    /// A rewrite by adoption leaves the key in exactly one backend, the same
-    /// invariant `writer` maintains from the other side: the earlier copy in the
-    /// primary has to go, or `reader` (primary first) and `file_path` (fs only)
-    /// answer with different bytes for one key.
+    /// A rewrite by adoption leaves the key in exactly one backend. Without this,
+    /// the earlier copy stays in the primary, and `reader`, which asks the primary
+    /// first, serves the old bytes.
     #[test]
     fn adopt_drops_a_superseded_primary_copy() {
         let dir = tempdir().expect("tempdir");
         let (cache, sqlite, fs) = spill(dir.path(), 64);
         let a = addr();
 
-        // Landed in sqlite under a smaller threshold / an earlier, smaller build.
+        // An earlier, smaller build of the key landed in sqlite.
         write(&cache, &a, "blob", &[9u8; 16]);
         assert!(sqlite.exists(&a, "h", "blob").expect("ex"));
 
@@ -653,8 +641,8 @@ mod tests {
         assert!(cache.file_path(&a, "h", "blob").is_some());
     }
 
-    /// The manifest is the GC index and lives in the primary unconditionally —
-    /// size does not enter into it, so it is never adopted onto the filesystem.
+    /// GC finds revisions by their manifest in the primary, so a manifest of any
+    /// size is never adopted into the FS store.
     #[test]
     fn adopt_never_takes_the_manifest() {
         let dir = tempdir().expect("tempdir");
@@ -671,11 +659,9 @@ mod tests {
         assert!(src.exists());
     }
 
-    /// The direct-open fast path tracks the routing: a spilled blob is a real
-    /// file and names it, a primary-resident one is a sqlite row and has no
-    /// path. Getting the second case wrong is worse than having no fast path at
-    /// all — a consumer opens what it is handed and never falls back to the
-    /// stream.
+    /// A spilled blob is a file and has a path. A blob in the primary is a sqlite
+    /// row and has none. A path for the second would be an error for the
+    /// consumer: it opens what it gets and never falls back to the stream.
     #[test]
     fn file_path_answers_for_spilled_blobs_only() {
         let dir = tempdir().expect("tempdir");
@@ -703,25 +689,22 @@ mod tests {
         );
     }
 
-    /// A cache that *already* carries a superseded spilled blob must not serve it
-    /// through the direct-open path.
+    /// A cache that *already* holds a superseded spilled blob must not give out its
+    /// path.
     ///
-    /// `writer` stops this state being created, but cannot repair a directory
-    /// written before that fix, and GC never audits a still-live revision — so
-    /// the read side has to be correct on its own or those caches silently hand
-    /// out the wrong bytes. Both backends are written directly here, bypassing
-    /// `writer`, because that is exactly the state an older heph could leave.
+    /// `writer` never creates this state, but an older heph could leave it, and GC
+    /// does not repair a revision that is still in use. The test writes to both
+    /// backends directly to get the same state.
     ///
-    /// `reader` resolves primary-first, so the primary is the answer and
-    /// `file_path` must decline rather than offer a faster route to the stale
-    /// copy.
+    /// `reader` asks the primary first, so the primary has the answer. `file_path`
+    /// must decline, or a caller silently opens the stale copy.
     #[test]
     fn file_path_declines_when_the_primary_also_holds_the_key() {
         let dir = tempdir().expect("tempdir");
         let (cache, sqlite, fs) = spill(dir.path(), 64);
         let a = addr();
 
-        // Pre-existing dual residency: superseded blob on disk, live row in sqlite.
+        // Both hold the key: a superseded blob on disk, the live row in sqlite.
         write(&*fs, &a, "out", &[9u8; 256]);
         write(&*sqlite, &a, "out", &[4u8; 32]);
         assert!(fs.exists(&a, "h", "out").expect("ex"));
@@ -738,14 +721,11 @@ mod tests {
         );
     }
 
-    /// A rewrite that lands under the threshold must not leave the previous
-    /// spilled copy behind. `spill` deletes the primary's staged prefix when a
-    /// blob is promoted, but the reverse — a key that used to spill and no longer
-    /// does — had no cleanup, and `cache.spillThresholdBytes` is user-tunable, so
-    /// lowering it and raising it back is enough to create it. Dual residency
-    /// makes `reader` (primary first) and `file_path` (FS only) resolve to
-    /// *different bytes for one key*: the read path would serve the new blob
-    /// while a plugin opening the path got the old one.
+    /// A rewrite that lands under the threshold must delete the earlier spilled
+    /// copy. The user reaches this by lowering `cache.spillThresholdBytes` and
+    /// raising it again. Without the delete, both backends hold the key with
+    /// *different bytes*: `reader` serves the new blob, and the FS store keeps the
+    /// old one.
     #[test]
     fn a_rewrite_below_the_threshold_drops_the_stale_spilled_copy() {
         let dir = tempdir().expect("tempdir");
@@ -759,7 +739,7 @@ mod tests {
             "precondition: spilled"
         );
 
-        // Threshold raised; the same key is rewritten and now stays in sqlite.
+        // Threshold raised: the same key is rewritten and stays in sqlite.
         let (high, sqlite2, fs2) = spill(dir.path(), 4096);
         write(&high, &a, "out", &[2u8; 256]);
 
@@ -779,9 +759,9 @@ mod tests {
         );
     }
 
-    /// The mirror of the test above: a key that lives in the primary and is
-    /// rewritten above a lowered threshold spills, and the primary's copy must
-    /// go, or `reader` (primary first) would serve the stale bytes.
+    /// The opposite of the test above. A key in the primary, rewritten above a
+    /// lowered threshold, spills. The primary's copy must go, or `reader`, which
+    /// asks the primary first, would serve the stale bytes.
     #[test]
     fn a_rewrite_above_the_threshold_drops_the_stale_primary_copy() {
         let dir = tempdir().expect("tempdir");
@@ -795,7 +775,7 @@ mod tests {
             "precondition: in the primary"
         );
 
-        // Threshold lowered; the same key is rewritten and now spills.
+        // Threshold lowered: the same key is rewritten and spills.
         let (low, sqlite2, fs2) = spill(dir.path(), 64);
         write(&low, &a, "out", &[2u8; 256]);
 
@@ -815,7 +795,7 @@ mod tests {
     }
 
     /// A blob written across many small chunks that *cumulatively* exceed the
-    /// threshold must spill — the decision is on running size, not per-write.
+    /// threshold must spill: the running size decides, not the size of one write.
     #[test]
     fn spills_on_cumulative_size_across_chunks() {
         let dir = tempdir().expect("tempdir");
@@ -836,8 +816,8 @@ mod tests {
         assert_eq!(read(&cache, &a, "blob"), vec![7u8; 200]);
     }
 
-    /// The manifest always lands in the primary even when it exceeds the spill
-    /// threshold — it's the GC index and must stay enumerable there.
+    /// The manifest lands in the primary even when it exceeds the spill threshold,
+    /// because GC finds revisions by their manifest there.
     #[test]
     fn manifest_always_in_primary_even_when_large() {
         let dir = tempdir().expect("tempdir");
@@ -856,8 +836,8 @@ mod tests {
         }
     }
 
-    /// `delete` reclaims a blob no matter which backend holds it, so GC (which
-    /// doesn't know the route) reclaims FS-spilled blobs too.
+    /// `delete` removes a blob from whichever backend holds it, so GC, which does
+    /// not know the backend, frees spilled blobs too.
     #[test]
     fn delete_reclaims_from_both_backends() {
         let dir = tempdir().expect("tempdir");

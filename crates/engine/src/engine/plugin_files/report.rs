@@ -27,7 +27,7 @@ use crate::engine::request_state::{RequestRegistry, RequestState, RequestStateDa
 
 const PROGRESS_EVERY: Duration = Duration::from_millis(PLUGIN_ASSET_PROGRESS_EVERY_MS);
 
-/// Longest a failure's words are kept.
+/// The longest text kept of a failure.
 const ERROR_MAX: usize = 200;
 
 tokio::task_local! {
@@ -137,13 +137,13 @@ struct Listener {
 struct Waiting {
     target: (String, Option<FetchScope>),
     seats: usize,
-    /// The download its `PluginAssetWaitStart` named, once sent: the end is
-    /// owed.
+    /// The download that its `PluginAssetWaitStart` named, once sent. A
+    /// `PluginAssetWaitEnd` must follow.
     told: Option<u64>,
 }
 
-/// The requests an event went to. Dropped once the report's lock is released:
-/// the last hold on a request closes its hooks.
+/// The requests an event went to. Drop it only after the report's lock is
+/// released: dropping the last hold on a request closes its hooks.
 type Told = Vec<Arc<RequestStateData>>;
 
 impl Listener {

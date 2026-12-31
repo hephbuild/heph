@@ -1,8 +1,8 @@
 //! Resolving the `plugins:` config into a live registry: applying built-ins,
 //! then loading every manifest plugin (`path:`/`url:`) through its
-//! `manifest: 1` manifest and the plugin store. The bin builds the engine and
-//! registers the in-process plugin factories; the engine owns turning config
-//! into loaded plugins (here).
+//! `manifest: 1` manifest and the plugin store. The binary builds the engine
+//! and registers the in-process plugin factories. This module turns the config
+//! into loaded plugins.
 //!
 //! Loading a manifest plugin goes in three steps:
 //! 1. its manifest is read and checked: a `url:` manifest from the store,
@@ -10,10 +10,10 @@
 //!    `path:` manifest from disk on every run;
 //! 2. before any asset is fetched, its name and the start-up assets' variants
 //!    for this platform are checked ([`Engine::load_manifest_plugins`]);
-//! 3. once its hosts are in and agree to its entry kinds and `requires`, its
+//! 3. once its hosts are loaded and accept its entry kinds and `requires`, its
 //!    start-up assets are fetched into the store (a `local` asset is used in
-//!    place) and its hosts instantiate it. All are inserted in `.hephconfig`
-//!    order.
+//!    place) and its hosts instantiate it. All plugins are inserted in
+//!    `.hephconfig` order.
 //!
 //! A stored asset was verified when it was built and is never re-hashed.
 
@@ -85,14 +85,16 @@ impl PluginLoad {
     }
 
     /// Every store key the manifest entries of `plugins` resolve to on this
-    /// platform: each `url:` manifest's own key, and the selected variant of
-    /// each of its assets, start-up or lazy, that is stored rather than used
-    /// in place. Step 1 only: no asset is fetched and nothing is
-    /// instantiated, but a `url:` manifest missing from the store is fetched,
-    /// since its assets are known only from it. Plugins from before the plugin
-    /// protocol are an error, as they are to an engine, so that nothing is
-    /// removed beside them. `root` anchors relative `path:` entries. What
-    /// `tool gc` keeps and `resolve-plugins --force` removes.
+    /// platform. `tool gc` keeps these keys, and `resolve-plugins --force`
+    /// removes them. They are each `url:` manifest's own key, and the selected
+    /// variant of each asset, start-up or lazy, that is stored rather than used
+    /// in place.
+    ///
+    /// No asset is fetched and nothing is instantiated. A `url:` manifest
+    /// missing from the store is fetched, since its assets are known only from
+    /// it. A plugin from before the plugin protocol is an error, as it is to an
+    /// engine, so that nothing is removed when there is one. `root` anchors
+    /// relative `path:` entries.
     pub fn referenced_keys(
         &self,
         plugins: &[config_yaml::PluginSpec],
@@ -126,9 +128,9 @@ impl PluginLoad {
         Ok(keys)
     }
 
-    /// `tool gc`'s store sweep: every stored asset `plugins` does not
-    /// reference (see [`Self::referenced_keys`]) and unused for 30 days
-    /// before `now` goes; a held one is skipped and reported with its holder.
+    /// `tool gc`'s store sweep. Removes every stored asset that `plugins` does
+    /// not reference (see [`Self::referenced_keys`]) and that was unused for 30
+    /// days before `now`. A held one is skipped and reported with its holder.
     pub fn gc(
         &self,
         plugins: &[config_yaml::PluginSpec],
@@ -144,7 +146,7 @@ impl PluginLoad {
     }
 
     /// `resolve-plugins --force`: removes every stored asset `plugins`
-    /// reference, whatever its age, and nothing else; a held one is skipped
+    /// reference, whatever its age, and nothing else. A held one is skipped
     /// and reported with its holder.
     pub fn force(
         &self,
@@ -169,7 +171,7 @@ impl Engine {
             matches!(p.identifier, config_yaml::PluginIdentifier::Builtin(_))
         };
         let load = match plugins.iter().all(builtin) {
-            // They need no store, and so no home directory.
+            // Builtins need no store, and so no home directory.
             true => None,
             false => Some(PluginLoad::user()?),
         };
@@ -186,15 +188,15 @@ impl Engine {
         self.register_all(plugins, Some(load))
     }
 
-    /// An entry that fails ends nothing: the others go on, and the error at the
-    /// end has each that failed, whatever it failed at. `load` is there unless
-    /// every entry is a `builtin:`.
+    /// An entry that fails does not stop the others. The error at the end has
+    /// every failed entry, whatever step it failed at. `load` is `None` only
+    /// when every entry is a `builtin:`.
     fn register_all(
         &mut self,
         plugins: &[config_yaml::PluginSpec],
         load: Option<&PluginLoad>,
     ) -> anyhow::Result<()> {
-        // First, since a wrong value here is no plugin's fault.
+        // Done first, because a wrong switch is not the fault of any plugin.
         self.hosts.set_core(protocol_switches()?);
         let mut not_loaded = NotLoaded::default();
         let manifests = self.apply_builtins(plugins, &mut not_loaded);
@@ -207,9 +209,9 @@ impl Engine {
         loaded.map_err(|e| failure::of_entries(e, plugins, &self.cfg.root))
     }
 
-    /// Applies the `builtin:` entries in order, so a builtin host serves a
-    /// manifest plugin listed before it; returns the manifest entries, each
-    /// with its place among `plugins`.
+    /// Applies the `builtin:` entries in order, before any manifest plugin
+    /// loads. So a builtin host serves a manifest plugin that is listed before
+    /// it. Returns the manifest entries, each with its place among `plugins`.
     fn apply_builtins<'a>(
         &mut self,
         plugins: &'a [config_yaml::PluginSpec],
@@ -256,7 +258,7 @@ impl Engine {
             match read {
                 Ok(Ok(plugin)) => pending.push((*at, plugin)),
                 Ok(Err(old)) => not_loaded.refused(*at, *old),
-                // `add`, which gives the entry its checksum.
+                // This load is for `add`, which gives the entry its checksum.
                 Err(_)
                     if self.leaves_out == LeavesOut::Refused
                         && spec.url_without_checksum().is_some() =>
@@ -290,8 +292,8 @@ fn base_of(spec: &config_yaml::PluginSpec, root: &Path) -> ManifestBase {
     }
 }
 
-/// Step 1 for one `plugins:` entry: its manifest read and checked, with the
-/// base its relative urls resolve against.
+/// Reads and checks the manifest of one `plugins:` entry. The result has the
+/// base that its relative urls resolve against.
 fn read_manifest(
     spec: &config_yaml::PluginSpec,
     root: &Path,
@@ -300,8 +302,8 @@ fn read_manifest(
     let (manifest, base) = match &spec.identifier {
         config_yaml::PluginIdentifier::Url(url) => {
             let shown = hcore::redact::redact_url(url);
-            // Refused at config parse too; a spec built in code and one of a
-            // lenient load reach here.
+            // The config parser refuses this too. A spec built in code and one
+            // from a lenient load reach here without that check.
             let Some(checksum) = spec.checksum.as_deref() else {
                 anyhow::bail!(config_yaml::url_without_checksum_message(url));
             };
@@ -346,9 +348,9 @@ fn read_manifest(
 }
 
 /// Fills in the `requires` of `core.native` that the manifest of a `path:`
-/// entry leaves out, from the library, which has to be `local` on `platform`.
-/// One that cannot be read is left out still: its load says what is wrong with
-/// it, as for every library.
+/// entry leaves out. It comes from the library, which has to be `local` on
+/// `platform`. When the library cannot be read, `requires` stays left out:
+/// loading the library then says what is wrong with it.
 fn read_requires(plugin: &mut PendingPlugin, platform: &Platform) -> anyhow::Result<()> {
     let ManifestBase::Path(at) = &plugin.base else {
         return Ok(());
@@ -359,7 +361,7 @@ fn read_requires(plugin: &mut PendingPlugin, platform: &Platform) -> anyhow::Res
         return Ok(());
     };
     let asset = m.assets.get(entry.path.asset());
-    // Without a variant for `platform`, the plugin is refused for that.
+    // A later step refuses a plugin that has no variant for `platform`.
     let Some(variant) = asset.and_then(|asset| asset.select(platform)) else {
         return Ok(());
     };
@@ -377,7 +379,7 @@ fn read_requires(plugin: &mut PendingPlugin, platform: &Platform) -> anyhow::Res
 }
 
 /// The config files at `root` with an entry for `url`, as a message names
-/// them; the base file for a spec that comes from none.
+/// them. For a spec that comes from no file, it is the base file.
 fn pinned_in(root: &Path, url: &str) -> String {
     let profiles = config_yaml::profiles_from_env();
     let files = config_yaml::files_with_plugin_url(root, &profiles, url);
@@ -407,9 +409,9 @@ fn resolve_path(p: &str, base: &Path) -> PathBuf {
     }
 }
 
-/// Removes the dylib cache heph kept before the plugin store,
-/// `~/.heph/plugins/<os>-<arch>/` (keyed by URL, with checksum stamps beside
-/// it). Returns whether there was one.
+/// Removes the dylib cache that an older heph, without the plugin store, left
+/// at `~/.heph/plugins/<os>-<arch>/`. It is keyed by URL, with checksum stamps
+/// beside it. Returns whether there was one.
 pub fn remove_legacy_plugin_cache() -> anyhow::Result<bool> {
     let user_dir = hcore::userdir::heph_user_dir().context("locating the plugin cache")?;
     remove_legacy_plugin_cache_in(&user_dir)

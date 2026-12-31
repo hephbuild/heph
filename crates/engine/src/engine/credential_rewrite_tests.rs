@@ -1,7 +1,7 @@
-//! Which presented files a run rewrites before expiry (R-I2), what it keeps
-//! to do so (R-I14), and the re-render itself: render-only, every merged
-//! document re-merged from the kept sections (R-D9), nothing written on a
-//! failure or when the bytes did not move (R-D3).
+//! Which presented files a run rewrites before expiry, what it keeps to do
+//! so, and the re-render itself. A re-render only renders, and merges every
+//! merged document again from the kept sections. It writes nothing on a
+//! failure or when the bytes did not change.
 
 use super::*;
 use crate::engine::credential_presenter::DUMMY_RENDERS;
@@ -244,7 +244,7 @@ async fn material_without_expiry_arms_no_timer() {
     assert_eq!(read(&file_of(&root, "t", "token")), "s3cret-value");
     assert!(
         teardown.files().is_none(),
-        "material with no expiry keeps nothing to rewrite (R-I2, R-I14)"
+        "material with no expiry keeps nothing to rewrite"
     );
 }
 
@@ -266,7 +266,7 @@ async fn a_credential_without_expiry_never_renders_a_dummy() {
     assert_eq!(
         DUMMY_RENDERS.with(std::cell::Cell::get),
         0,
-        "the expiry is checked before any dummy render (R-I2)"
+        "the expiry is checked before any dummy render"
     );
 
     // And one with an expiry renders exactly two per presenter call.
@@ -292,7 +292,7 @@ async fn a_helper_config_presentation_arms_no_timer() {
     );
     assert!(
         teardown.files().is_none(),
-        "a config that calls back holds no material: nothing to rewrite (R-I2)"
+        "a config that calls back holds no material: nothing to rewrite"
     );
 }
 
@@ -307,7 +307,7 @@ async fn a_file_with_an_expiring_token_plus_a_helper_file_arms_once() {
     assert_eq!(
         files.rewritable(),
         vec![(0, "//auth:k".to_string())],
-        "one credential, one entry (R-I14)"
+        "one credential, one entry"
     );
     assert_eq!(
         files.kept_files(),
@@ -434,9 +434,9 @@ async fn presenter_render_failure_keeps_the_old_file() {
     assert!(read(&merged).contains("s3cret-new"));
 }
 
-/// R-E2: one presentation's files are rendered whole before any is written,
-/// so a file that no longer renders names itself and the others keep their
-/// old bytes.
+/// All of one presentation's files are rendered before any is written. When
+/// a file fails to render, the error names it and the others keep their old
+/// bytes.
 #[tokio::test]
 async fn a_second_file_failing_names_it_and_keeps_the_first() {
     let (teardown, root, _sandbox, _engine, _home) = present(vec![(
@@ -477,10 +477,10 @@ async fn a_kind_mismatch_on_refresh_is_failed() {
     assert_eq!(read(&file_of(&root, "t", "token")), "s3cret-old");
 }
 
-/// R-D9: two credentials of one consumer refreshing at once each re-merge
-/// from the other's kept sections, compared again under one mutex before the
-/// write, so neither loses the other's netrc machine; a static credential's
-/// machine stays too.
+/// Two credentials of one consumer that refresh at once each merge again from
+/// the other's kept sections. The sections are compared again under one mutex
+/// before the write, so neither loses the other's netrc machine. A static
+/// credential's machine stays too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_credentials_of_one_consumer_refreshing_together_keep_both_netrc_sections() {
     let (teardown, root, _sandbox, _engine, _home) = present(vec![
@@ -565,9 +565,9 @@ async fn a_failed_write_is_retried_by_the_next_rewrite() {
     assert_eq!(read(&path), "s3cret-new");
 }
 
-/// The same for a merged document, whose new sections were kept before its
-/// write failed: the next rewrite of a credential that is in it writes it,
-/// though that one's sections did not change.
+/// The new sections of a merged document are kept before its write fails. The
+/// next rewrite of any credential in the document then writes it, even when
+/// the sections of that credential did not change.
 #[tokio::test]
 async fn a_merged_document_whose_write_failed_is_written_by_the_next_rewrite() {
     for (next, value) in [("//auth:a", "s3cret-a-new"), ("//auth:b", "s3cret-b")] {
@@ -640,11 +640,10 @@ async fn a_rerender_after_teardown_writes_nothing() {
     assert!(!root.exists());
 }
 
-/// E5: closing a run's credentials while a rewrite holds its files' mutex
-/// (it is writing) blocks no runtime worker: on a
-/// one-worker runtime this task keeps running while the close waits, and
-/// the rewrite lands before the removal. A close that blocked the worker
-/// hangs here, which the spot run's `timeout` reports.
+/// Closing a run's credentials while a rewrite holds its files' mutex (it is
+/// writing) blocks no runtime worker. On a one-worker runtime this task keeps
+/// running while the close waits, and the rewrite is written before the
+/// removal. A close that blocks the worker makes this test hang.
 #[tokio::test(flavor = "current_thread")]
 async fn closing_during_a_rewrite_blocks_no_worker() {
     let (teardown, root, _sandbox, _engine, _home) = present(vec![(
@@ -693,10 +692,10 @@ async fn closing_during_a_rewrite_blocks_no_worker() {
     assert!(!root.exists(), "then the directory goes");
 }
 
-/// E5 / R-I1: closing a run stops its refresh timer first: `stopped` is
-/// reported while the run's credential files are still there, and nothing
-/// is reported after it. A rewrite holding the files' mutex keeps the
-/// removal waiting, so the order is observed, not raced.
+/// Closing a run stops its refresh timer first. `stopped` is reported while
+/// the run's credential files are still there, and nothing is reported after
+/// it. A rewrite that holds the files' mutex keeps the removal waiting, so
+/// the test sees the order without a race.
 #[tokio::test(flavor = "current_thread")]
 async fn closing_reports_stopped_before_the_files_go() {
     use hcore::events::{BuildEventKind, RefreshOutcome};
@@ -787,8 +786,8 @@ fn token_for(value: &str, secs: u64) -> Material {
 }
 
 /// Present `creds` to `//pkg:consumer` with the target's `timeout`, and
-/// return the `snapshot_only` events it emitted (R-I9); a qualifying file's
-/// timer emits others.
+/// return the `snapshot_only` events it emitted. The timer of a qualifying
+/// file emits other events, which are left out.
 async fn snapshot_events(
     creds: Vec<(ResolvedCredential, Material)>,
     timeout: Option<std::time::Duration>,
@@ -824,9 +823,9 @@ async fn snapshot_events(
     out
 }
 
-/// FQ1: an env-only presentation of expiring material keeps nothing and
-/// renders no dummy: there is no file or section to compare, and the
-/// material outlives the snapshot window.
+/// An env-only presentation of expiring material keeps nothing and renders no
+/// dummy. There is no file or section to compare, and the material outlives
+/// the snapshot window.
 #[tokio::test(flavor = "current_thread")]
 async fn an_env_only_expiring_credential_renders_no_dummy() {
     DUMMY_RENDERS.with(|n| n.set(0));
@@ -839,9 +838,9 @@ async fn an_env_only_expiring_credential_renders_no_dummy() {
     assert_eq!(DUMMY_RENDERS.with(std::cell::Cell::get), 0);
 }
 
-/// R-I9: one `snapshot_only{env}` per credential whose environment holds
-/// expiring material, however many of its variables hold it, `via: env`,
-/// and no material in the event.
+/// Each credential whose environment holds expiring material emits one
+/// `snapshot_only{env}`, however many of its variables hold it. The event has
+/// `via: env` and carries no material.
 #[tokio::test]
 async fn snapshot_only_warns_once_per_credential() {
     let events = snapshot_events(
@@ -877,9 +876,9 @@ async fn snapshot_only_warns_once_per_credential() {
     }
 }
 
-/// R-I9: silent when the material outlives `max(15 min, timeout)`, and when
-/// no variable's value moves with the material: a literal, even one that
-/// contains the secret's text, is no snapshot.
+/// No event is emitted when the material outlives `max(15 min, timeout)`, or
+/// when no variable's value changes with the material. A literal is no
+/// snapshot, even when it contains the secret's text.
 #[tokio::test]
 async fn snapshot_only_is_silent_for_long_lived_env_material() {
     let env = || cred("e", with_env(&[("TOKEN", "${token}")], &[]));

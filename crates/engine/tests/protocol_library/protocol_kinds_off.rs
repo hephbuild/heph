@@ -1,5 +1,5 @@
-//! A kind of component that heph and a plugin do not both have: the plugin's components of it are left
-//! out, and the rest of the plugin works.
+//! A kind of component that heph and a plugin do not both have. The plugin's components of that kind
+//! are left out, and the rest of the plugin works.
 
 use super::protocol_load::support::Plugin;
 use super::protocol_load::{KINDS, LIBRARY, ONE_AT_A_TIME, made_or_not, ran};
@@ -9,8 +9,8 @@ use hplugin_abi::protocol::features;
 use std::path::Path;
 use std::sync::Arc;
 
-/// The plugin that is loaded from now on says that it lacks `feature`, for as long as the library that
-/// this returns is open.
+/// Makes `plugin` say that it lacks `feature` when it is loaded, for as long as the returned library is
+/// open.
 pub(super) fn lacks(plugin: &Plugin, feature: &str) -> libloading::Library {
     type Lacks = unsafe extern "C" fn(*const u8, usize);
     let library = plugin.dir.path().join(&plugin.library);
@@ -23,7 +23,7 @@ pub(super) fn lacks(plugin: &Plugin, feature: &str) -> libloading::Library {
     library
 }
 
-/// The plugin `every` in an engine whose one cache is on a store of the plugin's.
+/// The plugin `every` in an engine whose only remote cache uses a store that the plugin provides.
 fn loaded(plugin: &Plugin, root: &Path) -> anyhow::Result<Engine> {
     let mut engine = Engine::new(Config {
         remote_caches: vec![RemoteCacheDef {
@@ -43,9 +43,9 @@ fn loaded(plugin: &Plugin, root: &Path) -> anyhow::Result<Engine> {
     Ok(engine)
 }
 
-/// Its manifest lists all kinds, as it does for a plugin that is newer than this heph. Each kind is off
-/// in turn: the plugin loads without its components, whoever names one is told why there is none, and
-/// all else is as with the kind, to the keys of its targets.
+/// The manifest lists all kinds, as the manifest of a plugin newer than this heph does. Each kind is off
+/// in turn. The plugin loads without the components of that kind, and an error says why to whoever names
+/// one. Everything else is the same as with the kind, including the keys of the plugin's targets.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_kind_that_is_off_is_left_out_and_the_rest_works() {
     let _alone = ONE_AT_A_TIME.lock().await;
@@ -80,7 +80,7 @@ async fn protocol_a_kind_that_is_off_is_left_out_and_the_rest_works() {
             "credential_presenter" => ("presenters", serde_json::json!([])),
             "credential_source" => ("sources", serde_json::json!([])),
             "cache_backend" => ("cache_backends", serde_json::json!([])),
-            // It has none (`hosted.rs` has a plugin with one).
+            // This plugin has no host. `hosted.rs` tests a plugin with one.
             "host" => ("hosts", serde_json::json!([])),
             new => panic!("say here what is missing of a plugin without {new}"),
         };
@@ -115,9 +115,9 @@ async fn protocol_a_kind_that_is_off_is_left_out_and_the_rest_works() {
                 asked
             }
         };
-        // Nothing asks for a hook. A runner and a source are asked for by what the engine keeps to
-        // itself: `a_kind_that_is_off_says_why_to_whoever_asks` in `protocol_load.rs` has them.
-        // And a host is only named in a manifest.
+        // Nothing asks for a hook, and only a manifest names a host. Only private code of the engine
+        // asks for a runner or a source, so `a_kind_that_is_off_says_why_to_whoever_asks` in
+        // `src/engine/plugin_host/native/protocol_load.rs` tests those.
         if ["hook", "runner", "credential_source", "host"].contains(&kind.name) {
             continue;
         }
@@ -134,7 +134,8 @@ async fn protocol_a_kind_that_is_off_is_left_out_and_the_rest_works() {
     assert_eq!(kinds, 8);
 }
 
-/// That is not said of a kind that both have: this library has no such component.
+/// heph and the plugin both have the kind, but the plugin returns no component of it. The plugin is
+/// refused, because its manifest lists that kind.
 #[tokio::test(flavor = "multi_thread")]
 async fn protocol_a_kind_that_is_on_has_to_be_there() {
     let _alone = ONE_AT_A_TIME.lock().await;

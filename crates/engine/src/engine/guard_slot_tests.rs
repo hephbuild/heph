@@ -132,8 +132,8 @@ async fn assert_changed(slot: &GuardSlot, engine: &Engine, rs: &Arc<RequestState
     assert!(revision_changed(&err).is_some(), "{err:#}");
 }
 
-/// Rule (a). A remote hit's blobs are pulled when read, so an unchanged
-/// manifest is enough.
+/// A remote hit's blobs are pulled when read, so an unchanged manifest is
+/// enough.
 #[tokio::test]
 async fn an_unchanged_manifest_is_served_even_with_its_blobs_absent() {
     let (engine, _dir) = test_engine();
@@ -154,7 +154,8 @@ async fn an_unchanged_manifest_is_served_even_with_its_blobs_absent() {
     assert!(Arc::ptr_eq(&held.read, &again.read));
 }
 
-/// Rule (b), the manifest replaced and then gone: the resolved bytes.
+/// While every resolved blob is still stored, the request reads the bytes it
+/// resolved, whether the manifest was replaced or is gone.
 #[tokio::test]
 async fn remaining_blobs_are_served_whatever_became_of_the_manifest() {
     let (engine, _dir) = test_engine();
@@ -181,7 +182,8 @@ async fn remaining_blobs_are_served_whatever_became_of_the_manifest() {
     assert_changed(&slot, &engine, &rs).await;
 }
 
-/// Rule (b) asks nothing of the log: it is normally absent after a remote hit.
+/// The check that every blob is still stored skips the log, which is normally
+/// absent after a remote hit.
 #[tokio::test]
 async fn an_absent_log_does_not_cost_the_revision() {
     let (engine, _dir) = test_engine();
@@ -206,7 +208,8 @@ async fn an_absent_log_does_not_cost_the_revision() {
     assert_eq!(bytes(&slot, &held, &name), big(1));
 }
 
-/// Rule (c), with two outputs of one hashout: each reads its content from the
+/// When the resolved blobs are gone, a later write of the same outputs is read
+/// instead. Here two outputs have one hashout: each reads its content from the
 /// new write, and the next recheck starts from that write.
 #[tokio::test]
 async fn another_write_of_the_same_outputs_stands_in() {
@@ -249,7 +252,8 @@ async fn another_write_of_the_same_outputs_stands_in() {
     }
 }
 
-/// Not rule (c): the same hashouts under swapped groups are other outputs.
+/// The same hashouts under swapped groups are other outputs, so the new write
+/// is not read instead.
 #[tokio::test]
 async fn swapped_groups_are_a_changed_revision() {
     let (engine, _dir) = test_engine();

@@ -1,68 +1,63 @@
 //! Deferred values: a driver option whose value is computed by another target.
 //!
-//! A driver option's value has to be a literal in the target's spec (e.g. in
-//! the buildfile provider's BUILD file). But the value's
-//! owner is usually somewhere else — a role ARN in the Terraform that created the
-//! role, a registry per environment in a platform team's repo, a version in a
-//! release process. Copying it in makes a second source of truth that someone has
-//! to keep agreeing with the first, purely to satisfy heph.
+//! Without it, a driver option's value has to be a literal in the target's spec
+//! (e.g. in the buildfile provider's BUILD file). But the value's owner is often
+//! somewhere else: a role ARN is in the Terraform that created the role, a
+//! version is in a release process. A copy in the spec is a second source of
+//! truth, which someone has to keep equal to the first.
 //!
 //! ```python
 //! role = "${read://infra/cloud:role-arn}"
 //! ```
 //!
-//! # Why this is not what every other build system does
+//! # The producer is a node of the graph
 //!
-//! Gradle, Bazel, Buck2, Pants and Nix each shipped an answer, and they agree in
-//! structure because they made the same choice: **the value crosses the boundary
-//! as a bare string, and the thing that produced it never becomes a node in the
-//! graph.** Three things follow mechanically. Change can only be detected by
-//! re-running the producer eagerly on every invocation — which is why every one of
-//! those systems documents some form of *"only use fast commands here"*. The cache
-//! key can only be all-or-nothing: hash the string and over-invalidate, or hide it
-//! and sanction staleness. And provenance ends at the string, so "why did this
-//! rebuild?" bottoms out at `environment variable 'X' has changed`.
+//! In many build systems such a value enters the build as a string, and what
+//! produced it is not in the graph. Then:
 //!
-//! Here the producer **is** a node. It declares its own inputs, so it re-runs when
-//! the thing that defines the value changes and not otherwise; the consumer's key
-//! derives from the Terraform state rather than from the ARN string; and
-//! `heph inspect deps` can say which field wanted it.
+//! - only running the producer on every invocation can detect a change, so the
+//!   producer has to be fast;
+//! - the cache key either holds the string and misses too often, or leaves it
+//!   out and allows stale results;
+//! - an explanation of a rebuild ends at `environment variable 'X' has changed`.
 //!
-//! # The two moments
+//! Here the producer is a target. It declares its own inputs, so it runs again
+//! only when what defines the value changes. The consumer's key comes from the
+//! producer, and `heph inspect deps` can say which field wanted it.
+//!
+//! # Parse and run
 //!
 //! At **parse**, the reference becomes an edge: the host walks the raw config,
 //! finds every `${read://…}` at any nesting depth, and appends an [`Input`] with
-//! `hashed: true, runtime: false`. At **run**, the bytes arrive: the host reads the
-//! producer's output and hands the substituted value to the driver.
+//! `hashed: true, runtime: false`. At **run**, the host reads the producer's
+//! output and hands the substituted value to the driver.
 //!
-//! The def hash covers the **unresolved** reference — that is what keeps
-//! `heph query` and `heph inspect def` from triggering a build — while the
-//! producer's content still reaches `hashin`, because `hashin` is the def hash plus
-//! the hashouts of hashed inputs. The correct behaviour is a structural consequence
-//! of where the work happens rather than a rule anyone has to follow.
+//! The def hash is computed from the **unresolved** reference, so `heph query`
+//! and `heph inspect def` build nothing. It holds the reference's kind and not
+//! the producer's address (see the `Hash` of `Deferred`). The producer's content
+//! still reaches `hashin`, because `hashin` holds the def hash and the hashouts
+//! of hashed inputs.
 //!
 //! # Why the host and not the driver
 //!
-//! An earlier shape left three obligations on the plugin author: type the field,
-//! collect its edges at parse, substitute at run. Both "remembers" fail *silently*
-//! — a missed edge means the producer never builds and the value never enters the
-//! key; a missed substitution means `"${read://infra:role-arn}"` is used as the
-//! ARN. That is the exact bug class this exists to remove, reintroduced one layer
-//! down. So the walk is host infrastructure over data every plugin transport
-//! already carries, and a driver's whole diff is one field type.
+//! If the driver had to collect the edges at parse and substitute at run, a
+//! mistake in either would be *silent*. With a missed edge, the producer never
+//! builds and the value never enters the key. With a missed substitution,
+//! `"${read://infra:role-arn}"` itself is used as the ARN. So the host does both,
+//! over data that every plugin already exchanges with it, and a driver only
+//! changes the type of a field.
 //!
-//! # Two edge shapes, and why only one ships
+//! # The shape of an edge
 //!
-//! `${read://…}` is `(hashed, not staged)` — the `hash_deps`/`runner` cell. It is
-//! deliberately **not** `runtime: true`: that would merge the *producer's*
-//! transitive tools, deps and env into every consumer (`collect_transitive_deps`
-//! filters on `i.runtime`) and stage the producer's file into the consumer's
-//! sandbox. A credential target must not inherit Terraform's environment.
+//! `${read://…}` is `(hashed, not staged)`, like a `hash_deps` or `runner` edge.
+//! It is **not** `runtime: true`: that would merge the *producer's* transitive
+//! tools, deps and env into every consumer (`collect_transitive_deps` filters on
+//! `i.runtime`) and stage the producer's file into the consumer's sandbox. A
+//! credential target must not inherit Terraform's environment.
 //!
-//! `${src://…}` — the sandbox *path* of an artifact — is the other cell and is not
-//! implemented here; nor is `${env:NAME}`. Both are reserved by the decoder, so a
-//! spec using one (e.g. the buildfile provider's BUILD file) gets a clear
-//! refusal rather than a literal.
+//! `${src://…}`, the sandbox *path* of an artifact, is `(hashed, staged)`, and
+//! `${runtime_read://…}` is `(not hashed, not staged)`. There is no
+//! `${env:NAME}`: that is legal bash, so it stays text.
 
 use crate::engine::Engine;
 use crate::engine::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef};
@@ -84,68 +79,68 @@ pub use hcore::template::READ_KIND as READ;
 /// The *contents* of a producer's single output, kept out of the consumer's
 /// cache key.
 ///
-/// The fourth cell: `(not hashed, not staged)`. Read at run exactly like
+/// Its edge is `(not hashed, not staged)`. It is read at run exactly like
 /// [`READ`], but the producer's content never reaches the consumer's
-/// `hashin`, so it is built and read only when the consumer misses, and a hit
-/// keeps whatever value it was built with — local and remote alike. That is
-/// the point: a version stamp that should not relink a binary every time it
-/// moves. The key says that there is one (part 4), so a heph that takes it for
-/// text never shares an entry with this one; what it names is there only when
-/// the driver hashes it.
+/// `hashin`. So it is built and read only when the consumer misses, and a hit,
+/// local or remote, keeps the value it was built with. It is for a value such
+/// as a version stamp, which should not relink a binary every time it changes.
+///
+/// The key does say that the options hold such a reference, so a heph that
+/// takes it for text never shares an entry with this one. The address it names
+/// is in the key only when the driver hashes it.
 pub use hcore::template::RUNTIME_READ_KIND as RUNTIME_READ;
 
 /// The sandbox *path* of a producer's artifact.
 ///
-/// The other edge shape: `(hashed, staged)`, because a path is only meaningful
-/// once the bytes are in the sandbox. Filled in by the managed-driver layer
-/// rather than here, since only the layer that staged the artifact knows where
-/// it landed — under FUSE the sandbox root is redirected after the host set it.
+/// Its edge is `(hashed, staged)`, because a path has a meaning only once the
+/// bytes are in the sandbox. The managed-driver layer fills it in, since only
+/// the layer that staged the artifact knows where it is: under FUSE the sandbox
+/// root is redirected after the host set it.
 pub use hcore::template::SRC_KIND as SRC;
 
 /// A share of the run's *allotment* (`${resource:cpu}`, `${resource:memory}`).
 ///
-/// Names no producer, so it adds no edge and nothing to `hashin`: the def hash
-/// covers the reference text and never the number, which is what lets an
-/// artifact built under one allotment serve a run under another. Substituted at
-/// run from the allotment of the run that reads it.
+/// It names no producer, so it adds no edge and nothing to `hashin`. The def
+/// hash covers the reference text and never the number, so an artifact built
+/// under one allotment serves a run under another. It is substituted at run
+/// from the allotment of the run that reads it.
 pub use hcore::template::RESOURCE_KIND as RESOURCE;
 
 /// The address an invocation's client bound for a declared endpoint
 /// (`${endpoint:debug}` = `127.0.0.1:<port>`).
 ///
-/// Like [`RESOURCE`], names no producer, so no edge and nothing in `hashin`:
-/// the def hash covers the reference text, never the port (EP1). Substituted
-/// at run from the run's own [`EndpointBinding`](hplugin::driver::EndpointBinding).
+/// Like [`RESOURCE`], it names no producer, so it adds no edge and nothing to
+/// `hashin`: the def hash covers the reference text, never the port. It is
+/// substituted at run from the run's own
+/// [`EndpointBinding`](hplugin::driver::EndpointBinding).
 pub use hcore::template::ENDPOINT_KIND as ENDPOINT;
 
 pub use hplugin::driver::RuntimeRef;
 
 /// The largest a deferred value may be.
 ///
-/// A value is one line — a role ARN, an image tag, a registry host. The cap is
-/// what stops a one-line typo in a target's spec (e.g. in the buildfile
-/// provider's BUILD file: a reference pointed at a Go binary)
-/// from buffering the whole artifact in memory before failing.
+/// A value is one line: a role ARN, an image tag, a registry host. Without the
+/// limit, a reference that names the wrong target, such as a Go binary, would
+/// buffer the whole artifact in memory before it fails.
 const MAX_VALUE_BYTES: u64 = 64 * 1024;
 
 /// `origin_id` prefix for a synthesized deferred edge.
 ///
-/// Distinct from every dep prefix, so a deferred value can never collide with a
-/// dep group, and so `heph inspect deps` reads as what it is: `option:` plus the
-/// path through the config that wanted it.
+/// It differs from every dep prefix, so a deferred value can never collide with
+/// a dep group.
 pub const DEFERRED_ORIGIN_PREFIX: &str = "option";
 
-/// Marks a `${src:}` edge as staged-but-not-transitively-merged.
+/// Marks a `${src:}` edge as staged, but not merged transitively.
 ///
 /// `collect_transitive_deps` filters on `runtime`, and a `${src:}` input must be
-/// `runtime: true` for the artifact to reach the sandbox at all — so the
-/// exclusion needs its own mark. See [`inputs_for`].
+/// `runtime: true` for the artifact to reach the sandbox. So the exclusion
+/// needs its own mark.
 pub use hplugin::driver::input_facts::DEFERRED_SRC_ANNOTATION;
 
 /// One producer a reference names, and what the author asked of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Producer {
-    /// Which decides the input it becomes ([`shape`]) and who substitutes.
+    /// Decides which input it becomes ([`shape`]) and who substitutes it.
     pub kind: ReferenceKind,
     /// The target, with any `|group` and `[filters]` the author wrote. Parsed by
     /// [`TargetAddr::parse`], the same function `deps` goes through, so a
@@ -168,9 +163,9 @@ struct Shape {
 fn shape(kind: ReferenceKind) -> Option<Shape> {
     let (hashed, staged, origin) = match kind {
         ReferenceKind::Read => (true, false, InputOrigin::Read),
-        // The fourth cell, `(not hashed, not staged)`. Unhashed is the whole
-        // point (I1); unstaged, because the host reads the bytes, and that
-        // also keeps the producer's `transitive` out of the consumer (I6).
+        // Not hashed: the producer's content must never reach the consumer's
+        // key. Not staged: the host reads the bytes, and this also keeps the
+        // producer's `transitive` out of the consumer.
         ReferenceKind::RuntimeRead => (false, false, InputOrigin::RuntimeRead),
         ReferenceKind::Src => (true, true, InputOrigin::Src),
         ReferenceKind::Resource | ReferenceKind::Endpoint => return None,
@@ -185,28 +180,29 @@ fn shape(kind: ReferenceKind) -> Option<Shape> {
 /// One field of a target's config that holds references.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeferredRef {
-    /// The field's whole text — a lone reference, or a template containing one.
-    /// This is the key both ends agree on: a driver's `Deferred<T>` carries the
-    /// text it decoded and knows nothing about where in the config it came from.
+    /// The field's whole text: one reference, or a template containing one.
+    /// The host and the driver both find the value by it: a driver's
+    /// `Deferred<T>` carries the text it decoded and does not know where in the
+    /// config it came from.
     pub raw: String,
-    /// Every reference of this text, in order of appearance: what the key
-    /// holds of them (its part 4).
+    /// Every reference of this text, in order of appearance. The cache key
+    /// holds a list of them.
     pub references: Vec<Reference>,
     /// The producers this text names, in order of appearance.
     pub producers: Vec<Producer>,
     /// The runtime values this text names (`${resource:…}`, `${endpoint:…}`),
-    /// typed, in order of appearance: what the link-time checks read (ED16).
+    /// typed, in order of appearance. The link-time checks read this list.
     pub runtime: Vec<RuntimeRef>,
-    /// Where in the config it was found, e.g. `sources[0].present.env.CLOUD_ROLE`,
-    /// spelled by no other field (`path_key`). Its edges' ids hold it, so it
-    /// is in the cache key, and `heph inspect deps` says *which field* wanted
-    /// an edge.
+    /// Where in the config it was found, e.g. `sources[0].present.env.CLOUD_ROLE`.
+    /// No two fields have the same path (`path_key`). The ids of its edges hold
+    /// it, so it is in the cache key, and `heph inspect deps` says *which field*
+    /// wanted an edge.
     pub path: String,
 }
 
 impl DeferredRef {
-    /// Whether any producer here needs the sandbox, and therefore cannot be
-    /// substituted until the artifact has been staged.
+    /// Whether any producer here needs the sandbox. Such a producer cannot be
+    /// substituted until its artifact is staged.
     pub fn needs_sandbox(&self) -> bool {
         self.producers.iter().any(|p| p.kind == ReferenceKind::Src)
     }
@@ -220,13 +216,13 @@ impl DeferredRef {
 }
 
 /// Refuse what a credential declaration may not reference: whatever becomes no
-/// hashed input of the consumer, so that no kind is let through because nobody
-/// thought of it here.
+/// hashed input of the consumer. The rule names no kind, so it also holds for a
+/// kind added later.
 ///
 /// What a credential presents selects what its consumer may reach, so the
 /// consumer's key has to hold it. The credential plugin refuses the same in a
-/// presentation at parse; this is the host's own check, so a declaration from
-/// any plugin is held to it.
+/// presentation at parse. This is the host's own check, so it holds for a
+/// declaration from any plugin.
 pub fn refuse_in_credential(refs: &[DeferredRef], cred: &Addr) -> anyhow::Result<()> {
     let found = refs.iter().find_map(|r| {
         let unkeyed = |k: ReferenceKind| shape(k).is_none_or(|s| !s.hashed);
@@ -258,19 +254,18 @@ pub fn refuse_in_credential(refs: &[DeferredRef], cred: &Addr) -> anyhow::Result
     )
 }
 
-/// Every field of a target's config that holds deferred references, by where it
-/// is: the options and each map by key, a list by index. Never by a field's
-/// text, which holds addresses, and none is merged with another that reads the
-/// same: each is a place of its own in the key ([`edges`]).
+/// Every field of a target's config that holds deferred references, ordered by
+/// where it is: the options and each map by key, a list by index. The order
+/// never depends on a field's text, which holds addresses. Two fields with the
+/// same text are not merged: each is a place of its own in the key ([`edges`]).
 ///
-/// Walks the raw `HashMap<String, Value>` the host already holds, so it needs to
-/// know nothing about the driver's types — which matters, because references
-/// nest: a credential's `sources = [heph.auth.oidc(present = {...})]` is a list of
-/// maps of maps, and no flat per-field schema could describe a reference three
-/// levels inside it.
+/// It walks the raw `HashMap<String, Value>` the host already holds, so it needs
+/// to know nothing about the driver's types. References nest: a credential's
+/// `sources = [heph.auth.oidc(present = {...})]` is a list of maps of maps, and
+/// a flat schema of fields cannot describe a reference three levels inside it.
 ///
-/// Returns early for a config with no `${` anywhere, which is every target in
-/// almost every workspace.
+/// Returns early for a config with no `${` anywhere, which is almost every
+/// target.
 pub fn collect(
     config: &std::collections::HashMap<String, Value>,
     pkg: &PkgBuf,
@@ -282,8 +277,8 @@ pub fn collect(
 #[derive(Default)]
 struct Found<'a> {
     references: Vec<DeferredRef>,
-    /// Each option that holds a reference, by its name, with the strings that
-    /// do split.
+    /// Each option that holds a reference, by its name. Its strings that hold
+    /// one are split.
     split: Vec<(&'a str, Value)>,
     /// Whether there is a `${` at all, heph's or not.
     any: bool,
@@ -294,10 +289,9 @@ fn search<'a>(
     config: &'a std::collections::HashMap<String, Value>,
     pkg: &PkgBuf,
 ) -> anyhow::Result<Found<'a>> {
-    // Nothing to find in the overwhelming majority of targets, and this is the
-    // `get_def` path — every target, every run, cache hits included. So the scan
-    // comes first and allocates nothing: no key sort, no path `String`, no
-    // tokenizing, just one `memchr`-shaped pass per string leaf looking for `${`.
+    // This is the `get_def` path: it runs for every target on every run, cache
+    // hits included, and almost no target has a reference. So this scan comes
+    // first and allocates nothing: it only looks for `${` in each string.
     if !config_has_ref(config) {
         return Ok(Found::default());
     }
@@ -307,7 +301,7 @@ fn search<'a>(
         ..Found::default()
     };
     let mut keys: Vec<&String> = config.keys().collect();
-    // Deterministic: a synthesized input's position must not depend on hash order.
+    // The position of a synthesized input must not depend on hash order.
     keys.sort_unstable();
     for k in keys {
         check_key(k, "options")?;
@@ -335,9 +329,9 @@ pub struct SplitSpec {
 /// `spec` as a driver parses it. Refuses what [`collect`] refuses, before the
 /// driver sees it.
 ///
-/// Only the driver is handed the split form. The spec heph keeps stays text,
-/// which is what every other reader of it (params, `heph inspect`, the
-/// credential declarations) works on.
+/// Only the driver gets the split form. The spec heph keeps stays text, because
+/// every other reader of it (params, `heph inspect`, the credential
+/// declarations) works on text.
 pub fn split_spec(spec: &Arc<TargetSpec>) -> anyhow::Result<SplitSpec> {
     let Found {
         references,
@@ -362,7 +356,7 @@ pub fn split_spec(spec: &Arc<TargetSpec>) -> anyhow::Result<SplitSpec> {
     })
 }
 
-/// [`search`] of `spec`'s options, a refusal said as its target's.
+/// [`search`] of `spec`'s options. A refusal names the target.
 fn search_for(spec: &TargetSpec) -> anyhow::Result<Found<'_>> {
     #[cfg(test)]
     SEARCHED.lock().expect("searched").push(spec.addr.clone());
@@ -372,17 +366,17 @@ fn search_for(spec: &TargetSpec) -> anyhow::Result<Found<'_>> {
     })
 }
 
-/// The target of each [`search_for`] of this process: a second search of one
-/// target finds the same, so only a count shows it.
+/// The target of each [`search_for`] of this process. A second search of one
+/// target gives the same result, so only a count shows that it happened.
 #[cfg(test)]
 pub(crate) static SEARCHED: std::sync::Mutex<Vec<Addr>> = std::sync::Mutex::new(Vec::new());
 
 /// Whether any string anywhere in `config`, a map's keys included, contains a
 /// `${…}`.
 ///
-/// Deliberately not "any *deferred* reference": this is the cheap pre-scan, and
-/// `${` is rare enough in a config that paying the full tokenize on a hit is free,
-/// while paying it on every `${OUT}` would not be.
+/// It does not check that heph owns the reference: this is the cheap scan that
+/// runs first, and `${` is rare enough in a config that a full tokenize after a
+/// hit costs little.
 fn config_has_ref(config: &std::collections::HashMap<String, Value>) -> bool {
     config
         .iter()
@@ -400,9 +394,9 @@ fn any_ref(v: &Value) -> bool {
     }
 }
 
-/// A map's key as a step of a [`DeferredRef::path`]: quoted when it holds what
-/// a path is made of, so two fields never spell one path (`a: {b: …}` and
-/// `"a.b": …`), which would make them one place in the cache key.
+/// A map's key as a step of a [`DeferredRef::path`]. A key that holds a
+/// character with a meaning in a path is quoted. Otherwise two fields could have
+/// one path (`a: {b: …}` and `"a.b": …`), and be one place in the cache key.
 pub(crate) fn path_key(key: &str) -> std::borrow::Cow<'_, str> {
     if key.is_empty() || key.contains(['.', '[', ']', '"', '|']) {
         format!("{key:?}").into()
@@ -439,11 +433,10 @@ fn walk(
         Value::List(items) => {
             let mut split: Option<Vec<Value>> = None;
             for (i, item) in items.iter().enumerate() {
-                // The path is a diagnostic, so it is built only for the branches
-                // that actually contain a reference — a `deps` group of two
-                // hundred globbed entries would otherwise cost two hundred
-                // discarded `String`s per `get_def`, on every target, on a warm
-                // build.
+                // The path is built only for the items that contain a
+                // reference. Otherwise a `deps` group of two hundred globbed
+                // entries would cost two hundred discarded `String`s per
+                // `get_def`, also on a warm build.
                 if any_ref(item)
                     && let Some(v) = walk(item, &format!("{path}[{i}]"), pkg, out)?
                     && let Some(at) = split.get_or_insert_with(|| items.clone()).get_mut(i)
@@ -480,21 +473,20 @@ fn deferred_ref(t: &Template, pkg: &PkgBuf, path: &str) -> anyhow::Result<Deferr
     let mut runtime = Vec::new();
     for reference in t.references() {
         let r = reference.as_ref();
-        // A value only the run knows — its allotment, its endpoint binding:
-        // no producer, so no edge. Accepted in every deferrable field and
-        // recorded typed, so the link-time checks read one list: whether a
-        // `${resource:…}` names a pool the target reserves
-        // (`validate_resource_refs`), whether a `${endpoint:…}` names a
-        // declared endpoint. A claimed `${endpoint:}` that is no name is
-        // refused here.
+        // A value only the run knows (its allotment, its endpoint binding) has
+        // no producer, so no edge. It is accepted in every deferrable field and
+        // recorded typed for the link-time checks: a `${resource:…}` has to
+        // name a pool the target reserves (`validate_resource_refs`), and a
+        // `${endpoint:…}` a declared endpoint. A `${endpoint:…}` whose argument
+        // is not an endpoint name is refused here.
         if let Some(rr) = RuntimeRef::parse(&r).with_context(|| format!("in `{path}`"))? {
             runtime.push(rr);
             continue;
         }
         let kind = reference.kind();
-        // `TargetAddr::parse`, not a bare address parse: `|group` and `[filters]`
-        // are how every other dep narrows a multi-output producer, and a
-        // reference has exactly the same need.
+        // `TargetAddr::parse`, not a plain address parse: a reference selects
+        // from a multi-output producer with `|group` and `[filters]`, as any
+        // other dep does.
         let addr = TargetAddr::parse(r.arg, pkg).with_context(|| {
             format!(
                 "`{}` in `{path}`: {:?} is not a target address",
@@ -513,31 +505,30 @@ fn deferred_ref(t: &Template, pkg: &PkgBuf, path: &str) -> anyhow::Result<Deferr
 }
 
 /// Where the run reads the `i`th producer of `r`: the field, by its path in the
-/// config, and which of the field's producers it is. It is the id of the input
-/// that producer gets, and a pending `${src:}` field finds its staged file by
-/// it.
+/// config, and which of the field's producers it is. This is the id of the
+/// producer's input, and a pending `${src:}` field finds its staged file by it.
 ///
 /// `credential` is set when `r` is in the declaration of a credential the
-/// target names, not in the target's own config: the position of that
-/// credential, since its paths are into another config.
+/// target names, and not in the target's own config. It is the position of that
+/// credential, and is needed because the paths are then into another config.
 fn place(r: &DeferredRef, i: usize, credential: Option<usize>) -> String {
     let from = credential.map_or_else(String::new, |n| format!("credential[{n}]|"));
     let kind = r.producers.get(i).map_or("", |p| p.kind.word());
     format!("{DEFERRED_ORIGIN_PREFIX}|{from}{kind}|{}|{i}", r.path)
 }
 
-/// One input per place a producer of `refs` is named in, none merged with
-/// another that names the same one.
+/// One input per place a producer of `refs` is named in. Two places that name
+/// the same producer are not merged.
 ///
-/// Merged, `a=X b=Y c=X` and `a=X b=Y c=Y` have the same inputs, and nothing in
-/// the key but a def hash that holds the addresses tells them apart. And which
-/// place kept the input was decided by the addresses, so a rename moved keys.
-/// A target is built and its value read once however many inputs name it.
+/// If they were, `a=X b=Y c=X` and `a=X b=Y c=Y` would have the same inputs, and
+/// only a def hash that holds the addresses could tell them apart. The addresses
+/// would also decide which place keeps the input, so a rename would move keys.
+/// A target is built and its value read once, however many inputs name it.
 fn edges(refs: &[DeferredRef], credential: Option<usize>) -> Vec<Input> {
     let mut out = Vec::new();
     for r in refs {
         for (i, producer) in r.producers.iter().enumerate() {
-            // `deferred_ref` makes a producer of a kind that has a shape only.
+            // `deferred_ref` makes producers only of the kinds that have a shape.
             if let Some(shape) = shape(producer.kind) {
                 out.push(input_of(producer, shape, place(r, i, credential)));
             }
@@ -548,8 +539,8 @@ fn edges(refs: &[DeferredRef], credential: Option<usize>) -> Vec<Input> {
 
 /// The inputs a set of references contributes to a def.
 ///
-/// `(hashed, not staged)`. See the module docs for why `runtime: true` would be
-/// wrong in two separate ways.
+/// The kind of a reference decides whether its input is hashed and staged. See
+/// the module docs.
 pub fn inputs_for(refs: &[DeferredRef]) -> Vec<Input> {
     edges(refs, None)
 }
@@ -557,9 +548,9 @@ pub fn inputs_for(refs: &[DeferredRef]) -> Vec<Input> {
 /// The inputs a target gets through the credentials it names: `refs` of each,
 /// in the order the target names them.
 ///
-/// An edge says which credential it comes through by that one's position among
-/// those that have any, never by its address: renaming a credential, or naming
-/// one more that reads nothing, moves no key.
+/// An edge identifies its credential by position among the credentials that
+/// have edges, never by address. So renaming a credential, or naming one more
+/// that reads nothing, moves no key.
 pub fn inputs_through_credentials<'a>(
     refs: impl IntoIterator<Item = &'a [DeferredRef]>,
 ) -> Vec<Input> {
@@ -570,12 +561,12 @@ pub fn inputs_through_credentials<'a>(
         .collect()
 }
 
-/// How a declared input's origin reads to its author: the typed
+/// The option a declared input comes from, as its author wrote it: the typed
 /// [`Input::origin`] its builder set (`deps`, `tools`, `${read://}`, …).
 ///
-/// An input whose builder did not say ([`InputOrigin::Unspecified`]) names
-/// no option (`None`). Its `origin_id` is internal correlation: it is never
-/// read for its parts, and never shown in its place.
+/// An input whose builder set none ([`InputOrigin::Unspecified`]) names no
+/// option (`None`). Its `origin_id` is an internal id: it is never parsed, and
+/// never shown instead.
 ///
 /// [`InputOrigin::Unspecified`]: hplugin::driver::targetdef::InputOrigin::Unspecified
 pub(crate) fn declared_origin(input: &Input) -> Option<&'static str> {
@@ -585,12 +576,11 @@ pub(crate) fn declared_origin(input: &Input) -> Option<&'static str> {
 fn input_of(producer: &Producer, shape: Shape, origin_id: String) -> Input {
     let mut annotations = BTreeMap::new();
     if shape.staged {
-        // The third cell: staged like a `deps` edge, but excluded from
-        // `collect_transitive_deps`. Writing `${src://tools:go}` asks for a
-        // path; it does not ask to inherit the producer's `transitive`
-        // environment — which `apply_transitive` would fold into this target's
-        // *def hash* from `std::env::var`, so a consumer's key would move with
-        // the host environment of a target it only wanted a filename from.
+        // Staged like a `deps` edge, but excluded from
+        // `collect_transitive_deps`: `${src://tools:go}` asks for a path, not
+        // for the producer's `transitive` environment. `apply_transitive` would
+        // read that environment with `std::env::var` into this target's *def
+        // hash*, so the consumer's key would move with the host environment.
         annotations.insert(DEFERRED_SRC_ANNOTATION.to_string(), String::new());
     }
     Input {
@@ -606,14 +596,14 @@ fn input_of(producer: &Producer, shape: Shape, origin_id: String) -> Input {
 }
 
 impl Engine {
-    /// Find every deferred reference in a target's config, refusing one the
-    /// driver cannot understand.
+    /// Find every deferred reference in a target's config, and refuse one if the
+    /// driver takes none.
     ///
-    /// The gate is whole-driver and its default is `false`, which is what makes a
-    /// mixed-version fleet safe: a plugin built before this feature says nothing
-    /// about deferred values, so the host refuses a reference for it rather than
-    /// letting its old `String` decoder read one as a literal and run the target
-    /// with the reference text as the value.
+    /// The check is for the driver as a whole, and a driver takes none unless it
+    /// says so. A plugin older than deferred values says nothing about them, so
+    /// the host refuses a reference for it. Otherwise its `String` decoder would
+    /// read one as a literal and run the target with the reference text as the
+    /// value.
     pub(crate) fn deferred_refs(
         &self,
         spec: &crate::engine::provider::TargetSpec,
@@ -633,8 +623,8 @@ impl Engine {
         refs: &[DeferredRef],
     ) -> anyhow::Result<()> {
         // This runs for every target on every build, a full cache hit included,
-        // and almost none has a reference. So `Driver::schema()` is asked only
-        // once there is one: the derive rebuilds it from scratch on every call
+        // and almost none has a reference. So `Driver::schema()` is called only
+        // when there is one: the derive builds a new schema on every call
         // (17 `DriverField`s for `exec`, 82 allocations and ~1.6 µs).
         let Some(first) = refs.first() else {
             return Ok(());
@@ -659,12 +649,12 @@ impl Engine {
 
     /// Resolve every reference on a def, ready for `RunRequest.deferred`.
     ///
-    /// Runs inside `execute`, so a cache hit resolves nothing — and the producers
-    /// have already been built, because they are `hashed` inputs that `hashin`
-    /// waited on. What is left here is reading bytes.
+    /// Runs inside `execute`, so a cache hit resolves nothing. The producers of
+    /// `hashed` inputs are already built, because `hashin` waited on them, so for
+    /// those only the bytes are left to read.
     ///
-    /// [`read_deferred`](Self::read_deferred) then [`render_deferred`], for a
-    /// caller that has its allotment before it reads.
+    /// It is [`read_deferred`](Self::read_deferred) then [`render_deferred`], for
+    /// a caller that has its allotment before it reads.
     pub(crate) async fn resolve_deferred(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -678,8 +668,8 @@ impl Engine {
 
     /// The bytes every `${read://…}` on a def names, keyed by address.
     ///
-    /// The half of resolution that reads producers, and so the half `execute`
-    /// runs *before* admission: nothing is reserved while a value is read.
+    /// This is the half of resolution that reads producers. `execute` runs it
+    /// *before* admission, so nothing is reserved while a value is read.
     pub(crate) async fn read_deferred(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -694,13 +684,13 @@ impl Engine {
 
     /// Every reference on a def substituted, ready for `RunRequest.deferred`.
     ///
-    /// The half of resolution that needs the run's allotment, so `execute`
-    /// calls it once the reservation is in hand. One pass per field over the
-    /// author's text: a field mixing `${read://…}`, `${resource:…}` and
-    /// `${endpoint:…}` is substituted at once, and a producer's bytes are
-    /// never re-scanned. The runtime kinds go through the one resolver
-    /// ([`RuntimeValues`](hplugin::driver::RuntimeValues)), the same the
-    /// managed layer finishes a `${src:}` field with.
+    /// This is the half of resolution that needs the run's allotment, so
+    /// `execute` calls it after the reservation. It makes one pass per field over
+    /// the author's text: a field mixing `${read://…}`, `${resource:…}` and
+    /// `${endpoint:…}` is substituted at once, and a producer's bytes are never
+    /// scanned for references. The runtime kinds are resolved by
+    /// [`RuntimeValues`](hplugin::driver::RuntimeValues), which the managed layer
+    /// also uses to finish a `${src:}` field.
     pub(crate) fn render_deferred(
         def: &TargetDef,
         refs: &[DeferredRef],
@@ -716,12 +706,11 @@ impl Engine {
             }
             // A field naming a `${src://…}` cannot be finished here: the path
             // exists only once the artifact is staged, and under FUSE the
-            // sandbox root is redirected after this runs. Hand it on whole,
-            // together with the `read` values it also names, so the completing
-            // pass runs **once** over the author's own text — half-substituting
-            // it here and finishing later would re-scan a producer's bytes,
-            // which is the re-interpretation `hcore::template` is single-pass to
-            // prevent.
+            // sandbox root is redirected after this runs. So the whole text is
+            // handed on with the `read` values it also names, and the managed
+            // layer makes **one** pass over the author's text. A partial
+            // substitution here would make that pass scan a producer's bytes
+            // for references.
             if r.needs_sandbox() {
                 values.insert(
                     r.raw.clone(),
@@ -745,19 +734,19 @@ impl Engine {
                 );
                 continue;
             }
-            // `substitute`, not `render`: a driver option is somebody else's text.
-            // `echo tmp.$$` is the shell's PID idiom and `${src:0:3}` is bash, so
-            // heph replaces the one construct it owns and reproduces the rest
-            // byte for byte — otherwise a field's meaning would change depending
-            // on whether a reference happened to appear elsewhere in it.
+            // `substitute`, not `render`: a driver option can hold the syntax of
+            // another tool. In bash, `$$` is the PID and `${src:0:3}` is a
+            // substring. So heph replaces only its own references and copies the
+            // rest byte for byte. Otherwise a reference in one part of a field
+            // would change the meaning of the rest.
             //
-            // Single-pass, over pieces of the *input*, so a producer whose output
-            // contains `${` is never re-interpreted.
+            // It is one pass over pieces of the *input*, so a `${` in a
+            // producer's output stays text.
             //
-            // Every kind heph resolves, not a hand-written list: a kind left
-            // out here would reach the command as literal text and the run
-            // would be cached as a success (D10). No `${src:}` reaches this
-            // point — a field naming one took the branch above.
+            // It takes every kind heph resolves, not a list written here: a kind
+            // missing from such a list would reach the command as literal text,
+            // and the run would be cached as a success. No `${src:}` gets here,
+            // because a field naming one took the branch above.
             let rendered =
                 hcore::template::substitute(&r.raw, hcore::template::DEFERRED_KINDS, |t| {
                     if let Some(v) = runtime
@@ -780,9 +769,9 @@ impl Engine {
     /// Every producer named by `refs`, resolved to its value, keyed by address.
     ///
     /// Separate from [`resolve_deferred`](Self::resolve_deferred) because the two
-    /// consumers want different shapes: a driver is handed whole substituted
-    /// fields, while the credential presentation substitutes token by token into
-    /// templates the host itself renders.
+    /// consumers need different shapes: a driver gets whole substituted fields,
+    /// while the credential presentation substitutes each reference into
+    /// templates that the host itself renders.
     pub(crate) async fn deferred_values(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -792,9 +781,9 @@ impl Engine {
         let mut by_addr: BTreeMap<String, String> = BTreeMap::new();
         for r in refs {
             for p in r.values() {
-                // One value per address whichever kind named it: `${read://a:b}`
-                // and `${runtime_read://a:b}` are the same bytes, and only the
-                // key differs.
+                // One value per address, whichever kind named it: `${read://a:b}`
+                // and `${runtime_read://a:b}` are the same bytes. They differ
+                // only in the cache key.
                 let key = p.addr.to_string();
                 if by_addr.contains_key(&key) {
                     continue;
@@ -822,29 +811,29 @@ impl Engine {
                 by_addr.insert(key, value);
             }
         }
-        // A resolved value is not a secret (I7, U20): nothing scrubs it.
+        // A resolved value is not a secret, so nothing removes it from output.
         Ok(by_addr)
     }
 
     /// The contents of a producer's single output, read at most once per content.
     ///
-    /// Keyed on what the read reads ([`read_key`](Self::read_key): the
-    /// producer's `hashin`, or a group's selected members') and memoized on
-    /// the engine, following
-    /// `execrunner_host`'s rule: *cache the derived value, never the resolution*.
-    /// The shape this feature invites is fan-out — one `//infra:registry`, every
-    /// image target — and `result_addr` memoizes the *build* but not the artifact
-    /// walk, so without this each consumer re-walks and re-reads the tar.
+    /// The value is keyed on what the read reads ([`read_key`](Self::read_key):
+    /// the producer's `hashin`, or those of a group's selected members) and
+    /// memoized on the engine. As in `execrunner_host`, the derived value is
+    /// cached and the resolution is not. Many targets can read one value, such
+    /// as every image target and one `//infra:registry`. `result_addr` memoizes
+    /// the *build* but not the artifact walk, so without this each consumer
+    /// would walk and read the tar again.
     ///
-    /// Through the memoizer rather than a bare map so two concurrent misses
-    /// single-flight rather than both doing the read.
+    /// It uses the memoizer and not a plain map, so that two concurrent misses
+    /// share one read.
     ///
-    /// The producer is resolved *before* the cell, on `rs`, so the cell only
-    /// reads bytes and waits on no target. The cell is the engine's, shared by
-    /// every request: a build inside it would run on the graph of whichever
-    /// request came first, and a joiner, which may hold a resource slot, would
-    /// wait on that build with neither request's graph showing it (see
-    /// [`wait_for_walk`](Self::wait_for_walk)).
+    /// The producer is resolved on `rs`, *before* the memoizer's cell, so the
+    /// cell only reads bytes and waits on no target. The cell is shared by every
+    /// request of the engine. A build inside it would run on the graph of
+    /// whichever request came first. Another request, which may hold a resource
+    /// slot, would wait on that build, and neither request's graph would show it
+    /// (see [`wait_for_walk`](Self::wait_for_walk)).
     async fn read_deferred_value_cached(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
@@ -860,16 +849,16 @@ impl Engine {
         let res = Arc::clone(self)
             .result_for(rs.clone(), addr, &crate::engine::ResultOptions::default())
             .await?;
-        // Only a value is kept: a failed read is this request's, and the next
-        // request on this engine reads again. Within the request, the
+        // Only a value is kept. A failed read belongs to this request, and the
+        // next request on this engine reads again. Within the request, the
         // producer's own result stays memoized, so its other consumers do not
         // rebuild it.
         //
-        // The eviction is a drop guard, not code after the `await`: the read
+        // The eviction is a drop guard, not code after the `await`. The read
         // can finish with an error after this future stopped being polled (its
-        // request dropped, a fail-fast sibling), and a finished cell outlives
-        // its waiters, so code after the `await` would never run and the error
-        // would stay memoized for the next request.
+        // request was dropped, or a sibling failed fast), and a finished cell
+        // outlives its waiters. Code after the `await` would then never run, and
+        // the error would stay memoized for the next request.
         let mut evict = EvictFailedRead {
             memo: &self.deferred_values,
             key: Some(key.clone()),
@@ -884,7 +873,7 @@ impl Engine {
             )
             .await;
         if value.is_ok() {
-            // A value stays: skip the shard lock on the hot path.
+            // A value stays, so the drop need not take the memo's shard lock.
             evict.key = None;
         }
         drop(evict);
@@ -894,24 +883,24 @@ impl Engine {
     /// The memo key of a read of `addr`: what identifies the bytes it reads.
     ///
     /// A producer's own `hashin` identifies its content: two consumers of one
-    /// producer share a key, and a producer whose inputs moved does not. The
-    /// group follows it, because `|out` and `|meta` on one producer are two
+    /// producer share a key, and a producer whose inputs changed gets another.
+    /// The group follows it, because `|out` and `|meta` on one producer are two
     /// different values.
     ///
-    /// That holds because a driver whose result depends on more than its
-    /// inputs' bytes says so ([`Input::origin_id`]). The producer's hashout is
-    /// not at hand here: the memo is asked first so that a value already read
+    /// The `hashin` is enough because a driver whose result depends on more than
+    /// its inputs' bytes says so ([`Input::origin_id`]). The producer's hashout
+    /// is not known here: the memo is asked first, so that a value already read
     /// needs no result of its producer.
     ///
     /// [`Input::origin_id`]: crate::engine::driver::targetdef::Input::origin_id
     ///
-    /// A transparent group has no content of its own, and its `hashin` is
-    /// every member's: computing it would build every member, while the read
+    /// A transparent group has no content of its own, and its `hashin` covers
+    /// every member. Computing it would build every member, while the read
     /// ([`result_for`](Self::result_for), the transparent merge) builds only
-    /// those the selection takes. So the key is the members [`select`] takes,
-    /// as a dep `addr` takes them (D13, K4), each by its own key and in order,
-    /// behind `addr` itself so a group's read never shares a cell, nor an
-    /// error naming it, with another producer's.
+    /// those the selection takes. So the key holds the members that [`select`]
+    /// takes, the same ones as for a dep on `addr`, each by its own key and in
+    /// order. `addr` comes first, so a group's read never shares a cell, nor an
+    /// error naming it, with the read of another producer.
     ///
     /// [`select`]: crate::engine::group_select::select
     async fn read_key(
@@ -932,10 +921,10 @@ impl Engine {
         Ok(key)
     }
 
-    /// Appends, to `key`, `\0` and the key of each member of the transparent
-    /// `group` (whose def is `def`) its reference `r` selects, a nested group's
-    /// members in its place. `\0` is in no `hashin`, group name or address, so
-    /// the members' keys stay apart.
+    /// For each member of the transparent `group` (whose def is `def`) that the
+    /// reference `r` selects, appends `\0` and the member's key to `key`. A
+    /// nested group is replaced by its members. `\0` is in no `hashin`, group
+    /// name or address, so two lists of members never give one key.
     #[async_recursion::async_recursion]
     async fn push_selected_keys(
         self: Arc<Self>,
@@ -947,8 +936,8 @@ impl Engine {
     ) -> anyhow::Result<()> {
         use crate::engine::group_select::{GroupSelectionRefused, select};
 
-        // A pass-through cycle is refused where the consumer's own inputs
-        // expand, before anything reads; this keeps the walk finite anyway.
+        // The expansion of the consumer's own inputs already refuses a cycle of
+        // groups, before anything reads. This keeps the walk finite anyway.
         if !visited.insert(r.r#ref.clone()) {
             anyhow::bail!("circular group dependency at '{}'", r.r#ref.format());
         }
@@ -981,19 +970,18 @@ impl Engine {
     /// The contents of the single output of `addr`, whose result is `res`.
     ///
     /// Read through `walk`, not `reader`: an artifact is a packed stream, so
-    /// `reader` hands back the tar rather than the file — which arrives as a value
-    /// full of header bytes and fails at `execve` with "nul byte in provided
-    /// data", a very long way from where the mistake was.
+    /// `reader` returns the tar and not the file. The value would then hold
+    /// header bytes, and the run would fail only at `execve`, with "nul byte in
+    /// provided data".
     fn read_deferred_value(
         addr: &TargetAddr,
         res: &crate::engine::EResult,
     ) -> anyhow::Result<String> {
         use hcore::hartifactcontent::WalkEntryKind;
 
-        // Counted before anything is read. A reference pointed at an ordinary
-        // build target — a binary, an image layer — would otherwise buffer its whole
-        // output in memory and only then discover there is no single value, which
-        // makes the *error* path the expensive one.
+        // The files are counted before anything is read. Otherwise a reference to
+        // an ordinary build target would buffer its output in memory before the
+        // error that it has no single value.
         let names = crate::engine::link::exposed_entry_paths(
             &res.artifacts,
             // No filter: every path. (`PathFilter::default()` matches none.)
@@ -1039,13 +1027,11 @@ impl Engine {
         let text = String::from_utf8(body)
             .with_context(|| format!("{addr}'s output is not valid UTF-8"))?;
         // Surrounding whitespace is never part of the value. `echo`,
-        // `printf '%s\n'` and `terraform output` all end with a newline; a file
-        // committed on Windows ends with `\r\n`; a `yq`/`jq` pipeline can leave a
-        // trailing space; and an author who indents a heredoc leaves leading
-        // ones. None of that is a role ARN, an image tag or a registry host, and
-        // trimming it here is the difference between a build that works and one
-        // that fails inside somebody else's SDK with the value quoted back
-        // looking correct.
+        // `printf '%s\n'` and `terraform output` all end with a newline, and a
+        // file committed on Windows ends with `\r\n`. A `yq`/`jq` pipeline can
+        // leave a trailing space, and an indented heredoc leaves leading ones.
+        // Without the trim, the build would fail inside another tool, with an
+        // error that quotes a value that looks correct.
         let text = text.trim();
         if text.is_empty() {
             anyhow::bail!(
@@ -1075,10 +1061,9 @@ fn push_group(key: &mut String, r: &TargetAddr) {
 /// On drop, evicts `key`'s cell from the engine's deferred-value memo if that
 /// cell holds a finished error.
 ///
-/// `evict_if` removes only a cell that has published a value and whose value
-/// is `Err`: a running cell (another request's read still in flight) and a
-/// kept `Ok` are left alone. `key` is `None` once the read is known to have
-/// succeeded.
+/// `evict_if` removes only a finished cell whose value is `Err`. It leaves a
+/// running cell (the read of another request) and a kept `Ok`. `key` is `None`
+/// once the read is known to have succeeded.
 struct EvictFailedRead<'a> {
     memo: &'a hcore::hmemoizer::Memoizer<String, Result<String, Arc<anyhow::Error>>>,
     key: Option<String>,
@@ -1110,17 +1095,14 @@ mod tests {
         PkgBuf::from("auth")
     }
 
-    /// The gate has to come before `Driver::schema()`, and this is the only way
-    /// to see that it does.
+    /// `Driver::schema()` is called only for a config that holds a reference.
     ///
-    /// `schema()` is generated by `#[derive(Spec)]` and builds a fresh
-    /// `Vec<DriverField>` — `name`, `doc` and a `ParamType` per field — on every
-    /// call: 17 fields for `exec`, measured at 82 allocations and ~1.6 µs. This
-    /// function runs for every target on every build, cache hits included, so
-    /// asking the schema before knowing whether the config contains a `${` put
-    /// that on the warm path of every workspace, including those using none of
-    /// this. Nothing else observes the difference — the answers are identical
-    /// either way — so without a counter the regression is invisible.
+    /// `#[derive(Spec)]` generates `schema()`, which builds a new
+    /// `Vec<DriverField>` on every call: 17 fields for `exec`, measured at 82
+    /// allocations and ~1.6 µs. `deferred_refs` runs for every target on every
+    /// build, cache hits included, so an earlier call would slow every warm
+    /// build. The answers are the same either way, so only this counter shows
+    /// the regression.
     #[tokio::test]
     async fn a_config_with_no_reference_never_asks_the_driver_for_its_schema() {
         use crate::engine::driver::{
@@ -1188,8 +1170,8 @@ mod tests {
             })
             .expect("register");
         let engine = Arc::new(engine);
-        // Registration reads the schema once to refuse a reserved option name;
-        // what is measured here is the per-spec walk after it.
+        // Registration reads the schema once, to refuse a reserved option name.
+        // This test measures only the walk of each spec after that.
         let registered = calls.load(Ordering::SeqCst);
 
         let spec = |cfg: HashMap<String, Value>| crate::engine::provider::TargetSpec {
@@ -1199,7 +1181,7 @@ mod tests {
             ..Default::default()
         };
 
-        // A config with no `${` anywhere: answered without touching the driver.
+        // A config with no `${` anywhere: answered without asking the driver.
         engine
             .deferred_refs(
                 &spec(cfg(&[("run", s("echo hi")), ("out", s("o.txt"))])),
@@ -1212,18 +1194,17 @@ mod tests {
             "schema built for nothing"
         );
 
-        // One that does carry a reference still consults it — the gate skips the
-        // lookup, it does not remove it.
+        // A config that does hold a reference still asks it.
         engine
             .deferred_refs(&spec(cfg(&[("run", s("${read://infra:v}"))])), "counting")
             .expect("a reference");
         assert!(calls.load(Ordering::SeqCst) > registered);
     }
 
-    /// The producer runs outside the engine-wide cell, on the request that
-    /// reads it: while it runs no cell exists for another request to wait on,
-    /// and its failure memoizes nothing. A read that fails on the producer's
-    /// output (here, none) is evicted.
+    /// The producer runs on the request that reads it, outside the cell that all
+    /// requests of the engine share. While it runs, there is no cell for another
+    /// request to wait on, and its failure is not memoized. A read that fails on
+    /// the producer's output (here, it has none) is evicted.
     #[tokio::test]
     async fn a_producer_runs_outside_the_shared_cell_and_no_failure_is_memoized()
     -> anyhow::Result<()> {
@@ -1236,7 +1217,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::sync::Notify;
 
-        /// Runs only when let through, then fails, or once `empty` is set
+        /// Its run waits for `gate`. Then it fails, or, once `empty` is set,
         /// succeeds with no output.
         struct Gated {
             started: Arc<Notify>,
@@ -1349,7 +1330,8 @@ mod tests {
         assert!(format!("{failed:#}").contains("producer is broken"));
         assert!(engine.deferred_values.peek(&key).is_none());
 
-        // The next request runs the producer again; now its output is no value.
+        // The next request runs the producer again. This time it succeeds, but
+        // its output is no value.
         empty.store(true, Ordering::SeqCst);
         gate.notify_one();
         let failed = engine
@@ -1383,8 +1365,8 @@ mod tests {
             .clone()
     }
 
-    /// Each string that holds a reference is split, at any depth; the others
-    /// stay strings, and so does the spec the driver's is made from.
+    /// Each string that holds a reference is split, at any depth. The other
+    /// strings stay as they are, and so does the original spec.
     #[test]
     fn the_driver_gets_each_reference_split() {
         let spec = spec_of(cfg(&[
@@ -1434,8 +1416,8 @@ mod tests {
         }
     }
 
-    /// A word heph does not know is text, in a value and in a key: the driver
-    /// gets the spec itself, so nothing of it moves its def hash.
+    /// A word heph does not know is text, in a value and in a key. The driver
+    /// gets the spec itself, so its def hash does not move.
     #[test]
     fn unknown_word_is_text() {
         for text in [
@@ -1468,14 +1450,14 @@ mod tests {
                 )
             );
         }
-        // Closed nowhere, and no reference begins in it: refused as ever.
+        // An unclosed `${` is refused even when no heph reference begins there.
         let err = split_spec(&spec_of(env_cfg("env", "sed 's/${/X/'")))
             .err()
             .expect("unclosed");
         assert!(format!("{err:#}").contains("in `env.X`"), "{err:#}");
     }
 
-    /// A map key at any depth, the options' own names included.
+    /// A reference is refused in a map key at any depth, and in an option's name.
     #[test]
     fn key_refuses() {
         let map = |k: &str| Value::Map(HashMap::from([(k.to_owned(), s("v"))]));
@@ -1530,9 +1512,8 @@ mod tests {
         );
     }
 
-    /// The shape a flat per-field schema could not describe, and the reason the
-    /// walk is over the raw value tree: a credential's `sources` is a list of maps
-    /// of maps.
+    /// A credential's `sources` is a list of maps of maps. A flat schema of
+    /// fields cannot describe that, so the walk is over the raw value tree.
     #[test]
     fn a_reference_nested_inside_a_list_of_maps_is_found() {
         let inner = Value::Map(HashMap::from([(
@@ -1592,8 +1573,9 @@ mod tests {
         );
     }
 
-    /// Two references in one field are read in two places: under one id,
-    /// swapping the two producers' contents would keep the consumer's key.
+    /// Two references in one field are read in two places. If they had one id,
+    /// the consumer's key would stay the same when the contents of the two
+    /// producers are swapped.
     #[test]
     fn two_references_in_one_field_have_two_ids() {
         let refs = collect(
@@ -1605,8 +1587,8 @@ mod tests {
         assert_eq!(ids, ["option|read|image|0", "option|read|image|1"]);
     }
 
-    /// Two fields never spell one path, whatever their keys hold: `a: {b}`
-    /// and `"a.b"`, a list's entry and a key that reads like one.
+    /// Two fields never have one path, whatever their keys hold: `a: {b}` and
+    /// `"a.b"`, or a list's entry and a key that looks like one.
     #[test]
     fn a_field_path_names_one_field() {
         let map = |pairs: &[(&str, Value)]| Value::Map(cfg(pairs));
@@ -1622,10 +1604,10 @@ mod tests {
         assert_eq!(ids.len(), 4, "{ids:?}");
     }
 
-    /// An edge through a credential says which by its position among those
-    /// that have edges: two credentials alike but for their names stay apart,
-    /// renaming one moves nothing, nor does one without edges beside it. None
-    /// shares an id with the target's own.
+    /// An edge through a credential identifies it by its position among the
+    /// credentials that have edges. So two credentials that differ only in name
+    /// have different ids. Renaming one, or adding one without edges, moves no
+    /// id. No such edge shares an id with the target's own.
     #[test]
     fn an_edge_through_a_credential_carries_its_position() {
         let refs = |v: &str| collect(&cfg(&[("role", s(v))]), &pkg()).expect("collect");
@@ -1646,8 +1628,8 @@ mod tests {
         assert_eq!(inputs_for(&one)[0].origin_id, "option|read|role|0");
     }
 
-    /// One `${src://…}` in two fields is two inputs, and each field finds the
-    /// staged file by its own, also beside a `${read://…}` of the same target.
+    /// One `${src://…}` in two fields is two inputs. Each field finds the staged
+    /// file by its own input, also beside a `${read://…}` of the same target.
     #[test]
     fn a_src_reference_in_two_fields_is_found_by_its_own_id() {
         let def = TargetDef {
@@ -1676,9 +1658,9 @@ mod tests {
         assert_eq!(srcs, ["option|src|a|0", "option|src|b|1"]);
     }
 
-    /// The cell that matters. `runtime: true` would merge the producer's
-    /// transitive tools, deps and env into every consumer and stage its file into
-    /// the sandbox — a credential target must not inherit Terraform's environment.
+    /// `runtime: true` would merge the producer's transitive tools, deps and env
+    /// into every consumer and stage its file into the sandbox. A credential
+    /// target must not inherit Terraform's environment.
     #[test]
     fn a_deferred_edge_is_hashed_and_not_staged() {
         let refs = collect(&cfg(&[("role", s("${read://infra:arn}"))]), &pkg()).expect("collect");
@@ -1691,7 +1673,7 @@ mod tests {
         assert!(inputs[0].origin_id.starts_with("option|"));
     }
 
-    /// A deferred edge says which kind of reference it came from, typed.
+    /// The typed origin of a deferred edge is its kind of reference.
     #[test]
     fn a_deferred_edge_carries_its_kind() {
         let refs = collect(
@@ -1729,8 +1711,8 @@ mod tests {
         }
     }
 
-    /// Blame names the option from the typed origin, whatever the id's text
-    /// would suggest: an id is never read for its parts.
+    /// An error names the option from the typed origin, whatever the id's text
+    /// suggests: an id is never parsed.
     #[test]
     fn declared_origin_reads_the_typed_origin_not_the_id() {
         for (id, origin, want) in [
@@ -1742,7 +1724,7 @@ mod tests {
             ("hash_dep||0", InputOrigin::HashDeps, "hash_deps"),
             ("option|read|run[0]", InputOrigin::Read, "${read://}"),
             ("option|src|run[0]", InputOrigin::Src, "${src://}"),
-            // The id says one thing, the field another: the field wins.
+            // When the id and the typed origin disagree, the origin wins.
             ("dep|g|0", InputOrigin::Tools, "tools"),
             ("option|src|env.X", InputOrigin::Credentials, "credentials"),
             ("anything", InputOrigin::Read, "${read://}"),
@@ -1755,9 +1737,8 @@ mod tests {
         }
     }
 
-    /// An input whose builder did not say names no option, even when its
-    /// id reads like a known one: the id is internal correlation, never
-    /// shown in the option's place.
+    /// An input whose builder set no origin names no option, even when its id
+    /// looks like a known one. The id is internal and is never shown instead.
     #[test]
     fn an_unspecified_origin_names_no_option() {
         for id in ["dep|g|0", "tool||0", "option|read|run[0]", "group:0", ""] {
@@ -1779,13 +1760,10 @@ mod tests {
         assert!(refs.is_empty());
     }
 
-    /// The two kinds are two *cells*, and the dedup has to know that.
-    ///
-    /// `collect` sorts refs by their whole field text, so `"${read://a:b}"`
-    /// sorts before `"${src://a:b}"`. Deduping on the address alone therefore
-    /// kept the `read` edge and dropped the `src` one — the artifact was never
-    /// staged, `${src://a:b}` resolved to a path that did not exist, and which
-    /// of the two survived depended on the surrounding literal characters.
+    /// A `${read:}` and a `${src:}` of one producer are two edges. If they were
+    /// merged by address, the `src` edge could be dropped. The artifact would
+    /// then not be staged, and `${src://a:b}` would be a path that does not
+    /// exist.
     #[test]
     fn one_producer_named_by_both_kinds_gets_both_edges() {
         let both = |a: &str, b: &str| {
@@ -1803,15 +1781,15 @@ mod tests {
             );
             assert!(!inputs[0].annotations.contains_key(DEFERRED_SRC_ANNOTATION));
         };
-        // Both sort orders, because the bug depended on which text sorted first.
+        // In both orders, because a merge would keep the first of the two.
         both("${read://a:b}", "${src://a:b}");
         both("z ${src://a:b}", "a ${read://a:b}");
     }
 
-    /// I6: the fourth cell. Unhashed (the producer's content stays out of the
-    /// key), unstaged (the host reads the bytes, and `runtime: false` keeps the
-    /// producer's `transitive` out), typed as a runtime read, and carrying no
-    /// annotation — neither the `${src:}` mark nor a credential's.
+    /// A `${runtime_read:}` edge is not hashed, so the producer's content stays
+    /// out of the key. It is not staged: the host reads the bytes, and
+    /// `runtime: false` keeps the producer's `transitive` out. It has no
+    /// annotation, neither the `${src:}` mark nor a credential's.
     #[test]
     fn a_runtime_read_edge_is_unhashed_and_not_staged() {
         for text in [
@@ -1839,7 +1817,7 @@ mod tests {
     }
 
     /// A credential may reference only what becomes a hashed input of its
-    /// consumer: a kind that does not is refused, by that and by no list.
+    /// consumer. Every other kind is refused by that rule, not by a list.
     #[test]
     fn a_credential_refuses_every_reference_no_key_holds() {
         let cred = hmodel::htaddr::parse_addr("//auth:c").expect("addr");
@@ -1861,9 +1839,9 @@ mod tests {
         }
     }
 
-    /// D11: a `${read:}` and a `${runtime_read:}` of one producer are two cells,
-    /// whichever field text sorts first — and the hashed one is never the one
-    /// dropped, or the producer's content would leave a key that asked for it.
+    /// A `${read:}` and a `${runtime_read:}` of one producer are two edges, in
+    /// any order. If the hashed one were dropped, the producer's content would be
+    /// missing from a key that has to hold it.
     #[test]
     fn read_and_runtime_read_of_one_producer_keep_both_edges() {
         let both = |fields: &[(&str, &str)]| {
@@ -1886,17 +1864,17 @@ mod tests {
             );
             assert_ne!(inputs[0].origin_id, inputs[1].origin_id, "{fields:?}");
         };
-        // `read` text sorts first…
+        // The text of the `read` field sorts first.
         both(&[("x", "${read://a:b}"), ("y", "${runtime_read://a:b}")]);
-        // …and `runtime_read` text sorts first.
+        // The text of the `runtime_read` field sorts first.
         both(&[("x", "z ${read://a:b}"), ("y", "a ${runtime_read://a:b}")]);
-        // One field naming both, either way round.
+        // One field names both, in either order.
         both(&[("x", "${runtime_read://a:b} ${read://a:b}")]);
         both(&[("x", "${read://a:b} ${runtime_read://a:b}")]);
     }
 
-    /// D11, the staged side: `${src:}` and `${runtime_read:}` of one producer
-    /// keep both edges, each in its own cell.
+    /// A `${src:}` and a `${runtime_read:}` of one producer are two edges: only
+    /// the first is hashed and staged.
     #[test]
     fn src_and_runtime_read_of_one_producer() {
         let both = |a: &str, b: &str| {
@@ -1920,10 +1898,10 @@ mod tests {
         both("z ${src://a:b}", "a ${runtime_read://a:b}");
     }
 
-    /// D10: one field naming every kind is substituted completely. Without a
-    /// sandbox the host finishes it; with a `${src:}` it hands the runtime read
-    /// on with the other values, so the completing pass (driver-support's
-    /// `complete_deferred`, tested there under this name) has it.
+    /// One field that mixes the kinds is substituted completely. Without a
+    /// `${src:}` the host finishes it. With one, the host hands the runtime read
+    /// on with the other values, for `complete_deferred` of driver-support to
+    /// finish. A test there with the same name covers that part.
     #[test]
     fn one_field_mixing_runtime_read_with_read_src_resource() {
         use hplugin::driver::Allotment;
@@ -1974,7 +1952,7 @@ mod tests {
         assert!(read[0].hashed && !read[0].runtime);
     }
 
-    /// `|group` narrows a multi-output producer, exactly as it does on a dep.
+    /// `|group` selects one output of a producer, exactly as it does on a dep.
     #[test]
     fn a_reference_may_name_an_output_group() {
         let refs = collect(&cfg(&[("v", s("${src://tools:cli|bin}"))]), &pkg()).expect("collect");
@@ -1982,7 +1960,8 @@ mod tests {
         assert_eq!(refs[0].producers[0].addr.r#ref.format(), "//tools:cli");
     }
 
-    /// Bash keeps every form it had: only an absolute address is heph's.
+    /// A bash form stays text: heph takes a `${read:…}` or a `${src:…}` only when
+    /// its argument is an absolute address.
     #[test]
     fn a_shell_brace_form_is_not_collected() {
         for bash in [
@@ -1997,10 +1976,9 @@ mod tests {
         }
     }
 
-    /// An argument that *starts* like an address and then is not one is a typo,
-    /// and is loud. One that never looked like an address at all is somebody
-    /// else's syntax and is left alone — that is the whole claiming rule, and the
-    /// two halves are tested together because the boundary is the point.
+    /// An argument that *starts* like an address but is not one is a typo, and is
+    /// an error. One that does not start like an address is the syntax of another
+    /// tool, and stays text.
     #[test]
     fn a_malformed_address_is_rejected_but_a_shell_form_is_not() {
         let err = collect(&cfg(&[("role", s("${read://infra/role-arn}"))]), &pkg())
@@ -2009,8 +1987,7 @@ mod tests {
         assert!(msg.contains("not a target address"), "{msg}");
         assert!(msg.contains("`role`"), "must name the field: {msg}");
 
-        // Not claimed, so not heph's business — it reaches the tool verbatim,
-        // exactly as it did before this feature existed.
+        // Not heph's syntax, so it reaches the tool unchanged.
         for untouched in ["${read:not an address}", "${read:infra:role-arn}"] {
             let refs = collect(&cfg(&[("role", s(untouched))]), &pkg()).expect("left alone");
             assert!(refs.is_empty(), "{untouched}");
@@ -2018,8 +1995,8 @@ mod tests {
     }
 
     /// The order of synthesized inputs must not depend on `HashMap` iteration
-    /// order, or a def's input list — and every diagnostic over it — reshuffles
-    /// between runs.
+    /// order. Otherwise a def's input list, and every message that prints it,
+    /// changes order between runs.
     #[test]
     fn the_walk_is_deterministic() {
         let c = cfg(&[
@@ -2035,14 +2012,14 @@ mod tests {
         assert_eq!(paths, vec!["a", "m", "z"]);
     }
 
-    /// `{field: {"X": v}}` — one value of an env-shaped map.
+    /// `{field: {"X": v}}`: a map such as `env`, with one value.
     fn env_cfg(field: &str, v: &str) -> HashMap<String, Value> {
         cfg(&[(field, Value::Map(HashMap::from([("X".to_string(), s(v))])))])
     }
 
-    /// `${resource:<pool name>}` is collected (so the link check and the run see
-    /// it) but names no producer, so it adds no edge; an argument that is not a
-    /// well-formed pool name is somebody else's text, collected as nothing.
+    /// `${resource:<pool name>}` is collected, so the link check and the run see
+    /// it. It names no producer, so it adds no edge. An argument that is not a
+    /// well-formed pool name is plain text and is not collected.
     #[test]
     fn a_resource_reference_is_collected_without_an_edge() {
         let refs = collect(&env_cfg("env", "-j${resource:cpu}"), &pkg()).expect("collect");
@@ -2064,8 +2041,8 @@ mod tests {
         assert_eq!(refs[0].producers.len(), 1);
         assert_eq!(inputs_for(&refs).len(), 1);
 
-        // Any well-formed pool name is claimed, known to the engine or not:
-        // which ones are pools is the engine's, checked at link.
+        // Any well-formed pool name is collected. The engine checks at link
+        // whether there is such a pool.
         for claimed in ["${resource:cpus}", "${resource:nope}", "${resource:gpu}"] {
             let refs = collect(&env_cfg("env", claimed), &pkg()).expect(claimed);
             assert_eq!(refs.len(), 1, "{claimed}");
@@ -2095,7 +2072,7 @@ mod tests {
                 "{other}"
             );
         }
-        // Shell nesting is somebody else's text, in a deferrable field too.
+        // Nested shell syntax is plain text, in a deferrable field too.
         let shell = "${INF_PUBLIC_MGMT_DOMAIN:-${INF_MGMT_DOMAIN}}";
         assert!(
             collect(&env_cfg("env", shell), &pkg())
@@ -2111,7 +2088,7 @@ mod tests {
             .len(),
             1
         );
-        // Unterminated and nested fail in the tokenizer, naming the field.
+        // An unterminated or a nested reference is an error that names the field.
         for broken in ["-j${resource:cpu", "${X:-${resource:cpu}}"] {
             let err = collect(&env_cfg("env", broken), &pkg()).expect_err(broken);
             assert!(format!("{err:#}").contains("`env.X`"), "{err:#}");
@@ -2119,7 +2096,7 @@ mod tests {
     }
 
     /// `${resource:…}` is accepted in every deferrable field, not only the env
-    /// maps: the engine gates nothing by field name.
+    /// maps: the engine refuses nothing by field name.
     #[test]
     fn a_resource_reference_is_collected_in_any_field() {
         for (field, v) in [
@@ -2177,15 +2154,16 @@ mod tests {
             other => panic!("{k}: {other:?}"),
         };
         assert_eq!(ready("-j${resource:cpu} ${FOO:-d} $$"), "-j3 ${FOO:-d} $$");
-        // Single pass: a producer whose bytes look like a reference stays text.
+        // There is one pass, so producer bytes that look like a reference stay
+        // text.
         assert_eq!(
             ready("${read://infra:x}:${resource:cpu}"),
             "${resource:cpu}:3"
         );
         assert_eq!(ready("${resource:memory}"), "4096");
 
-        // A pool the run was granted none of is left as written (the link
-        // check refuses it for a known pool before any run).
+        // A reference to a pool the run was granted none of is left as written.
+        // For a known pool, the link check refuses it before any run.
         let no_mem = Allotment::new([("cpu".to_string(), "1".to_string())]);
         let out =
             Engine::render_deferred(&def, &refs, &by_addr, rt(Some(&no_mem))).expect("render");
@@ -2193,7 +2171,7 @@ mod tests {
             matches!(out.get("${resource:memory}"), Some(DeferredValue::Ready(v)) if v == "${resource:memory}")
         );
 
-        // No allotment at all: heph's bug, said so.
+        // No allotment at all is a bug in heph, and the error says so.
         let err =
             Engine::render_deferred(&def, &refs, &by_addr, rt(None)).expect_err("no allotment");
         assert!(format!("{err:#}").contains("bug in heph"), "{err:#}");
@@ -2210,10 +2188,10 @@ mod tests {
     }
 
     /// `${endpoint:…}` is a typed runtime ref with no edge, rendered from the
-    /// run's own binding as `127.0.0.1:<port>`; a field that also names a
-    /// `${src:}` is handed on whole; with no port bound the render fails
-    /// naming the endpoint; a claimed spelling that is no name is refused by
-    /// the walk.
+    /// run's own binding as `127.0.0.1:<port>`. A field that also names a
+    /// `${src:}` is handed on whole. With no port bound, the render fails and
+    /// names the endpoint. The walk refuses an argument that is not an endpoint
+    /// name.
     #[test]
     fn an_endpoint_reference_is_typed_and_renders_from_the_binding() {
         use hplugin::driver::{Allotment, EndpointBinding, RuntimeValues};
@@ -2269,7 +2247,7 @@ mod tests {
                 "{typo}: {err:#}"
             );
         }
-        // A credential declaration refuses one (EP2).
+        // A credential declaration refuses one.
         let cred = hmodel::htaddr::parse_addr("//auth:c").expect("addr");
         let err = refuse_in_credential(&refs, &cred).expect_err("credential");
         assert!(
