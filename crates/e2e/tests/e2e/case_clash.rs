@@ -1,8 +1,8 @@
-//! Names that are one file on a Mac, met in one sandbox: two inputs of a
-//! target, two of its tools, or an input and an output. A Mac refuses them
-//! before the target runs; on Linux they are two files, and each arrives with
-//! its own bytes. Which names those are is the unit tests'
-//! (`hcore::case_clash`, `OutputClaims`).
+//! Two names in one sandbox that are one file on a Mac: two inputs of a
+//! target, two of its tools, or an input and an output. On a Mac heph refuses
+//! them before the target runs. On Linux they are two files, and each arrives
+//! with its own bytes. The unit tests of `hcore::case_clash` and `OutputClaims`
+//! cover which names clash.
 
 #![expect(
     clippy::panic,
@@ -13,8 +13,9 @@ use crate::common;
 
 use common::Workspace;
 
-/// `//lib/one:h` and `//lib/two:h` put a file each at these places, scripts that
-/// say who they are, and `//app:use` takes both as `kind` and runs `run`.
+/// `//lib/one:h` writes a file at `one` and `//lib/two:h` one at `two`. Each file
+/// is a script that prints the package it comes from. `//app:use` takes both as
+/// `kind` and runs `run`.
 fn workspace(one: &str, two: &str, kind: &str, run: &str) -> Workspace {
     let ws = Workspace::new();
     for (pkg, to) in [("lib/one", one), ("lib/two", two)] {
@@ -91,9 +92,10 @@ async fn an_output_beside_an_input_is_another_file_on_linux() {
     }
 }
 
-/// A vendor's SDK: a folder with such names, of which a second target exposes
-/// one program with the folder as its support files, and a third takes that as
-/// a tool. In a cold build, from the local cache, and from a remote one.
+/// The shape of a vendor's SDK. One target makes a folder with such names. A
+/// second exposes one program of it, with the folder as its support files. A
+/// third takes that program as a tool. The test covers a cold build, the local
+/// cache and a remote cache.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(target_os = "macos", ignore = "a Mac refuses such names")]
 async fn a_tool_brings_a_folder_with_both_files_on_linux() {
@@ -209,7 +211,8 @@ make("use")
     .await;
 }
 
-/// The tools of a target are linked into one folder, whatever theirs are.
+/// The tools of a target are linked into one folder, so two tools from different
+/// folders can clash.
 #[tokio::test]
 #[cfg_attr(target_os = "linux", ignore = "Linux takes such names")]
 async fn two_tools_with_one_name_are_refused_on_a_mac() {
@@ -234,8 +237,8 @@ fn reads_and_writes(out: &str, run: &str) -> Workspace {
     ws
 }
 
-/// On a Mac the shell empties the staged input before `sed` reads it, and the
-/// target passes with an empty output.
+/// Without the refusal, the shell on a Mac empties the staged input before `sed`
+/// reads it, and the target passes with an empty output.
 #[tokio::test]
 #[cfg_attr(target_os = "linux", ignore = "Linux takes such names")]
 async fn an_output_that_is_an_input_is_refused_on_a_mac() {
@@ -261,7 +264,8 @@ async fn an_output_that_is_an_input_is_refused_on_a_mac() {
     }
 }
 
-/// Written over the input it is spelled as, the output is the target's.
+/// An output with the exact spelling of an input is accepted. The target writes
+/// over the input, and the output holds what the target wrote.
 #[tokio::test]
 async fn an_output_spelled_as_an_input_is_taken() -> anyhow::Result<()> {
     for out in ["Docs/README.md", "Docs/", "Docs/*.md"] {

@@ -5,28 +5,22 @@
 
 //! The `oci.runner` driver against a **real** docker daemon.
 //!
-//! What only a real daemon can answer: that `docker image inspect --format
-//! {{.Id}}` returns what the driver parses, and — the point of the whole driver
-//! — that the fingerprint is the image's *content* digest rather than the tag it
-//! was asked about. A tag is a moving pointer; if the fingerprint tracked the
-//! tag, retagging would leave every consumer serving artifacts built in an
-//! image that no longer exists under that name.
+//! Only a real daemon can show two things. `docker image inspect --format
+//! {{.Id}}` returns what the driver parses. The fingerprint is the image's
+//! *content* digest, and not the tag that the driver asked about. A tag can move
+//! to another image: a fingerprint of the tag would let every consumer serve
+//! artifacts that were built in the old image.
 //!
-//! Skips (does not fail) when there is no usable daemon. Note the existing
-//! `oci_docker.rs` gates on `docker buildx`, which passes on a host whose daemon
-//! is down; this gate asks the daemon a question instead.
+//! The tests skip (do not fail) when there is no usable daemon. `oci_docker.rs`
+//! checks for `docker buildx`, which passes on a host whose daemon is down. The
+//! check here asks the daemon a question instead.
 //!
 //! # Running a target in the container
 //!
-//! This used to be impossible to test. The plugin emitted a `session` config,
-//! which works by launching `heph __runner-agent` *inside* the environment — so
-//! the container needed heph's own binary, and on macOS, where much of this is
-//! developed, that binary is Darwin while the image is Linux. The suite carried
-//! an honest gap instead.
-//!
-//! Now the plugin implements the runner itself and enters the container with
-//! `docker exec`, which needs nothing of heph inside the image. So the test
-//! that could never pass is here, and it runs anywhere a daemon does.
+//! The plugin implements the runner itself and enters the container with
+//! `docker exec`, which needs nothing of heph inside the image. So a target can
+//! run in a Linux image from a macOS host, and these tests run anywhere a
+//! daemon does.
 
 use crate::common;
 
@@ -37,15 +31,15 @@ use std::sync::OnceLock;
 
 /// A daemon that answers, not merely a `docker` on PATH.
 ///
-/// `docker version --format {{.Server.Version}}` is the direct question: the
-/// client always answers, the *server* field only fills in when a daemon is
-/// reachable. Deliberately not a string match on an error message — the first
-/// version of this gate looked for "cannot connect", OrbStack says "if the
-/// daemon is running", and the gate passed on a host with no daemon at all.
-/// Every test then ran and one of them passed for the wrong reason.
+/// This runs `docker version --format {{.Server.Version}}`. The client always
+/// answers, but the *server* field is filled only when a daemon is reachable.
 ///
-/// Deliberately not `docker info` either: it walks every configured builder, so
-/// one stale context makes it hang — the reason the sibling suite avoids it.
+/// Do not match on the text of an error message: it differs between docker
+/// implementations. Docker says "cannot connect" and OrbStack says "if the
+/// daemon is running", so such a check can pass on a host with no daemon.
+///
+/// Do not use `docker info` either: it visits every configured builder, so one
+/// stale context makes it hang.
 pub(super) fn docker_ready() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     *OK.get_or_init(|| {
@@ -68,8 +62,8 @@ macro_rules! skip_unless_docker {
     };
 }
 
-/// A fixture image under a tag no other test uses, untagged when the test ends
-/// — passed, failed or panicked.
+/// A fixture image under a tag that no other test uses. The tag is removed when
+/// the test ends, also when it fails or panics.
 ///
 /// Tests run as concurrent processes against one daemon, so a tag two tests
 /// build has two writers. The runner resolves its tag to an image id, and the
@@ -85,10 +79,10 @@ pub(super) struct FixtureImage {
 }
 
 impl FixtureImage {
-    /// The marker image: a real base (the runner needs a shell to hold the
-    /// container open) plus `/etc/heph-e2e-marker`, a file that exists nowhere
-    /// else, so "did this run inside?" has an unambiguous answer. `None` when
-    /// it could not be built.
+    /// The marker image: a real base plus `/etc/heph-e2e-marker`. The runner
+    /// needs the base's shell to hold the container open. The marker file exists
+    /// nowhere else, so a command that finds it ran inside the container.
+    /// `None` when the image could not be built.
     pub(super) fn marker(test: &str) -> Option<Self> {
         Self::build(
             test,
@@ -97,7 +91,7 @@ impl FixtureImage {
     }
 
     /// A trivial image from `FROM scratch`, so nothing is pulled, with `label`
-    /// as a label so two images can be given genuinely different content.
+    /// as a label so that two images can have different content.
     fn scratch(test: &str, label: &str) -> Option<Self> {
         Self::build(test, &format!("FROM scratch\nLABEL heph.e2e={label}\n"))
     }
@@ -362,8 +356,9 @@ async fn an_image_target_that_wrote_no_ref_is_refused() -> anyhow::Result<()> {
     .await
 }
 
-/// A ref the daemon does not hold names the ref, the `image` target that wrote
-/// it, and what that target must do — not the advice for a literal ref.
+/// For a ref the daemon does not hold, the error names the ref, the `image`
+/// target that wrote it, and what that target must do. It does not give the
+/// advice for a literal ref.
 #[cfg(unix)]
 #[tokio::test]
 async fn an_absent_target_image_names_the_target() -> anyhow::Result<()> {
@@ -436,10 +431,8 @@ async fn image_target_is_refused(load: &str) -> anyhow::Result<()> {
 
 /// The fingerprint is the image's content digest, taken from the daemon.
 ///
-/// Asserted against what `docker image inspect` reports rather than against a
-/// hardcoded value: the point is that the driver reads the *real* digest, and a
-/// test with its own copy of the answer would not notice the driver inventing
-/// one.
+/// The test compares with what `docker image inspect` reports, and not with a
+/// hardcoded value, to prove that the driver reads the *real* digest.
 #[tokio::test]
 async fn the_fingerprint_is_the_image_digest() -> anyhow::Result<()> {
     skip_unless_docker!();
@@ -468,9 +461,9 @@ async fn the_fingerprint_is_the_image_digest() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The container is named **by digest**, not by the tag it was configured with
-/// — so the container that runs the build is the one the fingerprint describes,
-/// even if the tag moves mid-build.
+/// The config names the image **by digest**, not by the tag it was configured
+/// with. So the container that runs the build is the one that the fingerprint
+/// describes, even if the tag moves during the build.
 #[tokio::test]
 async fn the_config_uses_the_digest_not_the_tag() -> anyhow::Result<()> {
     skip_unless_docker!();
@@ -506,8 +499,8 @@ async fn the_config_uses_the_digest_not_the_tag() -> anyhow::Result<()> {
 /// content must produce different runner output, so their consumers do not
 /// share a cache entry.
 ///
-/// This is the assertion that would fail if the driver recorded the tag: both
-/// runners would emit identical bytes while describing different containers.
+/// The two tags differ too, so this does not prove that the driver ignores the
+/// tag. `a_reload_under_a_fixed_tag_moves_the_fingerprint` proves that.
 #[tokio::test]
 async fn two_images_produce_two_fingerprints() -> anyhow::Result<()> {
     skip_unless_docker!();
@@ -543,11 +536,11 @@ async fn two_images_produce_two_fingerprints() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// **The reason this is a runner and not a `session` config.** The old form
-/// launched `heph __runner-agent` inside the container, so heph's own binary
-/// had to be mounted in and runnable there — which on a macOS host it is not,
-/// the binary being Darwin and the image Linux. `docker exec` needs nothing of
-/// heph inside the image, and this asserts the mount does not come back.
+/// **The reason this is a runner and not a `session` config.** A `session`
+/// config launches `heph __runner-agent` inside the container, so heph's own
+/// binary must be mounted there and must run there. From a macOS host it cannot
+/// run: the binary is for Darwin and the image is Linux. `docker exec` needs
+/// nothing of heph inside the image, so the config must not mount the binary.
 #[tokio::test]
 async fn the_container_does_not_need_the_heph_binary() -> anyhow::Result<()> {
     skip_unless_docker!();
@@ -570,12 +563,11 @@ async fn the_container_does_not_need_the_heph_binary() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// **The whole point: a target runs inside the container.**
+/// **A target runs inside the container.**
 ///
-/// Not the emitted config — the actual execution. The command asserts on
-/// something only true *inside* the image: `/etc/heph-e2e-marker` is written by
-/// the fixture's Dockerfile and exists on no host. A target that quietly ran
-/// locally fails here rather than passing.
+/// This checks the execution, not the emitted config. The command reads
+/// `/etc/heph-e2e-marker`, which the fixture's Dockerfile writes and which
+/// exists on no host. So a target that silently runs on the host fails here.
 #[tokio::test]
 async fn a_target_runs_inside_the_container() -> anyhow::Result<()> {
     skip_unless_docker!();
@@ -615,16 +607,15 @@ target(
     Ok(())
 }
 
-/// A tool the target declares must be findable inside the container, and the
-/// image's own directories must still be there behind it.
+/// A tool that the target declares is on the `PATH` inside the container, with
+/// the image's own directories behind it.
 ///
-/// The regression this pins: a runner that carries the environment out of band
-/// — `oci` turns it into `docker exec -e KEY=VALUE` and hands back the *docker
-/// client's* environment — used to have the `PATH` prefix composed onto it
-/// after `prepare`, i.e. onto the client. The target inside the container got
-/// neither its declared tools nor heph's builtins, and silently: the container
-/// fell back to the image's own tools, so a recipe kept working with a
-/// different binary than its cache key names.
+/// The `oci` runner turns the target's environment into `docker exec -e
+/// KEY=VALUE`, and returns the environment of the *docker client*. So the `PATH`
+/// prefix must be added before `prepare`: added after it, the prefix goes to the
+/// client. The target then gets neither its declared tools nor heph's builtins,
+/// without an error. It uses the image's own tools, so a recipe can run with
+/// another binary than the one its cache key names.
 #[tokio::test]
 async fn a_declared_tool_is_on_the_path_inside_the_container() -> anyhow::Result<()> {
     skip_unless_docker!();
@@ -674,9 +665,9 @@ target(
     Ok(())
 }
 
-/// An image the daemon has never seen must fail by name, pointing at the
-/// `oci.load` that would put it there — not fail somewhere later with a digest
-/// nobody can explain.
+/// For an image that the daemon does not hold, the error names the image and the
+/// `oci.load` that would load it. Without this, the build fails later with a
+/// digest that the user cannot relate to anything.
 #[tokio::test]
 async fn an_absent_image_is_diagnosable() -> anyhow::Result<()> {
     skip_unless_docker!();

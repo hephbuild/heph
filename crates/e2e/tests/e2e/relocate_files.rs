@@ -1,6 +1,6 @@
-//! `heph.relocate.files(...)` from a BUILD file: what it declares, built and
-//! listed by the engine. What each argument turns into is the unit tests'
-//! (`pluginrelocate::functions`).
+//! `heph.relocate.files(...)` from a BUILD file: the engine builds and lists the
+//! targets it declares. The unit tests of `pluginrelocate::functions` cover what
+//! each argument turns into.
 
 #![expect(
     clippy::panic,
@@ -64,8 +64,8 @@ async fn refusal(ws: &Workspace, addr: &str) -> String {
     }
 }
 
-/// The headline: one tree of the files of three packages, the root's among
-/// them. The address it returns is a dep like another.
+/// The files of three packages, the root package among them, make one tree. The
+/// address that the function returns works as a dep.
 #[tokio::test]
 async fn files_of_many_packages_make_one_tree() -> anyhow::Result<()> {
     let ws = workspace(
@@ -91,8 +91,8 @@ etc = heph.relocate.files(
     Ok(())
 }
 
-/// The targets it declares are the package's, as if written there, and a label
-/// finds the one the caller named.
+/// The targets it declares belong to the calling package, as if written there.
+/// A label finds the target that the caller named.
 #[tokio::test]
 async fn the_declared_targets_are_listed() -> anyhow::Result<()> {
     let ws = workspace(
@@ -119,8 +119,8 @@ async fn the_declared_targets_are_listed() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Named deps are selected as a group's are, one alone too, and a list, being
-/// one `relocate`, takes a filter.
+/// A consumer selects named deps as it does those of a group, even when there is
+/// only one. A list is one `relocate`, so it takes a filter.
 #[tokio::test]
 async fn a_consumer_takes_a_part() -> anyhow::Result<()> {
     let (a, c) = ("etc/a/out/a.yml=a.yml", "etc/b/c/out/c.yml=c.yml");
@@ -144,7 +144,7 @@ async fn a_consumer_takes_a_part() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Two deps may reach one file: it is no collision with itself.
+/// Two deps may reach the same file. That is not a collision.
 #[tokio::test]
 async fn deps_may_overlap() -> anyhow::Result<()> {
     for (deps, want) in [
@@ -184,7 +184,8 @@ heph.relocate.files(name = "etc", deps = {deps}, prefix = "etc")
     Ok(())
 }
 
-/// One dep takes `rename`, and is the target itself.
+/// With one dep, `rename` is allowed and the named target is the `relocate`
+/// itself.
 #[tokio::test]
 async fn one_dep_is_the_target_itself() -> anyhow::Result<()> {
     let ws = workspace(
@@ -196,7 +197,8 @@ async fn one_dep_is_the_target_itself() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// With no path left to move, the dep's files stay where it put them.
+/// `{package}` is empty for a dep of the root package, so there is nothing to
+/// strip and its files keep their paths.
 #[tokio::test]
 async fn a_root_dep_with_nothing_to_strip_keeps_its_paths() -> anyhow::Result<()> {
     let ws = workspace(
@@ -210,9 +212,9 @@ async fn a_root_dep_with_nothing_to_strip_keeps_its_paths() -> anyhow::Result<()
     Ok(())
 }
 
-/// Two files on one path, whichever dep comes first: the `relocate` refuses
-/// them in one set. In two it is the consumer's sandbox, which does not take
-/// one file from two sets either.
+/// Two files on one path are refused, whichever dep comes first. In one set, the
+/// `relocate` refuses them. In two sets, the consumer's sandbox does, and it also
+/// refuses the same file from both sets.
 #[tokio::test]
 async fn two_files_on_one_path_are_refused() {
     let one_set = [
@@ -251,8 +253,8 @@ async fn two_files_on_one_path_are_refused() {
     }
 }
 
-/// A name the package already declares is the ordinary duplicate, and a bad
-/// call names the function and its argument.
+/// A name that the package already declares gives the usual duplicate error. The
+/// error of a bad call names the function and its argument.
 #[tokio::test]
 async fn a_bad_call_fails_the_build_file() {
     for (build, want) in [
@@ -282,8 +284,8 @@ target(name = "etc_relocate_0_deps", driver = "group", deps = [])
     }
 }
 
-/// Another name for a dep moves no path: the consumer stays cached, whatever
-/// the function declares for these deps.
+/// Another name for a dep changes no path, so the consumer stays cached. This
+/// holds whatever targets the function declares for these deps.
 #[tokio::test]
 async fn renaming_a_dep_keeps_the_consumer_cached() -> anyhow::Result<()> {
     for (deps, prefix) in [

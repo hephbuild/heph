@@ -1,12 +1,15 @@
-//! Refresh ahead, end to end (RA-U7): a run's presented credential file is
-//! rewritten before the material in it expires, by one task the run's
-//! teardown stops, and every step is a typed `credential_refresh` event.
+//! Refresh ahead, end to end. One task rewrites the presented credential file
+//! of a run before the material in it expires. The run's teardown stops that
+//! task, and every step is a typed `credential_refresh` event.
 //!
-//! The harness: a source printing a new token on each run (`t<n>`, `n` its
-//! run count), `ttl = "20s"`, presented as a file the consumer finds through
-//! `$TOK_FILE`. The engine's timer runs with a 1 s floor and slice, so the
-//! first refresh comes about 5 s into the run (R-I3: 20 s − (10 s + 5 s),
-//! less up to 1 s of jitter).
+//! In the harness, a source with `ttl = "20s"` prints a new token on each run
+//! (`t<n>`, `n` its run count). The token is presented as a file, which the
+//! consumer finds through `$TOK_FILE`. The engine's timer runs with a 1 s
+//! floor and slice.
+//!
+//! The refresh point of a token is its expiry, less a 10 s margin and a 5 s
+//! lead, less up to 1 s of jitter. So the first refresh comes about 5 s into
+//! the run.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -43,9 +46,9 @@ pub(super) fn workspace() -> Workspace {
     Workspace::with_refresh_timing(timing())
 }
 
-/// A source command printing `{"token": "t<n>"}`, `n` how many times it has
-/// run (counted in `counter`); with `fail_from`, the run numbered that or
-/// later touches `marker` and exits 3 instead.
+/// A source command printing `{"token": "t<n>"}`, where `n` is how many times
+/// it has run (counted in `counter`). With `fail_from`, a run with that number
+/// or a later one touches `marker` and exits 3 instead.
 fn counting_source(counter: &Path, fail_from: Option<(u32, &Path)>) -> String {
     let fail = fail_from.map_or_else(String::new, |(n, marker)| {
         format!(
@@ -175,7 +178,7 @@ pub(super) fn assert_stopped_last(
     }
 }
 
-// -- zero cost (R-I14) -------------------------------------------------------
+// -- zero cost ---------------------------------------------------------------
 
 /// A target holding no credential arms nothing: no event.
 #[tokio::test]
@@ -192,7 +195,7 @@ async fn a_target_without_credentials_arms_nothing() -> anyhow::Result<()> {
 }
 
 /// Material with no expiry, and an env-only presentation of expiring
-/// material, arm nothing: no `armed`, no `stopped` (R-I2).
+/// material, arm nothing: no `armed`, no `stopped`.
 #[tokio::test]
 async fn a_noexpiry_or_env_only_presentation_spawns_no_task() -> anyhow::Result<()> {
     let counter_dir = tempfile::tempdir()?;
@@ -244,10 +247,9 @@ async fn a_cache_hit_runs_no_cli_and_arms_nothing() -> anyhow::Result<()> {
 
 // -- the refresh ---------------------------------------------------------------
 
-/// R-I3, R-D12, O-R7: the file is rewritten before the material expires, the
-/// run sees the new token in place, and the event says how: `via: file`,
-/// `from: source`, the old and new expiry. `run --json` carries the same
-/// events on the target's entry.
+/// The file is rewritten before the material expires, and the run sees the new
+/// token in place. The event says how: `via: file`, `from: source`, the old
+/// and new expiry. `run --json` carries the same events on the target's entry.
 #[tokio::test]
 async fn a_presented_file_is_rewritten_before_expiry() -> anyhow::Result<()> {
     let counter_dir = tempfile::tempdir()?;
@@ -287,9 +289,9 @@ async fn a_presented_file_is_rewritten_before_expiry() -> anyhow::Result<()> {
         refreshed.new_expires_at > refreshed.old_expires_at,
         "{refreshed:?}"
     );
-    // At R-I3's point (expiry − 15 s), not once the held entry stopped
-    // being usable (expiry − 10 s): the store's own copy of the held token
-    // never stands in for the refresh.
+    // The refresh comes at the refresh point (expiry − 15 s), not when the
+    // held entry stops being usable (expiry − 10 s). So the store's own copy
+    // of the held token is never taken as the result of the refresh.
     let at_ms = run
         .events
         .iter()
@@ -329,8 +331,8 @@ async fn a_presented_file_is_rewritten_before_expiry() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A consumer that starts after another run's refresh is presented the
-/// token that refresh published, without running the source again.
+/// A consumer that starts after another run's refresh gets the token that the
+/// refresh published. The source does not run again.
 #[tokio::test]
 async fn a_consumer_starting_after_a_refresh_presents_the_published_token() -> anyhow::Result<()> {
     let counter_dir = tempfile::tempdir()?;
@@ -369,7 +371,7 @@ target(name = "late", driver = "bash", out = "o.txt", credentials = ["//auth:c"]
     Ok(())
 }
 
-/// R-I10: refreshes reach no hash. The consumer's def hash and hashin are
+/// Refreshes reach no hash. The consumer's def hash and hashin are
 /// the same before and after a run that refreshed, and the next invocation
 /// is a cache hit.
 #[tokio::test]
@@ -421,7 +423,7 @@ async fn hashes(engine: &Arc<Engine>) -> anyhow::Result<(Vec<u8>, String)> {
     Ok((def.target_def.hash.clone(), hashin))
 }
 
-// -- the run's end stops the timer (R-I1) --------------------------------------
+// -- the run's end stops the timer ---------------------------------------------
 
 /// A cancelled, a timed-out and a failed run each stop their timer: one
 /// `stopped`, last, and no source run after it, even past the refresh point.
@@ -471,8 +473,8 @@ async fn a_failed_target_stops_refreshing() -> anyhow::Result<()> {
     assert_stops(&run, &counter).await
 }
 
-/// The run armed, stopped before its first refresh, and its timer never
-/// ran the source after: one source run, even past the refresh point.
+/// Asserts that the run armed its timer and stopped before its first refresh.
+/// The source ran once, even past the refresh point.
 async fn assert_stops(run: &JsonRun, counter: &Path) -> anyhow::Result<()> {
     let events = refreshes(&run.events);
     assert!(
@@ -489,8 +491,8 @@ async fn assert_stops(run: &JsonRun, counter: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// R-I1, R-I12: a run cancelled while its refresh's source command runs
-/// kills that command (it was the only waiter), and remembers nothing: the
+/// A run is cancelled while the source command of its refresh runs. The run is
+/// the only waiter, so the command is killed. No failure is remembered: the
 /// next run's refresh runs the source again.
 #[tokio::test]
 async fn a_cancelled_run_kills_its_refresh_cli() -> anyhow::Result<()> {
@@ -543,7 +545,7 @@ target(name = "again", driver = "bash", out = "o.txt", credentials = ["//auth:c"
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
 
-    // Nothing remembered: the next run refreshes from the source.
+    // Nothing is remembered: the next run refreshes from the source.
     let rs = ws.engine.new_state();
     let out = output_in(&ws.engine, rs, "//app:again").await?;
     let tokens: Vec<&str> = out.split(' ').collect();
@@ -555,16 +557,20 @@ target(name = "again", driver = "bash", out = "o.txt", credentials = ["//auth:c"
     Ok(())
 }
 
-/// R-I12: a run cancelled while the cell's refresh runs does not cancel it
-/// for another run waiting on the same flight. Run A's refresh runs the
-/// source a second time (20 s); run B starts during it, holding the first
-/// token past its point, so B's refresh joins A's flight; A is cancelled
-/// while both wait. B's file is still rewritten with that one run's token.
+/// A run cancelled while the cell's refresh runs does not cancel the refresh
+/// for another run that waits on the same flight.
 ///
-/// No signal says B joined, so the margins are wide: the token lives 60 s
-/// (points 12 to 15 s in, jitter under 3 s; usable until 30 s), B starts
-/// 3 s after A's refresh did, so past its own point, and A is cancelled 3 s
-/// after B's consumer started, with 14 s of the source's run still to go.
+/// Run A's refresh runs the source a second time, for 20 s. Run B starts
+/// during that time and holds the first token past its refresh point, so B's
+/// refresh joins A's flight. A is cancelled while both wait. B's file is still
+/// rewritten with the token of that one source run.
+///
+/// No signal says that B joined, so the margins are wide:
+/// - The token lives 60 s. Its refresh point is 12 to 15 s in, with a jitter
+///   under 3 s, and it is usable until 30 s.
+/// - B starts 3 s after A's refresh does, so past its own refresh point.
+/// - A is cancelled 3 s after B's consumer starts. The source's run then has
+///   14 s left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_sibling_does_not_cancel_the_shared_refresh() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -576,9 +582,10 @@ async fn a_cancelled_sibling_does_not_cancel_the_shared_refresh() -> anyhow::Res
         dir.path().join("b_out"),
     );
     let ws = workspace();
-    // The second run (A's refresh) says so, then takes 20 s and yields an
-    // hour-long token: its point is not passed when it lands (a 60 s one,
-    // stamped from the run's start, would be refreshed again at once).
+    // The second run (A's refresh) touches the marker, then takes 20 s and
+    // yields an hour-long token. The refresh point of that token is still
+    // ahead when it arrives. A 60 s token, stamped from the run's start, would
+    // be refreshed again at once.
     let source = format!(
         r#"heph.auth.exec(["sh", "-c", "echo >> '{c}'; n=0; while read -r l; do n=$((n+1)); done < '{c}'; e=60; if [ $n -eq 2 ]; then : > '{m}'; sleep 20; e=3600; fi; printf '{{\"token\":\"t%s\",\"exp\":%s}}' $n $e"], fields = {{"token": "token"}}, expires = "exp")"#,
         c = counter.display(),
@@ -613,8 +620,8 @@ target(name = "again", driver = "bash", out = "o.txt", credentials = ["//auth:c"
         let out = run(&ws.engine, "//app:again");
         let cancel = async {
             wait_until_exists(&b_started).await?;
-            // B's point had passed when it armed: by now its refresh has
-            // joined A's flight.
+            // B's refresh point had passed when it armed, so after this wait
+            // its refresh has joined A's flight.
             tokio::time::sleep(Duration::from_secs(3)).await;
             std::fs::write(&cancel_a, "")?;
             anyhow::Ok(())
@@ -652,7 +659,7 @@ target(name = "again", driver = "bash", out = "o.txt", credentials = ["//auth:c"
     Ok(())
 }
 
-/// Until `path` exists, bounded.
+/// Waits until `path` exists, for at most [`BOUND`].
 async fn wait_until_exists(path: &Path) -> anyhow::Result<()> {
     tokio::time::timeout(BOUND, async {
         while !path.exists() {
@@ -663,10 +670,10 @@ async fn wait_until_exists(path: &Path) -> anyhow::Result<()> {
     .with_context(|| format!("{} never appeared", path.display()))
 }
 
-/// R-I3: a timer that wakes past the held token's expiry (a host that
-/// slept) still refreshes and rewrites the file; past the token's usable
-/// end it does not wait on the store entry's stamp alone. The sleep is the
-/// engine's wall clock moved two hours on while the target runs.
+/// A timer that wakes past the held token's expiry, because the host slept,
+/// still refreshes and rewrites the file. Past the token's usable end it does
+/// not wait on the store entry's stamp alone. To simulate the sleep, the test
+/// moves the engine's wall clock two hours ahead while the target runs.
 #[tokio::test]
 async fn a_refresh_after_the_old_token_lapsed_still_rewrites() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -683,8 +690,9 @@ async fn a_refresh_after_the_old_token_lapsed_still_rewrites() -> anyhow::Result
         while !started.exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        // Expiries are whole seconds: past the first token's second, so the
-        // refresh's token expires later whichever clock stamps it.
+        // Expiries are whole seconds. This wait goes past the first token's
+        // second, so the refresh's token expires later, whichever clock
+        // stamps it.
         tokio::time::sleep(Duration::from_millis(1500)).await;
         ws.engine.advance_wall_clock(Duration::from_secs(2 * 3600));
     };
@@ -710,10 +718,10 @@ async fn a_refresh_after_the_old_token_lapsed_still_rewrites() -> anyhow::Result
 
 // -- failures --------------------------------------------------------------------
 
-/// R-I8: a refresh that failed does not fail the target; when the target
-/// then fails for its own reason, its failure report names the credential,
-/// the file, the old expiry (RFC 3339), the exit code and the reason's own
-/// next action: no sign-in for a source that declares none.
+/// A refresh that failed does not fail the target. When the target then fails
+/// for its own reason, its failure report names the credential, the file, the
+/// old expiry (RFC 3339) and the exit code. It also gives the next action for
+/// that reason, which is not a sign-in when the source declares none.
 #[tokio::test]
 async fn a_failed_refresh_ahead_is_named_in_the_targets_failure_report() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -757,8 +765,8 @@ async fn a_failed_refresh_ahead_is_named_in_the_targets_failure_report() -> anyh
     Ok(())
 }
 
-/// R-D12: `heph inspect failure --json` carries what the run's timer did
-/// before the target failed: `armed`, then the failed refresh, read from the
+/// `heph inspect failure --json` carries what the run's timer did before the
+/// target failed: `armed`, then the failed refresh. It reads them from the
 /// failure slot alone.
 #[tokio::test]
 async fn inspect_failure_json_carries_the_refresh_events() -> anyhow::Result<()> {
@@ -811,7 +819,7 @@ async fn inspect_failure_json_carries_the_refresh_events() -> anyhow::Result<()>
     Ok(())
 }
 
-// -- through a runner (O-R3, R-E3) ---------------------------------------------
+// -- through a runner ----------------------------------------------------------
 
 /// The refresh-ahead timing every runner check runs with.
 fn timing() -> Timing {
@@ -821,11 +829,11 @@ fn timing() -> Timing {
     }
 }
 
-/// O-R3, R-E3: `//app:use`, run through `runner` (none: locally), sees its
-/// presented file rewritten in place: the runner reaches
-/// `.heph/auth/<addr>/` as a directory at the same path, not a copy and not
-/// a bind mount of the one file. The rewrite is reported `refreshed`, and
-/// counted as one in `stopped`.
+/// `//app:use`, run through `runner` (none: locally), sees its presented file
+/// rewritten in place. For that, the runner must reach `.heph/auth/<addr>/` as
+/// a directory at the same path, not as a copy and not as a bind mount of the
+/// one file. The rewrite is reported `refreshed`, and counted as one in
+/// `stopped`.
 async fn assert_rename_seen(ws: &Workspace, runner: Option<&str>) -> anyhow::Result<()> {
     assert_rename_seen_after(ws, runner, &[]).await
 }
@@ -853,9 +861,9 @@ async fn assert_rename_seen_after(
     Ok(())
 }
 
-/// Runs `//app:use` through `runner`, the consumer running `guard` (bash)
-/// and then waiting for its presented file to change, and asserts it saw
-/// `t1` then `t2`. Returns the run's events.
+/// Runs `//app:use` through `runner`. The consumer runs `guard` (bash), then
+/// waits for its presented file to change. Asserts that it saw `t1` then
+/// `t2`, and returns the run's events.
 async fn run_through(
     ws: &Workspace,
     runner: Option<&str>,
@@ -885,12 +893,14 @@ async fn run_through(
     Ok(events)
 }
 
-/// O-R3, R-E3: the rename is seen, and reported `refreshed`, locally,
-/// through a `wrap` runner (an argv prefix and env over a local process)
-/// and through the `oci` runner (a container that bind-mounts heph's home;
-/// skipped where no docker daemon answers, as the `oci_runner` suite is).
-/// The devenv runners are not checked here: they need an opt-in
-/// environment.
+/// The rename is seen, and reported `refreshed`, in three cases:
+/// - locally;
+/// - through a `wrap` runner, an argv prefix and env over a local process;
+/// - through the `oci` runner, a container that bind-mounts heph's home. This
+///   case is skipped where no docker daemon answers, as the `oci_runner` suite
+///   is.
+///
+/// The devenv runners are not checked here: they need an opt-in environment.
 #[tokio::test]
 async fn a_rename_is_seen_through_each_runner() -> anyhow::Result<()> {
     assert_rename_seen(&workspace(), None).await?;
@@ -929,8 +939,8 @@ JSON""")
             image = image.tag(),
         ),
     );
-    // The marker exists only inside the image: a consumer that quietly ran
-    // on the host fails here rather than passing.
+    // The marker exists only inside the image, so a consumer that ran on the
+    // host fails here.
     assert_rename_seen_after(
         &ws,
         Some("//xo:runner"),
@@ -940,12 +950,11 @@ JSON""")
     Ok(())
 }
 
-/// R-E3: through a runner that has not said it does not pin the presented
-/// files, the file is still rewritten, but the rewrite is reported
-/// `snapshot_only{runner_pinned}`, never `refreshed`, and `stopped` counts
-/// no refresh. The runner here changes nothing, so the target does see the
-/// new token: the report follows what the runner declares, not what this
-/// one happens to do.
+/// The runner here does not declare that it leaves the presented files
+/// unpinned. The file is still rewritten, but the rewrite is reported
+/// `snapshot_only{runner_pinned}`, never `refreshed`, and `stopped` counts no
+/// refresh. The runner changes nothing, so the target does see the new token.
+/// The report follows what the runner declares, not what it does.
 #[tokio::test]
 async fn a_rewrite_through_a_pinning_runner_is_snapshot_only() -> anyhow::Result<()> {
     let ws = Workspace::with_refresh_timing_and(
@@ -988,11 +997,11 @@ JSON""")
     Ok(())
 }
 
-/// Under FUSE (the fake form: the engine maps build sandboxes through
-/// lower and upper roots, nothing mounted), the presented file is still
-/// rewritten where the target reads it, and it is the plain sandbox's
-/// `.heph/auth`, never the overlay: `$TOK_FILE` is under neither root and
-/// nothing is written to the upper one.
+/// Under FUSE, the presented file is still rewritten where the target reads
+/// it. The file is in the plain sandbox's `.heph/auth`, never in the overlay:
+/// `$TOK_FILE` is under neither root, and nothing is written to the upper one.
+/// The FUSE here is fake: the engine maps build sandboxes through lower and
+/// upper roots, and nothing is mounted.
 #[tokio::test]
 async fn token_env_file_is_refreshed_under_fuse() -> anyhow::Result<()> {
     let fake = tempfile::tempdir()?;
@@ -1046,17 +1055,19 @@ async fn token_env_file_is_refreshed_under_fuse() -> anyhow::Result<()> {
     Ok(())
 }
 
-// -- GKE shaped (the Goal) -----------------------------------------------------
+// -- a long deploy to GKE ------------------------------------------------------
 
-/// The Goal, GKE-shaped: `heph.gcp.access_token` over a fake gcloud with
-/// `ttl = "20s"` (it reports no `token_expiry`), presented with
-/// `heph.gcp.token_env(adc = False)`, whose variable is the snapshot this
-/// compares the file against. The consumer carries gcloud as a tool and asks
-/// it for the token again and again, as a long deploy's
-/// `gke-gcloud-auth-plugin` does; the fake honours
-/// `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` as the real one does. Mid-run, gcloud
-/// starts answering with the refreshed token, before the first one
-/// expired; `GOOGLE_OAUTH_ACCESS_TOKEN` stays the snapshot it was (R-E1).
+/// A credential as a deploy to GKE uses it: `heph.gcp.access_token` over a
+/// fake gcloud with `ttl = "20s"` (it reports no `token_expiry`), presented
+/// with `heph.gcp.token_env(adc = False)`.
+///
+/// The consumer has gcloud as a tool and asks it for the token again and
+/// again, as the `gke-gcloud-auth-plugin` of a long deploy does. The fake
+/// honours `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE`, as the real one does. Mid-run,
+/// before the first token expires, gcloud starts to answer with the refreshed
+/// one. The variable `GOOGLE_OAUTH_ACCESS_TOKEN` keeps the first token, since
+/// nothing can change the environment of a running process. The test compares
+/// the file with it.
 #[tokio::test]
 async fn token_env_file_is_refreshed_ahead_during_a_long_run() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -1092,8 +1103,8 @@ printf '{{"credential":{{"access_token":"ya29.t%s"}}}}' "$n"
                                          present = heph.gcp.token_env(adc = False))])
 "#,
     );
-    // What it saw goes outside the sandbox: an uncached target's output
-    // would run it again.
+    // The consumer writes what it saw outside the sandbox. The target is
+    // uncached, so reading an output would run it again.
     let seen = dir.path().join("seen");
     ws.write_build_file(
         "app",
@@ -1134,18 +1145,20 @@ printf '{{"credential":{{"access_token":"ya29.t%s"}}}}' "$n"
     Ok(())
 }
 
-// -- storm control (R-I13, R-I7, R-D7) -----------------------------------------
+// -- many consumers of one credential ------------------------------------------
 
 /// How many consumers a storm test runs at once.
 const STORM: usize = 50;
 
 /// A [`workspace`] that runs all [`STORM`] consumers at once on any host.
 /// `cpu: 0` is granted at once, but each run of a managed driver also takes
-/// a `sandbox` slot, [`SANDBOXES_PER_CPU`] per CPU of the engine's
-/// parallelism: on a 4-CPU runner that is 16, and the consumers would start
-/// in waves 8 s apart, the third after the first token stopped being usable
-/// (its expiry less the skew margin, 10 s in). Such a consumer fetches anew
-/// rather than holding the token the storm is about.
+/// a `sandbox` slot. There are [`SANDBOXES_PER_CPU`] slots per CPU of the
+/// engine's parallelism, so 16 on a 4-CPU runner.
+///
+/// With only 16 slots, the consumers would start in waves 8 s apart. The third
+/// wave would start after the first token stops being usable, 10 s in (its
+/// expiry less the skew margin). Its consumers would fetch a new token, not
+/// hold the one that the test is about.
 ///
 /// [`SANDBOXES_PER_CPU`]: heph::engine::resource_pool::SANDBOXES_PER_CPU
 fn storm_workspace() -> Workspace {
@@ -1193,21 +1206,22 @@ async fn run_storm(engine: &Arc<Engine>) -> anyhow::Result<JsonRun> {
         .context("the run hung")
 }
 
-/// R-I13: fifty consumers of one token reach its refresh point together and
-/// run its source once between them; the first fetch is one run too. Their
-/// attempts are spread by the per-consumer jitter, not in lockstep (R-D7).
+/// Fifty consumers of one token reach its refresh point together. They share
+/// one run of its source, and the first fetch is one run too. The jitter of
+/// each consumer spreads their attempts, so they do not all come at once.
 ///
-/// The token lives 60 s: its point is 12 to 15 s in (jitter under 3 s), and
-/// the refreshed token's another 12 s or more after that, so a consumer
-/// that arms late still holds no token whose point passes while it runs.
+/// The token lives 60 s, so its refresh point is 12 to 15 s in (jitter under
+/// 3 s). The point of the refreshed token is 12 s or more after that. So even
+/// a consumer that arms late holds no refreshed token whose point passes while
+/// it runs.
 #[tokio::test]
 async fn n_consumers_one_cli_at_the_refresh_point() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     let counter = dir.path().join("runs");
     let ws = storm_workspace();
     write_credential(&ws, &counting_source(&counter, None), Some("60s"), FILE);
-    // Until the file holds anything but the first token; a consumer that
-    // starts after the refresh is done at once.
+    // Each consumer waits until the file holds anything but the first token.
+    // One that starts after the refresh is done at once.
     write_storm(
         &ws,
         &[
@@ -1247,9 +1261,9 @@ async fn n_consumers_one_cli_at_the_refresh_point() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// R-I7: a source that fails at the refresh point fails once for every
-/// consumer of the cell: the failure is remembered, and no consumer runs
-/// the source again until its store entry changes.
+/// A source that fails at the refresh point fails once for all consumers of
+/// the cell. The failure is remembered, and no consumer runs the source again
+/// until its store entry changes.
 #[tokio::test]
 async fn a_failing_source_runs_once_for_n_consumers() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -1265,9 +1279,9 @@ async fn a_failing_source_runs_once_for_n_consumers() -> anyhow::Result<()> {
     // Past every consumer's refresh point, and several floors more.
     write_storm(&ws, &["sleep 8", "echo hi > o.txt"]);
     let run = run_storm(&ws.engine).await?;
-    // Before the run's own result: a consumer that started once the first
-    // token was no longer usable fails on a fetch of its own, which says
-    // nothing about the refresh this test is about.
+    // Check this before the run's own result. A consumer that started after
+    // the first token stopped being usable fails on a fetch of its own, which
+    // says nothing about the refresh.
     let armed = run
         .events
         .iter()
@@ -1299,24 +1313,25 @@ async fn a_failing_source_runs_once_for_n_consumers() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// How many consumers start once the first token is no longer usable.
+/// How many consumers start after the first token stops being usable.
 const LATE: usize = 5;
 
 /// The hint a failure of a source with a `login` offers.
 const SIGN_IN: &str = "run `heph auth login //auth:c`";
 
-/// `source` (an `exec` source) with a `login`: its command failing reads as
-/// a lapsed sign-in, and offers [`SIGN_IN`].
+/// `source` (an `exec` source) with a `login`. A failure of its command is
+/// taken as a lapsed sign-in, and offers [`SIGN_IN`].
 fn signing_in(source: &str) -> String {
     let open = source.strip_suffix(')').expect("a source call");
     format!(r#"{open}, login = [["true"]])"#)
 }
 
-/// `//app:early`, holding `//auth:c` from the start and running `early`
-/// (bash), and `//app:late0` … `//app:late{LATE-1}`, which depend on
-/// `//app:wait` (12 s) and so start once the first token of a 20 s `ttl`
-/// is no longer usable (its expiry less the 10 s skew margin), each writing
-/// the token it was presented to `<dir>/late<i>`.
+/// Writes `//app:early` and `//app:late0` … `//app:late{LATE-1}`.
+///
+/// `early` holds `//auth:c` from the start and runs `early` (bash). The late
+/// ones depend on `//app:wait` (12 s). So they start after the first token of
+/// a 20 s `ttl` stops being usable, at its expiry less the 10 s skew margin.
+/// Each writes the token it gets to `<dir>/late<i>`.
 fn write_late_consumers(ws: &Workspace, early: &[&str], dir: &Path) {
     let early = early
         .iter()
@@ -1343,11 +1358,11 @@ target(name = "wait", driver = "bash", out = "o.txt", cache = False,
     ws.write_build_file("app", &build);
 }
 
-/// D37: consumers that start once the first token is no longer usable,
-/// after its refresh failed, take the remembered failure as their own
-/// fetch's answer: the source runs for the first fetch and the failed
-/// refresh, not once more per late consumer. Each still fails with the
-/// source's typed failure, as a fetch of its own would.
+/// Some consumers start after the first token stopped being usable and its
+/// refresh failed. They take the remembered failure as the answer of their own
+/// fetch. So the source runs for the first fetch and for the failed refresh,
+/// not once more per late consumer. Each still fails with the source's typed
+/// failure, as a fetch of its own would.
 #[tokio::test]
 async fn late_consumers_reuse_a_failed_refresh() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -1378,9 +1393,9 @@ async fn late_consumers_reuse_a_failed_refresh() -> anyhow::Result<()> {
             entry["error"], "credential //auth:c via exec(sh): `sh` exited with code 3",
             "{entry}"
         );
-        // The source's typed failure (its `AcquireFailed`), as a fetch of
-        // its own carries it: the sign-in hint is read off it, not off the
-        // text.
+        // The entry carries the source's typed failure (`AcquireFailed`), as
+        // a fetch of its own does. The sign-in hint comes from that type, not
+        // from the text.
         assert!(
             entry["hints"]
                 .as_array()
@@ -1397,9 +1412,10 @@ async fn late_consumers_reuse_a_failed_refresh() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D37: the memory lasts until the store entry's stamp moves. Another
-/// process writing a fresh entry after the refresh failed lifts it: a
-/// consumer starting later takes that entry, and runs no source.
+/// A failure is remembered until the stamp of the store entry changes. When
+/// another process writes a fresh entry after the refresh failed, the failure
+/// is forgotten. A consumer that starts later takes that entry and runs no
+/// source.
 #[tokio::test]
 async fn a_store_write_lifts_the_memory_for_late_consumers() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -1465,11 +1481,10 @@ async fn a_store_write_lifts_the_memory_for_late_consumers() -> anyhow::Result<(
     Ok(())
 }
 
-/// R-D7: a refresh whose source hangs does not hold back another
-/// credential of the same run. `//slow:c` lives 12 s, so its refresh is
-/// due about 3 s in, before `//auth:c`'s (about 5 s in), and its second run
-/// sleeps 10 s, then marks that it returned; `//auth:c` is rewritten while
-/// that run still sleeps.
+/// A refresh whose source is slow does not hold back another credential of the
+/// same run. `//slow:c` lives 12 s, so its refresh is due about 3 s in, before
+/// that of `//auth:c` (about 5 s in). Its second run sleeps 10 s, then marks
+/// that it returned. `//auth:c` is rewritten while that run still sleeps.
 async fn a_slow_refresh_does_not_hold_back(dir: &Path) -> anyhow::Result<()> {
     let counter = dir.join("runs");
     let slow = dir.join("slow");
@@ -1523,17 +1538,17 @@ async fn a_slow_refresh_does_not_starve_another_credential() -> anyhow::Result<(
     a_slow_refresh_does_not_hold_back(dir.path()).await
 }
 
-/// On a multi-thread runtime a source command's wait on macOS parks its
-/// worker in `block_in_place` until the command exits, so a refresh polled
-/// inside the timer's own task stops the timer with it. Each attempt runs
-/// as its own task, and the run's other credentials are still refreshed.
+/// On macOS and a multi-thread runtime, the wait for a source command blocks
+/// its worker in `block_in_place` until the command exits. A refresh polled
+/// inside the timer's own task would stop the timer with it. So each attempt
+/// runs as its own task, and the run's other credentials are still refreshed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_blocking_refresh_command_does_not_stop_the_runs_timer() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
     a_slow_refresh_does_not_hold_back(dir.path()).await
 }
 
-// -- redaction (R-I11, R-I16, R-I10) -------------------------------------------
+// -- redaction -----------------------------------------------------------------
 
 /// A source like [`counting_source`] whose tokens are long enough to be
 /// scrubbed: `rfa-s3cr3t-gen<n>-q7z`.
@@ -1551,9 +1566,9 @@ fn secret_tokens(counter: &Path) -> Vec<String> {
         .collect()
 }
 
-/// `//app:use`, presenting `//auth:c` as a file and printing the token in it
-/// before and after a refresh rewrites it; its outputs are its whole tree,
-/// `extra` the rest of the call.
+/// `//app:use`, which gets `//auth:c` as a file and prints the token in it
+/// before and after a refresh rewrites it. Its outputs are its whole tree.
+/// `extra` is the rest of the call.
 fn write_printing_consumer(ws: &Workspace, last: &str, extra: &str) {
     ws.write_build_file(
         "app",
@@ -1583,12 +1598,11 @@ fn assert_scrubbed(what: &str, text: &str, tokens: &[String]) {
     );
 }
 
-/// R-I11, R-I16: a token the timer refreshed mid-run is scrubbed from what
-/// the target prints of it, like the one it started with, in the **packed**
-/// log of the cache entry and in any live log left; and the stored
-/// artifacts hold no presentation (`.heph/auth`) or temporary file (R-I10).
-/// A failing run's slot log and `inspect failure --json` hold neither token
-/// either.
+/// The target prints the token it started with and the one that the timer
+/// refreshed mid-run. Both are scrubbed from the **packed** log of the cache
+/// entry and from any live log left. The stored artifacts hold no presentation
+/// (`.heph/auth`) and no temporary file. When the run fails, the log of its
+/// failure slot and `inspect failure --json` hold neither token.
 #[tokio::test]
 async fn a_refreshed_token_printed_by_the_target_is_scrubbed_from_log_and_failure()
 -> anyhow::Result<()> {

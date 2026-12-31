@@ -1,7 +1,6 @@
 //! One failure, every renderer: the CI box, the interactive report,
 //! `run --json` and `inspect failure --json` say the same thing about it, in
-//! heph's words rather than its internal frames (F2, RUN-14/15/16/23,
-//! CLI-13/14/20).
+//! heph's words rather than its internal frames.
 #![expect(
     clippy::panic,
     clippy::panic_in_result_fn,
@@ -47,8 +46,8 @@ fn keys(v: &Value) -> Vec<String> {
     k
 }
 
-/// The internal stage frames F2 names: none may open or sit inside a
-/// rendered message.
+/// The engine's internal stage frames. A rendered message contains none of
+/// them.
 const META_FRAMES: [&str; 7] = [
     "meta:",
     "link:",
@@ -65,10 +64,10 @@ fn assert_no_meta_frames(what: &str, text: &str) {
     }
 }
 
-/// F2 / STAGE-24: a run failure two deps deep, a driver option error and a
-/// BUILD file that does not evaluate, each under a requester. No `error` in
-/// `run --json` carries an internal frame; a skipped requester's names its
-/// culprit as `blocked by`.
+/// A run failure two deps deep, a driver option error and a BUILD file that
+/// does not evaluate, each under a requester. No `error` in `run --json`
+/// carries an internal frame. A skipped requester's `error` is null, and its
+/// record names the culprit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn json_error_has_no_meta_frames() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -98,8 +97,8 @@ target(name = "top_eval", driver = "bash", out = "o.txt", deps = ["//e:x"], run 
     for e in &run.entries {
         let error = e["error"].as_str().unwrap_or_default();
         assert_no_meta_frames(&format!("{}'s error", e["addr"]), error);
-        // Contract 2: a skipped record names its culprit as `root` (or
-        // `root_file`), and its `error` is null rather than a frame.
+        // From `output_contract` 2 on, a skipped record names its culprit as
+        // `root` (or `root_file`), and its `error` is null rather than a frame.
         if e["outcome"] == "skipped" {
             assert!(
                 e["root"].is_string() || e["root_file"].is_string(),
@@ -113,10 +112,10 @@ target(name = "top_eval", driver = "bash", out = "o.txt", deps = ["//e:x"], run 
     Ok(())
 }
 
-/// CLI-13/14/20: a dependency that fails in its run, in its options or in
-/// its BUILD file gives its requester the same record: `blocked`, its root
-/// named, the same keys; and the culprit its own record, again with the
-/// same keys whichever stage it failed at.
+/// A dependency can fail in its run, in its options or in its BUILD file. Its
+/// requester gets the same record each time: `skipped`, its root named, the
+/// same keys. The culprit has its own record, with those keys too, whichever
+/// stage it failed at.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn json_same_keys_for_run_eval_option_failures() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -182,7 +181,7 @@ async fn render(ws: &Workspace, culprit: &str) -> anyhow::Result<Rendered> {
     Ok(Rendered { run, inspect })
 }
 
-/// RUN-14: a run that outlasts its `timeout` reads as timed out in the box,
+/// A run that outlasts its `timeout` reads as timed out in the box,
 /// the report, `run --json` (`timed_out: true`) and `inspect failure`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn timeout_named_in_every_renderer() -> anyhow::Result<()> {
@@ -205,9 +204,8 @@ async fn timeout_named_in_every_renderer() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// RUN-15: a process killed by a signal is named by number and name in the
-/// box, the report, `run --json` and `inspect failure`; not as a bare
-/// `signal: 9` anywhere.
+/// The box, the report, `run --json` and `inspect failure` give the number and
+/// the name of the signal that killed a process, never a bare `signal: 9`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn signal_named_in_every_renderer() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -226,10 +224,10 @@ async fn signal_named_in_every_renderer() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// RUN-16: a chain that built green, then its leaf breaks. The rerun fails
-/// the leaf, and its dependents are skipped because of it, not served from
-/// the cache they hit last time; a sibling dependency that did not change
-/// is still a hit. A skipped target keeps no record of its own.
+/// A chain builds, then its leaf breaks. The rerun fails the leaf, and its
+/// dependents are skipped because of it, not served from the cache entries of
+/// the first run. A sibling dependency that did not change is still a hit. A
+/// skipped target has no failure slot of its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rerun_after_dep_breaks_is_skipped_not_stale() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -278,10 +276,10 @@ target(name = "top", driver = "bash", out = "top.txt", deps = [":mid", ":other"]
     Ok(())
 }
 
-/// RUN-23: a failing dependency with `cache = False` reads exactly as a
-/// cached one does, in every renderer: the same box, the same report, the
-/// same records, and a slot with its log. Its record's `cache` alone differs:
-/// `none` where the cached one's is `miss`, never null (U22).
+/// A failing dependency with `cache = False` reads exactly as a cached one
+/// does, in every renderer: the same box, the same report, the same records,
+/// and a slot with its log. Its record's `cache` alone differs: `none` where
+/// the cached one's is `miss`, never null.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn uncached_dep_failure_reads_as_cached_one_but_cache_none() -> anyhow::Result<()> {
     let ws = Workspace::new();

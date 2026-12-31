@@ -1,10 +1,12 @@
-//! The helper socket's refresh (a live credential's `current`, over the
-//! lapsed material a run holds) is an acquire from the source the host
-//! chose: it keys its material as the first acquire did, a source's own
-//! credentials included, and gives material with no expiry the
-//! declaration's `ttl`, as the first acquire does. It runs under the
-//! consumer's lock, so it never builds a tool and waits on a sign-in's
-//! credential lock only up to D33's bound.
+//! The helper socket's refresh is a live credential's `current`, over the
+//! lapsed material that a run holds. It is an acquire from the source the host
+//! chose. It keys its material as the first acquire did, a source's own
+//! credentials included. It gives material with no expiry the declaration's
+//! `ttl`, as the first acquire does.
+//!
+//! It runs under the consumer's lock, so it never builds a tool. For the same
+//! reason it waits only a bounded time for a credential lock that a sign-in
+//! holds.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -20,11 +22,12 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 /// The credential.
 const CRED: &str = "//auth:c";
 
-/// Material this engine never acquired, long lapsed, from source 0: what a
-/// helper's socket holds once it lapsed, under a key no cell or store entry
-/// has, so the refresh re-runs the source rather than adopting the first
-/// acquire's material from the cell or the store under its own key (the
-/// source's re-run still keys what it brings as the first acquire did).
+/// Material from source 0 that this engine never acquired and that lapsed long
+/// ago, as a helper's socket holds it.
+///
+/// No cell or store entry has its key. So the refresh re-runs the source, and
+/// does not adopt the first acquire's material from the cell or the store. The
+/// re-run still keys its material as the first acquire did.
 pub(crate) fn never_acquired() -> Acquired {
     Acquired::outside_fetch(
         hplugin::credential::Material {
@@ -36,8 +39,8 @@ pub(crate) fn never_acquired() -> Acquired {
     )
 }
 
-/// The refresh a helper call makes over `held` on `engine`, bounded: a hang
-/// is a failure with a name.
+/// The refresh a helper call makes over `held` on `engine`. It has a time
+/// limit, so a hang fails the test.
 pub(crate) async fn refresh_held(
     engine: &Arc<Engine>,
     addr: &str,
@@ -80,9 +83,9 @@ fn store_entries(ws: &Workspace) -> anyhow::Result<Vec<(String, String, String)>
     Ok(out)
 }
 
-/// A source reporting no expiry, refreshed, still gets the declared `ttl`:
-/// without it the refreshed material would be unbounded, never stored, and
-/// served past the lifetime the author declared.
+/// Refreshed material that reports no expiry still gets the declared `ttl`.
+/// Without it the material would be unbounded, never stored, and served past
+/// the lifetime that the author declared.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_helper_refresh_keeps_the_declared_ttl() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -113,8 +116,8 @@ target(name = "c", driver = "auth.credential",
 }
 
 /// A source's own `ttl` bounds material that reports no expiry, and comes
-/// before the credential's: the acquire and a helper refresh both give it
-/// the source's 45 minutes, not the credential's 10.
+/// before the credential's. The acquire and a helper refresh both give the
+/// material the source's 45 minutes, not the credential's 10.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn source_ttl_fills_in_for_material_with_no_expiry() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -151,10 +154,10 @@ target(name = "c", driver = "auth.credential",
     Ok(())
 }
 
-/// A credential whose source needs another credential: its key folds the
-/// inner credential's key in. A refresh writes under the key the first
-/// acquire used, so the next acquire finds it, and no second entry is left
-/// under a key nothing reads.
+/// When a credential's source needs another credential, the key of the first
+/// holds the key of the second. A refresh writes under the key the first
+/// acquire used, so the next acquire finds it. No second entry is left under a
+/// key that nothing reads.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_helper_refresh_stores_under_the_acquire_key() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -183,7 +186,7 @@ target(name = "c", driver = "auth.credential",
         .acquire_credential(&ws.engine.new_state(), &parse_addr(CRED)?, &Chain::root())
         .await?;
     assert_eq!(first.material.fields["token"], "t1");
-    // The entry lapsed, on disk and in the cell, as it has when the socket
+    // The entry lapses, on disk and in the cell, as it has when the socket
     // refreshes.
     std::fs::remove_file(
         ws.engine
@@ -208,19 +211,18 @@ target(name = "c", driver = "auth.credential",
     Ok(())
 }
 
-/// A refresh that arrives while a chain walk of the same credential is
-/// fetching joins that walk's command flight and answers with what it
-/// stored: one source run per resolution key in the process, never a second
-/// run beside the first.
+/// A refresh can arrive while a chain walk of the same credential fetches. It
+/// joins that walk's command flight and answers with what the walk stored. So
+/// the process has one source run per resolution key, never two at once.
 ///
-/// The source reports no expiry and the declaration no `ttl`, so nothing
-/// reaches the store. A bounded one would be deduplicated anyway by the
-/// cross-process lock's store re-check, and the test could not tell the
-/// joined flight from it.
+/// The source reports no expiry and the declaration has no `ttl`, so nothing
+/// reaches the store. With an expiry, the store re-check under the
+/// cross-process lock would also prevent the second run. The test could not
+/// tell that from a joined flight.
 ///
 /// The refresh holds lapsed material under the key the walk acquires under,
-/// as a run's helper does: a first walk tells the key, and the cell is then
-/// emptied so the second walk runs the source again.
+/// as a run's helper does. A first walk gives the key. The test then empties
+/// the cell, so the second walk runs the source again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_helper_refresh_waits_for_a_walk_in_flight() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -254,7 +256,7 @@ target(name = "c", driver = "auth.credential",
                     .await
             }
         });
-        // The walk's flight is Running once its source has started.
+        // The walk's flight is `Running` once its source has started.
         while lines(&counter) < 2 {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
@@ -281,16 +283,18 @@ target(name = "c", driver = "auth.credential",
     Ok(())
 }
 
-/// The converse of `a_helper_refresh_waits_for_a_walk_in_flight`: a chain
-/// walk that arrives while a helper's refresh of the same credential runs its
-/// source joins that refresh and answers with what it published, rather than
-/// run the source a second time beside it (one fetch per credential in the
-/// process). The refresh does not hold the cell's fetch lock while its source
-/// runs (holders under another key must not queue behind it), so this is the
-/// walk joining the refresh in flight, not waiting on a lock.
+/// The converse of `a_helper_refresh_waits_for_a_walk_in_flight`. A chain walk
+/// can arrive while a helper's refresh of the same credential runs its source.
+/// The walk joins that refresh and answers with what it published. It does not
+/// run the source a second time, so the process has one fetch per credential.
 ///
-/// No expiry and no `ttl`, as in the converse: nothing reaches the store, so
-/// the cross-process lock's store re-check cannot be what deduplicates.
+/// The refresh does not hold the cell's fetch lock while its source runs,
+/// because holders under another key must not queue behind it. So the walk
+/// joins the refresh in flight and does not wait on a lock.
+///
+/// There is no expiry and no `ttl`, as in the converse. Nothing reaches the
+/// store, so the store re-check under the cross-process lock cannot be what
+/// prevents the second run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_walk_joins_a_helper_refresh_in_flight() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -354,11 +358,12 @@ fn lines(path: &std::path::Path) -> usize {
     std::fs::read_to_string(path).map_or(0, |s| s.lines().count())
 }
 
-/// D33, the helper half of `a_lapse_with_no_kept_sandbox_never_resolves_under_a_lock`:
-/// a source with tools whose first fetch kept no sandbox in this engine (its
-/// material came from the store, or was never fetched here) is not refreshed:
-/// the refresh fails naming the credential, and nothing builds or runs, since
-/// a refresh runs under the target's lock (the helper exits 1 with it).
+/// The first fetch of a source with tools may have kept no sandbox in this
+/// engine: its material came from the store, or was never fetched here. Such a
+/// source is not refreshed. The refresh fails and names the credential, and
+/// the helper exits 1. Nothing builds or runs, since a refresh runs under the
+/// target's lock. `a_lapse_with_no_kept_sandbox_never_resolves_under_a_lock`
+/// covers the same rule without a helper.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_helper_refresh_with_no_kept_sandbox_fails_naming_the_credential() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -402,12 +407,13 @@ async fn a_helper_refresh_with_no_kept_sandbox_fails_naming_the_credential() -> 
     Ok(())
 }
 
-/// D33, the helper half of
-/// `a_refresh_under_a_lock_does_not_wait_on_a_login_holding_the_credential_lock`:
-/// a sign-in holds the cross-process credential lock; a helper refresh waits
-/// for it at most `min(W, the source's timeout)` (here 2s, under `W`'s 20s),
-/// then detaches and fails naming the credential, and the source never runs
-/// under the held lock.
+/// While a sign-in holds the cross-process credential lock, a helper refresh
+/// waits for it at most `min(W, the source's timeout)`. `W` is the engine's
+/// bound on that wait, 20s by default, and the timeout here is 2s. The refresh
+/// then detaches and fails, naming the credential. The source never runs under
+/// the held lock.
+/// `a_refresh_under_a_lock_does_not_wait_on_a_login_holding_the_credential_lock`
+/// covers the same rule without a helper.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_helper_refresh_does_not_wait_on_a_login_holding_the_credential_lock()
 -> anyhow::Result<()> {
@@ -430,7 +436,7 @@ async fn a_helper_refresh_does_not_wait_on_a_login_holding_the_credential_lock()
         .acquire_credential(&ws.engine.new_state(), &parse_addr(CRED)?, &Chain::root())
         .await?;
     assert_eq!(lines(&ran), 1);
-    // The entry lapsed, on disk and in the cell, as it has when the socket
+    // The entry lapses, on disk and in the cell, as it has when the socket
     // refreshes.
     std::fs::remove_file(
         ws.engine
@@ -447,8 +453,8 @@ async fn a_helper_refresh_does_not_wait_on_a_login_holding_the_credential_lock()
         .await
         .expect_err("the sign-in holds the lock past the bound");
     let took = started.elapsed();
-    // Counted under the lock: the refresh detached (D-W12), so its flight
-    // runs the source once the sign-in lets go.
+    // Counted under the lock: the refresh detached, so its flight runs the
+    // source once the sign-in releases the lock.
     let ran_under_lock = lines(&ran);
     drop(held);
 
@@ -460,7 +466,7 @@ async fn a_helper_refresh_does_not_wait_on_a_login_holding_the_credential_lock()
     );
     assert!(
         took >= Duration::from_secs(2) && took < Duration::from_secs(20),
-        "bounded by the source's timeout, under D25's bound: {took:?}"
+        "bounded by the source's timeout, not by the engine's 20s: {took:?}"
     );
     assert_eq!(
         ran_under_lock, 1,
@@ -469,7 +475,8 @@ async fn a_helper_refresh_does_not_wait_on_a_login_holding_the_credential_lock()
     Ok(())
 }
 
-/// `W` for the tests below, shrunk through the engine's knob (D-W19).
+/// How long a refresh waits for another process's credential lock in the tests
+/// below, set with `set_lapse_lock_wait_for_test`. The default is 20s.
 const W: Duration = Duration::from_millis(500);
 
 /// `//auth:c`, whose source appends a line to `ran`, then, when `gate` is
@@ -492,9 +499,10 @@ fn write_counting(ws: &Workspace, ran: &std::path::Path, gate: Option<&std::path
     );
 }
 
-/// Acquire `//auth:c`, then make it lapse, on disk and in the cell, as it
-/// has when the socket refreshes; and take its lock as another process
-/// (its own file description, so `flock(2)` excludes the engine).
+/// Acquires `//auth:c`, then makes it lapse, on disk and in the cell, as it
+/// has when the socket refreshes. Then takes its lock as another process
+/// would: the lock has its own file description, so `flock(2)` excludes the
+/// engine.
 async fn lapsed_under_another_process(
     ws: &Workspace,
 ) -> anyhow::Result<Box<dyn std::any::Any + Send>> {
@@ -513,15 +521,15 @@ async fn lapsed_under_another_process(
     login.write(&first.key).await
 }
 
-/// Poll until no credential flight is in the air.
+/// Polls until no credential flight is left.
 async fn until_no_flight(ws: &Workspace) {
     while ws.engine.credential_flights_for_test() > 0 {
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
 }
 
-/// T13, D33: a helper refresh that finds the credential's command running in
-/// this process waits for it with no clock: the command takes 2s, `W` is
+/// A helper refresh that finds the credential's command running in this
+/// process waits for it with no time limit. The command takes 2s, [`W`] is
 /// 500ms, and the refresh gets the command's material.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_helper_refresh_waits_for_a_slow_in_process_command() -> anyhow::Result<()> {
@@ -567,15 +575,14 @@ async fn a_helper_refresh_waits_for_a_slow_in_process_command() -> anyhow::Resul
     Ok(())
 }
 
-/// T14, D33: a refresh is busy only while another process holds the
-/// credential's lock.
-/// - (a) Another process holds it: the flight is `AwaitingOtherProcess`, and
-///   the refresh is a typed busy at `W`, not remembered.
-/// - (c) The lock is released: the detached flight takes it, runs once and
-///   publishes; the next refresh is a cell hit.
-/// - (b) The engine's own flight is parked in its command: the phase is
+/// A refresh is busy only while another process holds the credential's lock.
+/// - (a) Another process holds it. The flight is `AwaitingOtherProcess`, and
+///   the refresh fails at [`W`] with a typed busy, which is not remembered.
+/// - (c) The lock is released. The detached flight takes it, runs once and
+///   publishes. The next refresh is a cell hit.
+/// - (b) The engine's own flight waits in its command. The phase is
 ///   `Running`, never `AwaitingOtherProcess`, and the refresh waits past
-///   `W`.
+///   [`W`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refresh_is_busy_only_while_another_process_holds_the_flock() -> anyhow::Result<()> {
     use heph::engine::credential_flight::Phase;
@@ -671,10 +678,10 @@ async fn a_refresh_is_busy_only_while_another_process_holds_the_flock() -> anyho
     Ok(())
 }
 
-/// C4b, I-W5/I-W6: a helper refresh cancelled while its flight waits for
-/// another process's lock kills the flight (it was the only waiter) and
-/// leaves nothing remembered: once the lock is free, the next refresh runs
-/// the command.
+/// A helper refresh is cancelled while its flight waits for another process's
+/// lock. It is the only waiter, so its cancellation ends the flight, and no
+/// failure is remembered. Once the lock is free, the next refresh runs the
+/// command.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_in_awaiting_other_process_remembers_nothing() -> anyhow::Result<()> {
     use heph::engine::credential_flight::Phase;
@@ -716,10 +723,10 @@ async fn cancel_in_awaiting_other_process_remembers_nothing() -> anyhow::Result<
     Ok(())
 }
 
-/// One clock (RA-F1, FQ9): an acquire reads material's age off the
-/// engine's wall clock, the one a refresh's timer reads, both in the cell
-/// and in the store. Material whose `ttl` lapsed on that clock is fetched
-/// again, though the system clock says it is still good.
+/// An acquire reads the age of material from the engine's wall clock, in the
+/// cell and in the store. The timer of a refresh reads the same clock.
+/// Material whose `ttl` lapsed on that clock is fetched again, though the
+/// system clock says it is still good.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_acquire_ages_material_on_the_engines_wall_clock() -> anyhow::Result<()> {
     let ws = Workspace::new();

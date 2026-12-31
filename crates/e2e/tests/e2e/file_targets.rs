@@ -4,11 +4,16 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-//! `Engine::file_targets`, the one resolver behind `heph inspect file`,
-//! `heph/fileTargets` and codeLens (I8), over the real engine: which packages
-//! own a file, what a failure leaves of the answer, the unknown-hint cap, the
-//! scan staying inside the resolver (I5), on-disk names (D17), lines being
-//! display only (I9), and a family's row flags coming from its bound row.
+//! `Engine::file_targets` over the real engine. It is the one resolver behind
+//! `heph inspect file`, `heph/fileTargets` and codeLens. The tests cover:
+//!
+//! - which packages own a file;
+//! - what is left of the answer after a failure;
+//! - the cap on targets whose hint is unknown;
+//! - that only this resolver scans files;
+//! - on-disk names;
+//! - that line numbers are for display only;
+//! - that a family's row flags come from its bound row.
 
 use crate::common::{Workspace, artifact_string, run_drain, run_drain_events};
 use hattach::{At, Row};
@@ -104,18 +109,18 @@ fn fault_workspace(provider: FaultProvider) -> anyhow::Result<htestkit::Workspac
         .build()
 }
 
-/// A cancel by the engine's one rule (`is_cancelled`): a `CancelledError` on
-/// the chain, or an aggregate (a provider's two dependencies in flight) whose
-/// every member is one.
+/// Whether `err` is a cancel by the engine's one rule (`is_cancelled`): a
+/// `CancelledError` on the chain, or an aggregate whose members are all one. A
+/// provider with two dependencies in flight gives such an aggregate.
 fn cancelled(err: &anyhow::Error) -> bool {
     is_cancelled(err)
 }
 
 const PAT: &str = r"^func (Test\w+)";
 
-/// A file sees its own package's targets and every ancestor's, never a
-/// sibling's; and a listed `attach_hint` that does not cover the file is
-/// trusted: the target is neither attached nor fetched, whatever its meta.
+/// A file sees the targets of its own package and of every ancestor, never
+/// those of a sibling. A listed `attach_hint` that does not cover the file is
+/// trusted: the target is neither attached nor fetched, whatever its meta says.
 #[tokio::test]
 async fn file_targets_owners() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -154,8 +159,8 @@ async fn file_targets_owners() -> anyhow::Result<()> {
     }
     assert_eq!(ft.with_entries, 3);
 
-    // A listed hint saying "not this file" is trusted: no row and no `get`,
-    // although `get` would answer a meta attaching the file.
+    // A listed hint that says "not this file" is trusted. There is no row and
+    // no `get`, although `get` would return a meta that attaches the file.
     let liar = parse_addr("//p/q:liar")?;
     let honest = parse_addr("//p/q:honest")?;
     let provider = FaultProvider::new(
@@ -184,10 +189,10 @@ async fn file_targets_owners() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A listed target that turns out not to exist is no skip, but `--explain`
-/// says so (`not_found`), and it does not count among the targets with
-/// entries though its listed hint did: whether its own `get` said so, or,
-/// for a family, its first row's.
+/// A listed target that turns out not to exist is not a skip, but `--explain`
+/// says `not_found`. Either its own `get` says so, or, for a family, the `get`
+/// of its first row. In the first case the target does not count among the
+/// targets with entries, although its listed hint did. A family still counts.
 #[tokio::test]
 async fn not_found_is_explained() -> anyhow::Result<()> {
     let ok = parse_addr("//p:ok")?;
@@ -231,14 +236,15 @@ async fn not_found_is_explained() -> anyhow::Result<()> {
     // The static provider has no `//p:fam@test=TestA`: the probe of the
     // family's first row answers that it does not exist.
     assert_eq!(reason(&ft, "//p:fam"), Some(ExplainReason::NotFound));
-    // `ok` and `fam`; `gone` is uncounted once its `get` said so.
+    // `ok` and `fam`. `gone` does not count once its `get` says it is missing.
     assert_eq!(ft.with_entries, 2);
     Ok(())
 }
 
-/// A failing ancestor `list` or candidate `get` leaves the rest of the
-/// answer, with a skip naming what is missing; a cancelled request fails the
-/// call with `Cancelled`, whether it was cancelled before or during it.
+/// When the `list` of an ancestor or the `get` of a candidate fails, the rest
+/// of the answer stays, with a skip that names what is missing. A cancelled
+/// request fails the call with `Cancelled`, whether the cancel came before or
+/// during the call.
 #[tokio::test]
 async fn file_targets_partial_on_failure() -> anyhow::Result<()> {
     let ok = parse_addr("//p:ok")?;
@@ -365,10 +371,10 @@ async fn facts_unknown_cap() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A file on disk over the scan limit is never read: its size comes from its
+/// A file on disk over the scan limit is never read. Its size comes from its
 /// metadata, it is skipped as `file_too_large` with that size, and its file
-/// rows still appear. The file is sparse (4 GiB, no blocks), and unreadable:
-/// a resolver that opened it would fail the call.
+/// rows still appear. The file is sparse (4 GiB, no blocks) and unreadable, so
+/// the call would fail if the resolver opened it.
 #[tokio::test]
 async fn file_too_large_on_disk_is_not_read() -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -408,10 +414,10 @@ target(name = "suite", driver = "bash", run = "echo s > $OUT", out = "s", attach
     Ok(())
 }
 
-/// The scan caps each pattern's matches, not their sum over the targets
-/// sharing them: two targets over 6,000 matches would be 12,000 rows. The
-/// call builds the first `MAX_ROWS`, skips the rest once as
-/// `rows_truncated`, and `--explain` still counts each target's every row.
+/// The scan caps the matches of each pattern, not their sum over the targets
+/// that share them: two targets over 6,000 matches would be 12,000 rows. The
+/// call builds the first `MAX_ROWS` rows and reports the rest as one
+/// `rows_truncated` skip. `--explain` still counts every row of each target.
 #[tokio::test]
 async fn rows_truncated_over_every_target() -> anyhow::Result<()> {
     const MATCHES: usize = 6_000;
@@ -451,9 +457,8 @@ async fn rows_truncated_over_every_target() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// BUILD evaluation, a query over `//...` and a run over `//...` never scan
-/// a file for `attach` (I5); `file_targets` on a file with a pattern entry
-/// does.
+/// BUILD evaluation, a query over `//...` and a run over `//...` never scan a
+/// file for `attach`. `file_targets` on a file with a pattern entry does.
 #[tokio::test]
 async fn no_scan_outside_file_targets() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -492,9 +497,10 @@ target(name = "t_run", driver = "bash", run = "echo ${{param:test}} > $OUT", out
     Ok(())
 }
 
-/// A client path differing in case from the directory entry resolves to the
-/// on-disk spelling, which `{file}` binds and globs match (D17): the same
-/// answer on Linux and macOS, so nothing here is platform-gated.
+/// A client path that differs in case from the directory entry resolves to the
+/// on-disk spelling. `{file}` binds that spelling and globs match it. The
+/// answer is the same on Linux and macOS, so nothing here depends on the
+/// platform.
 #[tokio::test]
 async fn attach_on_disk_names() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -529,11 +535,11 @@ fn non_utf8_names(ft: &FileTargets) -> Vec<String> {
         .unwrap_or_default()
 }
 
-/// Two entries differing only in case (D17): a path spelled exactly as one
-/// resolves to it; any other spelling is ambiguous, so the file is missing
-/// and keeps the client's spelling. The behavior is the same on every OS;
-/// only whether such a pair can exist differs (not on a case-insensitive
-/// filesystem, macOS's default), and there the test has nothing to run.
+/// Two entries differ only in case. A path with the exact spelling of one
+/// resolves to it. Any other spelling is ambiguous, so the file is missing and
+/// keeps the client's spelling. The behavior is the same on every OS. A
+/// case-insensitive filesystem, the default on macOS, cannot hold such a pair,
+/// so there the test has nothing to run.
 #[tokio::test]
 async fn attach_on_disk_names_case_fold_ambiguous() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -576,8 +582,8 @@ target(name = "upper", driver = "bash", run = "echo u > $OUT", out = "u", attach
         ),
         "{err:#}"
     );
-    // With a buffer, it is answered under the client's spelling, which no
-    // entry matches.
+    // With a buffer, the answer uses the client's spelling, which no entry
+    // matches.
     let ft = resolve(&ws.engine, "p/FOO_test.go", Some("package p\n"), None).await?;
     assert_eq!(ft.file, "p/FOO_test.go");
     assert!(ft.rows.is_empty(), "{:?}", addrs(&ft.rows));
@@ -586,13 +592,12 @@ target(name = "upper", driver = "bash", run = "echo u > $OUT", out = "u", attach
     Ok(())
 }
 
-/// A file name that is not UTF-8 is never matched (no client can name it),
-/// and `--explain` names it, escaped. Its package does not list at all: the
-/// walker refuses a directory holding such a name, as the build does, so a
-/// sibling's answer has no rows and one `list_failed` skip for the package.
-/// The behavior is the same on every
-/// OS; only whether such a name can exist differs (APFS, macOS's default,
-/// refuses it), and there the test has nothing to run.
+/// A file name that is not UTF-8 is never matched, because no client can name
+/// it. `--explain` names it, escaped. Its package does not list at all: the
+/// walker refuses a directory that holds such a name, as the build does. So
+/// the answer for a sibling has no rows and one `list_failed` skip for the
+/// package. The behavior is the same on every OS. APFS, the default on macOS,
+/// refuses such a name, so there the test has nothing to run.
 #[tokio::test]
 async fn attach_non_utf8_names() -> anyhow::Result<()> {
     use std::os::unix::ffi::OsStrExt as _;
@@ -610,8 +615,8 @@ async fn attach_non_utf8_names() -> anyhow::Result<()> {
         return Ok(());
     }
 
-    // A sibling's explain names it; the package it is in does not list, so
-    // the sibling has no rows, and the skip says which package and why.
+    // `--explain` on a sibling names it. The package does not list, so the
+    // sibling has no rows, and the skip says which package and why.
     let ft = resolve(&ws.engine, "p/a_test.go", None, None).await?;
     assert!(ft.rows.is_empty(), "{:?}", addrs(&ft.rows));
     let failed = ft
@@ -622,8 +627,8 @@ async fn attach_non_utf8_names() -> anyhow::Result<()> {
     assert_eq!(failed, 1, "{:?}", ft.skipped);
     assert_eq!(non_utf8_names(&ft), [r"p/caf\xe9_test.go"]);
 
-    // A client's lossy spelling of it resolves to no file: with a buffer it
-    // is answered under that spelling, and explain names the real entry.
+    // A client's lossy spelling of it resolves to no file. With a buffer, the
+    // answer uses that spelling, and `--explain` names the real entry.
     let lossy = "p/caf\u{FFFD}_test.go";
     let err = resolve(&ws.engine, lossy, None, None)
         .await
@@ -647,9 +652,9 @@ async fn attach_non_utf8_names() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Lines are display only (I9): an address taken from one version of the
-/// text still runs its own symbol after lines are inserted above it, and
-/// the line it was shown at now holds another row.
+/// Line numbers are for display only. An address taken from one version of the
+/// text still runs its own symbol after lines are inserted above it, even
+/// though its old line then holds another row.
 #[tokio::test]
 async fn ranges_stale_lens_runs_its_address() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -684,10 +689,10 @@ async fn ranges_stale_lens_runs_its_address() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A family has no def of its own (I2), yet its rows appear, with
-/// `entrypoint`, `cached` and `--force` read from the bound row's def; a
-/// target that is not an entrypoint but turns caching off is not `cached`
-/// and gets no `--force`.
+/// A family has no def of its own, but its rows appear, with `entrypoint`,
+/// `cached` and `--force` read from the def of the bound row. A target that
+/// is not an entrypoint but turns caching off is not `cached` and gets no
+/// `--force`.
 #[tokio::test]
 async fn def_walks_skip_families_file_targets() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -733,8 +738,8 @@ async fn def_walks_skip_families_file_targets() -> anyhow::Result<()> {
         assert_eq!(r.argv.last().map(String::as_str), Some(addr));
         assert_eq!(r.argv.get(1).map(String::as_str), Some("run"));
     }
-    // The family's own address never resolved a def, and running it by the
-    // row's address builds the bound value.
+    // The family's own address never resolves a def. A run of the row's
+    // address builds the bound value.
     assert_eq!(
         artifact_string(&*ws.run("//p:c_run@test=TestA").await?),
         "TestA\n"
@@ -742,12 +747,12 @@ async fn def_walks_skip_families_file_targets() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The editor and the CLI answer the same document for the same bytes (I8):
-/// `EngineLsp`'s `file_targets` over an unsaved buffer, which is what
-/// `heph/fileTargets` returns and what codeLens renders, equals
-/// `heph inspect file --json`'s rendering (`FileView`) of the resolver's
-/// answer for those bytes, and each lens's `heph.run` argument is that
-/// document's row.
+/// The editor and the CLI answer the same document for the same bytes.
+/// `file_targets` of `EngineLsp`, here over an unsaved buffer, is what
+/// `heph/fileTargets` returns and what codeLens renders. It must equal the
+/// resolver's answer for those bytes as `heph inspect file --json` renders it
+/// (`FileView`). The `heph.run` argument of each lens is a row of that
+/// document.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lsp_codelens_matches_inspect() -> anyhow::Result<()> {
     use heph::engine::{EngineLsp, FileView};
@@ -805,7 +810,7 @@ target(name = "bad", driver = "bash", run = "echo ${{param:flag}} > $OUT", out =
         ["//p:suite", "//p:t_run@test=TestA", "//p:t_run@test=TestB"],
         "{cli:#}"
     );
-    // `inspect_file_rows_carry_endpoints`: sorted by name, no `debug`.
+    // A row lists its endpoints, sorted by name, and has no `debug` key.
     assert_eq!(
         cli["rows"][1]["endpoints"],
         serde_json::json!([{"name": "debug", "protocol": "delve", "port": 2345}]),

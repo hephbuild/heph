@@ -1,12 +1,13 @@
-//! What an author may write of an output builds the same over the plugin
-//! interface as linked in: an `out` such as `./x`, a file `my report.txt`, a
-//! group `linux/arm64`. Same def hash, same key, same files.
+//! An output path or group that an author may write gives the same build over the
+//! plugin interface as with the plugin linked in: the same def hash, the same
+//! key and the same files. Examples are an `out` such as `./x`, a file
+//! `my report.txt` and a group `linux/arm64`.
 //!
 //! Go's drivers declare an `out` as it was written, and `go.testmain` is the
-//! one that builds without a toolchain. (oci's and `archive`'s refuse such an
-//! `out` themselves, and `exec` shortens it.) It takes files only, so the rest
-//! is built by a driver of the test's own. Its files go into the `go.testmain`
-//! and into an `oci.layer`: they reach a plugin as inputs, too.
+//! one that builds without a toolchain. (The drivers of oci and `archive` refuse
+//! such an `out`, and `exec` shortens it.) `go.testmain` takes files only, so a
+//! driver of this test builds the rest. The files of that driver go into the
+//! `go.testmain` and into an `oci.layer`, so they reach a plugin as inputs too.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -42,8 +43,8 @@ const SEAMS: [(&str, Seam); 2] = [
     ("protocol", plugin_testkit::over),
 ];
 
-/// Each `out`, and the file that it is or has in it. None has a `..`: heph
-/// can't pack such a path, whichever way the plugin is reached.
+/// Each `out`, and the file that it is or has in it. None has a `..`, because
+/// heph cannot pack such a path in either case.
 const OUTS: [(&str, &str); 4] = [
     ("./x", "app/x"),
     ("a//b", "app/a/b"),

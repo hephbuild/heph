@@ -1,5 +1,5 @@
-//! The def hash and the cache key of a fixed set of targets, recorded: what
-//! proves that a change of the plugin interface moves no key.
+//! The recorded def hash and cache key of a fixed set of targets. They prove
+//! that a change of the plugin interface moves no key.
 //!
 //! - `recorded_hashes/keys.json`: the def hash and the key of each target;
 //! - `recorded_hashes/runner_*.json`: the bytes of the `runner.json` that the
@@ -12,22 +12,27 @@
 //! What targets build is in `recorded_hashes/outputs.json`, recorded by
 //! [`recorded_outputs`](super::recorded_outputs).
 //!
-//! The targets are every row of [`driver_dep_address`](super::driver_dep_address),
-//! one of each driver that takes no dep, each kind of reference, each way an
-//! input can be staged or selected, and consumers of a runner. The drivers that
-//! ship in a cdylib are asked twice, linked in and behind the plugin interface,
-//! and so is the fixture plugin (`crates/plugin-test-fixture`), whose def says
-//! exactly which inputs to key. All answers are held against one recording, but
-//! for what the interface refuses ([`REFUSED`]).
+//! The targets are:
 //!
-//! A recorded value is the same on every platform and in every checkout. What
-//! would not be is given a stand-in: see [`pinned`] and [`runner_json`].
+//! - every row of [`driver_dep_address`](super::driver_dep_address);
+//! - one of each driver that takes no dep;
+//! - each kind of reference;
+//! - each way an input can be staged or selected;
+//! - consumers of a runner.
+//!
+//! The drivers that ship in a cdylib are asked twice: linked in, and behind the
+//! plugin interface. So is the fixture plugin (`crates/plugin-test-fixture`),
+//! whose def says exactly which inputs to key. All answers are compared with one
+//! recording, except for what the interface refuses ([`REFUSED`]).
+//!
+//! A recorded value is the same on every platform and in every checkout. A value
+//! that would differ gets a stand-in: see [`pinned`] and [`runner_json`].
 //!
 //! `HEPH_RECORD_KEYS=1 cargo test -p e2e --test e2e recorded_hashes::` rewrites
-//! the files: see [`RULE`] and [`runner_json_is_as_recorded`] for when that is
+//! the files. See [`RULE`] and [`runner_json_is_as_recorded`] for when that is
 //! allowed. A change of what targets build (a driver's own format version,
-//! `COREUTILS_VERSION`) does so, and says in its commit which targets moved and
-//! why.
+//! `COREUTILS_VERSION`) rewrites them, and its commit says which targets moved
+//! and why.
 
 #![expect(
     clippy::indexing_slicing,
@@ -100,21 +105,21 @@ pub(super) fn protocol(
     plugin: &str,
     driver: Box<dyn ManagedDriver>,
 ) -> anyhow::Result<Box<dyn ManagedDriver>> {
-    // Nothing here has a use for the directory that the plugin gets in it.
+    // The plugin gets a directory in it, which nothing here uses.
     let home = hcore::fsutil::tempdir().context("tempdir")?;
     let mut loaded = plugin_testkit::loaded(plugin, Path::new("/"), home.path(), |_| {
         Ok(Plugin::new().driver(driver.into()))
     })?;
-    // The hold may go: the processes of a plugin that is linked in are heph's own.
+    // Dropping the hold is safe: the processes of a linked-in plugin are heph's own.
     let (_, driver) = loaded.drivers.pop().context("the plugin's driver")?;
     Ok(driver)
 }
 
 pub(super) const SEAMS: [(&str, Seam); 2] = [("linked", linked), ("protocol", protocol)];
 
-/// The targets, in either file, that `protocol` refuses, each with the end of its error: an input
-/// that no plugin of heph's declares, only the fixture here. `per file` is refused linked in too,
-/// since no key says that staging, so it has no recorded value.
+/// The targets, in either file, that `protocol` refuses, each with the end of its error. Each has an
+/// input that only the fixture here declares, and no plugin of heph does. `per file` is refused
+/// linked in too, because no key expresses that staging. So it has no recorded value.
 const REFUSED: [(&str, &str); 3] = [
     (
         "fixture: link",
@@ -130,15 +135,15 @@ const REFUSED: [(&str, &str); 3] = [
     ),
 ];
 
-/// Whether `name` fails as [`REFUSED`] says. It has no facts then, which is a difference over every
-/// interface that does not refuse it.
+/// Whether `name` fails as [`REFUSED`] says. Such a target has no facts, which counts as a
+/// difference over every interface that does not refuse it.
 pub(super) fn refused(name: &str, why: &anyhow::Error) -> bool {
     let why = format!("{why:#}");
     let mut refused = REFUSED.iter();
     refused.any(|(refused, end)| *refused == name && why.ends_with(end))
 }
 
-/// What of the recording `was` holds over `seam`.
+/// The part of the recording `was` that must hold over `seam`.
 pub(super) fn held(seam: &str, mut was: Keys) -> Keys {
     if seam == "protocol" {
         was.retain(|name, _| !REFUSED.iter().any(|(refused, _)| refused == name));
@@ -225,8 +230,9 @@ impl Case {
     }
 }
 
-/// Options that make a driver's hash the same on every machine, over a row that
-/// leaves them out: a stand-in for what the driver would read from the host.
+/// Sets the options that make a driver's hash the same on every machine, for a
+/// row that leaves them out. Each replaces what the driver would read from the
+/// host.
 pub(super) fn pinned(driver: &str, config: &mut Json) {
     match driver {
         // Without it, the values of `HOME`, `PATH` and `NIX_PATH`, among others.
@@ -349,8 +355,8 @@ fn references() -> anyhow::Result<Vec<Case>> {
     Ok(cases)
 }
 
-/// Each way an input is staged, selected or annotated: the fixture asks for one
-/// at a time, and `exec` through its options.
+/// Each way an input is staged, selected or annotated. The fixture asks for one
+/// at a time, and `exec` asks through its options.
 fn inputs() -> anyhow::Result<Vec<Case>> {
     let mut cases = Vec::new();
     let exec = [
@@ -440,7 +446,8 @@ fn inputs() -> anyhow::Result<Vec<Case>> {
 /// The runner targets, by the name of the file that holds their `runner.json`.
 const RUNNERS: [&str; 3] = ["runner_devenv_wrap", "runner_devenv_session", "runner_oci"];
 
-/// Consumers of each runner: of the recorded `runner.json`, served as text.
+/// Consumers of each runner. They read the recorded `runner.json`, served as
+/// text.
 fn runner_consumers() -> anyhow::Result<Vec<Case>> {
     let mut cases = Vec::new();
     for name in RUNNERS {
@@ -525,12 +532,14 @@ fn fixture(dir: &Path, cases: &[Case]) -> anyhow::Result<Vec<Box<dyn ManagedDriv
         "accepts_deferred": true,
     });
     let script = json!({"drivers": {"keyed": {"schema": schema, "parse": parse, "run": run}}});
-    // A run names the files it answers with where they are: beside the script.
+    // A run gives the full path of the files it answers with. They are beside
+    // the script.
     let script = script.to_string().replace("<dir>", &dir.to_string_lossy());
     let file = dir.join("script.json");
     std::fs::write(&file, script).context("the fixture's script")?;
     let created = plugin_test_fixture::Created {
-        // In the recorded keys, through the names of its drivers. So it never moves.
+        // Never change this name: it is in the recorded keys, through the names
+        // of its drivers.
         name: "reflector".to_owned(),
         root: dir.to_owned(),
         home: Some(dir.to_owned()),
@@ -679,8 +688,8 @@ fn a_changed_a_new_and_a_missing_target_each_differ() {
     assert_eq!(names, ["changed", "gone", "new"]);
 }
 
-/// Holds what each seam `found` against the recording in `file`; with
-/// [`UPDATE`], records what the first one did.
+/// Compares what each seam `found` with the recording in `file`. With
+/// [`UPDATE`], records what the first seam found instead.
 pub(super) fn compare_or_record(file: &str, found: Vec<(&str, Keys)>) -> anyhow::Result<()> {
     let file = recorded(file);
     if std::env::var_os(UPDATE).is_some() {
@@ -746,9 +755,9 @@ async fn every_registered_driver_is_recorded() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The `runner.json` of each runner driver, run with a stand-in for its tool:
-/// a script that answers what `devenv` and `docker` would. The directories of
-/// this checkout and of the scripts read `<root>`, `<home>` and `<bin>`.
+/// The `runner.json` of each runner driver. A script replaces the tool of each
+/// driver, and answers what `devenv` or `docker` would. The directories of this
+/// checkout and of the scripts are written as `<root>`, `<home>` and `<bin>`.
 async fn runner_json(seam: Seam) -> anyhow::Result<[(&'static str, String); 3]> {
     let bin = hcore::fsutil::tempdir().context("tempdir")?;
     let tool = |name: &str, body: &str| -> anyhow::Result<String> {
@@ -823,10 +832,10 @@ async fn runner_json(seam: Seam) -> anyhow::Result<[(&'static str, String); 3]> 
     Ok(found)
 }
 
-/// The bytes are in every consumer's key, and are build outputs: the rule of
-/// [`recorded_outputs`](super::recorded_outputs) holds for them. They name no
-/// place of the machine: `runner_oci.json` has no `mounts`, and the `cwd` of
-/// `runner_devenv_session.json` is in the workspace. So neither may ever hold
+/// The bytes are in every consumer's key, and they are build outputs, so the
+/// rule of [`recorded_outputs`](super::recorded_outputs) holds for them. They
+/// name no path of the machine: `runner_oci.json` has no `mounts`, and the `cwd`
+/// of `runner_devenv_session.json` is in the workspace. So neither may ever hold
 /// `<root>` or `<home>`.
 #[tokio::test]
 async fn runner_json_is_as_recorded() -> anyhow::Result<()> {

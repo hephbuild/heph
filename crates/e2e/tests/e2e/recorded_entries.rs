@@ -2,9 +2,10 @@
 //!
 //! `recorded_entries/` holds a small workspace and the two caches that
 //! `v1.0.0-alpha-build.675.4635+g0a5ff686` (key format `k3`) left after
-//! building it; its README says how, and why no newer heph may write them
-//! again. They were hits as long as heph wrote `k3` keys, which proved that the
-//! recording is right. Since `k4` every target misses them, on the same files.
+//! building it. Its README says how, and why no newer heph may write them
+//! again. A heph that writes `k3` keys hits these entries, which proves that the
+//! recording is right. This heph writes `k4` keys, so every target misses them
+//! on the same files.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -92,8 +93,8 @@ fn workspace(store: Store) -> anyhow::Result<Workspace> {
 struct Built {
     /// How the caches answered for each target.
     outcomes: Vec<(String, CacheOutcomeKind)>,
-    /// The targets that ran, without the source file's: it is read, never
-    /// cached.
+    /// The targets that ran, without the target of the source file, which is
+    /// read and never cached.
     ran: BTreeSet<String>,
     /// The content of each target's outputs, in the groups' order.
     contents: BTreeMap<String, String>,
@@ -135,8 +136,8 @@ fn assert_all(built: &Built, outcome: CacheOutcomeKind) {
     assert_eq!(built.outcomes, owned(TARGETS.map(|addr| (addr, outcome))));
 }
 
-/// Every target misses the release's entries in `store` and runs, and what
-/// it makes is this heph's own: no content of the release's comes through.
+/// Every target of `ws` misses the release's entries and runs. No content of
+/// the release's entries is in what the targets make.
 async fn all_miss(ws: &Workspace) -> anyhow::Result<()> {
     let built = build(ws).await?;
     assert_all(&built, Miss);
@@ -152,9 +153,9 @@ async fn all_miss(ws: &Workspace) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A key's text says its format, so an entry under another format's key is
-/// never found, whatever its hash. The remote cache is a directory here that
-/// the release's heph could go on using.
+/// The text of a key names its format, so an entry under a key of another
+/// format is never found, whatever its hash. The remote cache here is a
+/// directory that the released heph could still use.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn old_scheme_never_hits() -> anyhow::Result<()> {
     all_miss(&workspace(Store::Local)?).await?;
@@ -169,8 +170,8 @@ async fn old_scheme_never_hits() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The release's entries in the local store are older revisions like any
-/// other: `clean` removes them, and a sweep keeps none beside a new one.
+/// In the local store, the release's entries are treated as any older
+/// revisions. `clean` removes them, and a sweep keeps none beside a new one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn old_entries_are_trimmed() -> anyhow::Result<()> {
     let ws = workspace(Store::Local)?;

@@ -1,11 +1,11 @@
-//! The vendor plugins' BUILD functions (D3), end to end: `heph.aws.*` and
+//! The vendor plugins' BUILD functions, end to end: `heph.aws.*` and
 //! `heph.gcp.*` declare an `exec` source over a tool target, and a consumer
-//! receives what that tool printed. Each fake CLI is a tool target named as
-//! the real one (`aws`, `gcloud`) and refuses any argv but the one the
+//! receives what that tool printed. Each fake CLI is a tool target with the
+//! name of the real one (`aws`, `gcloud`). It refuses any argv but the one the
 //! function documents, so a run that succeeds ran exactly that command.
 //!
-//! The harness registers the functions over the plugin interface that a
-//! library's cross (`common::PRESENTER_PLUGINS`).
+//! The harness registers the functions over the same plugin interface that a
+//! library's functions cross (`common::PRESENTER_PLUGINS`).
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -17,7 +17,7 @@ use heph::engine::{OutputMatcher, ResultOptions};
 use std::sync::Arc;
 use std::time::Duration;
 
-/// A bound on every run here.
+/// The time limit of every run here.
 const BOUND: Duration = Duration::from_secs(120);
 
 /// `//tools:<name>`, a bash target whose output `<name>` is a script that
@@ -42,9 +42,9 @@ fn write_fake_cli(ws: &Workspace, name: &str, argv: &str, stdout: &str) {
     );
 }
 
-/// `//auth:c`, whose one source is `source`; and `//app:a`, an uncached
-/// consumer writing `print` (a shell word over the presented env, its quotes
-/// escaped for the BUILD string) to its output.
+/// `//auth:c`, whose one source is `source`, and `//app:a`, an uncached
+/// consumer that writes `print` to its output. `print` is a shell word over
+/// the presented env, with its quotes escaped for the BUILD string.
 fn write_credential(ws: &Workspace, source: &str, print: &str) {
     ws.write_build_file(
         "auth",
@@ -102,9 +102,9 @@ async fn sso_profile_acquires_through_the_aws_tool() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `heph.aws.sso_profile`'s `env` reaches the command, `${workspace}`
-/// substituted, and a second `tools` target is staged beside the first
-/// without displacing the `aws` the command runs.
+/// `heph.aws.sso_profile`'s `env` reaches the command with `${workspace}`
+/// substituted. A second `tools` target is staged beside the first and does
+/// not replace the `aws` the command runs.
 #[tokio::test]
 async fn sso_profile_runs_with_its_env_beside_extra_tools() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -144,8 +144,8 @@ target(name = "sso_setup", driver = "bash", out = "sso-setup",
     Ok(())
 }
 
-/// `heph.aws.ecr_login` passes the registry's region, and the CLI's raw
-/// output is the password beside the literal username `AWS`.
+/// `heph.aws.ecr_login` passes the registry's region. The CLI's raw output is
+/// the password, and the username is the literal `AWS`.
 #[tokio::test]
 async fn ecr_login_yields_aws_and_the_password() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -166,8 +166,8 @@ async fn ecr_login_yields_aws_and_the_password() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `heph.gcp.access_token` reads `config-helper`'s JSON: the token as
-/// `bearer`, and the expiry gcloud reports rather than the ttl.
+/// `heph.gcp.access_token` reads `config-helper`'s JSON. It takes the token as
+/// `bearer`, and the expiry that gcloud reports, not the ttl.
 #[tokio::test]
 async fn gcp_access_token_reads_the_token_and_its_reported_expiry() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -185,8 +185,9 @@ async fn gcp_access_token_reads_the_token_and_its_reported_expiry() -> anyhow::R
     );
     assert_eq!(consumer_output(&ws).await?, "ya29.fake");
 
-    // A helper's refresh of lapsed material: the source's re-run, keyed as
-    // the first acquire was, reads that acquire's stored entry.
+    // A helper refreshes expired material by re-running the source. The re-run
+    // has the key of the first acquire, so it reads that acquire's stored
+    // entry.
     let m = crate::credential_refresh::refresh_held(
         &ws.engine,
         "//auth:c",
@@ -194,15 +195,15 @@ async fn gcp_access_token_reads_the_token_and_its_reported_expiry() -> anyhow::R
     )
     .await?;
     assert_eq!(m.fields.get("token").map(String::as_str), Some("ya29.fake"));
-    // 2099-01-01T00:00:00Z: the reported end, not now + 45m.
+    // `2099-01-01T00:00:00Z`, the reported end, not now + 45m.
     assert_eq!(m.expires_at, Some(4_070_908_800));
     Ok(())
 }
 
 /// `config_helper = False` runs gcloud's documented `auth
-/// print-access-token`: its bare stdout is the `bearer` token, which reports
-/// no expiry and so lives the opt-out's `5m` from the fetch. config-helper is
-/// never run (the fake refuses any other argv).
+/// print-access-token`, whose bare stdout is the `bearer` token. The command
+/// reports no expiry, so the token lives `5m` from the fetch, the ttl of this
+/// mode. `config-helper` never runs, because the fake refuses any other argv.
 #[tokio::test]
 async fn gcp_access_token_without_config_helper_reads_print_access_token() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -229,8 +230,9 @@ async fn gcp_access_token_without_config_helper_reads_print_access_token() -> an
         Some("ya29.plain")
     );
     let expires = m.expires_at.context("a ttl gives an expiry")?;
-    // Counted from a fetch no later than now, and no earlier than the
-    // consumer's run: at most 5 minutes from now, never the 45m default.
+    // The ttl counts from the fetch, which is no later than now and no earlier
+    // than the consumer's run. So the expiry is at most 5 minutes from now, and
+    // never the 45m default.
     assert!(
         expires <= before + 5 * 60 + 5 && expires + 120 >= before + 5 * 60,
         "expires {expires}, now {before}"
@@ -238,10 +240,10 @@ async fn gcp_access_token_without_config_helper_reads_print_access_token() -> an
     Ok(())
 }
 
-/// `heph.gcp.token_env(adc = False)` presents the access token as a file
-/// named by `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` and as
-/// `GOOGLE_OAUTH_ACCESS_TOKEN`, both the token `heph.gcp.access_token`
-/// acquired.
+/// `heph.gcp.token_env(adc = False)` presents the access token that
+/// `heph.gcp.access_token` acquired, twice: in the file that
+/// `CLOUDSDK_AUTH_ACCESS_TOKEN_FILE` names, and in
+/// `GOOGLE_OAUTH_ACCESS_TOKEN`.
 #[tokio::test]
 async fn gcp_token_env_without_adc_presents_the_token_file_and_the_variable() -> anyhow::Result<()>
 {
@@ -262,9 +264,9 @@ async fn gcp_token_env_without_adc_presents_the_token_file_and_the_variable() ->
     Ok(())
 }
 
-/// `heph.gcp.access_token`'s `env` reaches `gcloud`, `${workspace}`
-/// substituted: a workspace-owned `CLOUDSDK_CONFIG` is where the CLI reads
-/// its login from. The fake prints the directory it was given as the token.
+/// `heph.gcp.access_token`'s `env` reaches `gcloud` with `${workspace}`
+/// substituted, so the CLI can read its login from a `CLOUDSDK_CONFIG` in the
+/// workspace. The fake prints the directory it was given as the token.
 #[tokio::test]
 async fn gcp_access_token_runs_with_its_env() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -300,12 +302,14 @@ target(name = "gcloud", driver = "bash", out = "gcloud",
     Ok(())
 }
 
-/// What a consumer of the listener sources before its own lines: bash's own
-/// `/dev/tcp`, so no HTTP client need be on its `PATH`. It reads the listener's
-/// address (`$HP`) and secret (`$RT`) from the presented ADC document, as a
-/// library does. `post FORM` prints the status and the body on one line for a
-/// form POSTed to `/token`, as an ADC library refreshes the authorized-user
-/// document; `ask PATH HEADERS` does the same for a GET.
+/// The script lines that a consumer of the listener runs before its own. They
+/// use bash's own `/dev/tcp`, so no HTTP client has to be on its `PATH`. They
+/// read the listener's address (`$HP`) and secret (`$RT`) from the presented
+/// ADC document, as a library does.
+///
+/// `post FORM` POSTs a form to `/token`, as an ADC library does to refresh the
+/// authorized-user document, and prints the status and the body on one line.
+/// `ask PATH HEADERS` does the same for a GET.
 const PROBE_LIB: &str = r#"
 adc=$(cat "$GOOGLE_APPLICATION_CREDENTIALS")
 [[ $adc =~ \"token_url\":\"http://([^/\"]+)/token\" ]] && HP=${BASH_REMATCH[1]}
@@ -328,7 +332,8 @@ post() {
 "#;
 
 /// What the consumer of [`gcp_token_env_with_adc_serves_the_token`] runs,
-/// after [`PROBE_LIB`]. The last request is a GCE metadata client's.
+/// after [`PROBE_LIB`]. The last request is one that a GCE metadata client
+/// sends.
 const ADC_PROBE: &str = r#"
 echo "host=$HP"
 echo "oauth=${GOOGLE_OAUTH_ACCESS_TOKEN-unset}"
@@ -340,14 +345,15 @@ post "grant_type=refresh_token&refresh_token=guess"
 ask /computeMetadata/v1/instance/service-accounts/default/token $'Metadata-Flavor: Google\r\n'
 "#;
 
-/// `heph.gcp.token_env()`, ADC by default: ADC's first source,
-/// `GOOGLE_APPLICATION_CREDENTIALS`, names an authorized-user document whose
-/// refresh goes to heph's loopback token endpoint with the run's secret: the
-/// target POSTs that form, as a library does, and gets the acquired token;
-/// a guessed secret gets a 401, and a GCE metadata client's request a 404,
-/// neither with the token. gcloud's token file is still there;
-/// `GOOGLE_OAUTH_ACCESS_TOKEN`, the non-renewing snapshot Terraform prefers
-/// over ADC, is empty, as are Terraform's other credential variables.
+/// `heph.gcp.token_env()` uses ADC by default. ADC's first source,
+/// `GOOGLE_APPLICATION_CREDENTIALS`, names an authorized-user document. Its
+/// refresh goes to heph's loopback token endpoint with the run's secret. The
+/// target POSTs that form, as a library does, and gets the acquired token.
+///
+/// A guessed secret gets a 401 and a GCE metadata client's request gets a 404,
+/// both without the token. gcloud's token file is still there. Terraform
+/// prefers `GOOGLE_OAUTH_ACCESS_TOKEN`, a copy that never renews, over ADC. So
+/// that variable is empty, as are Terraform's other credential variables.
 #[tokio::test]
 async fn gcp_token_env_with_adc_serves_the_token() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -361,7 +367,8 @@ async fn gcp_token_env_with_adc_serves_the_token() -> anyhow::Result<()> {
     let address = host.strip_prefix("host=").expect(&out);
     let port = address.strip_prefix("127.0.0.1:").expect(&out);
     assert!(port.parse::<u16>().is_ok_and(|p| p != 0), "{out}");
-    // Set, and empty: unset to Terraform, which falls to ADC.
+    // The variable is set but empty. Terraform reads that as unset and uses
+    // ADC.
     assert_eq!(*oauth, "oauth=", "{out}");
     assert_eq!(*tf, "tf=,,", "{out}");
     assert_eq!(*file, "file=ya29.fake", "{out}");
@@ -411,13 +418,13 @@ fn write_adc_credential(ws: &Workspace) {
     );
 }
 
-/// `//app:a`, running [`ADC_PROBE`] with `extra` on the target.
+/// `//app:a`, which runs [`ADC_PROBE`], with `extra` on the target.
 fn write_probe_consumer(ws: &Workspace, extra: &str) {
     write_script_consumer(ws, ADC_PROBE, extra);
 }
 
-/// `//app:a`, running `script` after [`PROBE_LIB`], its stdout into its
-/// output, with `extra` on the target.
+/// `//app:a`, which runs `script` after [`PROBE_LIB`] and writes the stdout to
+/// its output, with `extra` on the target.
 fn write_script_consumer(ws: &Workspace, script: &str, extra: &str) {
     ws.write_file("app/probe.sh", &format!("{PROBE_LIB}{script}"));
     ws.write_build_file(
@@ -431,9 +438,9 @@ fn write_script_consumer(ws: &Workspace, script: &str, extra: &str) {
     );
 }
 
-/// The listener's port and secret move on every run and reach no key: two
-/// runs, on two engines, present different listeners, and the consumer's
-/// def hash and hashin are the same before and after.
+/// The listener's port and secret change on every run and reach no key. Two
+/// runs on two engines present different listeners, but the consumer's def
+/// hash and hashin stay the same.
 #[tokio::test]
 async fn gcp_adc_listener_reaches_no_key() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -464,8 +471,9 @@ async fn gcp_adc_listener_reaches_no_key() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A `GOOGLE_APPLICATION_CREDENTIALS` the target sets itself would outrank
-/// the presented document in silence: it is refused, naming the variable.
+/// A `GOOGLE_APPLICATION_CREDENTIALS` that the target sets itself would
+/// silently replace the presented document. It is refused with an error that
+/// names the variable.
 #[tokio::test]
 async fn gcp_adc_refuses_a_target_setting_the_adc_variable() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -487,9 +495,10 @@ async fn gcp_adc_refuses_a_target_setting_the_adc_variable() -> anyhow::Result<(
     Ok(())
 }
 
-/// A Terraform credential variable the target inherits would outrank ADC,
-/// and so heph, in silence: presented empty, an inherited one clashes and
-/// is refused, naming the variable.
+/// A Terraform credential variable that the target inherits would silently
+/// take priority over ADC, and so over heph. The credential presents that
+/// variable empty, so an inherited one conflicts with it. It is refused with
+/// an error that names the variable.
 #[tokio::test]
 async fn gcp_adc_refuses_an_inherited_terraform_token() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -511,8 +520,8 @@ async fn gcp_adc_refuses_an_inherited_terraform_token() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The hand-written form docs/plugins/gcp.md documents evaluates, and its
-/// token endpoint answers the presented secret with the token.
+/// The hand-written form in docs/plugins/gcp.md evaluates, and its token
+/// endpoint answers the presented secret with the token.
 #[tokio::test]
 async fn gcp_adc_hand_written_helper_serves_the_token() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -547,10 +556,10 @@ post "grant_type=refresh_token&refresh_token=$RT"
     Ok(())
 }
 
-/// The listener's secret, which the presented document holds, is scrubbed
-/// like the material from everything a failed run leaves: its log, the CI
-/// box and report, `run --json` and `inspect failure --json`. The run prints
-/// the document, and the secret spelled out one character at a time so the
+/// The presented document holds the listener's secret. Like the material, the
+/// secret is scrubbed from everything a failed run leaves: its log, the CI box
+/// and report, `run --json` and `inspect failure --json`. The run prints the
+/// document. It also prints the secret one character at a time, so that the
 /// test can read it back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gcp_adc_secret_is_scrubbed_from_a_failure() -> anyhow::Result<()> {
@@ -626,7 +635,7 @@ async fn consumer_hashes(engine: &Arc<heph::engine::Engine>) -> anyhow::Result<(
     Ok((def.target_def.hash.clone(), hashin))
 }
 
-/// D3: a vendor function exists only once its plugin is configured, and the
+/// A vendor function exists only once its plugin is configured, and the
 /// refusal says where the entry goes.
 #[tokio::test]
 async fn a_vendor_function_without_its_plugin_names_the_entry_to_add() -> anyhow::Result<()> {
@@ -656,10 +665,10 @@ async fn a_vendor_function_without_its_plugin_names_the_entry_to_add() -> anyhow
 }
 
 /// A vendor function's `present` names the host's `helper` type, which
-/// crosses the stable ABI by name: the host types it from the registered
-/// presenters, so a setting the named presenter does not take — or a value
-/// of the wrong type — fails evaluation naming it, as `heph.auth.*`'s own
-/// `present` does.
+/// crosses the plugin interface by name. The host types it from the registered
+/// presenters. So a setting that the named presenter does not take, or a value
+/// of the wrong type, fails evaluation with an error that names it. The
+/// `present` of `heph.auth.*` does the same.
 #[tokio::test]
 async fn a_vendor_functions_present_is_typed_by_the_registered_presenters() -> anyhow::Result<()> {
     let source = |present: &str| {

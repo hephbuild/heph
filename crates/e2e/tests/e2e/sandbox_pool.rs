@@ -3,18 +3,18 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-//! The `sandbox` resource pool end to end: a managed run is admitted with one
-//! `sandbox` slot alongside its cpu, and the slot comes back only once the
-//! reclaim lane has removed the sandbox, so the sandboxes on disk — live plus
-//! pending removal — never outnumber the pool's capacity (`--resource
-//! sandbox=N`, here `Config.resources`).
+//! The `sandbox` resource pool end to end. A managed run is admitted with one
+//! `sandbox` slot beside its cpu. The slot comes back only once the reclaim
+//! lane has removed the sandbox. So the sandboxes on disk, live or pending
+//! removal, never outnumber the pool's capacity (`--resource sandbox=N`, here
+//! `Config.resources`).
 //!
-//! A slow disk is stood in by `Engine::set_sandbox_removal_delay`, which makes
-//! every removal that releases a slot sleep first: removal falls behind
-//! creation, which is the condition the pool's bound exists for. A test that
-//! needs a slot to stay pending removal while something else happens holds
-//! removals with `Engine::set_sandbox_removal_gate` instead, so no assertion
-//! rests on a delay being long enough.
+//! `Engine::set_sandbox_removal_delay` simulates a slow disk: every removal
+//! that releases a slot sleeps first. Removal then falls behind creation, which
+//! is the case the pool's bound is for. Some tests need a slot to stay pending
+//! removal while something else happens. They hold removals with
+//! `Engine::set_sandbox_removal_gate` instead, so no assertion depends on a
+//! delay that is long enough.
 
 use hcore::capacity::PoolSpec;
 use heph::engine::request_state::RequestState;
@@ -30,20 +30,21 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
-/// Bound on every build here: a leaked slot parks the next run forever, and a
-/// hang must fail the test rather than the CI job.
+/// The time limit of every build here. A leaked slot makes the next run wait
+/// forever, and a hang must fail the test, not the CI job.
 const DEADLINE: Duration = Duration::from_secs(120);
 
 /// An engine over `root` with the buildfile provider, the managed bash driver,
-/// the non-managed template driver, 4 cpus and a `sandbox` pool of `slots`;
-/// every removal that releases a slot first waits `removal_delay`.
+/// the non-managed template driver, 4 cpus and a `sandbox` pool of `slots`.
+/// Every removal that releases a slot first waits `removal_delay`.
 fn engine(root: &Path, slots: usize, removal_delay: Duration) -> anyhow::Result<Arc<Engine>> {
     engine_with(root, slots, |e| e.set_sandbox_removal_delay(removal_delay))
 }
 
-/// [`engine`] whose removals that release a slot are held by the returned
-/// gate, closed, until the test opens it: a slot stays pending removal for
-/// exactly as long as the test needs. Dropping the gate opens it.
+/// An [`engine`] with a closed gate, which it returns. The gate holds every
+/// removal that releases a slot until the test opens it, so a slot stays
+/// pending removal for exactly as long as the test needs. Dropping the gate
+/// opens it.
 fn gated_engine(root: &Path, slots: usize) -> anyhow::Result<(Arc<Engine>, RemovalGate)> {
     let gate = RemovalGate::closed();
     let engine = engine_with(root, slots, |e| e.set_sandbox_removal_gate(&gate))?;
@@ -214,13 +215,13 @@ fn head_waits_on_sandbox(snap: &ResourceSnapshot) -> bool {
         .is_some_and(|h| h.unmet.iter().any(|n| n.pool.as_str() == PoolName::SANDBOX))
 }
 
-/// Wait until every cpu and sandbox slot is back and nothing is queued, or
-/// fail naming what is still out.
+/// Wait until every cpu and sandbox slot is back and nothing is queued. On
+/// failure, name what is still held.
 async fn all_capacity_back(engine: &Engine) {
     let deadline = Instant::now() + DEADLINE;
     loop {
         let Some(s) = snapshot(engine) else {
-            // Never built: nothing was ever admitted, so nothing is out.
+            // The pool was never built: nothing was admitted, so nothing is held.
             return;
         };
         if held(&s, PoolName::SANDBOX) == 0 && held(&s, PoolName::CPU) == 0 && s.main.queued == 0 {
@@ -245,10 +246,10 @@ async fn snapshot_until(engine: &Engine, what: &str, cond: impl Fn(&ResourceSnap
 }
 
 /// Build `//p:busy` in its own request and return once its run has ended and
-/// its sandbox is queued for removal: no cpu held, the only `sandbox` slot
-/// held by the pending removal. On a [`gated_engine`] of one slot, the pool
-/// is exhausted until the gate opens. The request is returned so the caller
-/// drains it, after opening the gate.
+/// its sandbox is queued for removal. No cpu is held then, and the pending
+/// removal holds the only `sandbox` slot. On a [`gated_engine`] of one slot,
+/// the pool is exhausted until the gate opens. The caller opens the gate, then
+/// drains the returned request.
 async fn exhaust_the_pool(engine: &Arc<Engine>) -> anyhow::Result<Arc<RequestState>> {
     let rs = engine.new_state();
     build_in(engine, &rs, &["//p:busy".to_owned()]).await?;
@@ -259,8 +260,8 @@ async fn exhaust_the_pool(engine: &Arc<Engine>) -> anyhow::Result<Arc<RequestSta
     Ok(rs)
 }
 
-/// Assert busy's slot is still out (its removal still owed) and nothing else
-/// is held or queued.
+/// Assert that busy's slot is still held, because its removal is pending, and
+/// that nothing else is held or queued.
 fn assert_only_busy_pending(engine: &Engine, what: &str) {
     let s = snapshot(engine).expect("the pool is built");
     assert_eq!(
@@ -285,11 +286,11 @@ fn sandboxes(engine: &Engine, pkg: &str) -> usize {
     })
 }
 
-/// The ceiling itself. Twenty independent targets at `-j 4` behind a reclaim
-/// lane slowed to 300ms a removal: without the pool, finished sandboxes pile
-/// up faster than they are removed (the disk-filling `validate`). With two
-/// slots, a watcher sampling the sandbox root every millisecond never sees
-/// more than two.
+/// The bound itself: twenty independent targets at `-j 4`, with a reclaim lane
+/// slowed to 300ms a removal. Without the pool, finished sandboxes are made
+/// faster than they are removed, and a big `heph validate` can fill the disk.
+/// With two slots, a watcher that samples the sandbox root every millisecond
+/// never sees more than two.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sandboxes_on_disk_never_exceed_the_sandbox_pool() -> anyhow::Result<()> {
     const SLOTS: usize = 2;
@@ -338,10 +339,10 @@ async fn sandboxes_on_disk_never_exceed_the_sandbox_pool() -> anyhow::Result<()>
     Ok(())
 }
 
-/// One slot and a ten-deep chain: each target's slot is back (its sandbox
-/// removed) before the next can run, so the chain completes only if no step
-/// keeps one. A dep resolved while its dependant holds nothing is what makes
-/// this finish at all.
+/// One slot and a chain of ten targets. Each target's sandbox is removed and
+/// its slot is back before the next can run, so the chain completes only if no
+/// step keeps a slot. It also needs a dependant to hold nothing while its dep
+/// is resolved.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_sandbox_pool_drains() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -355,8 +356,8 @@ async fn a_full_sandbox_pool_drains() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The failure leg: the fifth link fails. Its sandbox is removed like any
-/// other, its slot coming back with the removal: a target built afterwards
+/// The same chain, but one target in it fails. Its sandbox is removed like any
+/// other, and its slot comes back with the removal. A target built afterwards
 /// with the single slot still runs, and no sandbox is left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_sandbox_pool_drains_after_a_failure() -> anyhow::Result<()> {
@@ -377,8 +378,8 @@ async fn a_full_sandbox_pool_drains_after_a_failure() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The failure leg under `--keep-failed-sandboxes`: the failed sandbox stays,
-/// outside the bound, and its slot comes back at once.
+/// The same failure under `--keep-failed-sandboxes`: the failed sandbox stays
+/// on disk, does not count toward the bound, and its slot comes back at once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_sandbox_pool_drains_after_a_kept_failure() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -404,7 +405,8 @@ async fn a_full_sandbox_pool_drains_after_a_kept_failure() -> anyhow::Result<()>
     Ok(())
 }
 
-/// A ten-deep chain whose fifth link fails, plus an independent `//p:after`.
+/// A chain of ten targets where `//p:t5` fails, plus an independent
+/// `//p:after`.
 fn failing_chain() -> String {
     let mut build_file = chain(10, |i| {
         if i == 5 {
@@ -417,9 +419,9 @@ fn failing_chain() -> String {
     build_file
 }
 
-/// A failed run's sandbox counts toward the cap: with removals held, its slot
-/// stays out after the run, pending the removal, and the next run waits on
-/// it; once the removal runs, the slot is back and the sandbox gone.
+/// A failed run's sandbox counts toward the bound. While removals are held, its
+/// slot stays held after the run, and the next run waits for it. Once the
+/// removal runs, the slot is back and the sandbox is gone.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failed_sandbox_holds_its_slot_until_removed() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -463,9 +465,9 @@ async fn a_failed_sandbox_holds_its_slot_until_removed() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The cancellation leg: the request is cancelled while the fifth link runs
-/// (it waits on a gate nobody opens). The dropped teardown queues the reclaim
-/// with the slot in it, so it comes back, and a later build still runs.
+/// The same chain, but the request is cancelled while `//p:t5` runs, which
+/// waits on a gate that nobody opens. Dropping its teardown queues the reclaim,
+/// which owns the slot. So the slot comes back, and a later build still runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_full_sandbox_pool_drains_after_a_cancellation() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -512,8 +514,8 @@ async fn a_full_sandbox_pool_drains_after_a_cancellation() -> anyhow::Result<()>
     );
     drain(rs).await;
     all_capacity_back(&engine).await;
-    // Whether the cancellation dropped t5's execute or exec reported it as an
-    // error of its own, its sandbox is removed, not kept as a failure's.
+    // The cancellation may drop t5's execute, or exec may report it as an
+    // error. Either way its sandbox is removed, not kept as a failed one.
     assert_eq!(
         sandboxes(&engine, "p"),
         0,
@@ -525,10 +527,10 @@ async fn a_full_sandbox_pool_drains_after_a_cancellation() -> anyhow::Result<()>
     Ok(())
 }
 
-/// A cache hit creates no sandbox, so it takes no slot: with the only one
-/// pending removal behind a slow disk, a target already in the cache still
-/// comes back at once. The target's run counts itself into a file outside
-/// the sandbox, so "it was a hit" is observed, not assumed.
+/// A cache hit creates no sandbox, so it takes no slot. While the only slot is
+/// pending removal, a target already in the cache still comes back at once.
+/// Each run of the target adds to a count in a file outside the sandbox, which
+/// proves that it was a hit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cache_hit_takes_no_sandbox_slot() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -553,8 +555,8 @@ async fn a_cache_hit_takes_no_sandbox_slot() -> anyhow::Result<()> {
     all_capacity_back(&engine).await;
     gate.close();
 
-    // The removal is held until the gate opens, so the hit finishing at all
-    // proves it took no slot.
+    // The gate holds the removal until it opens, so if the hit finishes, it
+    // took no slot.
     let busy = exhaust_the_pool(&engine).await?;
     let rs = engine.new_state();
     build_in(&engine, &rs, &["//p:cached".to_owned()]).await?;
@@ -572,8 +574,8 @@ async fn a_cache_hit_takes_no_sandbox_slot() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The next event of a request's stream, `None` once it has ended; bounded
-/// by [`DEADLINE`].
+/// The next event of a request's stream, or `None` once the stream has ended.
+/// Waits at most [`DEADLINE`].
 async fn next(
     rx: &mut tokio::sync::mpsc::UnboundedReceiver<heph::engine::event::BuildEvent>,
 ) -> Option<heph::engine::event::BuildEvent> {
@@ -582,10 +584,11 @@ async fn next(
         .expect("the stream stalled")
 }
 
-/// The `sandbox` pool's own `PoolUsage` report, which `ExecuteStart.reserved`
-/// cannot give: a managed run's slot reads held, with its removal pending,
-/// after the run has ended and until its sandbox is removed, then free. A
-/// cache hit of the same target admits nothing and sends no `PoolUsage`.
+/// The `sandbox` pool sends its own `PoolUsage` report, because
+/// `ExecuteStart.reserved` cannot show this. After a managed run has ended, its
+/// slot reads as held, with its removal pending, until its sandbox is removed.
+/// Then it reads as free. A cache hit of the same target admits nothing and
+/// sends no `PoolUsage`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn sandbox_usage_held_until_removal() -> anyhow::Result<()> {
     use heph::engine::event::BuildEventKind;
@@ -619,7 +622,7 @@ async fn sandbox_usage_held_until_removal() -> anyhow::Result<()> {
             break;
         }
     }
-    // Held by the pending removal alone: nothing else is out.
+    // Only the pending removal holds the slot: no cpu is held.
     assert_eq!(held(&snapshot(&engine).expect("built"), PoolName::CPU), 0);
 
     // The removal returns: the next sample shows the slot back.
@@ -656,9 +659,9 @@ async fn sandbox_usage_held_until_removal() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The request ends while its run's removal is still held: the stream stays
-/// open until the removal returns the slot, and the last `PoolUsage` it ends
-/// on shows the slot free — not the 1/N the request's end saw.
+/// The request ends while the removal of its run's sandbox is still held. The
+/// stream stays open until the removal returns the slot. Its last `PoolUsage`
+/// shows the slot free, not held as it was when the request ended.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_last_pool_report_follows_removals_after_the_request() -> anyhow::Result<()> {
     use heph::engine::event::BuildEventKind;
@@ -699,9 +702,9 @@ async fn the_last_pool_report_follows_removals_after_the_request() -> anyhow::Re
     Ok(())
 }
 
-/// A non-managed driver (`template`, rendered in-process) creates no
-/// sandbox, so it takes no slot either: its first run completes while the
-/// only slot is pending removal.
+/// A non-managed driver (`template`, rendered in-process) creates no sandbox,
+/// so it takes no slot. Its first run completes while the only slot is pending
+/// removal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_non_managed_driver_takes_no_sandbox_slot() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -722,8 +725,8 @@ target(name = "conf", driver = "template", src = file("conf.j2"), out = "conf",
     );
     let (engine, gate) = gated_engine(root, 1)?;
 
-    // busy's removal is held until the gate opens: the template finishing at
-    // all proves it took no slot.
+    // The gate holds busy's removal until it opens, so if the template
+    // finishes, it took no slot.
     let busy = exhaust_the_pool(&engine).await?;
     let rs = engine.new_state();
     build_in(&engine, &rs, &["//p:conf".to_owned()]).await?;
@@ -736,9 +739,9 @@ target(name = "conf", driver = "template", src = file("conf.j2"), out = "conf",
     Ok(())
 }
 
-/// An invocation (`heph run` of an entrypoint) runs in its own sandbox but
-/// takes no admission, so no slot: it completes while the only slot is still
-/// pending removal behind a slow disk.
+/// An invocation (`heph run` of an entrypoint) runs in its own sandbox but does
+/// not go through admission, so it takes no slot. It completes while the only
+/// slot is still pending removal.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_invocation_takes_no_sandbox_slot() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -758,8 +761,8 @@ target(name = "ep", driver = "bash", entrypoint = True,
     );
     let (engine, gate) = gated_engine(root, 1)?;
 
-    // busy's removal is held until the gate opens: the invocation finishing
-    // at all proves it took no slot.
+    // The gate holds busy's removal until it opens, so if the invocation
+    // finishes, it took no slot.
     let busy = exhaust_the_pool(&engine).await?;
     let req = InvokeRequest::new(
         parse_addr("//p:ep")?,
@@ -788,9 +791,9 @@ target(name = "ep", driver = "bash", entrypoint = True,
     Ok(())
 }
 
-/// Cancelled while queued for a slot: the run leaves the queue as a
-/// cancellation — never a failure — without ever taking a slot, and the pool
-/// is whole afterwards.
+/// A run cancelled while queued for a slot leaves the queue as a cancellation,
+/// never as a failure. It never takes a slot, and afterwards all of the pool's
+/// capacity is back.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_run_cancelled_while_queued_on_the_sandbox_pool_is_a_cancellation() -> anyhow::Result<()>
 {
@@ -828,8 +831,8 @@ async fn a_run_cancelled_while_queued_on_the_sandbox_pool_is_a_cancellation() ->
         .await
         .map_err(|_elapsed| anyhow::anyhow!("a cancelled wait hung"))??;
 
-    // Out of the queue, holding nothing, while busy's removal is still held
-    // by the gate: the run left without its slot ever coming back.
+    // The run has left the queue and holds nothing. The gate still holds
+    // busy's removal, so the run left without waiting for the slot.
     assert_only_busy_pending(&engine, "after the cancelled wait");
     match ended {
         Err(e) => assert!(hplugin::error::is_cancelled(&e), "{e:#}"),
@@ -852,16 +855,15 @@ async fn a_run_cancelled_while_queued_on_the_sandbox_pool_is_a_cancellation() ->
     Ok(())
 }
 
-/// A managed run at the head of the queue waiting for a `sandbox` slot does
+/// A managed run that waits for a `sandbox` slot at the head of the queue does
 /// not hold back a run behind it that fits what is free. Here the template
-/// target `conf` takes one cpu of the four free and, not being managed, no
-/// slot: it takes nothing `parked` is short of, so it is built to its end
+/// target `conf` takes one of the four free cpus. It is not managed, so it
+/// takes no slot, and `parked` lacks only a slot. So `conf` is built to its end
 /// while `parked` still waits for busy's removal to give the slot back.
 ///
-/// This is the opposite of what the test pinned under strict FIFO, where
-/// `conf` waited behind `parked` with every cpu idle. Admission now starts
-/// any waiter that fits, and holds one back only once the head has been
-/// overtaken as far as it may be on a pool that waiter takes from.
+/// Admission starts any waiter that fits. It holds one back only when the head
+/// has been overtaken as much as allowed on a pool that this waiter takes from.
+/// In strict FIFO order, `conf` would wait behind `parked` with every cpu idle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cpu_only_run_passes_a_head_waiting_on_sandbox() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -893,8 +895,8 @@ target(name = "conf", driver = "template", src = file("conf.j2"), out = "conf",
     })
     .await;
 
-    // Bounded well under `DEADLINE`: a `conf` held back waits for a gate
-    // that opens only after it, and that must fail here, not hang.
+    // The limit is well under `DEADLINE`. If `conf` is held back, it waits for
+    // a gate that opens only after it, and that must fail here, not hang.
     let conf = tokio::time::timeout(
         Duration::from_secs(20),
         build(&engine, &["//p:conf".to_owned()]),
@@ -919,10 +921,10 @@ target(name = "conf", driver = "template", src = file("conf.j2"), out = "conf",
     Ok(())
 }
 
-/// `sandbox: 0` in the config is "the run sets it", as for any pool: a
+/// `sandbox: 0` in the config means "the run sets it", as for any pool. A
 /// managed run that reaches admission fails at once with the generic
-/// zero-capacity error rather than waiting for a slot that never comes, and
-/// a non-managed target, which takes no slot, still builds.
+/// zero-capacity error, and does not wait for a slot that never comes. A
+/// non-managed target takes no slot, so it still builds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_zero_sandbox_pool_fails_a_managed_run_at_once() -> anyhow::Result<()> {
     let tmp = tempfile::tempdir()?;
@@ -964,9 +966,9 @@ target(name = "conf", driver = "template", src = file("conf.j2"), out = "conf",
     Ok(())
 }
 
-/// A run waiting on `sandbox` names its cause: the `AdmissionWaitStart` it
-/// emits carries `removals_pending`, here busy's removal held by the gate,
-/// and the count is back to 0 once that removal returns.
+/// A run that waits for a `sandbox` slot says why. Its `AdmissionWaitStart`
+/// carries `removals_pending`, which here counts busy's removal, held by the
+/// gate. The count is back to 0 once that removal returns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_sandbox_wait_reports_the_removals_pending() -> anyhow::Result<()> {
     use heph::engine::event::{BuildEventKind, EventReceiver};

@@ -4,16 +4,16 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-//! `heph.gh.release_asset(...)` end to end: the function reached behind the
-//! plugin interface, as a library's is, declaring an `http_fetch` of the
-//! asset's download URL — `server_url` pointed at a loopback server — and a
-//! builtin `archive.extract` that unpacks it. The declared targets are fetched, verified and
-//! unpacked by the real engine.
+//! `heph.gh.release_asset(...)` end to end. The tests call the function through
+//! the plugin interface, as heph calls a library's. It declares an `http_fetch`
+//! of the asset's download URL and a builtin `archive.extract` that unpacks it.
+//! `server_url` points at a loopback server. The real engine fetches, verifies
+//! and unpacks.
 //!
-//! With `credentials`, `api_url` points at a loopback server playing the
-//! GitHub API ([`serve_api`]): the release JSON is fetched, `gh.asset_url`
-//! picks the asset's API URL out of it, and the asset fetch reads that URL
-//! through `${read://…}`.
+//! With `credentials`, `api_url` points at a loopback server that plays the
+//! GitHub API ([`serve_api`]). One target fetches the release JSON, and
+//! `gh.asset_url` picks the asset's API URL out of it. The asset fetch reads
+//! that URL through `${read://…}`.
 
 use crate::http_fetch::serve;
 use plugin_testkit::Plugin;
@@ -225,8 +225,8 @@ heph.gh.release_asset(
 }
 
 /// A binary shipped as one gzipped file (`tool-linux.gz`, as rust-analyzer
-/// ships): it unpacks to one file named after the asset minus `.gz`, and
-/// `executable = True` makes it runnable, since gzip records no mode.
+/// ships) unpacks to one file, named after the asset minus `.gz`. gzip records
+/// no mode, so `executable = True` makes it runnable.
 #[tokio::test]
 async fn release_asset_extracts_a_bare_gz_as_an_executable() -> anyhow::Result<()> {
     const BIN: &[u8] = b"#!/bin/sh\necho gunzipped\n";
@@ -408,8 +408,8 @@ struct ApiRequest {
     authorization: String,
 }
 
-/// basic auth for `fetcher:netrc-e2e-token`, what [`write_credential`]'s
-/// netrc entry presents.
+/// Basic auth for `fetcher:netrc-e2e-token`, which the netrc entry of
+/// [`write_credential`] presents.
 const BASIC_AUTH: &str = "Basic ZmV0Y2hlcjpuZXRyYy1lMmUtdG9rZW4=";
 
 /// A loopback server playing the GitHub API for the private repository `o/r`:
@@ -434,10 +434,10 @@ type Requests = Arc<Mutex<Vec<ApiRequest>>>;
 /// `tool.sh`'s id on a fake API, `None` while it is not uploaded.
 type ToolId = Arc<Mutex<Option<u32>>>;
 
-/// [`serve_api`], with `tool.sh`'s id under the test's control: the third
-/// value is its id now, `None` while it is not uploaded. The JSON lists it
-/// under that id (not at all under `None`), and only that id's URL serves it;
-/// a former id answers 404, as GitHub does once an asset is replaced.
+/// [`serve_api`], with `tool.sh`'s id under the test's control. The third
+/// value is its current id, `None` while it is not uploaded. The JSON lists it
+/// under that id (not at all under `None`), and only that id's URL serves it.
+/// A former id answers 404, as GitHub does once an asset is replaced.
 fn serve_api_live(asset: &'static [u8], tool_id: Option<u32>) -> (String, Requests, ToolId) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
     let base = format!("http://{}", listener.local_addr().expect("addr"));
@@ -569,12 +569,13 @@ fn paths(requests: &Mutex<Vec<ApiRequest>>) -> Vec<String> {
 const RELEASE_PATH: &str = "/repos/o/r/releases/tags/v1";
 const ASSET_PATH: &str = "/repos/o/r/releases/assets/7";
 
-/// A private asset through the API: the release JSON is looked up with the
-/// credential, the asset's URL is picked out of it and read by the asset
-/// fetch as a deferred value, and the bytes arrive only because that fetch
-/// sent the credential and `Accept: application/octet-stream` to the URL from
-/// the JSON. A second build makes no request at all: the release JSON is
-/// cached by its URL (`unpinned`, not `cache = False`), and so is the asset.
+/// A private asset through the API. The release JSON is fetched with the
+/// credential. The asset's URL is picked out of it, and the asset fetch reads
+/// that URL as a deferred value. The server sends the bytes only because that
+/// fetch presents the credential and `Accept: application/octet-stream`.
+///
+/// A second build makes no request at all: the release JSON is cached by its
+/// URL (`unpinned`, not `cache = False`), and so is the asset.
 #[tokio::test]
 async fn release_asset_with_credentials_fetches_a_private_asset() -> anyhow::Result<()> {
     const SCRIPT: &[u8] = b"#!/bin/sh\necho private\n";
@@ -687,9 +688,9 @@ heph.gh.release_asset(
     Ok(())
 }
 
-/// A gzipped tarball holding one file at `path`, written straight into the
-/// header so `tar`'s builder cannot refuse it, as an attacker's archive is
-/// not built with a careful builder.
+/// A gzipped tarball holding one file at `path`. The path is written straight
+/// into the header, because `tar`'s builder refuses the paths an attacker
+/// would use.
 fn raw_tarball(path: &str) -> &'static [u8] {
     let data = b"pwned\n";
     let mut h = tar::Header::new_gnu();
@@ -729,9 +730,9 @@ async fn outcomes(
         .collect())
 }
 
-/// An archive with an entry climbing out of the output (`../evil`) fails the
-/// extract, naming the target and the entry; nothing escapes, and nothing is
-/// cached: the next build refuses it again (from the cached archive).
+/// An archive with an entry outside the output (`../evil`) fails the extract,
+/// and the error names the target and the entry. Nothing is written outside,
+/// and no result is cached: the next build refuses the cached archive again.
 #[tokio::test]
 async fn release_asset_refuses_an_archive_escaping_its_output() -> anyhow::Result<()> {
     let body = raw_tarball("../evil");
@@ -978,10 +979,10 @@ async fn run_forced(ws: &htestkit::Workspace, addr: &str) -> anyhow::Result<()> 
     Ok(())
 }
 
-/// The cached release JSON names an asset id the server no longer has (the
-/// asset was uploaded again): the asset fetch 404s, and the error names the
-/// target the URL came from and the exact `heph run --force` command for the
-/// JSON's target, without the JSON being looked up again. Forcing
+/// The cached release JSON names an asset id that the server does not have,
+/// because the asset was uploaded again. The asset fetch gets a 404. The error
+/// names the target the URL came from and the exact `heph run --force` command
+/// for the JSON's target, and the JSON is not fetched again. Forcing
 /// `<name>_release` refetches it, and the next build fetches the new id.
 #[tokio::test]
 async fn release_asset_with_a_stale_cached_release_json_says_how_to_refresh_it()
@@ -1020,10 +1021,10 @@ async fn release_asset_with_a_stale_cached_release_json_says_how_to_refresh_it()
     Ok(())
 }
 
-/// A release JSON cached before the asset was uploaded lacks it: `<name>_url`
-/// fails with the exact `heph run --force` command for the JSON's target, and
-/// keeps failing from the cache once the asset is up. Forcing the JSON
-/// recovers.
+/// A release JSON cached before the asset was uploaded does not list it.
+/// `<name>_url` fails with the exact `heph run --force` command for the JSON's
+/// target. It keeps failing after the upload, because the JSON is cached.
+/// Forcing the JSON's target fixes it.
 #[tokio::test]
 async fn release_asset_cached_before_the_upload_says_how_to_refresh_it() -> anyhow::Result<()> {
     let (ws, requests, tool_id) = stale_workspace(None)?;
@@ -1099,9 +1100,10 @@ async fn server_url_reaches_the_fetch_def_hash() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// So is the API, for a private asset: two calls differing only by `api_url`
-/// declare `asset_url` targets with different def hashes (the API the asset's
-/// URL must be under is in its config), and a trailing `/` is the same API.
+/// For a private asset, `api_url` reaches the cache key too. Two calls differing
+/// only by `api_url` declare `asset_url` targets with different def hashes: the
+/// config holds the API that the asset's URL must be under. A trailing `/` is
+/// the same API.
 #[tokio::test]
 async fn api_url_reaches_the_asset_url_def_hash() -> anyhow::Result<()> {
     const CREDS: &str = r#"credentials = ["//auth:gh"],"#;
@@ -1120,11 +1122,11 @@ async fn api_url_reaches_the_asset_url_def_hash() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// T8: the per-platform example in `docs/MATRIX.md` (the block after its
-/// marker) evaluates through the real `release_asset`: three cells named
-/// `tool.<os>-<arch>`, each an `archive.extract` over its own fetch, and the
-/// matrix's cell values (in cell order) and `default` being the full addresses
-/// `release_asset` returned.
+/// The per-platform example in `docs/MATRIX.md` (the block after its marker)
+/// evaluates through the real `release_asset`. It gives three cells named
+/// `tool.<os>-<arch>`, each an `archive.extract` over its own fetch. The
+/// matrix's cell values (in cell order) and its `default` are the full
+/// addresses that `release_asset` returned.
 #[tokio::test]
 async fn gh_release_matrix_example() -> anyhow::Result<()> {
     const DOC: &str = include_str!("../../../../docs/MATRIX.md");

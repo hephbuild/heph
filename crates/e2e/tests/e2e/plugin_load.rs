@@ -61,7 +61,8 @@ async fn native_requires_checked_before_download() {
     assert_eq!(hits.load(Ordering::SeqCst), 0, "the library was requested");
 }
 
-/// D30: remote-cache writes while a `local` plugin provides drivers.
+/// Remote-cache writes are off while a `local` plugin provides drivers, unless
+/// the plugin's entry sets `remote_cache_writes: true`.
 mod remote_writes {
     use std::path::Path;
     use std::sync::Arc;
@@ -238,8 +239,8 @@ mod remote_writes {
         assert!(log.contains("remote_cache_writes: true"), "{log}");
     }
 
-    /// `remote_cache_writes: true` on the plugin's entry restores writes; on
-    /// another plugin's entry it does not; on a `url:` entry it is refused.
+    /// `remote_cache_writes: true` on the plugin's entry restores writes. On
+    /// another plugin's entry it does not. On a `url:` entry it is refused.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn remote_cache_writes_opt_in() {
         let (ws, _) = seeded().await;

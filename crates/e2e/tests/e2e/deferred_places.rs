@@ -1,11 +1,11 @@
 //! Two targets that differ only in which of two values fills their third
-//! option have two keys, though the driver hashes nothing: the key's records
+//! option have two keys, even if the driver hashes nothing. The key's records
 //! say which content fills which place (`docs/CACHE_KEYS.md`).
 //!
-//! The driver is a loaded one that returns a constant def hash, so nothing but
-//! the inputs heph makes of the `${read://…}` references can tell the targets
-//! apart. Both are asked for at one address: with a shared key the second one
-//! would be served what the first one wrote.
+//! The driver is a loaded one that returns a constant def hash. So only the
+//! inputs that heph makes of the `${read://…}` references can tell the targets
+//! apart. Both targets have the same address: if they shared a key, the second
+//! one would be served what the first one wrote.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -47,8 +47,7 @@ struct PlacesSpec {
 
 type PlacesDef = [Deferred<String>; 3];
 
-/// Writes its three values to its output, and says nothing of them in its def
-/// hash.
+/// Writes its three values to its output, and leaves them out of its def hash.
 struct Places;
 
 #[async_trait]
@@ -121,7 +120,7 @@ fn read_of(addr: fn(usize) -> String) -> Naming {
     Box::new(move |i| format!("${{read:{}}}", addr(i)))
 }
 
-/// `//d:dep1` under a name that sorts behind `//d:dep2`, with the same text.
+/// `//d:dep1` under a name that sorts after `//d:dep2`, with the same text.
 fn renamed(i: usize) -> String {
     match i {
         1 => "//d:renamed1".to_owned(),

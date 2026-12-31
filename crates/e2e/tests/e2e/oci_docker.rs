@@ -6,22 +6,21 @@
 
 //! End-to-end coverage for the `oci_*` drivers against the **real** `docker`.
 //!
-//! The sibling `oci.rs` suite drives a fake binary: it proves the driver builds
-//! the argv it means to and that the engine wires the outputs, and it runs
-//! everywhere. What it cannot prove is that the argv is one BuildKit accepts,
-//! that the archive is the format the driver claims, or that a `COPY` written
-//! against heph's context layout resolves. That is what this file is for — every
-//! assertion here is about something only a real builder can answer.
+//! The tests in `oci.rs` use a fake binary and run everywhere. They prove that
+//! the driver builds the argv it intends and that the engine collects the
+//! outputs. They cannot prove that BuildKit accepts the argv, that the archive
+//! has the format the driver claims, or that a `COPY` written for heph's context
+//! layout resolves. Every assertion here needs a real builder.
 //!
-//! Every image is `FROM scratch`, so no base image is ever pulled. The suite
-//! skips (it does not fail) when there is no usable `docker` — notably macOS
-//! CI, which has no daemon.
+//! Every image is `FROM scratch`, so no base image is ever pulled. The tests
+//! skip, and do not fail, when there is no usable `docker`. macOS CI has no
+//! daemon, for example.
 //!
-//! The registry and daemon halves (`oci.push` / `oci.pull` / `oci.load`) are
-//! covered too, against a throwaway `registry:2` container. Those tests need the
-//! network once, to pull the registry image, and skip if they cannot get it.
-//! They no longer need any host tool beyond docker itself: push and pull speak
-//! the registry protocol in-process and load goes through the daemon API.
+//! The tests of `oci.push`, `oci.pull` and `oci.load` use a temporary
+//! `registry:2` container. They need the network once, to pull the registry
+//! image, and skip if they cannot get it. They need no host tool except docker:
+//! push and pull speak the registry protocol in-process, and load goes through
+//! the daemon API.
 
 use crate::common;
 use anyhow::Context as _;
@@ -34,13 +33,12 @@ use std::sync::OnceLock;
 /// How long a probe may take before the host counts as having no usable docker.
 const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
 
-/// Run a command with a deadline, killing it if it overruns.
+/// Run a command with a deadline, and kill it if it takes longer.
 ///
-/// Every probe here talks to the daemon, and a half-dead daemon does not fail —
-/// it *hangs*. `docker info` against a Docker Desktop whose socket has stopped
-/// answering blocks forever, which would wedge the whole test binary on a
-/// machine where the honest answer is "skip". A bounded wait turns that into a
-/// skip.
+/// Every probe here talks to the daemon, and a broken daemon can hang instead of
+/// failing. `docker info` blocks forever when the socket of Docker Desktop does
+/// not answer, and that would block the whole test binary. With the deadline,
+/// the test skips.
 fn probe(args: &[&str]) -> bool {
     probe_bin("docker", args, PROBE_TIMEOUT)
 }
@@ -101,9 +99,8 @@ fn probe_output(bin: &str, args: &[&str], timeout: std::time::Duration) -> Optio
 /// `Some(success)` when the command ran to completion inside the deadline,
 /// `None` when it could not be spawned or had to be killed.
 ///
-/// The distinction matters for probes where *failing* is a fine answer and only
-/// hanging is disqualifying — asking a daemon about an image that does not exist,
-/// say.
+/// Some probes accept a failure and refuse only a hang. An example is a question
+/// to the daemon about an image that does not exist.
 fn probe_status(bin: &str, args: &[&str], timeout: std::time::Duration) -> Option<bool> {
     let Ok(mut child) = Command::new(bin)
         .args(args)
@@ -132,24 +129,23 @@ fn probe_status(bin: &str, args: &[&str], timeout: std::time::Duration) -> Optio
 
 /// A usable docker: the CLI, the `buildx` plugin, and a daemon that answers.
 ///
-/// Probed once per test binary — each check is a process spawn, and every test
-/// in the file needs the answer.
+/// Probed once per process: each check spawns a process, and every test in the
+/// file needs the answer.
 fn docker_available() -> bool {
     static OK: OnceLock<bool> = OnceLock::new();
     // `buildx version` proves the plugin is installed; `buildx inspect
-    // --bootstrap` proves a builder is actually reachable — and it is the exact
-    // call `docker_build::parse` makes, so if it works the driver works.
+    // --bootstrap` proves that a builder is reachable. It is the exact call that
+    // `//@heph/oci:platform` makes, so if it works the driver works.
     //
-    // Deliberately not `docker info`: it walks every configured builder, so one
-    // stale context (a Docker Desktop entry left behind after switching to
-    // another runtime) makes it hang even though builds run fine.
+    // Do not use `docker info`: it asks every configured builder, so one stale
+    // context makes it hang even when builds work. A Docker Desktop entry that
+    // stays after a switch to another runtime is such a context.
     //
-    // Its exit status is not enough: with the daemon down (OrbStack stopped,
-    // say) `buildx inspect --bootstrap` still exits 0 and prints `Error: failed
-    // to connect to the docker API` where the platforms would be. The
-    // `Platforms:` line is what `docker_build::parse` reads, so it is what the
-    // probe requires — otherwise every docker test runs, and fails, against a
-    // daemon that is not there.
+    // The exit status of `buildx inspect --bootstrap` is not enough. When the
+    // daemon is down (OrbStack is stopped, for example), it still exits 0 and
+    // prints `Error: failed to connect to the docker API` in place of the
+    // platforms. So the probe requires the `Platforms:` line, which that target
+    // reads. Otherwise every docker test would run without a daemon, and fail.
     *OK.get_or_init(|| {
         probe(&["buildx", "version"])
             && probe_output(
@@ -212,11 +208,11 @@ fn probe_output_reports_success_failure_and_timeout() {
 
 /// Whether the *default* buildx builder can write an image archive to a file.
 ///
-/// It very often cannot. The plain `docker` driver — what a stock Docker Engine
-/// gives you — has no file exporters at all: it can load or push into the
-/// daemon and nothing else, so `--output type=oci,dest=…` *and*
-/// `type=docker,dest=…` both fail. A `docker-container` builder, or the daemon's
-/// containerd image store, is what `docker_build` actually needs.
+/// It very often cannot. The plain `docker` driver, the default of a stock
+/// Docker Engine, has no file exporters. It can only load into the daemon or
+/// push, so `--output type=oci,dest=…` and `type=docker,dest=…` both fail.
+/// `docker_build` needs a `docker-container` builder, or a daemon that uses the
+/// containerd image store.
 ///
 /// There is no cheap way to ask (`buildx inspect` reports the driver but not the
 /// image store), so the probe is a real one-platform build.
@@ -246,8 +242,8 @@ fn default_builder_can_export() -> bool {
     })
 }
 
-/// Skip rather than fail when the host has no docker: this suite is additive
-/// coverage on top of `oci.rs`, which runs everywhere.
+/// Skip, and do not fail, when the host has no docker: `oci.rs` covers the
+/// drivers everywhere.
 macro_rules! require_docker {
     () => {
         if !docker_available() {
@@ -259,13 +255,13 @@ macro_rules! require_docker {
 
 /// A builder every archive-producing test can use.
 ///
-/// `None` means "the default one is fine" — a containerd-backed daemon, or
-/// something like OrbStack. Otherwise a throwaway `docker-container` builder is
-/// created for the test and removed when it drops, which is exactly what a user
-/// on a stock Docker Engine has to do: `docker_build` writes an archive, and the
-/// plain `docker` driver cannot write one at all.
+/// `None` means that the default builder works, as with a containerd-backed
+/// daemon or OrbStack. Otherwise the test gets a temporary `docker-container`
+/// builder, removed when it drops. A user of a stock Docker Engine has to create
+/// one too: `docker_build` writes an archive, and the plain `docker` driver
+/// cannot write one.
 ///
-/// `Err` when neither is possible — the caller skips.
+/// `Err` when neither is possible: the caller skips.
 fn test_builder() -> Result<Option<ContainerBuilder>, ()> {
     if default_builder_can_export() {
         return Ok(None);
@@ -273,7 +269,7 @@ fn test_builder() -> Result<Option<ContainerBuilder>, ()> {
     ContainerBuilder::create().map(Some).ok_or(())
 }
 
-/// The `builder = "…"` line to splice into a BUILD file, if one is needed.
+/// The `builder = "…"` line to put in a BUILD file, if one is needed.
 fn builder_attr(b: &Option<ContainerBuilder>) -> String {
     b.as_ref()
         .map_or_else(String::new, |b| format!("builder = \"{}\",", b.name))
@@ -321,11 +317,11 @@ fn workspace() -> htestkit::Workspace {
         .expect("build workspace")
 }
 
-/// A throwaway `registry:2` on a random host port, removed on drop.
+/// A temporary `registry:2` on a random host port, removed on drop.
 ///
-/// `oci.push` and `oci.pull` only speak `docker://`, so a registry is the only
-/// way to exercise them at all. A local one keeps the test off the network for
-/// everything except the one-time pull of the registry image itself.
+/// `oci.push` and `oci.pull` only speak `docker://`, so testing them needs a
+/// registry. With a local one, the test uses the network only once, to pull the
+/// registry image.
 struct Registry {
     id: String,
     port: u16,
@@ -333,7 +329,7 @@ struct Registry {
 
 impl Registry {
     /// `None` when the registry image cannot be pulled or the container never
-    /// starts listening — a skip, not a failure.
+    /// starts listening. The caller then skips and does not fail.
     fn start() -> Option<Self> {
         if !probe_for(&["pull", "registry:2"], std::time::Duration::from_secs(120)) {
             return None;
@@ -364,8 +360,8 @@ impl Registry {
             .find_map(|l| l.rsplit_once(':').and_then(|(_, p)| p.trim().parse().ok()))
     }
 
-    /// The container is "created" long before the registry binds, so connect
-    /// until it answers.
+    /// The container is "created" long before the registry binds its port, so try
+    /// to connect until it answers.
     fn wait_ready(&self) -> bool {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
         while std::time::Instant::now() < deadline {
@@ -420,12 +416,11 @@ impl Drop for Registry {
     }
 }
 
-/// The entry names inside the built archive. What distinguishes an OCI layout
-/// archive from a docker one is exactly this listing, so it is how a test can
-/// tell whether `format` produced what it promised.
+/// The entry names inside the built archive. An OCI layout archive and a docker
+/// one differ in this listing, so a test uses it to check `format`.
 ///
-/// Takes the archive bytes rather than a path: the artifact is content in the
-/// cache, and its on-disk location is the engine's business.
+/// Takes the archive bytes and not a path: the artifact is content in the cache,
+/// and only the engine knows where it is on disk.
 fn archive_entries(tar_bytes: &[u8]) -> Vec<String> {
     tar::Archive::new(std::io::Cursor::new(tar_bytes))
         .entries()
@@ -479,8 +474,8 @@ fn artifact_file(result: &heph::engine::EResult, name: &str) -> String {
 
 /// The first `sha256:<hex>` digest in an OCI JSON document.
 ///
-/// Hand-rolled rather than pulled through a JSON parser: the only thing these
-/// tests need out of the index is the one digest to follow.
+/// It searches the text and uses no JSON parser: these tests need only that one
+/// digest from the index.
 fn digest_of(json: &str) -> String {
     json.split_once("\"digest\":\"")
         .and_then(|(_, rest)| rest.split_once('"'))
@@ -496,17 +491,16 @@ fn blob_path(digest: &str) -> String {
 
 /// The image archive a `docker_build` target produced, as bytes.
 ///
-/// Restricted to the default output group: a bare run would also return the
-/// `digest` group, and the two would concatenate into something that is not a
-/// tar.
+/// It asks for the default output group only. A run without a group would also
+/// return the `digest` group, and the two together are not a tar.
 async fn archive_of(ws: &htestkit::Workspace, addr: &str) -> anyhow::Result<Vec<u8>> {
     let result = ws.run_addr_outputs(addr, &[""]).await?;
     Ok(common::artifact_bytes(&result))
 }
 
-/// A real BuildKit build through the driver: the argv is one buildx accepts, the
-/// archive is a real OCI layout, and the digest output is the image's own digest
-/// rather than whatever the metadata file happened to contain.
+/// A real BuildKit build through the driver: buildx accepts the argv, the
+/// archive is a real OCI layout, and the digest output is the image's own
+/// digest.
 #[tokio::test]
 async fn test_real_docker_builds_an_oci_archive_and_a_real_digest() -> anyhow::Result<()> {
     require_docker!();
@@ -557,15 +551,14 @@ target(
     Ok(())
 }
 
-/// `format = "docker"` must produce an archive `docker load` can read — and it
-/// must reach it the same way an OCI build does. The producer and the consumer
-/// restate the format independently, so a mismatch there is the failure mode
-/// that costs a user a whole build.
+/// `format = "docker"` must produce an archive that `docker load` can read. The
+/// producer and the consumer each state the format, and a mismatch shows only
+/// after a whole build.
 ///
 /// The Dockerfile `COPY`s a cross-package dep through `SRC_BIN`, so this also
-/// pins what only shares a code path today: `format` selects the exporter and
-/// nothing else, and the build context is the workspace root under both formats.
-/// A package-rooted context would fail the build outright here.
+/// pins that `format` selects the exporter and nothing else: the build context
+/// is the workspace root under both formats. With a context rooted at the
+/// package, the build would fail here.
 #[tokio::test]
 async fn test_real_docker_format_produces_a_docker_archive() -> anyhow::Result<()> {
     require_docker!();
@@ -600,10 +593,9 @@ target(
     );
 
     let entries = archive_entries(&archive_of(&ws, "//app:img").await?);
-    // `manifest.json` is what `docker load` reads, and it is what an OCI-format
-    // archive does *not* have. Modern BuildKit also ships an `index.json` /
-    // `oci-layout` in the same tar, so its presence proves nothing either way —
-    // the docker manifest is the discriminator.
+    // `docker load` reads `manifest.json`, and an OCI-format archive does not
+    // have it. Recent BuildKit versions also write an `index.json` and an
+    // `oci-layout` in a docker-format tar, so those two prove nothing.
     assert!(
         entries.iter().any(|e| e == "manifest.json"),
         "a docker-format archive is identified by manifest.json, got: {entries:?}"
@@ -611,11 +603,11 @@ target(
     Ok(())
 }
 
-/// The whole `context` design in one build: deps land at their
+/// The three rules of `context` in one build: deps are staged at their
 /// workspace-relative paths, the workspace root is the build context, and each
-/// group is exported as `SRC_<GROUP>`. A Dockerfile that `COPY`s through the
-/// build arg only resolves if all three hold — a wrong context root or a wrong
-/// arg value fails the build outright.
+/// group is exported as `SRC_<GROUP>`. A `COPY` through the build arg resolves
+/// only if all three hold. A wrong context root or a wrong arg value fails the
+/// build.
 #[tokio::test]
 async fn test_real_docker_copies_a_cross_package_dep_through_the_src_arg() -> anyhow::Result<()> {
     require_docker!();
@@ -648,8 +640,8 @@ target(
         ),
     );
 
-    // The assertion is that this succeeds: BuildKit resolves `COPY ${SRC_BIN}`
-    // against the context heph handed it, and errors if the path is not there.
+    // The test is that this succeeds: BuildKit resolves `COPY ${SRC_BIN}` in the
+    // context that heph gave it, and fails if the path is not there.
     let entries = archive_entries(&archive_of(&ws, "//app:img").await?);
     assert!(
         !entries.is_empty(),
@@ -658,9 +650,9 @@ target(
     Ok(())
 }
 
-/// `stage` must really narrow the build to one stage's DAG. The unselected stage
-/// here cannot build at all, so a driver that dropped `--target` — or passed it
-/// where buildx ignores it — fails instead of quietly building everything.
+/// `stage` must limit the build to one stage and what it needs. The other stage
+/// here cannot build, so the test fails if the driver drops `--target`, or
+/// passes it where buildx ignores it.
 #[tokio::test]
 async fn test_real_docker_builds_only_the_selected_stage() -> anyhow::Result<()> {
     require_docker!();
@@ -714,8 +706,8 @@ target(
 }
 
 /// A multi-platform build produces an index with an entry per platform. Only a
-/// real build can show this: the manifest list is BuildKit's output, not
-/// something the driver assembles.
+/// real build can show this, because BuildKit writes the manifest list, not the
+/// driver.
 #[tokio::test]
 async fn test_real_docker_multi_arch_build_indexes_both_platforms() -> anyhow::Result<()> {
     require_docker!();
@@ -745,8 +737,8 @@ target(
     );
 
     let tar = archive_of(&ws, "//app:img").await?;
-    // The archive's top-level index.json points at *another* index (the manifest
-    // list); the per-platform entries live in that blob, so follow the digest.
+    // The archive's top-level index.json points at *another* index, the manifest
+    // list. The per-platform entries are in that blob, so follow the digest.
     let root = archive_file(&tar, "index.json");
     let manifest_list = archive_file(&tar, &blob_path(&digest_of(&root)));
     let manifest_list: String = manifest_list
@@ -762,14 +754,15 @@ target(
     Ok(())
 }
 
-/// All three tagging paths must actually land in the daemon: the full ref a
-/// BUILD file names, the content-addressed one derived when it names nothing,
-/// and the mix — a repository from the BUILD file with the tag still derived.
+/// The daemon must hold the image under each of the three kinds of ref:
 ///
-/// Only a daemon can confirm either. The archive carries `RepoTags`, but a
-/// containerd-backed daemon ignores them in favour of the OCI path, so the
-/// driver tags explicitly afterwards — and a fake cannot tell whether that
-/// worked.
+/// - the full ref that a BUILD file names;
+/// - the ref derived from the input hash when the BUILD file names nothing;
+/// - a repository from the BUILD file with a derived tag.
+///
+/// Only a daemon can confirm this. The archive has `RepoTags`, but a
+/// containerd-backed daemon ignores them and reads the OCI layout, so the driver
+/// sets the tag itself after the load. A fake cannot tell whether that worked.
 #[tokio::test]
 async fn test_real_docker_load_tags_the_image_in_the_daemon() -> anyhow::Result<()> {
     require_docker!();
@@ -819,9 +812,9 @@ target(name = "namedload", driver = "oci.load", image = ":img", tag = "{named_re
     let explicit = Command::new("docker")
         .args(["image", "inspect", &tag])
         .output();
-    // Looked up by the package prefix rather than the exact repository, so a
-    // change to how the name is derived fails below with the name it actually
-    // used — not here with an empty list and nothing to go on.
+    // Looked up by the package prefix, not by the exact repository. If the name
+    // is derived in another way, the assertion below fails and shows that name.
+    // An exact lookup would return an empty list and show nothing.
     let derived = Command::new("docker")
         .args([
             "images",
@@ -833,8 +826,8 @@ target(name = "namedload", driver = "oci.load", image = ":img", tag = "{named_re
         .output()
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
         .unwrap_or_default();
-    // Same treatment for the repository-only ref: found by its repository, so a
-    // wrong *tag* fails on the assertion with the name it actually used.
+    // The repository-only ref is looked up by its repository, so for a wrong
+    // *tag* the assertion fails and shows the name that was used.
     let named = Command::new("docker")
         .args([
             "images",
@@ -858,9 +851,9 @@ target(name = "namedload", driver = "oci.load", image = ":img", tag = "{named_re
         explicit.is_ok_and(|o| o.status.success()),
         "the tag {tag} must exist in the daemon after oci.load"
     );
-    // The output is the ref, and the claim it makes is that this exact string
-    // resolves in the daemon — so it is checked against the daemon's own view
-    // below, not against the string the driver assembled.
+    // The output is the ref, and this exact string must resolve in the daemon.
+    // So the derived refs below are compared with what the daemon lists, not
+    // with a string that the driver built.
     let loaded_ref = String::from_utf8(common::artifact_bytes(&loaded))?;
     assert_eq!(
         loaded_ref, tag,
@@ -885,18 +878,18 @@ target(name = "namedload", driver = "oci.load", image = ":img", tag = "{named_re
         "the derived tag must be the input hash, got: {:?}",
         derived[0]
     );
-    // The point of the output: the derived ref cannot be written down by hand —
-    // it carries an input hash — so what the target emits has to be exactly what
-    // the daemon ended up holding, or reading it is worse than useless.
+    // The derived ref holds an input hash, so nobody can write it by hand: a
+    // caller reads it from the output. The output must be exactly the ref that
+    // the daemon holds.
     let autoloaded_ref = String::from_utf8(common::artifact_bytes(&autoloaded))?;
     assert_eq!(
         autoloaded_ref, derived[0],
         "the ref the target outputs must be the one the daemon reports"
     );
 
-    // A ref naming only a repository keeps the user's name and derives the tag —
-    // and the daemon has to agree, since a repository heph fails to honour is
-    // one the user's `docker run` will not find.
+    // A ref that names only a repository keeps the user's name and derives the
+    // tag. The daemon must hold it under that repository, or the user's
+    // `docker run` does not find it.
     let named: Vec<&str> = named.lines().collect();
     assert_eq!(
         named.len(),
@@ -919,14 +912,13 @@ target(name = "namedload", driver = "oci.load", image = ":img", tag = "{named_re
     Ok(())
 }
 
-/// The default `format = "oci"` path end to end: buildx writes an OCI archive
-/// and the driver converts it to the docker-format shape on the way into the
-/// daemon.
+/// The default `format = "oci"` end to end: buildx writes an OCI archive, and
+/// the driver converts it to the docker format when it loads it into the daemon.
 ///
-/// The conversion is the point. `docker load` accepts an OCI archive only on a
-/// daemon with the containerd image store, which is still not the default
-/// everywhere, so anything short of a real daemon proves nothing about whether
-/// the rewritten archive is accepted.
+/// The conversion is needed because `docker load` accepts an OCI archive only on
+/// a daemon with the containerd image store, which is not the default
+/// everywhere. Only a real daemon shows whether it accepts the converted
+/// archive.
 #[tokio::test]
 async fn test_real_oci_archive_loads_into_the_daemon() -> anyhow::Result<()> {
     require_docker!();
@@ -971,8 +963,8 @@ target(name = "load", driver = "oci.load", image = ":img", tag = "{tag}")
     Ok(())
 }
 
-/// The daemon's own clock, for a `docker events` window that cannot be
-/// skewed by the host's (Docker Desktop and OrbStack run the daemon in a VM).
+/// The daemon's own clock, for a `docker events` window. The host's clock can
+/// differ: Docker Desktop and OrbStack run the daemon in a VM.
 fn daemon_now() -> anyhow::Result<String> {
     let out = Command::new("docker")
         .args(["info", "--format", "{{.SystemTime}}"])
@@ -987,9 +979,8 @@ fn daemon_now() -> anyhow::Result<String> {
 
 /// How many times the daemon tagged `name` between `since` and `until`.
 ///
-/// Every load ends by tagging its ref, so this counts the loads of a ref that
-/// no other test uses — and a run that found the image already there tags
-/// nothing.
+/// Every load ends by tagging its ref, so this counts the loads of a ref that no
+/// other test uses. A run that finds the image already there tags nothing.
 fn tag_events(name: &str, since: &str, until: &str) -> anyhow::Result<usize> {
     let out = Command::new("docker")
         .args([
@@ -1025,14 +1016,13 @@ fn image_id(name: &str) -> Option<String> {
         .then(|| String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-/// A rerun of a load whose tag already names the image loads nothing, and one
-/// whose tag went stale — moved onto another image, or removed — loads again.
+/// A rerun of a load whose tag already names the image loads nothing. When the
+/// tag is stale (moved to another image, or removed), the rerun loads again.
 ///
-/// The skip is what makes a rerun cheap: converting and uploading a large
-/// image takes tens of seconds to change nothing. The reloads are what make it
-/// safe: an explicit tag is a name anyone can move, so the check has to be by
-/// content. Seen through the daemon's events, since only the daemon knows
-/// whether it was asked to load.
+/// Without the skip, a rerun converts and uploads a large image, which takes
+/// tens of seconds and changes nothing. The check must be by content, because
+/// anyone can move an explicit tag. The test reads the daemon's events, because
+/// only the daemon knows whether it was asked to load.
 #[tokio::test]
 async fn test_real_docker_load_reloads_only_a_stale_tag() -> anyhow::Result<()> {
     require_docker!();
@@ -1073,7 +1063,7 @@ target(name = "load_other", driver = "oci.load", image = ":other_img", tag = "{t
         ),
     );
 
-    // The daemon is shared: whatever the test leaves in it goes, however the
+    // The daemon is shared, so remove what the test leaves in it, however the
     // test ends.
     let mut cleanup = DaemonCleanup {
         tag: tag.clone(),
@@ -1132,10 +1122,10 @@ target(name = "load_other", driver = "oci.load", image = ":other_img", tag = "{t
 }
 
 /// Removes a test's tag, and the untagged images it names, from the shared
-/// daemon when the test ends — passed, failed or panicked.
+/// daemon when the test ends, whether it passed, failed or panicked.
 struct DaemonCleanup {
     tag: String,
-    /// Removed without `-f`, so an image some other name still holds stays.
+    /// Removed without `-f`, so an image that still has another name stays.
     images: Vec<String>,
 }
 
@@ -1152,16 +1142,15 @@ impl Drop for DaemonCleanup {
     }
 }
 
-/// The multi-arch story end to end, against a real registry: a two-platform
-/// image is pushed with the whole manifest list intact, pulled back as an OCI
-/// layout that still holds both platforms, and used as the `bases` entry of
-/// another two-platform build.
+/// A multi-arch image end to end, against a real registry. A two-platform image
+/// is pushed with its whole manifest list. It is pulled back as an OCI layout
+/// that still holds both platforms, and is the `bases` entry of another
+/// two-platform build.
 ///
-/// Each step is the one that would silently do the wrong thing on its own —
-/// `skopeo copy` without `--multi-arch all` pushes a single instance, a pull
-/// without `all_platforms` produces a layout that has no manifest for half the
-/// build, and `FROM base` only resolves if the `oci-layout://` build context is
-/// wired correctly. Only a registry plus a real builder can tell.
+/// Each step can go wrong with no error of its own. A push can send one platform
+/// only. A pull without `all_platforms` gives a layout with no manifest for half
+/// the build. `FROM base` resolves only if the `oci-layout://` build context is
+/// passed correctly. Only a registry and a real builder can show this.
 #[tokio::test]
 async fn test_real_multi_arch_push_pull_and_build_from_the_pulled_base() -> anyhow::Result<()> {
     require_docker!();
@@ -1229,12 +1218,12 @@ target(
 
     ws.run("//app:push").await?;
 
-    // The pulled layout must still cover both platforms — that is what pushing
-    // the whole manifest list and pulling with `all_platforms` are for, and what
-    // the derived build below needs.
+    // The pulled layout must still cover both platforms, because the derived
+    // build below needs them. This holds only when the push sends the whole
+    // manifest list and the pull sets `all_platforms`.
     //
-    // `index.json` is the tagged entry point buildx resolves `oci-layout://`
-    // against; the per-platform entries live in the index it points at.
+    // buildx resolves `oci-layout://` through the tagged entry in `index.json`.
+    // The per-platform entries are in the index that it points at.
     let pulled = ws.run("//app:base").await?;
     let layout_files = common::artifact_paths(&pulled);
     assert!(
@@ -1257,8 +1246,8 @@ target(
         );
     }
 
-    // `FROM base` against the pulled layout, for both platforms: fails outright
-    // if the build context is not wired or the base is single-instance.
+    // `FROM base` against the pulled layout, for both platforms: fails if the
+    // build context is not passed or the base has one platform only.
     let derived = archive_entries(&archive_of(&ws, "//app:derived").await?);
     assert!(
         derived.iter().any(|e| e == "index.json"),
@@ -1267,10 +1256,10 @@ target(
     Ok(())
 }
 
-/// `ref` is resolved, not literal: the repository comes from another target's
-/// output through `${read://…}`, and the tag is `${image_hashout}`, the hashout of
-/// the image's archive. Pulling that exact tag back is what proves both were
-/// substituted. A reference left as text fails to parse before anything is
+/// heph substitutes the references in `ref`. The repository comes from another
+/// target's output through `${read://…}`, and the tag is `${image_hashout}`, the
+/// hashout of the image's archive. Pulling that exact tag back proves that both
+/// were substituted. A reference left as text fails to parse before anything is
 /// pushed, and a wrong tag pulls nothing.
 #[tokio::test]
 async fn test_real_push_resolves_a_deferred_ref_and_the_image_hashout() -> anyhow::Result<()> {
@@ -1327,8 +1316,8 @@ target(
         status.starts_with("HTTP/1.1 200"),
         "the push must have tagged the image {hashout}, the registry answered: {status}"
     );
-    // The output is the reference the push went to, resolved and nothing else,
-    // so `${read://app:push}` hands a later target exactly that.
+    // The output is the resolved reference of the push and nothing else, so
+    // `${read://app:push}` gives a later target exactly that.
     assert_eq!(
         artifact_file(&pushed, "push.ref"),
         format!("{}/heph-e2e/tagged:{hashout}", registry.host()),
@@ -1346,9 +1335,9 @@ struct ContainerBuilder {
 
 impl ContainerBuilder {
     fn create() -> Option<Self> {
-        // Unique per instance, not just per process: tests run in parallel and
-        // each one removes its builder on drop, so a shared name means one test
-        // tearing the builder out from under another mid-build.
+        // Unique per instance, not only per process. Tests run in parallel and
+        // each one removes its builder on drop, so with a shared name one test
+        // would remove the builder while another builds with it.
         static N: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         let name = format!(
             "heph-e2e-{}-{}",
@@ -1381,13 +1370,12 @@ impl Drop for ContainerBuilder {
     }
 }
 
-/// `builder` is what makes a multi-platform build possible on a host whose
-/// current builder is the plain daemon one — the case every `docker buildx`
-/// default hits, and the reason the attribute exists at all.
+/// `builder` makes a multi-platform build possible on a host whose current
+/// builder is the plain daemon one, which is the default of `docker buildx`.
 ///
-/// It also has to reach the *probe*: with `platforms` unset the cache key
-/// carries the builder's default platform, and asking the wrong builder would
-/// key the target on a platform it never built.
+/// It must also reach the *probe*. With `platforms` unset, the cache key holds
+/// the builder's default platform. A probe of the wrong builder would key the
+/// target on a platform that it never built.
 #[tokio::test]
 async fn test_real_docker_builds_multi_arch_on_a_named_builder() -> anyhow::Result<()> {
     require_docker!();
@@ -1437,13 +1425,12 @@ target(
     Ok(())
 }
 
-/// On a stock Docker Engine the default builder cannot write an image archive
-/// at all — the `docker` driver has no file exporters — so *every* `docker_build`
+/// On a stock Docker Engine the default builder cannot write an image archive,
+/// because the `docker` driver has no file exporters. So *every* `docker_build`
 /// build fails there, whatever `format` says. BuildKit's own message names the
-/// exporter but not the remedy; heph has to supply it.
+/// exporter but not the solution, so heph has to add it.
 ///
-/// Runs only where that is actually the situation: on a containerd-backed
-/// daemon there is nothing to diagnose.
+/// Runs only on such a host: a containerd-backed daemon does not fail this way.
 #[tokio::test]
 async fn test_real_docker_default_builder_without_exporters_is_diagnosable() -> anyhow::Result<()> {
     require_docker!();
@@ -1477,7 +1464,7 @@ target(name = "img", driver = "oci.docker_build", context = [":dockerfile", ":pa
         msg.contains("docker-container") && msg.contains("builder ="),
         "the error must say how to fix it, got: {msg}"
     );
-    // BuildKit's own diagnosis survives underneath.
+    // BuildKit's own message is still there.
     assert!(msg.contains("exporter is not supported"), "got: {msg}");
     Ok(())
 }

@@ -3,21 +3,19 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-//! A plugin function that *declares* a target, reached the way a library's
-//! function is reached: over the plugin interface, so every call and its
-//! declaration are encoded and decoded. The plugins here have functions and
-//! nothing else — no provider — which is the shape functions-belong-to-plugins
-//! exists for.
+//! A plugin function that *declares* a target, called over the plugin
+//! interface as a library's function is. Every call and its declaration are
+//! encoded and decoded. The plugins here have functions only, and no provider.
 //!
-//! The unit tests either side of this prove their own half — `plugin-sdk` that a
-//! declaration survives the seam into an `FnOutcome`, `plugin-buildfile` that an
-//! `FnOutcome`'s declarations become package targets. This is the joint: a
-//! declaration made behind the plugin interface becomes a target the engine
-//! resolves and builds, which is the sentence the feature ships.
+//! Unit tests prove each half. `plugin-sdk` proves that a declaration crosses
+//! the interface into an `FnOutcome`. `plugin-buildfile` proves that the
+//! declarations of an `FnOutcome` become package targets. These tests prove the
+//! whole: the engine resolves and builds a target that was declared behind the
+//! plugin interface.
 //!
-//! Not `bin-e2e`: the declarations ride inside the protobuf payload of the
-//! call, so `dlopen` has nothing new to reject and a separate process would
-//! buy nothing (see `.claude/testing.md`).
+//! These tests are not in `bin-e2e`, because the declarations are part of the
+//! protobuf payload of the call. `dlopen` has nothing new to reject, so a
+//! separate process would prove nothing more (see `.claude/testing.md`).
 
 use crate::common::function_parts;
 use hcore::htvalue::Value;
@@ -117,26 +115,25 @@ async fn a_declaration_from_behind_the_plugin_abi_becomes_a_package_target() -> 
         }),
     )?;
 
-    // The BUILD file writes no `target()` of its own — the plugin declares it.
+    // The BUILD file writes no `target()`: the plugin declares it.
     ws.write_build_file("p", r#"gen = heph.codegen.rule(name = "gen")"#);
 
-    // It resolves as a target of the package, carrying what was declared behind
-    // the seam, including the driver and the labels.
+    // It resolves as a target of the package, with the driver and the labels
+    // that the plugin declared.
     let spec = ws.get_spec("//p:gen").await?;
     assert_eq!(spec.driver, "bash");
     assert_eq!(spec.labels, vec!["codegen".to_string()]);
 
-    // …and it builds, which is the whole point: a plugin paved a tool without
-    // shipping a provider or driver of its own.
+    // It also builds, although the plugin has no provider and no driver.
     let result = ws.run("//p:gen").await?;
     assert_eq!(htestkit::artifact_string(&result).trim(), "generated");
     Ok(())
 }
 
-/// I5 end to end: function-only plugin `wrapper` calls function-only plugin
-/// `codegen` through the functions it was created with — by `(plugin, fn)`,
-/// back over the interface — and `codegen`'s declared target lands in the
-/// calling package because `wrapper` absorbs it.
+/// The function-only plugin `wrapper` calls the function-only plugin `codegen`
+/// by `(plugin, fn)`, through the functions it was created with. That call goes
+/// back over the interface. The target that `codegen` declares becomes a target
+/// of the calling package, because `wrapper` absorbs the outcome.
 #[tokio::test]
 async fn declarations_absorbed_across_a_plugin_hop() -> anyhow::Result<()> {
     let ws = workspace(
@@ -211,8 +208,9 @@ fn heavy_workspace(resources: Value) -> anyhow::Result<htestkit::Workspace> {
     Ok(ws)
 }
 
-/// A declaration's `resources` crosses the function seam with the rest of its
-/// config and lands on the def, as `target()`'s does; and the target builds.
+/// A declaration's `resources` crosses the plugin interface with the rest of
+/// its config and reaches the def, as those of `target()` do. The target
+/// builds.
 #[tokio::test]
 async fn declared_target_carries_resources() -> anyhow::Result<()> {
     let ws = heavy_workspace(Value::Map(

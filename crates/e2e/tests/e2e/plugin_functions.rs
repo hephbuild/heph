@@ -4,9 +4,9 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-//! `heph.<plugin>.<fn>` from a BUILD file, end to end: what a reference to a
-//! plugin or function that does not exist says, and that moving functions
-//! from providers to plugins re-keyed nothing.
+//! `heph.<plugin>.<fn>` from a BUILD file, end to end: the error for a plugin
+//! or function that does not exist, and that the values functions return keep
+//! their consumers' cache keys.
 
 use crate::common;
 
@@ -28,9 +28,9 @@ fn srcs(spec: &heph::engine::provider::TargetSpec, key: &str) -> Vec<String> {
     }
 }
 
-/// D10: an unknown plugin fails before evaluation with the BUILD file and
-/// line, the closest plugin, the plugins that do have functions, and where to
-/// look — enough for an agent to fix the call from the text alone.
+/// An unknown plugin fails before evaluation. The error gives the BUILD file
+/// and line, the closest plugin, the plugins that have functions, and where to
+/// look. An agent can fix the call from that text alone.
 #[tokio::test]
 async fn unknown_plugin_in_build_file_is_actionable() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -56,7 +56,7 @@ async fn unknown_plugin_in_build_file_is_actionable() -> anyhow::Result<()> {
     );
     assert!(msg.contains("See `heph inspect functions`"), "{msg}");
 
-    // No plausible match: no guess, still the list.
+    // With no close match, the error has the list but no suggestion.
     ws.write_build_file("q", "y = heph.zzzzzz.rule()");
     let err = ws.get_spec("//q:t").await.err().expect("unknown plugin");
     let msg = format!("{err:#}");
@@ -67,8 +67,8 @@ async fn unknown_plugin_in_build_file_is_actionable() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D10: an unknown function of a known plugin names the plugin, lists what it
-/// does have, and suggests the closest.
+/// The error for an unknown function of a known plugin names the plugin, lists
+/// its functions, and suggests the closest one.
 #[tokio::test]
 async fn unknown_function_in_build_file_is_actionable() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -86,10 +86,9 @@ async fn unknown_function_in_build_file_is_actionable() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The def hash of a target whose config comes from `heph.fs.glob` and
-/// `heph.go.build_addr`, pinned with the command those two give it, which is
-/// the one of 407d3050, before functions moved from providers to plugins. Equal
-/// means the functions still return what they did, and so move no consumer's
+/// Pins the def hash of a target whose config comes from `heph.fs.glob` and
+/// `heph.go.build_addr`, and the command those two give it. While both are
+/// equal, the functions return the same values, so they move no consumer's
 /// cache key.
 #[tokio::test]
 async fn def_hash_unchanged_for_glob_and_build_addr() -> anyhow::Result<()> {
@@ -102,7 +101,7 @@ async fn def_hash_unchanged_for_glob_and_build_addr() -> anyhow::Result<()> {
             ))
         })
         .with_managed_driver(Box::new(heph::pluginexec::Driver::new_bash()))
-        // `heph.go.*` alone: the functions, without the provider's discovery.
+        // Only the `heph.go.*` functions, without the provider's discovery.
         .with_plugin("go", |init| {
             let go =
                 hplugin_go::plugingo::Provider::new(init.root.to_path_buf(), init.runtime.clone())?;
@@ -121,8 +120,8 @@ async fn def_hash_unchanged_for_glob_and_build_addr() -> anyhow::Result<()> {
     out = "o.txt",
 )"#,
     );
-    // What the functions returned, on its own: the hash below also moves with
-    // the exec def's format, this text only with the functions.
+    // This text moves only with what the functions return. The hash below also
+    // moves with the format of the exec def.
     let spec = ws.get_spec("//p:t").await?;
     assert_eq!(
         spec.config.get("run"),
@@ -145,9 +144,9 @@ async fn def_hash_unchanged_for_glob_and_build_addr() -> anyhow::Result<()> {
 /// holds.
 const RECORDED_DEF_HASH: &str = "b4a9d58e2203cccc";
 
-/// I1's engine-lifetime limit: a tree-reading function's value is replayed
-/// within one engine at most. A file added between two engines shows up in the
-/// next engine's `heph.fs.glob`.
+/// The value of a function that reads the tree is reused within one engine at
+/// most. A file added between two engines is in the result of the next engine's
+/// `heph.fs.glob`.
 #[tokio::test]
 async fn glob_reflects_a_changed_tree_across_engines() -> anyhow::Result<()> {
     let ws = Workspace::new();

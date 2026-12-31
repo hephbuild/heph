@@ -1,10 +1,10 @@
 //! Exec runners, through the real engine.
 //!
 //! The unit tests in `plugin-exec` prove the runner reaches `def.inputs` with
-//! the right flags. What only the engine can prove is the part that decides
-//! whether a build is correct: that the rewrite actually reaches the child,
-//! that the runner's hashout reaches the consumer's cache key, and that a
-//! broken runner fails by name instead of silently running locally.
+//! the right flags. Only the engine can prove the part that decides whether a
+//! build is correct: the rewrite reaches the child, the runner's hashout
+//! reaches the consumer's cache key, and a broken runner fails by name instead
+//! of silently running locally.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -17,9 +17,8 @@ use common::Workspace;
 
 /// A `bash` target whose single output is a `runner.json` with the given body.
 ///
-/// A runner is just a target that emits this file — no plugin, no special
-/// driver — which is the property that makes wrap runners adoptable, so the
-/// tests exercise it the same way a user would.
+/// A runner is a target that emits this file, with no plugin and no special
+/// driver. The tests declare one the same way a user would.
 fn runner_target(name: &str, json: &str) -> String {
     format!(
         r#"
@@ -100,18 +99,17 @@ target(
     Ok(())
 }
 
-/// The runner is a hash dep: hashed, so it keys the cache — and *not* runtime,
-/// so nothing about it is materialized where the target can see it.
+/// The runner is a hash dep. It is hashed, so it is in the cache key. It is
+/// *not* runtime, so none of its files are put where the target can see them.
 #[tokio::test]
 async fn runner_json_never_enters_the_sandbox() -> anyhow::Result<()> {
     let ws = Workspace::new();
     let mut build = runner_target(
         "runner",
         // The runner supplies the environment its targets run in, `PATH`
-        // included. The driver's own search path is deliberately not injected
-        // under a runner — putting the host's directories in front of the
-        // environment would let a host tool shadow the one the target asked to
-        // run beside — so a runner that names no `PATH` gives its targets only
+        // included. Under a runner, the driver does not add its own search
+        // path: a host tool could then shadow the one from the runner's
+        // environment. So a runner that names no `PATH` gives its targets only
         // their declared tools.
         r#"{"version": 1, "fingerprint": "fp-1", "runner": "wrap",
  "config": {"env": {"PATH": "/usr/local/bin:/usr/bin:/bin"}}}"#,
@@ -138,10 +136,9 @@ target(
     Ok(())
 }
 
-/// The whole cache-correctness argument in one test. The consumer keys on the
-/// runner target's hashout, so changing what the runner *provides* — here, the
-/// environment it injects — must produce a different result rather than
-/// serving the one built under the old environment.
+/// The consumer keys on the runner target's hashout. So a change to what the
+/// runner *provides*, here the environment it injects, must produce a different
+/// result, not serve the one built under the old environment.
 #[tokio::test]
 async fn changing_the_runner_rekeys_its_consumers() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -165,9 +162,9 @@ target(
     let before = common::artifact_string(&*ws.run("//xr:consumer").await?);
     assert!(before.contains("one"), "got {before:?}");
 
-    // A second engine over the same on-disk cache — what the next `heph`
-    // invocation sees. Without it the spec is memoized and the rewritten BUILD
-    // file is never read.
+    // A second engine over the same on-disk cache, as the next `heph`
+    // invocation would have. Without it the spec is memoized and the rewritten
+    // BUILD file is never read.
     let mut second = runner_target(
         "runner",
         r#"{"version": 1, "fingerprint": "fp-2", "runner": "wrap",
@@ -189,8 +186,8 @@ target(
         )
         .await?;
     let after = common::artifact_string(&result);
-    // Free the riding cache read before the workspace drops, in the order
-    // `heph run`'s own locals unwind.
+    // Release the cache read lock before the workspace drops, in the order
+    // `heph run` drops its own locals.
     drop(result);
     drop(rs);
     assert!(
@@ -236,8 +233,8 @@ target(
 }
 
 /// The fingerprint is what makes a runner's hashout move when its environment
-/// changes. A runner that omits it is a cache-poisoning foot-gun, so it is
-/// refused rather than defaulted.
+/// changes. Without it, a changed environment would serve old outputs, so a
+/// runner that omits it is refused and gets no default.
 #[tokio::test]
 async fn a_runner_without_a_fingerprint_is_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -335,7 +332,7 @@ target(name = "{name}-user", driver = "bash", run = "true", runner = "//xr:{name
 }
 
 /// A runner target that produces something other than a single `runner.json`
-/// must say so by address, not be guessed past.
+/// fails with an error that names its address.
 #[tokio::test]
 async fn a_runner_target_producing_no_runner_json_is_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -442,10 +439,10 @@ target(
 }
 
 /// A runner's config is its whole output, so the consumer's key covers all of
-/// it (K1): an edit to the config alone, the fingerprint kept, reruns the
-/// consumer. `changing_the_runner_rekeys_its_consumers` moves the fingerprint
-/// too, so it cannot tell the two apart. An unchanged runner keeps the
-/// consumer cached, so the rerun is the edit's.
+/// it: an edit to the config alone, the fingerprint kept, reruns the consumer.
+/// `changing_the_runner_rekeys_its_consumers` moves the fingerprint too, so it
+/// cannot tell the two apart. An unchanged runner keeps the consumer cached, so
+/// the edit is what causes the rerun.
 #[tokio::test]
 async fn runner_config_change_reruns() -> anyhow::Result<()> {
     let ws = Workspace::new();

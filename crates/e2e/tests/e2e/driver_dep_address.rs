@@ -1,8 +1,8 @@
 //! Guard: no first-party driver keys a target on the address of a dep
 //! (`docs/CACHE_KEYS.md`).
 //!
-//! The key's records bind which content fills which place, and nothing makes a
-//! driver keep an address out of its own def hash: one that hashes its spec
+//! The key's records bind which content fills which place. Nothing makes a
+//! driver keep an address out of its own def hash: a driver that hashes its spec
 //! works, passes its tests, and rebuilds whenever a producer is renamed. So
 //! every registered driver has a row in [`rows`], a target of it with deps, or
 //! one in [`NO_DEPS`]. The list of drivers is what the plugins register, so a
@@ -43,9 +43,9 @@
 //! - It never runs a driver. One whose result depends on a dep's address or
 //!   package, while its input does not ask for the source map, passes here and
 //!   serves the old address after a rename.
-//! - `same_place` is asserted, not proven: that the run cannot see the order of
-//!   two deps is the row's word. A driver that shows its run an unsorted list
-//!   passes, and serves the old order after a swap.
+//! - `same_place` is asserted, not proven: the row says that the run cannot see
+//!   the order of two deps, and nothing checks it. A driver that shows its run
+//!   an unsorted list passes, and serves the old order after a swap.
 //! - `credentials` and `scratch` name targets that no key holds. The options
 //!   are listed as taking no dep, and nothing here checks that.
 
@@ -1125,7 +1125,7 @@ async fn one_reference_in_two_places_is_keyed_in_both() -> anyhow::Result<()> {
         assert_eq!(of_first.0, of_second.0, "{driver}: the def hashes");
         assert_ne!(of_first.1, of_second.1, "{driver}: the keys");
 
-        // The names sort the other way around now.
+        // These names sort in the opposite order.
         let renamed = |i| format!("//d:{}{i}", if i == 0 { "z" } else { "a" });
         let after = bench.keys(&first, Box::new(renamed)).await?;
         assert_eq!(after, of_first, "{driver}: renamed");

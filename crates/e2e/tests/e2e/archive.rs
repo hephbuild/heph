@@ -385,9 +385,9 @@ target(
     Ok(())
 }
 
-/// The same deps packed in two fresh workspaces (fresh caches, producers run
-/// again at different times) give byte-identical archives with the same
-/// output hash: nothing about the run reaches the bytes.
+/// The same deps packed in two fresh workspaces give byte-identical archives with
+/// the same output hash. The caches are fresh and the producers run again at a
+/// different time, so nothing about the run reaches the bytes.
 #[tokio::test]
 async fn create_is_reproducible_across_workspaces() -> anyhow::Result<()> {
     let build = format!(
@@ -484,10 +484,10 @@ target(
     Ok(())
 }
 
-/// An `archive.extract` used directly as a tool is held to one file when the
-/// consumer runs: a one-file archive is a tool, a two-file one fails naming
-/// the extract, and a `[filter]` on the reference that leaves one file is a
-/// tool again — the count sees what staging places.
+/// An `archive.extract` used directly as a tool must hold one file when the
+/// consumer runs. A one-file archive is a tool, and a two-file one fails naming
+/// the extract. A `[filter]` on the reference that leaves one file makes it a
+/// tool again, because the count covers only what staging places.
 #[tokio::test]
 async fn an_extracted_directory_is_a_tool_when_it_holds_one_file() -> anyhow::Result<()> {
     let ws = workspace()?;
@@ -529,8 +529,8 @@ target(name = "two", driver = "archive.extract", src = ":pack2")
 }
 
 /// With `support_files`, `include`'s files are the output, so the extract is
-/// a tool on its own, and the support files are staged beside it in the tool
-/// tree (`$HEPH_TOOLS_DIR/<pkg>/<out>/…`) — the layout of a protoc release,
+/// a tool on its own. The support files are staged beside it in the tool tree
+/// (`$HEPH_TOOLS_DIR/<pkg>/<out>/…`). A protoc release has this layout:
 /// `bin/protoc` and `include/`. A cache hit serves the same artifacts. With
 /// no `include`, or a file both lists match, it fails, naming why.
 #[tokio::test]
@@ -628,11 +628,15 @@ target(
     Ok(())
 }
 
-/// The cases `support_files` has to get right on a real release tree: a
-/// top-level directory stripped first (protoc's layout, matched after
-/// `strip_components`), a support file beside the output in the same
-/// directory, a symlink inside one artifact (kept), and a symlink from
-/// either artifact into the other (refused by the packer, naming the link).
+/// The cases `support_files` has to get right on a real release tree:
+///
+/// - a top-level directory stripped first (protoc's layout, matched after
+///   `strip_components`);
+/// - a support file beside the output in the same directory;
+/// - a symlink inside one artifact, which is kept;
+/// - a symlink from either artifact into the other, which the packer refuses,
+///   naming the link.
+///
 /// A plain dependent gets the output in `$SRC` and the support files on disk.
 #[tokio::test]
 async fn support_files_divide_a_stripped_tree_and_refuse_links_across_it() -> anyhow::Result<()> {

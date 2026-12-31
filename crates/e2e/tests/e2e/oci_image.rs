@@ -8,16 +8,17 @@
 
 //! End-to-end coverage for `oci.layer` + `oci.image`, through the real engine.
 //!
-//! **Nothing here is gated on docker being installed, and that is the point.**
-//! These drivers spawn no process, open no socket and read no host binary — a
-//! test that needed a daemon would be testing something else. The `docker_build`
-//! suite next door (`oci_docker.rs`) is where a real daemon is required.
+//! **No test here needs docker, on purpose.** These drivers spawn no process,
+//! open no socket and read no host binary. The tests of `docker_build`, which
+//! need a real daemon, are in `oci_docker.rs`.
 //!
-//! What only the engine can prove, and so lives here rather than in the
-//! plugin's unit tests: that the layer tar really reaches the image target as a
-//! collected artifact, that an unchanged input is a cache hit, that changing
-//! *only* a config attribute re-keys, and that the layout the driver wrote
-//! reads back as an image.
+//! These tests are here, and not in the plugin's unit tests, because only the
+//! engine can prove these facts:
+//!
+//! - the layer tar reaches the image target as a collected artifact;
+//! - an unchanged input is a cache hit;
+//! - changing *only* a config attribute changes the key;
+//! - the layout that the driver wrote reads back as an image.
 
 use hplugin_oci::pluginoci;
 use htestkit::WorkspaceBuilder;
@@ -82,9 +83,9 @@ fn layout_blobs(bytes: &[u8]) -> HashMap<String, Vec<u8>> {
     out
 }
 
-/// Follow the layout's `index.json` to the one image manifest inside it. The
-/// entry point is wrapped in a nested, `ref.name`-annotated index (what buildx's
-/// `oci-layout://` needs), so this hops twice.
+/// Follow the layout's `index.json` to the one image manifest inside it. It
+/// points at a nested index annotated with `ref.name`, which buildx's
+/// `oci-layout://` needs, so this follows two references.
 fn manifest_of(bytes: &[u8]) -> serde_json::Value {
     let blobs = layout_blobs(bytes);
     let mut ar = tar::Archive::new(std::io::Cursor::new(bytes.to_vec()));
@@ -163,8 +164,8 @@ target(
 "#;
 
 /// `oci.image`'s own `entrypoint = [...]` is that driver's config, not the
-/// engine's entrypoint attribute: the def is not an entrypoint, keeps its
-/// cache, and the image builds as before, reproducibly.
+/// engine's entrypoint attribute. The def is not an entrypoint and keeps its
+/// cache, and the image builds reproducibly.
 #[tokio::test]
 async fn oci_image_entrypoint_unaffected() -> anyhow::Result<()> {
     let ws = workspace();
@@ -182,8 +183,8 @@ async fn oci_image_entrypoint_unaffected() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The whole path, with no docker anywhere: two layers assembled into an image
-/// whose layout reads back with the config the BUILD file asked for.
+/// The whole path, without docker: two layers are assembled into an image, and
+/// its layout reads back with the config of the BUILD file.
 #[tokio::test]
 async fn test_an_image_is_assembled_from_layers_without_docker() -> anyhow::Result<()> {
     let ws = workspace();
@@ -221,9 +222,9 @@ async fn test_an_image_is_assembled_from_layers_without_docker() -> anyhow::Resu
         "a wall clock in the config would re-digest the image on every build"
     );
 
-    // Each diff_id is the digest of the *inflated* blob. A runtime checks
-    // exactly this on unpack, so a compressed digest here is an image that
-    // pushes and then fails to start.
+    // Each diff_id is the digest of the *inflated* blob. A runtime checks this
+    // on unpack, so an image with a compressed digest here pushes and then
+    // fails to start.
     let diff_ids = config["rootfs"]["diff_ids"].as_array().expect("diff_ids");
     let blobs = layout_blobs(&bytes);
     let inflated_digests: Vec<serde_json::Value> = layers
@@ -251,7 +252,7 @@ async fn test_an_image_is_assembled_from_layers_without_docker() -> anyhow::Resu
     Ok(())
 }
 
-/// `compress = False` files the tar as it is, under the uncompressed media
+/// `compress = False` stores the tar as it is, under the uncompressed media
 /// type, and its diff_id is then the blob's own digest.
 #[tokio::test]
 async fn test_an_uncompressed_layer_keeps_the_tar_media_type() -> anyhow::Result<()> {
@@ -285,12 +286,13 @@ target(name = "img", driver = "oci.image", layers = [":etc"], platforms = ["linu
     Ok(())
 }
 
-/// The reported bug: a target that is not an `oci.layer` was filed into the
-/// image as a layer blob, as it was, under a tar media type. The build and the
-/// push both succeeded; Cloud Run refused it at deploy with "Container import
-/// failed". Through `layers` and through `layers_by_platform` (with a bare
-/// string, which is one address), the image must fail, name the dep and say
-/// what to wrap it in.
+/// A dep that is not an `oci.layer` fails the image, and the error names the dep
+/// and says what to wrap it in. This holds through `layers` and through
+/// `layers_by_platform` (with a bare string, which is one address).
+///
+/// Without this, the dep's bytes become a layer blob under a tar media type.
+/// The build and the push both succeed, and Cloud Run refuses the image at
+/// deploy with "Container import failed".
 #[tokio::test]
 async fn test_a_non_layer_dep_is_refused_by_name() {
     let ws = workspace();
@@ -338,8 +340,9 @@ target(
     }
 }
 
-/// A layer's own `srcs` entry that the member of a group beside it also hands
-/// down in its `transitive` is the layer's: a mistake in it is the layer's.
+/// The same dep can be in a layer's own `srcs` and in the `transitive` of a
+/// member of a group beside it. It then counts as the layer's own, so an error
+/// about it blames the layer.
 #[tokio::test]
 async fn an_own_src_a_group_member_also_hands_down_is_the_layers() {
     let ws = workspace();
@@ -388,9 +391,9 @@ fn write_rootfs_tar(ws: &htestkit::Workspace) -> Vec<u8> {
     bytes
 }
 
-/// `oci.layer(tar = ...)` adopts a prebuilt tar as the layer: the image's
-/// layer inflates to exactly the tar's bytes — names, modes, owners and times
-/// as its producer wrote them — and its diff_id is their digest.
+/// `oci.layer(tar = ...)` adopts a prebuilt tar as the layer. The image's layer
+/// inflates to exactly the tar's bytes, with the names, modes, owners and times
+/// that its producer wrote. Its diff_id is the digest of those bytes.
 #[tokio::test]
 async fn test_a_prebuilt_tar_is_adopted_as_the_layer() -> anyhow::Result<()> {
     let ws = workspace();
@@ -435,7 +438,7 @@ target(name = "img", driver = "oci.image", layers = [":rootfs"], platforms = ["l
     Ok(())
 }
 
-/// `tar =` with `compress = False` files the tar's own bytes as the blob,
+/// `tar =` with `compress = False` stores the tar's own bytes as the blob,
 /// under the uncompressed media type, and its diff_id is the blob's digest.
 #[tokio::test]
 async fn test_an_uncompressed_adopted_tar_is_the_blob() -> anyhow::Result<()> {
@@ -539,10 +542,9 @@ target(name = "img", driver = "oci.image", layers = [glob("rootfs.tar")], platfo
     assert!(!err.contains("srcs = ["), "not the srcs wrap: {err}");
 }
 
-/// A `group` re-exporting one layer is that layer: the descriptor and the blob
-/// travel through it together. A group of two layers is refused rather than
-/// one of them picked, since `layers` order is the stacking order and a group
-/// has none to offer.
+/// A `group` of one layer is that layer: the descriptor and the blob pass
+/// through it together. A group of two layers is refused. The order of `layers`
+/// is the stacking order, and a group has no order.
 #[tokio::test]
 async fn test_a_group_of_one_layer_is_a_layer_and_of_two_is_refused() -> anyhow::Result<()> {
     let ws = workspace();
@@ -583,9 +585,9 @@ target(name = "img_two", driver = "oci.image", layers = [":two"], platforms = ["
     Ok(())
 }
 
-/// One image mixing a gzipped and an uncompressed layer: each keeps its own
-/// media type, and the diff_ids follow the layers in order — the inflated
-/// tar's digest for the gzipped one, the blob's own for the plain one.
+/// In an image with a gzipped and an uncompressed layer, each keeps its own
+/// media type. The diff_ids are in the order of the layers: the inflated tar's
+/// digest for the gzipped one, the blob's own for the plain one.
 #[tokio::test]
 async fn test_one_image_mixes_compressed_and_plain_layers() -> anyhow::Result<()> {
     use std::io::Read as _;
@@ -638,9 +640,8 @@ target(name = "img", driver = "oci.image", layers = [":gz", ":plain"], platforms
     Ok(())
 }
 
-/// Same inputs, same bytes. This is the claim the rule is built on, and the one
-/// that a wall clock, a map iteration order or a `read_dir` order would break —
-/// none of which a single run can catch.
+/// The same inputs give the same bytes. A wall clock, a map iteration order or a
+/// `read_dir` order would break this, and a single run cannot catch any of them.
 #[tokio::test]
 async fn test_the_same_inputs_produce_the_same_image() -> anyhow::Result<()> {
     let first = {
@@ -664,9 +665,9 @@ async fn test_the_same_inputs_produce_the_same_image() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Two layers that trade contents make another image, although the image's own
-/// declaration does not change and the set of its inputs' contents is the same:
-/// the key holds which layer is at which position.
+/// Two layers that trade contents make another image, because the key holds
+/// which layer is at which position. The image's own declaration does not
+/// change, and the set of its inputs' contents is the same.
 #[tokio::test]
 async fn test_layers_trading_contents_rebuild_the_image() -> anyhow::Result<()> {
     let diff_ids = |bytes: &[u8]| config_of(bytes)["rootfs"]["diff_ids"].clone();
@@ -710,11 +711,10 @@ async fn test_layers_trading_contents_rebuild_the_image() -> anyhow::Result<()> 
 
 /// A config attribute changes the image even though it touches no input file.
 ///
-/// Paired with the reproducibility test above, this is what pins the def hash
-/// from both sides: identical attributes must give identical bytes, and a
-/// changed attribute must give different ones. (That `env` reaches the *key* is
-/// asserted directly in `plugin-oci`'s def-hash test; here the two workspaces
-/// are independent, so a shared cache entry could not hide the difference.)
+/// The reproducibility test above covers the other side: identical attributes
+/// give identical bytes. The two workspaces here are independent, so a shared
+/// cache entry cannot hide a difference. The def-hash test of `plugin-oci`
+/// asserts that `env` reaches the *key*.
 #[tokio::test]
 async fn test_an_env_var_changes_the_image() -> anyhow::Result<()> {
     let image_with = |env: &str| {
@@ -741,13 +741,12 @@ async fn test_an_env_var_changes_the_image() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An image built on another image: the base's layer sits underneath, and its
-/// config is inherited rather than replaced.
+/// An image built on another image has the base's layer underneath, and inherits
+/// the base's config.
 ///
-/// Dropping a base's `PATH` is the easiest way to ship an image that starts and
-/// then cannot find its own entrypoint, so the inheritance is asserted through
-/// the real thing — a layout written by one target and read by the next — not
-/// only against a hand-built config map.
+/// An image that loses its base's `PATH` starts and then cannot find its own
+/// entrypoint. So this checks the inheritance on a layout that one target writes
+/// and the next one reads, and not only on a hand-built config map.
 #[tokio::test]
 async fn test_an_image_inherits_its_base() -> anyhow::Result<()> {
     let ws = workspace();
@@ -813,8 +812,8 @@ target(
     Ok(())
 }
 
-/// Two platforms sharing a layer store one blob, not two. buildx cannot do this
-/// at all — it builds each platform separately — so it is worth freezing.
+/// Two platforms that share a layer store one blob, not two. buildx cannot do
+/// this, because it builds each platform separately.
 #[tokio::test]
 async fn test_platforms_share_one_blob_for_a_shared_layer() -> anyhow::Result<()> {
     let ws = workspace();
@@ -873,9 +872,9 @@ target(
 /// the OCI layout plus a `manifest.json` naming the config and layers by their
 /// blob paths.
 ///
-/// Not gated on docker, deliberately — the archive's *shape* is what this
-/// driver owns, and gating it would leave the docker-format path covered only
-/// by a suite that skips on most machines.
+/// This test does not need docker, on purpose: the driver decides only the
+/// *shape* of the archive. A test that needs docker is skipped on most machines,
+/// which would leave the docker format untested there.
 #[tokio::test]
 async fn test_the_docker_format_archive_has_a_manifest_json() -> anyhow::Result<()> {
     let ws = workspace();
@@ -928,10 +927,9 @@ target(
     Ok(())
 }
 
-/// A layer whose `strip` matched nothing is the failure this rule is most
-/// likely to produce and least likely to be noticed: the image builds, pushes
-/// and starts, and dies when something execs the binary that is not there. It
-/// has to fail the build, naming what the sources did produce.
+/// A layer whose `strip` matches nothing fails the build, and the error names
+/// what the sources did produce. Without this, the image builds, pushes and
+/// starts, and fails only when something runs the binary that is not there.
 #[tokio::test]
 async fn test_an_empty_layer_fails_and_names_what_was_produced() {
     let ws = workspace();
@@ -962,9 +960,9 @@ target(
     );
 }
 
-/// `platforms` has no default on purpose: it is a label written into the config
-/// and nothing checks it against the layers, so a host-derived default would
-/// ship an amd64 binary in an arm64 image on one machine and not the other.
+/// `platforms` has no default on purpose. It is a label written into the config,
+/// and nothing checks it against the layers. A default taken from the host would
+/// ship an amd64 binary in an arm64 image on one machine and not on another.
 #[tokio::test]
 async fn test_platforms_is_required() {
     let ws = workspace();
@@ -986,9 +984,9 @@ target(name = "img", driver = "oci.image", layers = [":etc"])
     assert!(err.contains("`platforms` is required"), "got: {err}");
 }
 
-/// The digest group is a real output a downstream target can read without
-/// unpacking the archive — parity with `docker_build`, whose consumers rely on
-/// it.
+/// The digest group is a real output that a downstream target can read without
+/// unpacking the archive. `docker_build` has the same group, and its consumers
+/// rely on it.
 #[tokio::test]
 async fn test_the_digest_group_is_consumable() -> anyhow::Result<()> {
     let ws = workspace();
@@ -1013,7 +1011,7 @@ target(
         "the digest group must carry a sha256 digest, got: {digest:?}"
     );
 
-    // …and it is the manifest the layout actually filed.
+    // It is the digest of the manifest in the layout.
     let r = ws.run("//app:img").await?;
     let bytes = htestkit::artifact_bytes(&r);
     let manifest_bytes = serde_json::to_vec(&manifest_of(&bytes)).expect("re-encode");
@@ -1029,16 +1027,15 @@ target(
 /// The image digest, frozen as a constant.
 ///
 /// CI runs this suite natively on `x86_64-unknown-linux-gnu`,
-/// `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`, so one shared
-/// constant turns those three jobs into the cross-platform reproducibility
-/// guarantee the rule's docs claim. Two runs on one machine cannot prove that:
-/// they share a filesystem, a umask and an architecture, which is exactly where
-/// the interesting divergences live.
+/// `aarch64-unknown-linux-gnu` and `aarch64-apple-darwin`. One shared constant
+/// makes those three jobs prove that the image is the same on every platform,
+/// as the rule's docs promise. Two runs on one machine cannot prove that,
+/// because they share a filesystem, a umask and an architecture.
 ///
 /// If this changes, the emitted bytes changed. That is either a bug or a
-/// deliberate format change — and a deliberate one needs `OCI_IMAGE_FORMAT_VERSION`
-/// (or `OCI_LAYER_FORMAT_VERSION`) bumped in the same commit, or every cached
-/// image in every workspace keeps its old key with new meaning.
+/// deliberate format change. A deliberate one must bump
+/// `OCI_IMAGE_FORMAT_VERSION` (or `OCI_LAYER_FORMAT_VERSION`) in the same commit.
+/// Otherwise every cached image keeps its old key with a new meaning.
 #[tokio::test]
 async fn test_the_image_digest_is_the_same_on_every_supported_target() -> anyhow::Result<()> {
     let ws = workspace();
@@ -1062,14 +1059,13 @@ async fn test_the_image_digest_is_the_same_on_every_supported_target() -> anyhow
 
 /// `oci.index` groups images built *separately* into one multi-platform image.
 ///
-/// This is the shape `docker_build` cannot express on its own: one buildx
-/// invocation means one Dockerfile for every platform, so platforms needing
-/// genuinely different recipes have nowhere to put the difference. Here each
-/// platform is its own target with its own layers, and the index makes them one
-/// image from the repo's point of view.
+/// `docker_build` cannot do this on its own: one buildx invocation has one
+/// Dockerfile for every platform, so platforms cannot have different recipes.
+/// Here each platform is its own target with its own layers, and the index
+/// makes them one image.
 ///
-/// Built out of `oci.image` rather than `docker_build` so it needs no daemon —
-/// the grouping is the same either way, and the driver takes any layout.
+/// The test uses `oci.image` and not `docker_build`, so it needs no daemon. The
+/// driver takes any layout, so the grouping is the same for both.
 #[tokio::test]
 async fn test_an_index_groups_separately_built_images() -> anyhow::Result<()> {
     let ws = workspace();
@@ -1106,8 +1102,8 @@ target(name = "img", driver = "oci.index", images = [":amd64", ":arm64"])
     let r = ws.run("//app:img").await?;
     let bytes = htestkit::artifact_bytes(&r);
 
-    // The entry point is a manifest *list* naming both platforms — not the
-    // single manifest each input held.
+    // The entry point is a manifest *list* that names both platforms, not the
+    // single manifest of each input.
     let blobs = layout_blobs(&bytes);
     let mut ar = tar::Archive::new(std::io::Cursor::new(bytes.clone()));
     let mut index = None;
@@ -1120,8 +1116,8 @@ target(name = "img", driver = "oci.index", images = [":amd64", ":arm64"])
             index = Some(serde_json::from_slice::<serde_json::Value>(&buf).expect("index"));
         }
     }
-    // `write_layout_*` wraps a multi-image set in a nested, ref.name-annotated
-    // index so buildx can resolve it; the list is one hop in.
+    // `write_layout_*` puts a multi-image set in a nested index annotated with
+    // `ref.name`, so that buildx can resolve it. The list is that nested index.
     let outer = index.expect("index.json");
     let inner_digest = outer["manifests"][0]["digest"]
         .as_str()
@@ -1144,8 +1140,8 @@ target(name = "img", driver = "oci.index", images = [":amd64", ":arm64"])
     seen.sort();
     assert_eq!(seen, vec!["linux/amd64", "linux/arm64"]);
 
-    // Each entry still points at the image its own target built, config and all
-    // — nothing was rebuilt or merged.
+    // Each entry still points at the image that its own target built, with its
+    // config. Nothing was rebuilt or merged.
     for m in manifests {
         let manifest: serde_json::Value = serde_json::from_slice(
             blobs
@@ -1173,8 +1169,8 @@ target(name = "img", driver = "oci.index", images = [":amd64", ":arm64"])
     Ok(())
 }
 
-/// Two images claiming one platform would silently shadow each other, and which
-/// one shipped would depend on the order `images` happens to be written in.
+/// Two images for one platform are refused. Otherwise one would silently hide
+/// the other, and the order of `images` would decide which one ships.
 #[tokio::test]
 async fn test_two_images_for_one_platform_is_an_error() {
     let ws = workspace();
@@ -1249,9 +1245,9 @@ target(
     Ok(())
 }
 
-/// A `glob()` dep produces one artifact per matched file. Every one of them
-/// must land in the layer at its own path, once — whether `srcs` is the bare
-/// glob or a list holding it.
+/// A `glob()` dep produces one artifact per matched file. Each file must be in
+/// the layer once, at its own path, whether `srcs` is the bare glob or a list
+/// holding it.
 #[tokio::test]
 async fn test_a_glob_src_puts_each_file_at_its_own_path() -> anyhow::Result<()> {
     for srcs in [r#"glob("*.js")"#, r#"[glob("*.js")]"#] {

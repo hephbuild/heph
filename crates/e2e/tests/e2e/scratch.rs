@@ -6,14 +6,13 @@
 
 //! End-to-end coverage for the `scratch` declaration driver.
 //!
-//! These go through the real `Engine` — provider, BUILD-file evaluation, driver
-//! registry, `get_def` — rather than calling the driver directly, because what is
-//! being tested is the *wiring*: that `driver = "scratch"` resolves at all, that
-//! its config reaches the driver, and that a bad declaration fails where a BUILD
-//! author will see it.
+//! These tests go through the real `Engine` (provider, BUILD-file evaluation, driver
+//! registry, `get_def`) and do not call the driver directly, because they test the
+//! wiring. `driver = "scratch"` must resolve, its config must reach the driver, and
+//! a bad declaration must fail where a BUILD author sees it.
 //!
-//! The storage, mounting and locking a declaration eventually drives are not here;
-//! a declaration is inert on its own. See `docs/SCRATCH.md`.
+//! They also test what a consumer gets: mounts, locks, lineages, and snapshots in a
+//! remote cache. A declaration does nothing on its own. See `docs/SCRATCH.md`.
 
 use crate::common;
 
@@ -55,10 +54,9 @@ target(
     Ok(())
 }
 
-/// An unknown field is rejected rather than ignored. This is the guard that makes
-/// removing a declaration field safe: `platform` used to exist, and a workspace
-/// still setting it must be told so rather than silently getting a cache keyed
-/// differently than its author believes.
+/// An unknown field is rejected, not ignored. A workspace that sets a removed
+/// field, such as `platform`, must get an error. Otherwise its cache is silently
+/// keyed in another way than its author believes.
 #[tokio::test]
 async fn an_unknown_field_on_a_declaration_is_rejected() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -95,9 +93,8 @@ async fn a_declaration_produces_no_artifacts() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The whole point of declaring it as a target: two packages can each have a
-/// `gocache` without agreeing on a naming convention, because the addr is the
-/// identity.
+/// The addr is the identity of a scratch, so two packages can each have a
+/// `gocache` without agreeing on a naming convention.
 #[tokio::test]
 async fn two_packages_can_declare_the_same_name() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -118,10 +115,9 @@ async fn two_packages_can_declare_the_same_name() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A declaration without a `path` is the env-var-only form, not an incomplete
-/// one: the cache is announced through its variable and never placed in the tree.
-/// That is what lets a target whose output is a broad glob use one at all —
-/// nothing is in the tree for the glob to collect.
+/// A declaration without a `path` is complete: the cache is announced through its
+/// variable and never placed in the tree. A target whose output is a broad glob
+/// needs this form, because the glob then finds no cache in the tree.
 #[tokio::test]
 async fn a_declaration_without_a_path_is_env_var_only() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -135,8 +131,8 @@ async fn a_declaration_without_a_path_is_env_var_only() -> anyhow::Result<()> {
        run = ["echo \"$MYCACHE\" > o.txt"])"#,
     );
 
-    // The `**/*` glob would be rejected against a mounted scratch; with no mount
-    // there is nothing in the tree to collect.
+    // Collecting the `**/*` glob fails beside a mounted scratch. With no mount
+    // there is nothing in the tree to refuse.
     let out = common::artifact_string(&*ws.run("//app:a").await?);
     let path = out.trim();
     assert!(path.starts_with('/'), "the variable must be set: {path:?}");
@@ -172,8 +168,8 @@ async fn an_absolute_path_is_rejected_at_the_declaration() -> anyhow::Result<()>
     Ok(())
 }
 
-/// An unknown `access` is a typo, not a request for new behaviour. Saying what the
-/// two options *mean* is the difference between a one-line fix and a docs hunt.
+/// An unknown `access` is a typo. The error says what the two options mean, so the
+/// author can fix it without reading the docs.
 #[tokio::test]
 async fn an_unknown_access_names_the_valid_options() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -195,10 +191,9 @@ async fn an_unknown_access_names_the_valid_options() -> anyhow::Result<()> {
 // Referencing a scratch from a consuming target.
 // ---------------------------------------------------------------------------
 
-/// Read a target's def hash — the thing that must not move. Asserting on
-/// `hashout` instead would be a trap: a target whose key moved still produces
-/// identical bytes, so a hashout comparison passes while the cache misses on
-/// every run.
+/// Read a target's def hash, which must not move. Do not compare `hashout`
+/// instead: a target whose key moved still produces identical bytes, so that
+/// comparison passes while the cache misses on every run.
 async fn def_hash(engine: &Arc<heph::engine::Engine>, addr: &str) -> anyhow::Result<Vec<u8>> {
     let addr = heph::htaddr::parse_addr(addr)?;
     let def = Arc::clone(engine)
@@ -207,15 +202,12 @@ async fn def_hash(engine: &Arc<heph::engine::Engine>, addr: &str) -> anyhow::Res
     Ok(def.target_def.hash.clone())
 }
 
-/// The central property (`docs/SCRATCH.md`, "The contract"): **nothing about a scratch
-/// reaches a consumer's `hashin`**. Not the reference, and not the declaration.
+/// **Nothing about a scratch reaches a consumer's `hashin`**: not the reference,
+/// and not the declaration (`docs/SCRATCH.md`, "The contract").
 ///
-/// The tempting design is the opposite — fold the declaration in, so bumping
-/// `version` rebuilds everything using the cache. But a target's outputs are
-/// required to be identical whether its scratch is warm, cold, or absent, so a
-/// fresh slot changes nothing about them and the rebuild is pure waste. The
-/// `version` bump is the case that is easy to get wrong, so it is asserted
-/// separately below.
+/// A target's outputs must be identical whether its scratch is warm, cold or
+/// absent. So a fresh slot changes nothing about them, and a rebuild after a
+/// `version` bump would be wasted. That case has its own test below.
 #[tokio::test]
 async fn referencing_a_scratch_does_not_change_the_consumer_hash() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -232,9 +224,8 @@ target(name = "other", driver = "bash", run = "echo bye > $OUT", out = "o.txt")"
     );
 
     let engine = ws.reopen()?;
-    // Precondition: `def_hash` discriminates. Without this the assertion below
-    // would pass just as happily if it returned a constant, and a test that
-    // cannot fail proves nothing.
+    // Precondition: `def_hash` differs between different targets. If it returned
+    // a constant, the assertion below could not fail.
     assert_ne!(
         def_hash(&engine, "//app:bare").await?,
         def_hash(&engine, "//app:other").await?,
@@ -245,16 +236,16 @@ target(name = "other", driver = "bash", run = "echo bye > $OUT", out = "o.txt")"
         def_hash(&engine, "//app:with").await?,
         "a scratch reference must not change the consumer's def hash"
     );
-    // And end to end: it does not change what the target produces either.
+    // It does not change what the target produces either.
     let bare = ws.run("//app:bare").await?;
     let with = ws.run("//app:with").await?;
     assert_eq!(bare.artifacts[0].hashout()?, with.artifacts[0].hashout()?);
     Ok(())
 }
 
-/// Bumping a scratch's `version` yields a fresh, empty slot and must leave every
-/// consumer's cached result a hit — which is exactly what you want when the reason
-/// for bumping it is "the old cache had gone bad".
+/// Bumping a scratch's `version` gives a fresh, empty slot, and every consumer's
+/// cached result must stay a hit. An author bumps it because the old cache went
+/// bad, which says nothing about the results.
 #[tokio::test]
 async fn bumping_a_scratch_version_does_not_invalidate_consumers() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -271,15 +262,14 @@ async fn bumping_a_scratch_version_does_not_invalidate_consumers() -> anyhow::Re
     let first_def_hash = def_hash(&first_engine, "//app:a").await?;
     let first = ws.run("//app:a").await?;
     let first_hash = first.artifacts[0].hashout()?;
-    // Released before the second engine opens — see the note in
-    // `a_scratch_carries_state_between_runs`.
+    // Released before the second engine opens. The comment in
+    // `a_scratch_carries_state_between_runs` says why.
     drop(first);
 
     ws.write_build_file("build", &decl("v2"));
-    // A second engine over the same on-disk cache — what the next `heph`
-    // invocation sees. Needed because a spec is memoized per engine, so rewriting
-    // the BUILD file and re-running through the same one would replay the old
-    // declaration and prove nothing.
+    // A second engine over the same on-disk cache, as the next `heph` invocation
+    // has. A spec is memoized per engine, so the first engine would use the old
+    // declaration again and the test would prove nothing.
     let engine = ws.reopen()?;
     let addr = heph::htaddr::parse_addr("//app:a")?;
     let second = engine
@@ -291,9 +281,7 @@ async fn bumping_a_scratch_version_does_not_invalidate_consumers() -> anyhow::Re
             &ResultOptions::default(),
         )
         .await?;
-    // The load-bearing assertion: the consumer's *key* is untouched, so its
-    // cached result is still a hit. A `version` bump gives a fresh empty slot and
-    // rebuilds nothing.
+    // The consumer's key is unchanged, so its cached result is still a hit.
     assert_eq!(
         first_def_hash,
         def_hash(&engine, "//app:a").await?,
@@ -303,10 +291,10 @@ async fn bumping_a_scratch_version_does_not_invalidate_consumers() -> anyhow::Re
     Ok(())
 }
 
-/// Pointing `scratch` at something that is not a scratch target is a BUILD-file
-/// mistake that would otherwise show up much later as a mount doing nothing. Both
-/// ends belong in the message: the author is reading the consumer, and the problem
-/// is the thing it named.
+/// Pointing `scratch` at a target that is not a scratch is a BUILD-file mistake.
+/// Without an error it shows up much later, as a mount that does nothing. The
+/// message names both targets: the author reads the consumer, and the problem is
+/// the target it names.
 #[tokio::test]
 async fn referencing_a_non_scratch_target_names_both_ends() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -354,8 +342,9 @@ target(name = "b", driver = "scratch", path = "cb", env = "GOCACHE")"#,
     Ok(())
 }
 
-/// One cache mounted inside another means whatever writes the outer also writes
-/// the inner — two caches over one set of bytes, with policies that disagree.
+/// With one cache mounted inside another, whatever writes the outer one also
+/// writes the inner one. Two caches with different policies then hold the same
+/// bytes.
 #[tokio::test]
 async fn overlapping_mounts_are_an_error() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -379,7 +368,7 @@ target(name = "inner", driver = "scratch", path = ".cache/go")"#,
 }
 
 /// Referencing the same scratch twice mounts one directory twice and sets one
-/// variable twice. Quietly collapsing it would hide a BUILD-file mistake.
+/// variable twice. Merging the two silently would hide a BUILD-file mistake.
 #[tokio::test]
 async fn referencing_one_scratch_twice_is_an_error() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -398,8 +387,8 @@ async fn referencing_one_scratch_twice_is_an_error() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Many targets sharing one declaration is the whole point, and it must resolve
-/// without any of them configuring anything.
+/// Many targets can share one declaration, and none of them has to configure
+/// anything.
 #[tokio::test]
 async fn many_targets_can_share_one_declaration() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -420,14 +409,12 @@ target(name = "b", driver = "bash", run = "echo b > $OUT", out = "b.txt",
     Ok(())
 }
 
-/// Serialization is the reason `access` exists: two targets sharing one cache
-/// must not be inside it at the same time, or a tool that assumes sole ownership
-/// of its cache directory corrupts it. Nothing else in this file asserts it —
-/// every other test runs one target at a time, where a lock that was never taken
-/// looks identical to one that was.
+/// Two targets that share an `exclusive` cache must not use it at the same time.
+/// Otherwise a tool that assumes sole ownership of its cache directory corrupts
+/// it. Tests that run one target at a time cannot tell whether the lock was taken.
 ///
-/// Each target refuses to proceed if it finds the other's in-progress marker, so
-/// the assertion is on the targets' own observation rather than on timing.
+/// Each target stops if it finds the other's in-progress marker, so the assertion
+/// is on what the targets see, not on timing.
 #[tokio::test]
 async fn exclusive_targets_never_share_the_directory() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -436,9 +423,9 @@ async fn exclusive_targets_never_share_the_directory() -> anyhow::Result<()> {
         r#"target(name = "c", driver = "scratch", path = ".cache/x", env = "C",
        access = "exclusive")"#,
     );
-    // Claim, linger, release. `mkdir` is the atomic test-and-set every shell
-    // has: it fails if the directory is already there, so a target that finds
-    // the marker knows another one is inside the cache right now.
+    // Claim, wait, release. `mkdir` is an atomic test-and-set in every shell: it
+    // fails if the directory is already there. So a target that finds the marker
+    // knows that another one is using the cache at that moment.
     let t = |name: &str| {
         format!(
             r#"target(name = "{name}", driver = "bash", out = "o.txt", scratch = ["//build:c"],
@@ -467,10 +454,10 @@ async fn exclusive_targets_never_share_the_directory() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `shared` is the "trust the tool" escape hatch — Go's build cache is safe under
-/// concurrent use, and forcing those targets through one lock would serialize a
-/// whole build for nothing. Both must complete; the point is that neither is
-/// blocked, not that they overlap (asserting overlap would be a race).
+/// `shared` is for a tool whose cache is safe under concurrent use, such as Go's
+/// build cache. One lock for those targets would serialize a whole build for
+/// nothing. The test asserts only that both complete: asserting that they overlap
+/// would be a race.
 #[tokio::test]
 async fn shared_targets_are_not_serialized_against_each_other() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -495,14 +482,12 @@ async fn shared_targets_are_not_serialized_against_each_other() -> anyhow::Resul
 }
 
 // ---------------------------------------------------------------------------
-// Mounting: the point of the whole thing.
+// Mounting.
 // ---------------------------------------------------------------------------
 
-/// The feature, end to end: a target writes into its scratch, a later run with
-/// changed inputs (so it genuinely re-executes) reads back what the first wrote.
-///
-/// This is the property everything else exists to support — state carried between
-/// runs — and it is asserted through the real sandbox, symlink and env var.
+/// A target writes into its scratch. A later run with changed inputs, which
+/// executes again, reads back what the first wrote. The test goes through the
+/// real sandbox, symlink and env var.
 #[tokio::test]
 async fn a_scratch_carries_state_between_runs() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -523,17 +508,16 @@ async fn a_scratch_carries_state_between_runs() -> anyhow::Result<()> {
     ws.write_build_file("app", &build("first"));
     let first = ws.run("//app:a").await?;
     let first_out = common::artifact_string(&first).trim().to_string();
-    // Drop before reopening. An `EResult`'s artifacts hold a *riding read guard*
-    // on their addr's result lock, and the second engine takes the **write** lock
-    // on the same lock files to re-execute — so holding this across `reopen()`
-    // deadlocks the two engines against each other. (A second run that were a
-    // cache *hit* would only take a read lock and would not notice.) Same idiom
-    // as `engine_core.rs`.
+    // Drop before reopening. An `EResult`'s artifacts hold a read guard on their
+    // addr's result lock, and the second engine takes the write lock on the same
+    // lock files to execute again. Holding this across `reopen()` deadlocks the
+    // two engines. A second run that is a cache hit takes only a read lock, so it
+    // does not show the problem.
     drop(first);
     assert_eq!(first_out, "cold", "the first run must see an empty scratch");
 
-    // Change the target so the second run is a genuine miss, not a cache hit —
-    // a hit would never reach the sandbox and the test would prove nothing.
+    // Change the target so that the second run is a cache miss. A hit never
+    // reaches the sandbox, and the test would prove nothing.
     ws.write_build_file("app", &build("second"));
     let engine = ws.reopen()?;
     let addr = heph::htaddr::parse_addr("//app:a")?;
@@ -554,11 +538,10 @@ async fn a_scratch_carries_state_between_runs() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `max_size` was accepted on the declaration and enforced nowhere — an author
-/// could bound a cache, believe it bounded, and watch it grow without limit. The
-/// cap drops the lineage **whole** rather than trimming it: heph cannot tell
-/// which of a foreign tool's entries are hot, so evicting a guess would quietly
-/// degrade the cache while claiming to manage it.
+/// Without enforcement of `max_size`, a cache grows without limit while its author
+/// believes it is bounded. A lineage over the cap is dropped **whole**, not
+/// trimmed: heph cannot tell which of a tool's entries are in use, so evicting
+/// some of them would silently make the cache worse.
 #[tokio::test]
 async fn a_scratch_over_its_max_size_is_dropped_whole() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -606,9 +589,9 @@ async fn a_scratch_over_its_max_size_is_dropped_whole() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The cap must not fire on a cache that is merely non-empty — a cap that drops
-/// everything is indistinguishable from no cache at all, and would make the
-/// feature silently useless rather than loudly broken.
+/// The cap must not drop a cache that is under it. A cap that drops every
+/// non-empty cache has the same effect as no cache at all, and nothing reports
+/// it.
 #[tokio::test]
 async fn a_scratch_under_its_max_size_is_kept() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -651,10 +634,10 @@ async fn a_scratch_under_its_max_size_is_kept() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The declaration's `env` is what makes a reference sufficient: the consumer
-/// wires nothing, and the variable holds the canonical slot path — an absolute
-/// path outside the sandbox, not the in-sandbox mount. Tools bake absolute paths
-/// into their cache entries, so every consumer must see the same string.
+/// The declaration's `env` sets the variable, so a consumer needs only the
+/// reference. The variable holds the canonical slot path: an absolute path outside
+/// the sandbox, not the mount inside it. Tools write absolute paths into their
+/// cache entries, so every consumer must see the same string.
 #[tokio::test]
 async fn the_env_var_carries_the_canonical_path() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -682,8 +665,8 @@ async fn the_env_var_carries_the_canonical_path() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Two targets referencing one declaration must resolve to one directory —
-/// otherwise "sharing" is a word rather than a behaviour.
+/// Two targets that reference one declaration must resolve to one directory.
+/// Otherwise they do not share a cache.
 #[tokio::test]
 async fn two_targets_sharing_a_declaration_get_one_directory() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -706,12 +689,10 @@ target(name = "b", driver = "bash", out = "b.txt", scratch = ["//build:c"],
     Ok(())
 }
 
-/// Two declarations differing only in `version` are different caches — that is
-/// what makes `version` a bust handle rather than a label.
-/// heph contributes nothing to a slot's identity beyond the addr and `version`.
-/// Everything else on the declaration is policy about how a cache is *used*, not
-/// a statement about what is in it, so none of it may split the slot — otherwise
-/// changing where a cache mounts, or who may hold it, silently starts a new one.
+/// A slot's identity is the addr and `version`, and nothing else. Every other field
+/// of the declaration says how the cache is used, not what is in it, so none of
+/// them may split the slot. Otherwise a change to where a cache mounts, or to who
+/// may hold it, silently starts a new cache.
 #[tokio::test]
 async fn identity_is_the_addr_and_version_and_nothing_else() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -773,10 +754,9 @@ target(name = "b", driver = "bash", out = "o.txt", scratch = ["//build:v2"],
     Ok(())
 }
 
-/// A scratch mounting where an input already landed would let the target read
-/// cache contents where it believes it reads a declared dependency — bytes no
-/// `hashin` describes. That is the one way a scratch can cause a *wrong build*
-/// rather than a slow one, so it must fail rather than silently win.
+/// If a scratch mounted where an input already is, the target would read cache
+/// contents as if they were a declared dependency. No `hashin` describes those
+/// bytes, so the build would be wrong, not only slow. The run must fail.
 #[tokio::test]
 async fn a_scratch_cannot_mount_over_a_materialized_input() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -813,13 +793,12 @@ target(name = "a", driver = "bash", out = "o.txt",
 // Lineages: one cache per branch, with a fallback.
 // ---------------------------------------------------------------------------
 
-/// Switching branches must not hand the arriving branch the departing branch's
-/// cache state, and must not hand it back mutated. Each lineage keeps its own
-/// directory; a new one is *seeded* from its fallback, so a switch costs a copy
-/// rather than a rebuild.
+/// Each lineage keeps its own directory, so one branch never changes the cache of
+/// another. A new lineage is seeded with a copy of its fallback, so a switch to a
+/// new branch costs a copy, not a rebuild.
 ///
-/// The whole story in one test: build on `master`, switch to `feat`, and see
-/// `master`'s work — then confirm `feat`'s own writes never reached `master`.
+/// The test builds on `master`, switches to `feat` and sees `master`'s work. Then
+/// it checks that `feat`'s own writes never reached `master`.
 #[tokio::test]
 async fn a_branch_switch_seeds_from_the_fallback_and_writes_stay_put() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -841,7 +820,7 @@ async fn a_branch_switch_seeds_from_the_fallback_and_writes_stay_put() -> anyhow
             .result_addr(engine.new_state(), &addr, OutputMatcher::All, &opts)
             .await?;
         let out = common::artifact_string(&r).trim().to_string();
-        drop(r); // releases the riding read lock before the next engine opens
+        drop(r); // releases the result's read lock before the next engine opens
         Ok(out)
     };
 
@@ -851,12 +830,12 @@ async fn a_branch_switch_seeds_from_the_fallback_and_writes_stay_put() -> anyhow
         seed_on_fork: true,
     };
 
-    // On `master`: cold, then leaves "master" behind.
+    // On `master`: starts cold, and leaves "master" in the cache.
     ws.write_build_file("app", &build("master"));
     assert_eq!(run(&ws.reopen_scoped(on("master"))?).await?, "cold");
 
-    // Switch to `feat`. Its lineage is new, so it seeds from `master` — and sees
-    // what `master` left, rather than starting cold.
+    // Switch to `feat`. Its lineage is new, so it is seeded from `master` and sees
+    // what `master` left.
     ws.write_build_file("app", &build("feat"));
     assert_eq!(
         run(&ws.reopen_scoped(on("feat"))?).await?,
@@ -864,8 +843,8 @@ async fn a_branch_switch_seeds_from_the_fallback_and_writes_stay_put() -> anyhow
         "a new branch must seed from its fallback, not start cold"
     );
 
-    // Back on `master`: it must still see its own work, not the branch's. This is
-    // the isolation half — a branch cannot advance or corrupt what it forked from.
+    // Back on `master`: it must still see its own work, not the branch's. A branch
+    // cannot advance or corrupt the lineage it was seeded from.
     ws.write_build_file("app", &build("master2"));
     assert_eq!(
         run(&ws.reopen_scoped(on("master"))?).await?,
@@ -875,8 +854,8 @@ async fn a_branch_switch_seeds_from_the_fallback_and_writes_stay_put() -> anyhow
     Ok(())
 }
 
-/// With seeding off, a new lineage starts cold rather than paying a copy. The
-/// knob exists for a large slot on a filesystem with no reflink.
+/// With seeding off, a new lineage starts cold and costs no copy. The option is
+/// for a large slot on a filesystem with no reflink.
 #[tokio::test]
 async fn seed_on_fork_off_starts_a_new_branch_cold() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -918,10 +897,9 @@ async fn seed_on_fork_off_starts_a_new_branch_cold() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `--scratch=off` is the audit mode for the whole contract: a target's outputs
-/// must be identical whether its scratch is warm, cold or absent. With it, a
-/// declared cache is not merely empty — the entire path is skipped, so nothing
-/// resolves, locks, or mounts.
+/// `--no-scratch` audits the contract that a target's outputs are identical
+/// whether its scratch is warm or cold. The cache is still resolved, locked and
+/// mounted, but on an empty directory that only this process uses.
 #[tokio::test]
 async fn no_scratch_withholds_carried_over_state_not_the_directory() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -929,10 +907,9 @@ async fn no_scratch_withholds_carried_over_state_not_the_directory() -> anyhow::
         "build",
         r#"target(name = "c", driver = "scratch", path = ".cache/x", env = "C")"#,
     );
-    // Reports what it *found in* the cache — which is the only thing the audit
-    // withholds. Note `$C` is read unguarded: under the audit the variable is
-    // still set, so a target does not have to defend against its own cache
-    // vanishing.
+    // Reports what it found in the cache, which is the only thing the audit
+    // withholds. It reads `$C` without a check: the variable is still set under
+    // the audit, so a target does not have to handle a missing cache.
     ws.write_build_file(
         "app",
         r#"target(name = "a", driver = "bash", out = "o.txt", scratch = ["//build:c"],
@@ -960,46 +937,41 @@ async fn no_scratch_withholds_carried_over_state_not_the_directory() -> anyhow::
         Ok(out)
     };
 
-    // First run: nothing carried over yet, and it leaves a marker behind.
+    // First run: nothing is carried over yet, and it leaves a marker.
     assert_eq!(run(&ws.reopen()?, false, false).await?, "cold");
     // Second, forced: the marker is there, so state does carry between runs.
     assert_eq!(run(&ws.reopen()?, true, false).await?, "warm");
 
-    // The trap this test originally fell into, and the reason the implication
-    // now lives in the engine rather than at each call site: scratch never
-    // reaches `hashin`, so without a rebuild an audit run is a plain cache hit
-    // that replays the result built *with* a warm cache. It would pass by
-    // reading exactly the answer it is meant to re-derive.
+    // `no_scratch` alone must force a rebuild. Scratch never reaches `hashin`, so
+    // without a rebuild an audit run is a cache hit that returns the result built
+    // with a warm cache, and the audit always passes.
     //
-    // Asserted with `force: false` on purpose. Every command that runs targets
-    // — `run`, `inspect hashout`, `inspect outputs` — gets the rebuild from
-    // `no_scratch` alone, so none of them can produce a vacuous audit by
-    // forgetting to pair the two.
+    // `force: false` is on purpose. The engine makes `no_scratch` imply the
+    // rebuild, so no command that runs targets (`run`, `inspect hashout`,
+    // `inspect outputs`) can forget to set both.
     assert_eq!(
         run(&ws.reopen()?, false, true).await?,
         "cold",
         "`--no-scratch` must imply a rebuild without the caller asking for one"
     );
 
-    // The cache is still set up as normal — variable set, directory mounted —
-    // and only its *contents* are withheld. The target reads `$C` unguarded and
-    // still runs, which is the whole point of auditing the contract rather than
-    // the target's shell.
+    // The variable is still set and the directory still mounted; only the contents
+    // are withheld. The target reads `$C` without a check and still runs, so the
+    // audit tests the contract and not the target's shell code.
     assert_eq!(
         run(&ws.reopen()?, true, true).await?,
         "cold",
         "--no-scratch must withhold carried-over state, not the directory"
     );
 
-    // And it must not have disturbed the real lineage: the next ordinary run
-    // still finds what the first one left.
+    // The audit must not change the real lineage: the next ordinary run still
+    // finds what the first one left.
     assert_eq!(run(&ws.reopen()?, true, false).await?, "warm");
     Ok(())
 }
 
-/// The audit must not disturb the stored cache — not its contents, not its
-/// bookkeeping, not its existence. `--no-scratch` is a diagnostic, and a
-/// diagnostic that mutates what it inspects is not one.
+/// `--no-scratch` is a diagnostic, so it must not change the stored cache: not its
+/// contents, not its metadata, not its existence.
 #[tokio::test]
 async fn an_audit_leaves_the_stored_cache_untouched() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1023,7 +995,7 @@ async fn an_audit_leaves_the_stored_cache_untouched() -> anyhow::Result<()> {
     assert_eq!(before.trim(), "first");
     drop(engine);
 
-    // Audit, forced so it genuinely re-executes.
+    // Audit, forced so that it executes again.
     ws.write_build_file("app", &build("second"));
     let audit = ws.reopen()?;
     let addr = heph::htaddr::parse_addr("//app:a")?;
@@ -1041,8 +1013,8 @@ async fn an_audit_leaves_the_stored_cache_untouched() -> anyhow::Result<()> {
         .await?;
     drop(r);
 
-    // The stored head still holds what the *first* run wrote. The audit wrote
-    // "second" somewhere, and that somewhere was not here.
+    // The stored head still holds what the first run wrote. The audit wrote
+    // "second" into its own directory.
     assert_eq!(
         std::fs::read_to_string(head.join("marker"))?.trim(),
         "first",
@@ -1059,9 +1031,9 @@ fn engine_slots_empty(engine: &Arc<heph::engine::Engine>) -> anyhow::Result<bool
     Ok(engine.scratch_slots()?.is_empty())
 }
 
-/// The store describes itself, so it can be listed and reclaimed without reading
-/// a single BUILD file — the property that keeps a cache manageable after the
-/// target that made it is gone.
+/// The store describes itself, so heph can list and delete its slots without
+/// reading a BUILD file. Otherwise nobody could manage a cache after the target
+/// that made it is gone.
 #[tokio::test]
 async fn the_store_lists_and_reclaims_what_a_build_created() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1093,11 +1065,11 @@ async fn the_store_lists_and_reclaims_what_a_build_created() -> anyhow::Result<(
 }
 
 // ---------------------------------------------------------------------------
-// The remote lineage: publish here, pick it up cold there.
+// The remote lineage: one machine publishes, a cold one restores.
 // ---------------------------------------------------------------------------
 
 /// Build an engine rooted at `root` with one read+write remote cache and an
-/// explicit lineage policy — a stand-in for one CI runner.
+/// explicit lineage policy. It stands for one CI runner.
 fn remote_engine(
     root: &std::path::Path,
     remote_uri: &str,
@@ -1177,13 +1149,12 @@ async fn build(engine: &Arc<heph::engine::Engine>) -> anyhow::Result<String> {
     Ok(out)
 }
 
-/// The CI story end to end: one machine builds and publishes; a second machine,
-/// cold in every lineage, picks the snapshot up automatically and sees the first
-/// machine's work.
+/// One machine builds and publishes. A second machine, cold in every lineage,
+/// restores the snapshot automatically and sees the first machine's work.
 ///
-/// Publishing is explicit; picking up is not. That asymmetry is the design —
-/// a pull is read-only, cheap, and degrades to a cold build, so it is safe to do
-/// on its own. A push is none of those.
+/// A push is explicit and a pull is automatic. A pull is read-only and cheap, and
+/// one that fails is only a cold build, so it is safe without a command. A push is
+/// none of those.
 #[tokio::test]
 async fn a_published_snapshot_warms_a_cold_machine() -> anyhow::Result<()> {
     let remote = tempfile::tempdir()?;
@@ -1212,7 +1183,7 @@ async fn a_published_snapshot_warms_a_cold_machine() -> anyhow::Result<()> {
     assert_eq!(generation, 0, "a first publish starts the lineage at 0");
     assert!(bytes > 0);
 
-    // Machine two: a different root, nothing local at all.
+    // Machine two: a different root, with nothing local.
     let b = tempfile::tempdir()?;
     std::fs::create_dir_all(b.path().join("build"))?;
     std::fs::create_dir_all(b.path().join("app"))?;
@@ -1234,17 +1205,16 @@ async fn a_published_snapshot_warms_a_cold_machine() -> anyhow::Result<()> {
 /// A cache dropped for exceeding its cap must not be immediately re-pulled from
 /// the remote.
 ///
-/// The loop this prevents: `enforce_max_size` drops the oversized directory,
-/// `create_dir_all` recreates it empty, and a pull that ran next would see a
-/// cold lineage and fetch back the very snapshot just judged too big — so every
-/// run would drop, re-pull and drop again, paying the egress forever while
-/// reporting `pulled` and never once surfacing the drop the user needs to see.
+/// `enforce_max_size` drops the oversized directory, and `create_dir_all` creates
+/// it again, empty. A pull that ran next would see a cold lineage and fetch the
+/// same oversized snapshot. Every run would then drop it and download it again,
+/// and would report `pulled`, never the drop that the user needs to see.
 #[tokio::test]
 async fn a_cache_dropped_over_its_cap_is_not_re_pulled() -> anyhow::Result<()> {
     let remote = tempfile::tempdir()?;
     let uri = format!("file://{}", remote.path().display());
 
-    // Publish a snapshot comfortably over the cap we will impose.
+    // Publish a snapshot well over the cap that the second machine sets.
     let a = tempfile::tempdir()?;
     std::fs::create_dir_all(a.path().join("build"))?;
     std::fs::create_dir_all(a.path().join("app"))?;
@@ -1264,7 +1234,7 @@ async fn a_cache_dropped_over_its_cap_is_not_re_pulled() -> anyhow::Result<()> {
     drop(e1);
 
     // A second machine with a cap far below the published snapshot. Its first
-    // build pulls — nothing local yet, so nothing is over the cap.
+    // build pulls: nothing is local yet, so nothing is over the cap.
     let b = tempfile::tempdir()?;
     std::fs::create_dir_all(b.path().join("build"))?;
     std::fs::create_dir_all(b.path().join("app"))?;
@@ -1283,8 +1253,8 @@ async fn a_cache_dropped_over_its_cap_is_not_re_pulled() -> anyhow::Result<()> {
     );
     drop(e2);
 
-    // Now it is local and over the cap. The next build must drop it and start
-    // cold — not fetch the same oversized snapshot straight back.
+    // The cache is local and over the cap. The next build must drop it and start
+    // cold, and must not fetch the same oversized snapshot again.
     std::fs::write(b.path().join("app").join("BUILD"), remote_target("second"))?;
     let e3 = remote_engine(b.path(), &uri, "master", &[]);
     assert_eq!(
@@ -1295,8 +1265,8 @@ async fn a_cache_dropped_over_its_cap_is_not_re_pulled() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Generations advance at publish time and are `parent + 1` within a lineage, so
-/// a later publish wins — and republishing identical contents adds nothing.
+/// A publish gives the snapshot the generation `parent + 1` within its lineage, so
+/// a later publish wins. Publishing identical contents again adds nothing.
 #[tokio::test]
 async fn publishing_advances_the_lineage_and_skips_unchanged_contents() -> anyhow::Result<()> {
     let remote = tempfile::tempdir()?;
@@ -1317,8 +1287,8 @@ async fn publishing_advances_the_lineage_and_skips_unchanged_contents() -> anyho
         .await?;
     assert_eq!(g0, 0);
 
-    // Nothing changed on disk, so there is nothing to say. Publishing anyway
-    // would grow the chain with every no-op CI run.
+    // Nothing changed on disk, so there is nothing to publish. Otherwise every CI
+    // run that changes nothing would add a generation.
     let parent = heph::engine::scratch_remote::read_local_meta(&e.home, &slot, "master");
     let (g_same, bytes) = e
         .scratch_push(&e.new_state(), &slot, "master", &dir, parent.as_ref(), "r2")
@@ -1365,9 +1335,9 @@ fn files_ending(dir: &std::path::Path, suffix: &str) -> Vec<std::path::PathBuf> 
 /// A publish to several writable caches uploads the same archive to each.
 ///
 /// The archive is packed once, into a temp file, and streamed to every backend
-/// in turn: each upload has to start from the beginning of that file. One that
-/// did not would hand the second cache an empty (or truncated) blob under a key
-/// and meta that promise the whole archive.
+/// in turn. Each upload must start from the beginning of that file. Otherwise the
+/// second cache gets an empty or truncated blob under a key and meta that promise
+/// the whole archive.
 #[tokio::test]
 async fn a_publish_uploads_the_whole_archive_to_every_writable_cache() -> anyhow::Result<()> {
     let first = tempfile::tempdir()?;
@@ -1424,9 +1394,9 @@ async fn a_publish_uploads_the_whole_archive_to_every_writable_cache() -> anyhow
     Ok(())
 }
 
-/// Reads fall back across branches; writes never do. A PR job picks up `master`'s
-/// snapshot and publishes into its own lineage, leaving `master`'s head where it
-/// was — the isolation that makes this safe on untrusted CI.
+/// Reads fall back across branches; writes never do. A PR job restores `master`'s
+/// snapshot and publishes into its own lineage, and `master`'s head does not move.
+/// This isolation makes it safe on untrusted CI.
 #[tokio::test]
 async fn a_branch_reads_from_master_and_publishes_to_itself() -> anyhow::Result<()> {
     let remote = tempfile::tempdir()?;
@@ -1481,7 +1451,7 @@ async fn a_branch_reads_from_master_and_publishes_to_itself() -> anyhow::Result<
         "a PR publish must not advance master's lineage"
     );
 
-    // And the branch has a lineage of its own.
+    // The branch has a lineage of its own.
     let pr_head = ep
         .scratch_remote_head(&slot, "pr-1", &[])
         .await
@@ -1490,10 +1460,9 @@ async fn a_branch_reads_from_master_and_publishes_to_itself() -> anyhow::Result<
     Ok(())
 }
 
-/// `heph tool scratch head` is the "why did my branch start cold?" answer, and the
-/// question is only answerable if the trace shows the scopes that held *nothing*.
-/// Resolution itself stops at the first hit, so a trace that reported only the
-/// winner would be no better than the resolution it explains.
+/// `heph tool scratch head` answers "why did my branch start cold?", so its trace
+/// must also show the scopes that held nothing. Resolution stops at the first hit,
+/// so a trace of only the winner would explain nothing.
 #[tokio::test]
 async fn the_resolution_trace_reports_every_candidate_including_the_empty_ones()
 -> anyhow::Result<()> {
@@ -1508,7 +1477,7 @@ async fn the_resolution_trace_reports_every_candidate_including_the_empty_ones()
         Ok(d)
     };
 
-    // Only `master` ever publishes. `release` never does.
+    // Only `master` publishes. `release` never does.
     let m = mk()?;
     let em = remote_engine(m.path(), &uri, "master", &[]);
     build(&em).await?;
@@ -1537,12 +1506,11 @@ async fn the_resolution_trace_reports_every_candidate_including_the_empty_ones()
     );
     let winner = trace[2].1.as_ref().expect("master holds the snapshot");
     assert_eq!(winner.meta.scope, "master");
-    // The producer is the field that turns "it came from master" into "it came
-    // from *that* run", which is the whole point of recording it.
+    // The producer says which run on `master` published the snapshot.
     assert_eq!(winner.meta.producer, "ci-42");
 
-    // And the trace agrees with the resolution it explains — the first scope with
-    // anything is what a cold build here would restore.
+    // The trace agrees with the resolution it explains: a cold build here would
+    // restore the first scope that holds a snapshot.
     let resolved = em
         .scratch_remote_head(
             &slot,
@@ -1555,8 +1523,7 @@ async fn the_resolution_trace_reports_every_candidate_including_the_empty_ones()
     Ok(())
 }
 
-/// A remote that is unreachable is a cold build, never a failed one — the scratch
-/// contract in its most load-bearing form.
+/// An unreachable remote gives a cold build, never a failed one.
 #[tokio::test]
 async fn an_unreachable_remote_degrades_to_a_cold_build() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -1580,25 +1547,23 @@ async fn an_unreachable_remote_degrades_to_a_cold_build() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// What a broad glob beside a mounted scratch actually does.
+/// With a broad output glob beside a mounted scratch, the build runs and output
+/// collection fails with an error that names the mount.
 ///
-/// It used to be rejected at *parse* time, on the reasoning that the glob would
-/// sweep the cache into the artifact. A parse-time guard is not needed: the mount
-/// is a symlink to a directory, and output globs never descend one
-/// (hephbuild/heph#563) — the walk refuses it, naming the mount, before reading
-/// anything behind it. (Were it only matched, the packer would refuse it too: it
-/// is absolute, and points outside the artifact.)
+/// The parser does not need to reject the glob to keep the cache out of the
+/// artifact. The mount is a symlink to a directory, and output globs never descend
+/// one: the walk refuses it before it reads anything behind it. The packer would
+/// refuse the symlink too, because it is absolute and points outside the artifact.
 ///
-/// So this is the behaviour today: the build runs, and output collection fails
-/// naming the mount. **Still not right** — heph created that symlink, the author
-/// did not, so collection ought to skip it rather than hand the author an error
-/// about it. Fixing that means threading the mount paths into
-/// `collect_outputs`; until then this test pins what actually happens rather
-/// than what should.
+/// This is a known limitation. heph created that symlink, not the author, so
+/// collection should skip it and give no error. That needs the mount paths in
+/// `collect_outputs`, which does not get them.
 ///
-/// The overlap that is genuinely invalid is a mount landing on a materialized
-/// input — that destroys a real file, and is covered by
-/// `a_scratch_cannot_mount_over_a_materialized_input`.
+/// A mount on top of a materialized input is a different case, and really invalid:
+/// `a_scratch_cannot_mount_over_a_materialized_input` covers it.
+///
+/// Why output globs do not descend a symlink:
+/// https://github.com/hephbuild/heph/issues/563
 #[tokio::test]
 async fn a_broad_glob_beside_a_mount_fails_at_collection_not_the_parser() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1621,17 +1586,16 @@ async fn a_broad_glob_beside_a_mount_fails_at_collection_not_the_parser() -> any
         msg.contains("heph does not follow"),
         "the output glob refuses to descend the mount: {msg}"
     );
-    // And it names the mount, which is the part a person needs.
     assert!(msg.contains(".cache/x"), "must name the mount: {msg}");
     Ok(())
 }
 
-/// `pull` must work on a machine that has never built — warming exactly that
-/// machine is what it is for. Selecting from the local store instead of the graph
-/// made it a no-op in its only real use case.
+/// `pull` must work on a machine that has never built, because its purpose is to
+/// warm such a machine. If it selected slots from the local store and not from the
+/// graph, it would do nothing there.
 ///
-/// And a pull-warmed slot must still describe itself, or the store stops being
-/// listable and removable the moment it is populated any way but by building.
+/// A slot filled by a pull must also describe itself. Otherwise heph can list and
+/// remove only the slots that a build filled.
 #[tokio::test]
 async fn a_cold_machine_can_pull_what_it_has_never_built() -> anyhow::Result<()> {
     let remote = tempfile::tempdir()?;
@@ -1653,7 +1617,7 @@ async fn a_cold_machine_can_pull_what_it_has_never_built() -> anyhow::Result<()>
     e1.scratch_push(&e1.new_state(), &slot, "master", &dir, None, "run-1")
         .await?;
 
-    // Machine two has built nothing at all, so it has no slots to enumerate.
+    // Machine two has built nothing, so it has no slots to list.
     let b = tempfile::tempdir()?;
     std::fs::create_dir_all(b.path().join("build"))?;
     std::fs::write(b.path().join("build").join("BUILD"), REMOTE_DECL)?;
@@ -1663,8 +1627,8 @@ async fn a_cold_machine_can_pull_what_it_has_never_built() -> anyhow::Result<()>
         "precondition: the second machine is genuinely cold"
     );
 
-    // The head is discoverable without any local state — which is what makes a
-    // graph-driven `pull` possible.
+    // heph finds the head without any local state, so `pull` can select from the
+    // graph.
     let head = e2
         .scratch_remote_head(&slot, "master", &[])
         .await
@@ -1772,7 +1736,7 @@ async fn a_cold_scratch_fetches_the_caches_credential_without_a_lookup() -> anyh
     let ws = built_behind_a_credential(vec![server.cache(true)]).await?;
     let ran = bearer_credential(&ws);
     // Published by an engine whose credential a cached target already fetched,
-    // so this test stands on the read side alone.
+    // so this test depends on the read side only.
     ws.write_build_file("app", &remote_target("published"));
     let pusher = ws.reopen()?;
     build_bounded(&pusher).await?;
@@ -1915,9 +1879,10 @@ async fn built_with_an_open_cache(off: &KvServer, open: &KvServer) -> anyhow::Re
     built_behind_a_credential(vec![off.cache(true), working]).await
 }
 
-/// One cache off does not keep the snapshot from the others, and is still an
-/// error. The record it leaves matches no contents: taken for unchanged, the
-/// next push would never give the cache these.
+/// When one cache is off, the others still get the snapshot, and the push is still
+/// an error. The record it leaves matches no contents. Otherwise the next push
+/// would find nothing changed, and the cache that was off would never get these
+/// contents.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_push_reaches_the_working_cache_and_reports_the_other() -> anyhow::Result<()> {
     let (off, open) = (KvServer::requiring_bearer(401)?, KvServer::open()?);
@@ -1963,7 +1928,7 @@ async fn a_push_reaches_the_working_cache_and_reports_the_other() -> anyhow::Res
 }
 
 /// Two partial pushes in a row: the second is the newer generation, so it wins
-/// even though it is smaller. Of one generation the larger snapshot would.
+/// even though it is smaller. Within one generation, the larger snapshot wins.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_push_after_a_partial_one_supersedes_it() -> anyhow::Result<()> {
     let (off, open) = (KvServer::requiring_bearer(401)?, KvServer::open()?);
@@ -2059,7 +2024,7 @@ async fn a_failed_upload_does_not_stop_the_next_cache() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A push no cache took names them all and records nothing: there is no
+/// A push that every cache refused names them all and records nothing: there is no
 /// generation to supersede.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_push_every_cache_refuses_records_nothing() -> anyhow::Result<()> {
@@ -2114,7 +2079,8 @@ async fn a_push_dropped_midway_keeps_its_record() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `heph tool scratch pull` and `head` ask with no target either.
+/// `heph tool scratch pull` and `head` run no target either, so they ask for the
+/// credential themselves.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_command_turns_the_readable_caches_on_or_says_why_not() -> anyhow::Result<()> {
     use heph::engine::cache_credential::CacheNeed;
@@ -2166,8 +2132,8 @@ async fn a_scratch_that_would_not_pull_fetches_no_credential() -> anyhow::Result
     Ok(())
 }
 
-/// A tool the credential's own source runs has a cold scratch too: it cannot
-/// wait for the fetch that waits for it, so it runs cold.
+/// The tool that the credential's own source runs has a cold scratch too. The
+/// fetch waits for that tool, so the tool cannot wait for the fetch. It runs cold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_credentials_own_tool_runs_with_a_cold_scratch() -> anyhow::Result<()> {
     let server = KvServer::requiring_bearer(401)?;

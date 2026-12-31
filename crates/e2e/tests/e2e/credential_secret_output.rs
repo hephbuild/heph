@@ -1,19 +1,23 @@
-//! D35, E8: a credential fetch's stdout is the material, and it reaches none
-//! of a run's sinks. The fetch runs a tool from its kept sandbox; the tool
-//! prints [`CANARY`] on stdout (and on stderr, which a failure keeps), once
-//! failing and once succeeding, and every consumer prints what it was handed.
-//! Each sink is then searched for the canary: the run logs, the failure slot
-//! and `heph inspect failure`, the events, the TUI's boxes, report and
-//! spotlight, the local and remote caches (their blobs decoded), the live run
-//! registry while the fetch is in flight, and a kept failed sandbox.
+//! The stdout of a credential fetch is the material, and it reaches none of
+//! the places a run writes to.
 //!
-//! The canary is assembled by the tool at run time from two halves, so its
-//! literal is in no BUILD file, script, def or cached tool: wherever it is
-//! found, the fetch's output put it there. A control string the consumers
-//! print in the clear shows that each search reads what it claims to.
+//! The fetch runs a tool from its kept sandbox. The tool prints [`CANARY`] on
+//! stdout, and on stderr, which a failure keeps. It does so once when it fails
+//! and once when it succeeds. Every consumer prints what it gets. The tests
+//! then search for the canary in:
+//! - the run logs, the failure slot and `heph inspect failure`;
+//! - the events, and the boxes, report and spotlight of the TUI;
+//! - the local and remote caches, with their blobs decoded;
+//! - the live run registry while the fetch is in flight;
+//! - a kept failed sandbox.
 //!
-//! D25: a hung fetch is stopped at its `timeout`, and a cancelled one kills
-//! its child.
+//! The tool assembles the canary at run time from two halves, so its literal
+//! is in no BUILD file, script, def or cached tool. Wherever it is found, the
+//! fetch's output put it there. The consumers also print a control string in
+//! the clear, which shows that each search reads what it claims to.
+//!
+//! Two more tests hold that a hung fetch is stopped at its `timeout`, and that
+//! a cancelled one kills its child.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -36,7 +40,7 @@ const CANARY: &str = "E8MATERIAL-canary-4c1d9e7b";
 const HALVES: [&str; 2] = ["E8MATERIAL", "-canary-4c1d9e7b"];
 /// What a consumer prints in the clear beside the material: the control.
 const CONTROL: &str = "E8-CONTROL-LINE";
-/// The tool's name: on no host's PATH.
+/// The tool's name, which is on no host's `PATH`.
 const CLI: &str = "heph-e2e-secret-cli";
 /// A bound on every run here.
 const BOUND: Duration = Duration::from_secs(120);
@@ -78,9 +82,11 @@ fn touch(p: &Path) {
     std::fs::write(p, b"").expect("touch");
 }
 
-/// The workspace: `//tools:cli` builds the fetch script; `//auth:t` runs it
-/// from its tools (with `timeout`); `//app:ok` prints its credential and the
-/// control and succeeds (cached); `//app:bad` prints them and fails.
+/// The workspace has these targets:
+/// - `//tools:cli` builds the fetch script;
+/// - `//auth:t` runs it from its tools (with `timeout`);
+/// - `//app:ok` prints its credential and the control, and succeeds (cached);
+/// - `//app:bad` prints them and fails.
 fn workspace_with(ws: Workspace, ctl: &Ctl, timeout: &str) -> Workspace {
     let [a, b] = HALVES;
     ws.write_file(
@@ -163,16 +169,17 @@ async fn run(engine: &Arc<Engine>, addr: &str) -> JsonRun {
     run
 }
 
-/// The runs every sink is searched after, on `engine`: the fetch fails
-/// (`//app:ok` fails on its credential), then succeeds (`//app:ok` runs and
-/// is cached), then `//app:bad` runs with the material and fails.
+/// The runs, on `engine`, after which the tests search. First the fetch fails,
+/// so `//app:ok` fails on its credential. Then the fetch succeeds, so
+/// `//app:ok` runs and is cached. Then `//app:bad` runs with the material and
+/// fails.
 async fn scenario(engine: &Arc<Engine>, ctl: &Ctl) -> Vec<JsonRun> {
     touch(&ctl.fail);
     let failed = run(engine, "//app:ok").await;
     assert!(failed.res.is_err(), "the fetch fails");
     let err = failed.entry("//app:ok")["error"].to_string();
     assert!(err.contains("exited with code 1"), "{err}");
-    // The failure keeps stderr: the line is there, its material is not.
+    // The failure keeps stderr. The line is there, but its material is not.
     assert!(err.contains("the fetch failed holding"), "{err}");
     std::fs::remove_file(&ctl.fail).expect("rm fail");
 
@@ -193,9 +200,9 @@ fn assert_clean(what: &str, text: &str) {
     assert!(!text.contains(CANARY), "{what} holds the material:\n{text}");
 }
 
-/// Every regular file under `root`, with its bytes and, for each zstd frame
-/// in them (a cache blob, a blob inlined into the cache's database), what it
-/// decodes to: a compressed copy of the canary is still the canary.
+/// Every regular file under `root`, with its bytes and what each zstd frame in
+/// them decodes to. A frame is a cache blob, or a blob inlined into the
+/// cache's database. A compressed copy of the canary is still a leak.
 fn contents(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
     const MAGIC: [u8; 4] = [0x28, 0xb5, 0x2f, 0xfd];
     let mut out = Vec::new();
@@ -227,8 +234,8 @@ fn contents(root: &Path) -> Vec<(PathBuf, Vec<u8>)> {
                         continue;
                     };
                     let mut buf = [0u8; 8192];
-                    // Up to the first error: the bytes after a frame are not
-                    // another frame.
+                    // Read up to the first error, since the bytes after a frame
+                    // are not another frame.
                     while let Ok(n) = d.read(&mut buf) {
                         let Some(got) = buf.get(..n).filter(|g| !g.is_empty()) else {
                             break;
@@ -287,8 +294,8 @@ fn kept_fetch_sandboxes(home: &Path) -> Vec<PathBuf> {
     )
 }
 
-/// D35: the fetch writes no run log, and the logs of the consumers it served
-/// hold the material scrubbed.
+/// The fetch writes no run log, and the logs of the consumers it served hold
+/// the material scrubbed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn material_never_reaches_the_log() -> anyhow::Result<()> {
     let ctl = Ctl::new();
@@ -311,9 +318,9 @@ async fn material_never_reaches_the_log() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D35: no failure slot is the fetch's, and the slots of the consumer it
-/// failed and of the consumer that failed holding its material hold none of
-/// it.
+/// The fetch has no failure slot. One consumer fails because the fetch failed,
+/// and one fails while it holds the material. The slots of both hold none of
+/// the material.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn material_never_reaches_the_failure_slot() -> anyhow::Result<()> {
     let ctl = Ctl::new();
@@ -321,8 +328,8 @@ async fn material_never_reaches_the_failure_slot() -> anyhow::Result<()> {
     let runs = scenario(&ws.engine, &ctl).await;
     let slots = ws.engine.failure_slots();
     assert!(!slots.slot_dir(&parse_addr("//auth:t")?).exists());
-    // `//app:ok`'s slot went with its success; the failed run's record is
-    // in its run.
+    // The success of `//app:ok` removed its slot. The record of its failed run
+    // is in that run.
     let bad = slots.slot_dir(&parse_addr("//app:bad")?);
     let files = contents(&bad);
     assert!(
@@ -345,8 +352,8 @@ async fn material_never_reaches_the_failure_slot() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D35: no event of any of the runs holds the material: what
-/// `events.ndjson`, the session store and hook plugins read.
+/// No event of any of the runs holds the material. `events.ndjson`, the
+/// session store and hook plugins read these events.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn material_never_reaches_session_events() -> anyhow::Result<()> {
     let ctl = Ctl::new();
@@ -364,8 +371,8 @@ async fn material_never_reaches_session_events() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D35: the TUI's failure boxes, its end-of-run report and the spotlight
-/// line folded from the events hold no material.
+/// The TUI's failure boxes, its end-of-run report and the spotlight line
+/// computed from the events hold no material.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn material_never_reaches_the_tui() -> anyhow::Result<()> {
     let ctl = Ctl::new();
@@ -388,9 +395,9 @@ async fn material_never_reaches_the_tui() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D35: nothing in the local cache (its database and blobs, decoded) or the
-/// remote one holds the material; the consumer's cached log and output are
-/// there, so the search read them.
+/// Nothing in the local cache (its database and blobs, decoded) or the remote
+/// one holds the material. The consumer's cached log and output are there, so
+/// the search read them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn material_never_reaches_any_cache() -> anyhow::Result<()> {
     let ctl = Ctl::new();
@@ -416,9 +423,9 @@ async fn material_never_reaches_any_cache() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// E8: while the fetch is in flight, having printed the material, no live
-/// run is the fetch's and nothing under the home holds it; once it is done,
-/// the consumer's run log (the tee) holds it scrubbed.
+/// While the fetch is in flight and has printed the material, it has no live
+/// run, and nothing under the home holds the material. Once the fetch is done,
+/// the consumer's run log (the tee) holds the material scrubbed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn material_never_reaches_the_live_run_registry() -> anyhow::Result<()> {
     let ctl = Ctl::new();
@@ -456,8 +463,9 @@ async fn material_never_reaches_the_live_run_registry() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// E8: `heph inspect failure --json` of the consumer the fetch failed and of
-/// the one that failed holding the material.
+/// `heph inspect failure --json` holds no material, neither for a consumer that
+/// fails because the fetch failed, nor for one that fails while it holds the
+/// material.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn material_never_reaches_inspect_failure() -> anyhow::Result<()> {
     let ctl = Ctl::new();
@@ -477,8 +485,9 @@ async fn material_never_reaches_inspect_failure() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// E8: the consumer's cache entry's log artifact, read back through the log
-/// API by the next engine, and as uploaded, holds the material scrubbed.
+/// The log artifact in the consumer's cache entry holds the material scrubbed.
+/// That holds when the next engine reads it through the log API, and for the
+/// uploaded copy.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn material_never_reaches_a_cache_entry_log_artifact() -> anyhow::Result<()> {
     let ctl = Ctl::new();
@@ -508,9 +517,9 @@ async fn material_never_reaches_a_cache_entry_log_artifact() -> anyhow::Result<(
     Ok(())
 }
 
-/// D35, E8: under `--keep-failed-sandboxes`, the failed fetch's sandbox,
-/// which the fetch wrote the material into, is removed with the engine; the
-/// kept sandbox of a consumer that failed holding the material has none.
+/// Under `--keep-failed-sandboxes`, the failed fetch's sandbox is removed with
+/// the engine, since the fetch wrote the material into it. The kept sandbox of
+/// a consumer that failed while it held the material has none of it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn material_never_reaches_a_kept_failed_sandbox() -> anyhow::Result<()> {
     let ctl = Ctl::new();
@@ -521,7 +530,8 @@ async fn material_never_reaches_a_kept_failed_sandbox() -> anyhow::Result<()> {
     assert!(failed.res.is_err());
     let fetch = kept_fetch_sandboxes(&engine.home);
     assert_eq!(fetch.len(), 1, "{fetch:?}");
-    // The fixture has teeth: the fetch wrote the material where it ran.
+    // The fetch did write the material where it ran. Without this check, the
+    // test could pass with nothing to remove.
     assert!(
         fetch.iter().all(|d| d.join("written").exists()),
         "{fetch:?}"
@@ -553,8 +563,8 @@ async fn material_never_reaches_a_kept_failed_sandbox() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D25: a fetch that hangs is stopped at its source's `timeout`, a failure
-/// naming it, long before the bound.
+/// A fetch that hangs is stopped at its source's `timeout`, long before
+/// [`BOUND`]. The failure names the timeout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hung_acquire_is_bounded() -> anyhow::Result<()> {
     let ctl = Ctl::new();
@@ -577,8 +587,8 @@ async fn a_hung_acquire_is_bounded() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D25: Ctrl-C while the fetch runs cancels the request and kills the
-/// fetch's child.
+/// Ctrl-C while the fetch runs cancels the request and kills the fetch's
+/// child.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancelled_acquire_kills_its_child() -> anyhow::Result<()> {
     let ctl = Ctl::new();

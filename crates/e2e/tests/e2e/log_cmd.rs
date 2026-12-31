@@ -1,7 +1,7 @@
 //! `heph log`, in-process: [`heph::commands::log::show`] over a real engine.
-//! Plain `heph log` only reads what heph holds (I10); `--current` is
-//! `Engine::meta`, building the dependencies its hash needs and never the
-//! target.
+//! Plain `heph log` only reads what heph already has on disk. `--current` calls
+//! `Engine::meta`, which builds the dependencies that the hash needs, and never
+//! the target.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -78,10 +78,10 @@ fn hashin_of(shown: &Shown) -> &str {
     }
 }
 
-/// spec `log_cmd_never_builds` (I10): on a target with no log, `heph log`
-/// says "no log" and shows nothing, with no provider `get`, no listing, no
-/// execute and no lock taken: the target's exclusive locks are held by the
-/// test throughout, so a command that took either would never return.
+/// On a target with no log, `heph log` says "no log" and shows nothing. It
+/// makes no provider `get`, no listing and no execute, and takes no lock. The
+/// test holds the target's exclusive locks the whole time, so a command that
+/// took one of them would never return.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn log_cmd_never_builds() -> anyhow::Result<()> {
     let c = tempfile::tempdir()?;
@@ -147,12 +147,13 @@ target(name = "bad", driver = "bash", out = "b.txt", deps = [":dep"], run = "ech
     )
 }
 
-/// spec `log_cmd_current`: after a run on old inputs and an input change,
-/// plain `heph log` shows the old run with its date; `--current` builds what
-/// the hash needs, never executes the target, finds no log for the new hash
-/// and says so; after a build, `--current` shows the new run. While it
-/// builds, stderr says `building N dependencies to hash //x`, and a cancel
-/// (ctrl-c) aborts it.
+/// The target ran, then an input changed. Plain `heph log` shows the old run
+/// with its date. `--current` builds what the hash needs, never executes the
+/// target, finds no log for the new hash and says so. After a build, `--current`
+/// shows the new run.
+///
+/// While `--current` builds, stderr says
+/// `building N dependencies to hash //x`, and a cancel (ctrl-c) aborts it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn log_cmd_current() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -243,14 +244,14 @@ async fn log_cmd_current() -> anyhow::Result<()> {
         .map_err(|_elapsed| anyhow::anyhow!("the cancel did not abort --current"))??;
     assert!(res.is_err(), "a cancelled --current fails: {res:?}");
     assert!(!ran.exists(), "--current ran the target");
-    // Let the abandoned dependency finish before the workspace goes.
+    // Let the abandoned dependency finish before the workspace is deleted.
     std::fs::write(c.path().join("gate"), "")?;
     Ok(())
 }
 
-/// spec `log_cmd_current_is_meta`: the input hash `--current` uses is the
-/// one the build computed for the same target: the cache entry a success
-/// wrote, the failure slot a failure left, and `Engine::meta`'s.
+/// `--current` uses the input hash that the build computed for the same target.
+/// It is the hash of the cache entry after a success, the hash of the failure
+/// slot after a failure, and the one `Engine::meta` returns.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn log_cmd_current_is_meta() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -291,10 +292,10 @@ async fn log_cmd_current_is_meta() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// STAGE-09: a culprit that failed before its process ran has no log, and
-/// running it again would not produce one. `heph log` says it never ran and
-/// points at `inspect failure`, for a target in a broken BUILD file (the
-/// file's slot) and for one its driver refused (its own slot).
+/// A target that failed before its process ran has no log, and running it again
+/// would not produce one. `heph log` says that it never ran and names
+/// `inspect failure`. The failure is in the slot of the BUILD file when that
+/// file is broken, and in the target's own slot when its driver refused it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn log_before_run_says_it_never_ran() -> anyhow::Result<()> {
     let ws = crate::common::Workspace::new();

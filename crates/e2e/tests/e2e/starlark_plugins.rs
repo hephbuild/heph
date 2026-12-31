@@ -215,10 +215,11 @@ fn sum(bytes: &[u8]) -> String {
     format!("sha256:{}", hex::encode(sha2::Sha256::digest(bytes)))
 }
 
-/// I6, I7: the def hash of a target a plugin declares is the same under two
-/// homes and stores, for a `local` and a `url` install, and across a
-/// version bump with an edit to a file nothing references; no config holds
-/// a store or plugin path.
+/// Nothing about where or how a plugin is installed reaches a hash. The def
+/// hash of a target that a plugin declares is the same under two homes and
+/// stores, for a `local` and a `url` install, and across a version bump with an
+/// edit to a file that nothing references. No config holds a store path or a
+/// plugin path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn hosted_plugin_def_hash_stable() {
     let tool = r#"def app(name):
@@ -350,9 +351,9 @@ async fn load_into_lazy_asset_refused() {
     assert!(text.contains("reaches asset \"docs\""), "{text}");
 }
 
-/// What an editor marks when plugins do not load: the engine's error carries,
-/// beside its text, each error's place in a plugin's file, and for a plugin
-/// whose error has none its entry of the config file.
+/// An editor marks these places when plugins do not load. Beside its text, the
+/// engine's error carries each error's place in a plugin's file. For an error
+/// without such a place, it carries the plugin's entry in the config file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_load_error_carries_its_places() {
     let ws = Ws::new(FUNCTIONS, &[]);
@@ -413,9 +414,9 @@ async fn a_load_error_carries_its_places() {
     }
 }
 
-/// D7: `heph validate` evaluates every plugin, so one no BUILD file calls
-/// is reported when its top level fails; one a BUILD file calls is reported
-/// once, not once by the link walk and again by the plugin check.
+/// `heph validate` evaluates every plugin, so it reports a plugin whose top
+/// level fails even when no BUILD file calls it. A plugin that a BUILD file
+/// calls is reported once, not by both the link walk and the plugin check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn validate_evaluates_plugins() {
     let broken = "def app(name):\n    pass\nX = 1 // 0\n";
@@ -454,8 +455,8 @@ async fn validate_evaluates_plugins() {
     let [web] = web.as_slice() else {
         panic!("web, which a BUILD file calls, once: {problems:#?}");
     };
-    // Met first by another check's walk through `a/BUILD`, still the
-    // plugin check's problem.
+    // Another check's walk through `a/BUILD` meets it first, but it is still
+    // the plugin check's problem.
     assert_eq!(web.check, heph::commands::validate::Check::Plugin);
 }
 
@@ -483,11 +484,10 @@ impl PluginHost for BashHost {
     }
 }
 
-/// `drivers` on an in-process test host and `functions` on
-/// `buildfile.starlark`, in one manifest: a BUILD call declares a target on
-/// the plugin's own driver with a `heph.plugin.file(...)` tool, which is the
-/// address the SDK's `plugin_file` gives; it builds, and the second run is a
-/// cache hit.
+/// One manifest has `drivers` on an in-process test host and `functions` on
+/// `buildfile.starlark`. A BUILD call declares a target on the plugin's own
+/// driver, with a `heph.plugin.file(...)` tool. That is the address the SDK's
+/// `plugin_file` gives. The target builds, and the second run is a cache hit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mixed_plugin_paved_road() {
     let functions = r#"TOOL = heph.plugin.file("src/scripts/build.sh")

@@ -1,17 +1,20 @@
-//! Who a failure is blamed on (error-reporting D1): the culprit a request
-//! records — the target whose own spec, def or run failed, the declarer of a
-//! dependency that does not exist, or a BUILD file that did not evaluate —
-//! never the dependent that happened to resolve it.
+//! Who a failure is blamed on: the culprit that a request records. The culprit
+//! is one of these, and never the dependent that resolved it:
 //!
-//! Each test reads the request's failure registry (`take_failures`), which
-//! holds one record per culprit, its events, and the request-end pass over
-//! its skipped targets (D1.e: each one's `root`, `path` and `more`, from the
-//! request's `DepDag`). These pin the blame and the graph answers; a few
-//! also read what the renderers make of them (the `run --json` records and
-//! the text boxes), through `run_json`'s harness, whose own tests own the
-//! record's shape.
-//! The pure classification rules are unit tests next to `failure_fate` in
-//! `crates/engine/src/engine/result.rs`.
+//! - the target whose own spec, def or run failed;
+//! - the declarer of a dependency that does not exist;
+//! - a BUILD file that did not evaluate.
+//!
+//! Each test reads three things: the request's failure registry
+//! (`take_failures`), which holds one record per culprit, the request's events,
+//! and the request-end pass over its skipped targets. That pass gives each
+//! skipped target's `root`, `path` and `more`, from the request's `DepDag`.
+//!
+//! These tests hold the blame and the graph answers. A few also read what the
+//! renderers make of them (the `run --json` records and the text boxes),
+//! through the harness of `run_json`. The tests of `run_json` check the shape
+//! of the record. The pure classification rules are unit tests next to
+//! `failure_fate` in `crates/engine/src/engine/result.rs`.
 #![expect(
     clippy::panic,
     clippy::panic_in_result_fn,
@@ -59,9 +62,9 @@ impl Run {
             .unwrap_or_else(|| panic!("no failure of {c}:\n{}", self.describe()))
     }
 
-    /// `c`'s recorded path, formatted. Its compacted record names the same
+    /// `c`'s recorded path, formatted. Its compacted record must name the same
     /// culprit, entry and path: the record is the failure's, not a
-    /// placeholder, and the request-end path pass moves both.
+    /// placeholder, and the request-end path pass updates both.
     fn path(&self, c: &str) -> Vec<String> {
         let f = self.failure(c);
         let path: Vec<String> = f.path.iter().map(Addr::format).collect();
@@ -181,8 +184,8 @@ async fn run_matcher(engine: &Arc<Engine>, m: &Matcher) -> Run {
     let skipped = rs.skipped_report(failures.iter().map(|f| &**f), &skipped_addrs);
     assert_eq!(rs.report_passes(), 1, "one request-end pass");
     drop(rs);
-    // A selection's per-target errors ride the batch; the request error is
-    // only for one that failed as a whole.
+    // The batch holds a selection's per-target errors. The request error is
+    // only for a selection that failed as a whole.
     let err = match res {
         Ok(batch) => batch.errors.into_iter().next().map(|(_, e)| e),
         Err(e) => Some(e),
@@ -214,9 +217,9 @@ struct RecordedMissing<'a> {
 
 impl RecordedMissing<'_> {
     /// Asserts the option the message names: "(`deps`, declared …" for
-    /// `Some`, "(declared …" for `None`. The record carries no option field
-    /// (an origin id is internal correlation, never a reader's: O1), so the
-    /// option is what the reader is told.
+    /// `Some`, "(declared …" for `None`. The record has no option field,
+    /// because an origin id is internal and never shown to a reader. So this
+    /// reads the option from the message.
     fn assert_says_option(&self, option: Option<&str>) {
         let want = match option {
             Some(o) => format!("which no provider defines (`{o}`, declared "),
@@ -227,8 +230,8 @@ impl RecordedMissing<'_> {
 }
 
 /// The missing dep a recorded failure's record holds (its typed
-/// `missing_dep`), or a panic. The record holds no error chain (D7b), so the
-/// facts are its own fields, not read back from its message.
+/// `missing_dep`), or a panic. The record holds no error chain, so the facts
+/// are its own fields, not read back from its message.
 fn missing_dep(f: &TargetFailure) -> RecordedMissing<'_> {
     let m = f
         .record
@@ -262,8 +265,8 @@ fn t(name: &str, extra: &str) -> String {
     )
 }
 
-/// `//a:root → //b:x → //c:y`, `//c:y` carrying `y_extra`: the chain every
-/// missing-ref test hangs its fault off, two hops below the request.
+/// `//a:root → //b:x → //c:y`, where `//c:y` has the options `y_extra`. The
+/// missing-ref tests put their fault there, two hops below the request.
 fn chain_to_c(y_extra: &str, more: &[(&str, &str)]) -> Workspace {
     let a = t("root", r#"deps = ["//b:x"]"#);
     let b = t("x", r#"deps = ["//c:y"]"#);
@@ -303,7 +306,7 @@ struct DriverFaults {
 }
 
 /// What a `parse_diagnostic` fault fails with: the driver's diagnostic over
-/// the chain it rests on, as a builtin driver raises one.
+/// the chain of its causes, as a builtin driver raises one.
 fn parse_diagnostic_error() -> anyhow::Error {
     anyhow::anyhow!("io: refused")
         .context("reading toolchain.json")
@@ -368,7 +371,8 @@ impl heph::engine::driver_managed::ManagedDriver for FaultyBash {
     }
 }
 
-/// STAGE's graph: `//f:root → [//f:l1, //f:s1, //f:s2, //f:s3]`,
+/// The graph of the stage-fault tests:
+/// `//f:root → [//f:l1, //f:s1, //f:s2, //f:s3]`,
 /// `//f:l1 → //f:l2 → //f:l3 → //g:leaf`, every target bash. `//g:leaf`
 /// contributes a transitive env, so every `l*` def applies transitives.
 /// `targets` edits the set before it is served (an unknown driver, a failing
@@ -432,10 +436,10 @@ fn assert_not_blamed(r: &Run, not: &[&str]) {
 }
 
 // ---------------------------------------------------------------------------
-// A BUILD file that does not evaluate (U2)
+// A BUILD file that does not evaluate
 // ---------------------------------------------------------------------------
 
-/// EVAL-16: `//a:t → //b:t → //c:t → //d:t`, `d/BUILD` a parse error. The
+/// `//a:t → //b:t → //c:t → //d:t`, `d/BUILD` a parse error. The
 /// file is the culprit, entered through `//d:t`; no target is.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn deep_broken_build_blames_the_file() -> anyhow::Result<()> {
@@ -482,10 +486,9 @@ async fn deep_broken_build_blames_the_file() -> anyhow::Result<()> {
     }
     assert_eq!(r.skipped("//a:t").0, "d/BUILD");
 
-    // What the renderers make of it: the file's JSON record has no address
-    // and names the file, with the whole path; `//a:t` is skipped because
-    // of it; the text run prints one box, the file's, reached through the
-    // chain.
+    // What the renderers make of it. The file's JSON record has no address
+    // and names the file, with the whole path. `//a:t` is skipped because of
+    // it. The text run prints one box, the file's, reached through the chain.
     let json =
         crate::run_json::run_json(&ws.engine, &Matcher::Addr(addr("//a:t")), &["--json"], None)
             .await;
@@ -521,8 +524,7 @@ async fn deep_broken_build_blames_the_file() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// U2 / D1.d: two requested targets of one broken `d/BUILD` are one
-/// failure, the file's.
+/// Two requested targets of one broken `d/BUILD` are one failure, the file's.
 #[tokio::test]
 async fn broken_build_one_box_for_two_requested_targets() -> anyhow::Result<()> {
     let ws = build_ws(&[(
@@ -544,7 +546,7 @@ async fn broken_build_one_box_for_two_requested_targets() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// CQ-M1: the selection's walk fails on `d/BUILD`, whose loaded
+/// The selection's walk fails on `d/BUILD`, whose loaded
 /// `tools/defs.star` is the broken file. The record is entered through the
 /// requested target of the package the walk was scanning (`//d:t`), not one
 /// guessed from the broken file's directory, which holds none of them.
@@ -578,10 +580,10 @@ async fn walk_into_broken_loaded_file_enters_through_the_scanned_package() -> an
     Ok(())
 }
 
-/// CQ round 2: the walk of `-e '//a:x || //d/...'` fails on `d/sub/BUILD`,
-/// a package no named address is in. `//a:x` did not lead into the file, so
-/// it is neither requested for it nor its entry: the error is returned as a
-/// pure package selection's is, and `//a:x` is blamed for nothing.
+/// The walk of `-e '//a:x || //d/...'` fails on `d/sub/BUILD`, a package that
+/// no named address is in. `//a:x` did not lead into the file, so it is not
+/// the entry of the file's failure. The error is the same as for a selection
+/// of the package alone, and `//a:x` is blamed for nothing.
 #[tokio::test]
 async fn walk_into_broken_package_no_named_address_is_in_blames_none() -> anyhow::Result<()> {
     let ws = build_ws(&[
@@ -617,8 +619,8 @@ async fn walk_into_broken_package_no_named_address_is_in_blames_none() -> anyhow
     Ok(())
 }
 
-/// D1.c rule 5: `a → b → c → d` with `d/BUILD` failing at evaluation (not
-/// parse): the file, never `//c:t`, which only resolved it.
+/// `a → b → c → d`, and `d/BUILD` fails at evaluation, not at parse. The file
+/// is blamed, never `//c:t`, which only resolved it.
 #[tokio::test]
 async fn four_deep_broken_build_blames_file_not_c() -> anyhow::Result<()> {
     let ws = build_ws(&[
@@ -640,10 +642,10 @@ async fn four_deep_broken_build_blames_file_not_c() -> anyhow::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// A declared ref that does not exist (D1.b)
+// A declared ref that does not exist
 // ---------------------------------------------------------------------------
 
-/// GRAPH-04: `//c:y` declares `//d:missing` in `deps`; `d/BUILD` evaluates.
+/// `//c:y` declares `//d:missing` in `deps`; `d/BUILD` evaluates.
 /// The declarer is the culprit, two hops below the request.
 #[tokio::test]
 async fn deep_missing_dep_blames_declarer() -> anyhow::Result<()> {
@@ -659,7 +661,7 @@ async fn deep_missing_dep_blames_declarer() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D3: the `MissingDep` names where the declarer was declared, from its
+/// The `MissingDep` names where the declarer was declared, from its
 /// spec's `SpecSource` (the file its provider reported), and the record's
 /// location is that place. `//c:y` is on line 2, after a comment.
 #[tokio::test]
@@ -677,8 +679,8 @@ async fn missing_dep_names_the_declaring_call() -> anyhow::Result<()> {
         .and_then(|l| l.find("deps"))
         .expect("deps on line 2")
         + 1;
-    // The declarer's words alone: no dependent's internal option id
-    // (`dep|` of //b:x), and not the not-found again after them.
+    // Only the declarer's message: no internal option id of a dependent
+    // (`dep|` of //b:x), and the not-found is not repeated after it.
     assert_eq!(
         f.record.diagnostic.message,
         format!(
@@ -756,9 +758,9 @@ async fn missing_transitive_dep_blames_declarer() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `//c:y` declares `//d:present|tpyo`, an output group `//d:present` has not,
-/// in its `deps`, and also inherits it from `//c:lib`, which hands it down.
-/// Each of the two mistakes is named after its own declaration.
+/// `//c:y` declares `//d:present|tpyo` in its `deps`, an output group that
+/// `//d:present` does not have. It also inherits the same dep from the
+/// `transitive` of `//c:lib`. Each mistake is reported with its own declaration.
 #[tokio::test]
 async fn a_dep_declared_and_inherited_is_blamed_on_its_own_declaration() -> anyhow::Result<()> {
     for deps in [
@@ -829,11 +831,11 @@ async fn missing_transitive_dep_after_inspection_names_the_real_declarer() -> an
     Ok(())
 }
 
-/// CQ-M2: `//c:y` builds, and only its consumer's merge of its
-/// `transitive` finds the missing dep, so `//c:y` is blamed after its own
-/// scope ended. It has one `ResultStart`: the claim's winner does not
-/// reopen a row that already closed. The failing `ResultEnd` still comes,
-/// last, for a consumer that reads the culprit from it.
+/// `//c:y` builds, and only its consumer's merge of its `transitive` finds the
+/// missing dep. So `//c:y` is blamed after its own scope ended. It has one
+/// `ResultStart`: the scope that records the failure does not reopen a row that
+/// is already closed. The failing `ResultEnd` still comes, last, for a consumer
+/// that reads the culprit from it.
 #[tokio::test]
 async fn culprit_that_already_ended_gets_no_second_start() -> anyhow::Result<()> {
     let ws = chain_to_c(
@@ -877,7 +879,7 @@ async fn missing_credential_blames_declarer() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// OPT-16: `${read://d:missing}` in `//c:y`'s `run`.
+/// `${read://d:missing}` in `//c:y`'s `run`.
 #[tokio::test]
 async fn missing_read_producer_blames_consumer() -> anyhow::Result<()> {
     let ws = build_ws(&[
@@ -896,7 +898,7 @@ async fn missing_read_producer_blames_consumer() -> anyhow::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// A ref of the wrong kind is the declarer's error (D1.c)
+// A ref of the wrong kind is the declarer's error
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -935,8 +937,8 @@ async fn wrong_kind_credential_ref_blames_declarer() -> anyhow::Result<()> {
 // A stage fault two or more hops down blames the target it is about
 // ---------------------------------------------------------------------------
 
-/// OPT-19: `//app:bin → //lib:a → //lib:b`, `//lib:b` carrying an option
-/// the driver refuses.
+/// `//app:bin → //lib:a → //lib:b`, where `//lib:b` has an option that the
+/// driver refuses.
 #[tokio::test]
 async fn deep_bad_option_blames_the_target() -> anyhow::Result<()> {
     let ws = build_ws(&[
@@ -957,7 +959,7 @@ async fn deep_bad_option_blames_the_target() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// STAGE-02: the provider's `get` of `//f:l3` fails.
+/// The provider's `get` of `//f:l3` fails.
 #[tokio::test]
 async fn deep_get_error_blames_the_input() -> anyhow::Result<()> {
     let ws = stage_ws(
@@ -974,10 +976,9 @@ async fn deep_get_error_blames_the_input() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// STAGE-01: the provider's `get` of the requested target itself fails.
-/// The record is the root's, its text carries no `get_def:` frame, and the
-/// box a terminal shows names the address once: in its header, not again
-/// in the message.
+/// The provider's `get` of the requested target itself fails. The record is
+/// the root's, and its text has no `get_def:` frame. The box that a terminal
+/// shows names the address once: in its header, not again in the message.
 #[tokio::test]
 async fn root_get_error_names_root_once() -> anyhow::Result<()> {
     let ws = stage_ws(
@@ -1002,8 +1003,8 @@ async fn root_get_error_names_root_once() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// STAGE-03: the probe of `//g:leaf`'s package fails; the target resolved
-/// in it is blamed, not the three above.
+/// The probe of `//g:leaf`'s package fails. The target resolved in it is
+/// blamed, not the targets above it.
 #[tokio::test]
 async fn deep_probe_error_blames_the_package() -> anyhow::Result<()> {
     let ws = stage_ws(
@@ -1021,7 +1022,7 @@ async fn deep_probe_error_blames_the_package() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// STAGE-06: the driver's `parse` of `//f:l3` fails.
+/// The driver's `parse` of `//f:l3` fails.
 #[tokio::test]
 async fn deep_parse_error_blames_the_input() -> anyhow::Result<()> {
     let ws = stage_ws(
@@ -1039,7 +1040,7 @@ async fn deep_parse_error_blames_the_input() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// STAGE-07: the driver's `apply_transitive` of `//f:l3` fails.
+/// The driver's `apply_transitive` of `//f:l3` fails.
 #[tokio::test]
 async fn deep_apply_transitive_error_blames_the_input() -> anyhow::Result<()> {
     let ws = stage_ws(
@@ -1060,8 +1061,7 @@ async fn deep_apply_transitive_error_blames_the_input() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// STAGE-08: `//f:l3`'s own run fails. Right before stage A too; a
-/// regression guard.
+/// `//f:l3`'s own run fails.
 #[tokio::test]
 async fn deep_run_error_blames_the_input() -> anyhow::Result<()> {
     let ws = stage_ws(Faults::default(), DriverFaults::default(), |ts| {
@@ -1072,7 +1072,7 @@ async fn deep_run_error_blames_the_input() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// STAGE-10: `//f:l3`'s spec names a driver that does not exist.
+/// `//f:l3`'s spec names a driver that does not exist.
 #[tokio::test]
 async fn deep_unknown_driver_blames_the_input() -> anyhow::Result<()> {
     let ws = stage_ws(Faults::default(), DriverFaults::default(), |ts| {
@@ -1087,8 +1087,8 @@ async fn deep_unknown_driver_blames_the_input() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D1.c rule 5: an error under `collect_transitive_deps`' typed
-/// `get spec:` `StageFrame` (the dep's own `get`) blames the dep, not the
+/// An error under the typed `get spec:` `StageFrame` of
+/// `collect_transitive_deps` (the dep's own `get`) blames the dep, not the
 /// target whose def was collecting it.
 #[tokio::test]
 async fn transitive_dep_spec_error_blames_the_dep() -> anyhow::Result<()> {
@@ -1116,15 +1116,16 @@ async fn transitive_dep_spec_error_blames_the_dep() -> anyhow::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// D1.b adversarial: who a not-found blames (the e2e rows; every row is a
-// unit test over `failure_fate` in result.rs)
+// Who a not-found blames, on inputs that could mislead it. The unit tests of
+// `failure_fate` in result.rs cover every case; these run some of them end to
+// end.
 // ---------------------------------------------------------------------------
 
-/// `//c:y → //d:t`, which declares `//e:missing`: `//d:t`, not `//c:y`.
-/// Through the engine the error reaches `//c:y` through the memoizer's
-/// shared wrapper, so this is the `SharedAnyhow` row as well.
+/// `//c:y → //d:t`, which declares `//e:missing`: `//d:t` is blamed, not
+/// `//c:y`. The error reaches `//c:y` in the memoizer's shared wrapper, so this
+/// also covers an error inside a `SharedAnyhow`.
 #[tokio::test]
-async fn d1b_attribution_deeper_declarer() -> anyhow::Result<()> {
+async fn attribution_deeper_declarer() -> anyhow::Result<()> {
     let ws = build_ws(&[
         ("c", &t("y", r#"deps = ["//d:t"]"#)),
         ("d", &t("t", r#"deps = ["//e:missing"]"#)),
@@ -1136,11 +1137,11 @@ async fn d1b_attribution_deeper_declarer() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `//c:y` declares `//p:ab`, which declares the missing `//p:a`: the
-/// not-found names `//p:a`, so `//c:y` (whose ref is `//p:ab`) is not
-/// blamed; `//p:ab`, where `//p:a` is declared, is.
+/// `//c:y` declares `//p:ab`, which declares the missing `//p:a`. The not-found
+/// names `//p:a`, so `//p:ab`, which declares it, is blamed. `//c:y`, whose ref
+/// is `//p:ab`, is not.
 #[tokio::test]
-async fn d1b_attribution_near_miss_name() -> anyhow::Result<()> {
+async fn attribution_near_miss_name() -> anyhow::Result<()> {
     let ws = build_ws(&[
         ("c", &t("y", r#"deps = ["//p:ab"]"#)),
         ("p", &t("ab", r#"deps = ["//p:a"]"#)),
@@ -1154,7 +1155,7 @@ async fn d1b_attribution_near_miss_name() -> anyhow::Result<()> {
 /// `//c:y` declares `//d:missing|out`: the ref is compared without its
 /// output group, so the declarer is blamed.
 #[tokio::test]
-async fn d1b_attribution_output_group() -> anyhow::Result<()> {
+async fn attribution_output_group() -> anyhow::Result<()> {
     let ws = build_ws(&[
         ("c", &t("y", r#"deps = ["//d:missing|out"]"#)),
         ("d", D_PRESENT),
@@ -1169,10 +1170,9 @@ async fn d1b_attribution_output_group() -> anyhow::Result<()> {
 // Cycles, cancellation, and several culprits in one request
 // ---------------------------------------------------------------------------
 
-/// D1.c: a `CycleError` under an `InputDefFailed` is still a cycle,
-/// propagated through the cycle's frames as itself: no target in it is
-/// blamed for an input's def. It is reported once (D8, GRAPH-07), as the
-/// requested target's own failure.
+/// A `CycleError` under an `InputDefFailed` is still a cycle, and goes up
+/// through the cycle's frames unchanged: no target in it is blamed for an
+/// input's def. It is reported once, as the requested target's own failure.
 #[tokio::test]
 async fn cycle_under_input_def_is_a_cycle_not_a_failure() -> anyhow::Result<()> {
     let ws = build_ws(&[
@@ -1190,11 +1190,11 @@ async fn cycle_under_input_def_is_a_cycle_not_a_failure() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// A cycle beside a second failing input, under keep-going: the two ride
-/// one aggregate, and the cycle is still found in it and propagated as a
-/// cycle, never regrouped into culprits that drop it. The requested target
-/// records the cycle as its own failure (D8), and the other input's own
-/// failure is recorded beside it.
+/// A cycle beside a second failing input, under keep-going: one aggregate
+/// holds both. The cycle is still found in it and propagated as a cycle, never
+/// regrouped into culprits that drop it. The requested target records the
+/// cycle as its own failure, and the other input's own failure is recorded
+/// beside it.
 #[tokio::test]
 async fn cycle_beside_a_failing_input_is_still_a_cycle() -> anyhow::Result<()> {
     let ws = build_ws(&[
@@ -1235,8 +1235,9 @@ async fn cycle_in_an_aggregate_is_recorded_once() -> anyhow::Result<()> {
 
 const D_BAD: &str = r#"target(name = "bad", driver = "bash", run = "exit 3", out = "o.txt")"#;
 
-/// Exactly one record says the cycle, and it is `//a:root`'s; `//d:bad`'s
-/// is its own exit, and the cycle's names neither it nor its marker.
+/// Exactly one record reports the cycle, and it is `//a:root`'s. The record of
+/// `//d:bad` is its own exit, and the cycle's record names neither `//d:bad`
+/// nor its marker.
 fn assert_cycle_recorded_once(r: &Run) {
     let texts: Vec<(String, String)> = r
         .failures
@@ -1261,9 +1262,9 @@ fn assert_cycle_recorded_once(r: &Run) {
     );
 }
 
-/// RUN-22: Ctrl-C while `//a:slowtop`'s two deps run is a cancellation:
-/// the request ends cancelled and nothing is recorded, least of all
-/// `//a:slowtop` blamed for itself.
+/// Ctrl-C while `//a:slowtop`'s two deps run is a cancellation: the request
+/// ends cancelled and nothing is recorded. In particular, `//a:slowtop` is not
+/// blamed for itself.
 #[tokio::test]
 async fn cancel_during_deps_is_cancelled_not_self_blamed() -> anyhow::Result<()> {
     let ws = htestkit::WorkspaceBuilder::new()?
@@ -1281,7 +1282,7 @@ async fn cancel_during_deps_is_cancelled_not_self_blamed() -> anyhow::Result<()>
             )
         })
         // The host's `sleep`: with no `PATH` the deps exit 127 at once, and
-        // the test races its own cancel (it lost on a loaded darwin runner).
+        // on a loaded machine they fail before the test cancels.
         .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
         .build()?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<BuildEvent>();
@@ -1338,8 +1339,8 @@ async fn cancel_during_deps_is_cancelled_not_self_blamed() -> anyhow::Result<()>
     Ok(())
 }
 
-/// RUN-03: two independent leaves fail; both are recorded, the target
-/// depending on both is not.
+/// Two independent leaves fail. Both are recorded, and the target that depends
+/// on both is not.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn two_failed_leaves_both_reported() -> anyhow::Result<()> {
     let ws = build_ws(&[(
@@ -1388,7 +1389,7 @@ target(name = "par", driver = "bash", run = "echo ok > $OUT", out = "o.txt", dep
     Ok(())
 }
 
-/// RUN-04: a diamond over one failing leaf: one culprit.
+/// A diamond over one failing leaf: one culprit.
 #[tokio::test]
 async fn diamond_shared_leaf_one_box() -> anyhow::Result<()> {
     let ws = build_ws(&[(
@@ -1415,7 +1416,7 @@ target(name = "top", driver = "bash", run = "echo ok > $OUT", out = "o.txt", dep
     Ok(())
 }
 
-/// STAGE-17: `-e //f/...` over three independent faults (a `get`, a run, a
+/// `-e //f/...` over three independent faults (a `get`, a run, a
 /// `parse`): three culprits, each once, and nothing above them recorded.
 #[tokio::test]
 async fn three_faults_three_boxes() -> anyhow::Result<()> {
@@ -1473,10 +1474,10 @@ async fn a_builtin_drivers_diagnostic_shows_its_causes() -> anyhow::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Every failure reported (D1.f, STAGE-16)
+// Every failure reported
 // ---------------------------------------------------------------------------
 
-/// STAGE-16: three of `//f:root`'s four inputs fail to resolve, one deep in
+/// Three of `//f:root`'s four inputs fail to resolve, one deep in
 /// its subtree (`//f:l3`'s `get`) and two at the input (`parse` of `//f:s2`
 /// and `//f:s3`). Each is its own culprit, the root is not one, and the
 /// healthy sibling `//f:s1` still ran.
@@ -1515,10 +1516,10 @@ async fn independent_faults_all_reported_siblings_run() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D1.f: two groups share a nested group whose member is refused (an
-/// entrypoint). The walk of the second group meets the nested group again;
-/// it must report the refusal, not a "circular group dependency" left
-/// behind by the first walk's error.
+/// Two groups share a nested group whose member is refused (an entrypoint).
+/// The walk of the second group meets the nested group again. It must report
+/// the refusal, not a "circular group dependency" caused by state that the
+/// first walk's error left behind.
 #[tokio::test]
 async fn group_error_is_not_a_false_cycle() -> anyhow::Result<()> {
     let ws = build_ws(&[
@@ -1543,11 +1544,11 @@ target(name = "h", driver = "group", deps = ["//e:ep"])
     Ok(())
 }
 
-/// D1.f: two inputs of `//top:t` reach one broken `e/BUILD` through two
-/// different targets (`//d:x → //e:a`, `//d:y → //e:b`). Under keep-going
-/// the members blame the same file through different entries: one culprit,
-/// the file, and the classification terminates (it once regrouped the
-/// members forever and overflowed the stack).
+/// Two inputs of `//top:t` reach one broken `e/BUILD` through two different
+/// targets (`//d:x → //e:a`, `//d:y → //e:b`). Under keep-going the members
+/// blame the same file through different entries: one culprit, the file. The
+/// classification must also end: a version that regroups the members forever
+/// overflows the stack.
 #[tokio::test]
 async fn two_entries_into_one_broken_file_blame_the_file() -> anyhow::Result<()> {
     let ws = build_ws(&[
@@ -1577,9 +1578,9 @@ async fn two_entries_into_one_broken_file_blame_the_file() -> anyhow::Result<()>
     Ok(())
 }
 
-/// CQ round 2: a file culprit reached through several entries records its
-/// first member only, so the box and `--json`'s `error` say the file's
-/// diagnostic once, not once per entry under the consumer's frame.
+/// A file culprit reached through several entries records its first member
+/// only. So the box and `--json`'s `error` give the file's diagnostic one
+/// time, not one time per entry under the consumer's frame.
 fn assert_file_diagnostic_once(f: &TargetFailure) {
     let text = crate::common::failure_text(f);
     assert_eq!(text.matches("fail: boom").count(), 1, "{text}");
@@ -1587,7 +1588,7 @@ fn assert_file_diagnostic_once(f: &TargetFailure) {
     assert!(f.record.causes.is_empty(), "{text}");
 }
 
-/// D1.f: `//top:t`'s two inputs live in one `d/BUILD` that fails at
+/// `//top:t`'s two inputs live in one `d/BUILD` that fails at
 /// evaluation. Keep-going blames the file, as fail-fast does, never the
 /// consumer that resolved both inputs.
 #[tokio::test]
@@ -1611,12 +1612,12 @@ async fn two_inputs_in_one_broken_file_blame_the_file() -> anyhow::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Paths and counts (D1.e, P18, U17)
+// Paths and counts
 // ---------------------------------------------------------------------------
 
-/// GRAPH-08: a diamond over a declarer naming a missing dep: one culprit,
-/// and the same path through the smaller address on every run, whatever
-/// order the scheduler resolved the two sides in.
+/// A diamond over a declarer that names a missing dep: one culprit. The path is
+/// the same on every run, through the smaller address, whatever the order in
+/// which the scheduler resolved the two sides.
 #[tokio::test]
 async fn diamond_missing_dep_same_path_20_runs() -> anyhow::Result<()> {
     let build = r#"
@@ -1638,8 +1639,9 @@ target(name = "top", driver = "bash", run = "echo ok > $OUT", out = "o.txt", dep
     Ok(())
 }
 
-/// D1.e ties: `//a:top` reaches two culprits two hops away, declared the
-/// larger first: the root is the smaller address, the other one counted.
+/// `//a:top` reaches two culprits, both two hops away, and declares the larger
+/// address first. The root is the smaller address, and the other one is
+/// counted.
 #[tokio::test]
 async fn two_roots_tie_broken_by_addr() -> anyhow::Result<()> {
     let ws = build_ws(&[(
@@ -1666,8 +1668,8 @@ target(name = "top", driver = "bash", run = "echo ok > $OUT", out = "o.txt", dep
     Ok(())
 }
 
-/// D1.e: two requested targets one hop above the culprit, the larger
-/// named first: the path starts at the smaller.
+/// Two requested targets are one hop above the culprit, and the larger address
+/// is named first. The path starts at the smaller.
 #[tokio::test]
 async fn several_requested_path_starts_at_smallest_addr() -> anyhow::Result<()> {
     let ws = build_ws(&[(
@@ -1691,9 +1693,9 @@ target(name = "r1", driver = "bash", run = "echo ok > $OUT", out = "o.txt", deps
     Ok(())
 }
 
-/// D1.e / P18: on the event stream a skipped end names its root and never
-/// a path (the stream would grow by skipped × depth); the culprit's own end
-/// carries its path.
+/// On the event stream a skipped end names its root and never a path, because
+/// the stream would grow by skipped × depth. The culprit's own end has its
+/// path.
 #[tokio::test]
 async fn skipped_result_end_carries_root_not_path() -> anyhow::Result<()> {
     let ws = build_ws(&[(
@@ -1740,13 +1742,13 @@ target(name = "top", driver = "bash", run = "echo ok > $OUT", out = "o.txt", dep
     Ok(())
 }
 
-/// D1.e / P18: 20k targets, ~100k edges, 20k skipped under 5 culprits. The
-/// graph is built straight into a request's `DepDag` (`add_dep_for_test`),
-/// as resolution would commit it, rather than by running 20k targets: the
-/// cost under test is the request-end pass, not the build. One pass for the
-/// skipped records and one for the culprits' paths, counted, and both done
-/// within the spec's 2 s (a debug build). The pure chain, where the output
-/// itself is quadratic, is `run_json`'s `finish_pure_chain_output_size`.
+/// 20k targets, ~100k edges, 20k skipped under 5 culprits. The test builds the
+/// graph directly in a request's `DepDag` (`add_dep_for_test`), as resolution
+/// would commit it, and does not run 20k targets. The cost under test is the
+/// request-end pass, not the build. There is one pass for the skipped records
+/// and one for the culprits' paths, both counted, and together they take at
+/// most 2 s in a debug build. `run_json`'s `finish_pure_chain_output_size`
+/// covers the pure chain, where the output itself is quadratic.
 #[tokio::test]
 async fn failure_report_cost_20k() -> anyhow::Result<()> {
     const N: usize = 20_000;
@@ -1795,8 +1797,8 @@ async fn failure_report_cost_20k() -> anyhow::Result<()> {
         took < std::time::Duration::from_secs(2),
         "the request-end report took {took:?}, over 2 s"
     );
-    // The spine reaches every culprit from the top; the last stretch only
-    // the last culprit.
+    // The top of the spine reaches every culprit. The last part of it reaches
+    // only the last culprit.
     let top = report.get(&nodes[0]).expect("top");
     assert_eq!(top.more, 4);
     let tail = report.get(&nodes[N - 1]).expect("tail");
@@ -1804,7 +1806,7 @@ async fn failure_report_cost_20k() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D1.a: the culprit record of a 500-deep chain is the size of a 5-deep
+/// The culprit record of a 500-deep chain is the size of a 5-deep
 /// one: each level above the culprit adds nothing to the recorded error.
 #[tokio::test]
 async fn deep_chain_error_size_is_constant() -> anyhow::Result<()> {
@@ -1842,12 +1844,12 @@ async fn deep_chain_error_size_is_constant() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I5: the path and the roots live for one request. On the same engine, a
-/// second request reaches the same culprit through a different, longer path
-/// (the engine has no in-process way to re-read a fixed BUILD file
-/// mid-test, so the change is asking for another target): its records carry
-/// only that path. A path or a requested root kept from the first request
-/// would show here, since `//a:top → //a:c` is the shorter way in.
+/// The path and the roots live for one request. On the same engine, a second
+/// request reaches the same culprit through a different, longer path, and its
+/// records hold only that path. A path or a requested root kept from the first
+/// request would show here, since `//a:top → //a:c` is the shorter way in. The
+/// second request asks for another target because the engine has no in-process
+/// way to read a fixed BUILD file again during the test.
 #[tokio::test]
 async fn second_request_after_fix_has_no_stale_path() -> anyhow::Result<()> {
     let ws = build_ws(&[(
@@ -1931,8 +1933,8 @@ fn announcing_ends(r: &Run) -> Vec<&Addr> {
         .collect()
 }
 
-/// D1.d / P24: `//a:x` fails in two scopes (requested itself, and as
-/// `//b:y`'s dep, a second memo cell): both end, one announcing.
+/// `//a:x` fails in two scopes: requested itself, and as `//b:y`'s dep, which
+/// is a second memo cell. Both scopes end, and only one announces the failure.
 #[tokio::test]
 async fn losing_scope_ends_non_announcing() -> anyhow::Result<()> {
     let ws = build_ws(&[
@@ -1979,8 +1981,8 @@ async fn losing_scope_ends_non_announcing() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D1.d / P15: a broken BUILD file rides its own `FileFailed`, once, and
-/// no path ever lands in `ResultEnd.addr` / `upstream_of`.
+/// A broken BUILD file is reported by its own `FileFailed` event, one time. A
+/// file path is never in `ResultEnd.addr` or `upstream_of`.
 #[tokio::test]
 async fn file_culprit_rides_its_own_event_kind() -> anyhow::Result<()> {
     let ws = build_ws(&[

@@ -1,13 +1,13 @@
 //! How a consumer's failure reads when one of its credentials could not be
-//! acquired or presented: what failed, in words that say what to do, with
-//! the sign-in command as a hint rather than prose — and never a secret.
+//! acquired or presented. The text says what failed and what to do. The sign-in
+//! command is a hint, not part of the text. No output holds a secret.
 //!
-//! Every fixture holds a planted secret: the material of a credential the
-//! consumer holds first (`//auth:held`), which the failing source prints on
-//! its stderr where it runs at all. Each test then searches every output the
-//! failure reaches for it: `run --json`, the CI boxes, the interactive
-//! report, `inspect failure --json`, the events and the slot's
-//! `diagnostic.json`.
+//! Every fixture holds a planted secret: the material of `//auth:held`, a
+//! credential that the consumer holds first. A failing source that runs prints
+//! the secret on its stderr. Each test then searches for the secret in every
+//! output that the failure reaches: `run --json`, the CI boxes, the interactive
+//! report, `inspect failure --json`, the events and the `diagnostic.json` of
+//! the slot.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -56,7 +56,8 @@ target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:held
 /// An env presentation of `${value}`.
 const ENV_VALUE: &str = r#"{"env": {"C": "${value}"}}"#;
 
-/// `heph run //app:use --json`, which must not succeed; the slots written.
+/// Runs `heph run //app:use --json`, which must not succeed, and waits until
+/// the failure slots are written.
 async fn not_built(ws: &Workspace) -> JsonRun {
     let m = Matcher::Addr(parse_addr("//app:use").expect("addr"));
     let run = tokio::time::timeout(
@@ -70,8 +71,8 @@ async fn not_built(ws: &Workspace) -> JsonRun {
     run
 }
 
-/// `heph run //app:use --json`, which must fail as `//app:use`'s own
-/// failure; its slot written.
+/// Runs `heph run //app:use --json`, which must fail as the failure of
+/// `//app:use` itself. Its failure slot is written on return.
 async fn failed(ws: &Workspace) -> JsonRun {
     let run = not_built(ws).await;
     assert_eq!(
@@ -91,8 +92,9 @@ fn error(run: &JsonRun) -> String {
         .to_string()
 }
 
-/// The consumer's `--json` hint texts, but a walk's own: those of kind
-/// `credential_source` repeat a source's `hint`, read through [`walk`].
+/// The consumer's `--json` hint texts, without those of kind
+/// `credential_source`. These repeat the `hint` of a source, which [`walk`]
+/// reads.
 fn hints(run: &JsonRun) -> Vec<String> {
     run.entry("//app:use")["hints"]
         .as_array()
@@ -135,9 +137,9 @@ fn assert_no_secret_for(ws: &Workspace, run: &JsonRun, addrs: &[&str]) -> anyhow
     assert_absent_from_outputs(ws, run, addrs, SECRET)
 }
 
-/// Panic if `needle` is in any output of `run` — `run --json`, the CI boxes,
-/// the report, the events — or in `inspect failure --json` or the slot's
-/// `diagnostic.json` of any of `addrs`.
+/// Panic if `needle` is in any output of `run` (`run --json`, the CI boxes, the
+/// report, the events). Panic too if it is in `inspect failure --json` or the
+/// slot's `diagnostic.json` of any of `addrs`.
 pub(crate) fn assert_absent_from_outputs(
     ws: &Workspace,
     run: &JsonRun,
@@ -178,9 +180,9 @@ pub(crate) fn assert_absent_from_outputs(
     Ok(())
 }
 
-/// 1b: a program that is not installed is not something a sign-in fixes,
-/// even on a source that declares a `login`: no "needs a sign-in", no
-/// `heph auth login` hint, and the hint says where the program is looked up.
+/// A sign-in does not fix a program that is not installed, even on a source
+/// that declares a `login`. So the failure has no "needs a sign-in" and no
+/// `heph auth login` hint. Its hint says where heph looks the program up.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_missing_program_is_not_a_sign_in() -> anyhow::Result<()> {
     let ws = workspace(
@@ -204,8 +206,9 @@ async fn a_missing_program_is_not_a_sign_in() -> anyhow::Result<()> {
     assert_no_secret(&ws, &run)
 }
 
-/// 1b: a chain whose sign-in-fixable source is not its first names that
-/// source, and the command is a hint of its own, ending at the address.
+/// When a sign-in fixes a source that is not the first of its chain, the
+/// failure names that source. The command is a separate hint and ends with the
+/// address.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_signed_out_source_is_named_and_its_command_is_a_hint() -> anyhow::Result<()> {
     let ws = workspace(
@@ -224,8 +227,8 @@ async fn a_signed_out_source_is_named_and_its_command_is_a_hint() -> anyhow::Res
     assert_no_secret(&ws, &run)
 }
 
-/// 2a: a command that fails says its exit code once, in heph's words, and a
-/// source with a `login` offers it as a hint.
+/// The failure of a command gives its exit code once, in heph's words. A source
+/// with a `login` offers the sign-in as a hint.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failing_command_says_its_code_and_offers_the_sign_in() -> anyhow::Result<()> {
     let ws = workspace(
@@ -246,9 +249,9 @@ async fn a_failing_command_says_its_code_and_offers_the_sign_in() -> anyhow::Res
     assert_no_secret(&ws, &run)
 }
 
-/// 2b: a program named by path is checked as a path: one that is not there
-/// "does not exist", one that cannot run "is not executable" — neither is
-/// "not found on PATH".
+/// heph checks a program named by path as a path. A missing one "does not
+/// exist", and one that cannot run "is not executable". Neither is "not found
+/// on PATH".
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_program_path_says_what_is_wrong_with_it() -> anyhow::Result<()> {
     let ws = workspace(r#"heph.auth.exec(["/heph-e2e/no/such/tool"])"#, ENV_VALUE);
@@ -274,8 +277,8 @@ async fn a_program_path_says_what_is_wrong_with_it() -> anyhow::Result<()> {
     assert_no_secret(&ws, &run)
 }
 
-/// 3b: a command that prints nothing is refused at acquire, rather than
-/// presented as an empty value.
+/// A command that prints nothing is refused at acquire, and not presented as an
+/// empty value.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_command_that_prints_nothing_is_refused() -> anyhow::Result<()> {
     let ws = workspace(r#"heph.auth.exec(["true"])"#, ENV_VALUE);
@@ -285,9 +288,9 @@ async fn a_command_that_prints_nothing_is_refused() -> anyhow::Result<()> {
     assert_no_secret(&ws, &run)
 }
 
-/// 3d: a netrc value with whitespace is refused where it is rendered, naming
-/// the field and never the value or the sandbox path. The value holds the
-/// planted secret, so a message quoting it fails the secret search too.
+/// A netrc value with whitespace is refused where heph renders it. The message
+/// names the field, and never the value or the sandbox path. The value holds
+/// the planted secret, so a message that quotes it fails the secret search too.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_netrc_value_with_whitespace_is_refused_at_render() -> anyhow::Result<()> {
     let ws = workspace(
@@ -305,12 +308,14 @@ async fn a_netrc_value_with_whitespace_is_refused_at_render() -> anyhow::Result<
     assert_no_secret(&ws, &run)
 }
 
-/// 3c: a `present` naming a field the source does not yield is the
-/// credential's declaration defect, as a missing dep is its declarer's: the
-/// credential is the culprit, located at its `present`, and the consumer is
-/// skipped with the edge to it in its path. It is refused when the
-/// declaration is parsed (I14), before the source runs: a typed
-/// [`KindMismatch`] naming the source and the field it lacks.
+/// A `present` that names a field the source does not yield is a mistake in the
+/// credential's declaration. So the credential is the culprit, located at its
+/// `present`, and the consumer is skipped with the edge to it in its path. A
+/// missing dep blames the target that declares it in the same way.
+///
+/// heph refuses it when it parses the declaration, before the source runs. The
+/// error is a typed [`KindMismatch`] that names the source and the missing
+/// field.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unknown_present_field_blames_the_credential() -> anyhow::Result<()> {
     let ws = workspace(
@@ -336,8 +341,9 @@ async fn an_unknown_present_field_blames_the_credential() -> anyhow::Result<()> 
     let c = run.entry("//auth:c");
     assert_eq!(c["outcome"], "failed", "{c}");
     assert_eq!(c["root"], "//auth:c", "{c}");
-    // Refused when the consumer's def is resolved, nothing acquired; typed
-    // there, since a run's failure record keeps no chain.
+    // heph refuses it when it resolves the consumer's def, before it acquires
+    // anything. The test reads the typed error from `get_def`, because the
+    // failure record of a run keeps no error chain.
     let Err(res) = Arc::clone(&ws.engine)
         .get_def(ws.engine.new_state(), &parse_addr("//app:use")?)
         .await
@@ -370,8 +376,8 @@ async fn an_unknown_present_field_blames_the_credential() -> anyhow::Result<()> 
     assert_no_secret(&ws, &run)
 }
 
-/// 5: a target that is no credential, listed under `credentials`, is located
-/// at that `credentials` option, not at the start of the call.
+/// When `credentials` lists a target that is not a credential, the error is
+/// located at that `credentials` option, not at the start of the call.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_wrong_kind_credential_is_located_at_its_credentials() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -395,8 +401,8 @@ async fn a_wrong_kind_credential_is_located_at_its_credentials() -> anyhow::Resu
     Ok(())
 }
 
-/// 6b: a credential listed under `deps` or `tools` is refused, located at
-/// that option. It used to be given nothing, silently.
+/// A credential listed under `deps` or `tools` is refused, located at that
+/// option. Without the refusal, the target gets nothing from it and no error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_credential_in_deps_or_tools_is_refused_at_that_option() -> anyhow::Result<()> {
     for option in ["deps", "tools"] {
@@ -430,8 +436,9 @@ async fn a_credential_in_deps_or_tools_is_refused_at_that_option() -> anyhow::Re
     Ok(())
 }
 
-/// 6b: `heph run <credential>` is refused, pointing at `heph auth explain`:
-/// a credential is acquired for the targets that name it, never run.
+/// `heph run <credential>` is refused, and the refusal points at
+/// `heph auth explain`. heph acquires a credential for the targets that name it,
+/// and never runs it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn running_a_credential_points_at_auth_explain() -> anyhow::Result<()> {
     let ws = workspace(r#"heph.auth.env(["CRED_ERRORS_NEVER_READ"])"#, ENV_VALUE);
@@ -470,10 +477,10 @@ enum Needs<'a> {
     Delegate(&'a str),
 }
 
-/// `auth/BUILD` holding `//auth:held` (line 1), whose material is
-/// [`SECRET`], then one credential per `(name, needs)` on its own line (line
-/// 2 onwards), whose one source needs `//auth:<needs>`. `//app:use` holds
-/// `//auth:held`, then `//auth:<first>`.
+/// Line 1 of `auth/BUILD` is `//auth:held`, whose material is [`SECRET`]. From
+/// line 2, each `(name, needs)` is one credential on its own line, whose one
+/// source needs `//auth:<needs>`. `//app:use` holds `//auth:held`, then
+/// `//auth:<first>`.
 fn loop_workspace(creds: &[(&str, Needs<'_>)], first: &str) -> Workspace {
     let ws = Workspace::new();
     let mut build = format!(
@@ -500,11 +507,11 @@ fn loop_workspace(creds: &[(&str, Needs<'_>)], first: &str) -> Workspace {
     ws
 }
 
-/// 6c: a credential loop is the failure of the credential whose source
-/// closes it, located at that credential's `sources`, the option that names
-/// the earlier member. The text is the loop alone, in walk order from the
-/// member the walk reached first, as a dependency cycle's is; the consumer
-/// is skipped behind the culprit; heph exits 1.
+/// A credential loop is the failure of the credential whose source closes it.
+/// It is located at the `sources` of that credential, the option that names the
+/// earlier member. The text is only the loop, in walk order from the member
+/// that the walk reached first, like the text of a dependency cycle. The
+/// consumer is skipped because of the culprit, and heph exits 1.
 async fn a_loop_blames_its_closing_credential(
     creds: &[(&str, Needs<'_>)],
     first: &str,
@@ -545,7 +552,7 @@ async fn a_loop_blames_its_closing_credential(
     assert_no_secret_for(&ws, &run, &["//app:use", culprit])
 }
 
-/// 6c: `a` needs `b`, `b` needs `a`: `b` closes the loop.
+/// `a` needs `b` and `b` needs `a`, so `b` closes the loop.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_two_credential_loop_blames_the_closing_credential() -> anyhow::Result<()> {
     a_loop_blames_its_closing_credential(
@@ -558,7 +565,7 @@ async fn a_two_credential_loop_blames_the_closing_credential() -> anyhow::Result
     .await
 }
 
-/// 6c: a credential whose source names itself.
+/// The source of a credential names that credential.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_self_loop_blames_the_credential() -> anyhow::Result<()> {
     a_loop_blames_its_closing_credential(
@@ -571,7 +578,8 @@ async fn a_self_loop_blames_the_credential() -> anyhow::Result<()> {
     .await
 }
 
-/// 6c: the same through delegations, `a`'s source being `b` and `b`'s `a`.
+/// A loop through delegations: the source of `a` is `b`, and the source of `b`
+/// is `a`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_delegation_loop_blames_the_closing_credential() -> anyhow::Result<()> {
     a_loop_blames_its_closing_credential(
@@ -584,8 +592,8 @@ async fn a_delegation_loop_blames_the_closing_credential() -> anyhow::Result<()>
     .await
 }
 
-/// 6c: the consumer names `x`, which needs `a`; `a` → `b` → `c` → `a` is
-/// the loop, `c` closes it, and `x`, outside it, is not in its text.
+/// The consumer names `x`, which needs `a`. The loop is `a` → `b` → `c` → `a`,
+/// and `c` closes it. `x` is outside the loop, so it is not in the text.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_three_credential_loop_reached_through_another_blames_its_closing_credential()
 -> anyhow::Result<()> {
@@ -604,9 +612,9 @@ async fn a_three_credential_loop_reached_through_another_blames_its_closing_cred
     .await
 }
 
-/// `auth/BUILD` holding `//auth:held`, `//auth:c` minted by the producer
-/// `//auth:mint`, which uses `mint_uses`, and `extra`; `//app:use` holds
-/// `//auth:held`, then `//auth:c`.
+/// `auth/BUILD` holds `//auth:held`, `//auth:c` and `extra`. The target
+/// `//auth:mint`, which uses `mint_uses`, produces the material of `//auth:c`.
+/// `//app:use` holds `//auth:held`, then `//auth:c`.
 fn producer_workspace(mint_uses: &str, extra: &str) -> Workspace {
     let ws = Workspace::new();
     ws.write_build_file(
@@ -633,9 +641,9 @@ target(name = "c", driver = "auth.credential", sources = ["//auth:mint"],
     ws
 }
 
-/// A producer whose dependency closure uses the credential it produces is a
-/// loop, caught before the producer runs: never a wait on that credential's
-/// own cell.
+/// A producer whose dependency closure uses the credential that it produces is a
+/// loop. heph finds the loop before the producer runs. Otherwise the credential
+/// would wait on its own cell.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_producer_using_its_own_credential_is_a_loop() -> anyhow::Result<()> {
     let ws = producer_workspace("//auth:c", "");
@@ -660,9 +668,10 @@ async fn a_producer_using_its_own_credential_is_a_loop() -> anyhow::Result<()> {
     assert_no_secret_for(&ws, &run, &["//app:use", "//auth:c"])
 }
 
-/// Two producers, each using the credential the other produces, are one
-/// loop: the failure of the credential whose producer closes it, in walk
-/// order, never the dependency cycle the producers' edges also form.
+/// Two producers that each use the credential of the other are one loop. It is
+/// the failure of the credential whose producer closes it, in walk order. The
+/// edges of the producers also form a dependency cycle, but heph never reports
+/// that cycle.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn producers_using_each_others_credentials_are_a_loop() -> anyhow::Result<()> {
     let ws = producer_workspace(
@@ -691,9 +700,9 @@ target(name = "d", driver = "auth.credential", sources = ["//auth:mint2"],
     assert_no_secret_for(&ws, &run, &["//app:use", "//auth:d"])
 }
 
-/// A credential the producer's closure uses that is signed out fails the
-/// produced credential naming which target uses it, and offers that
-/// credential's sign-in.
+/// When the closure of a producer uses a credential that is signed out, the
+/// produced credential fails. The failure names the target that uses the
+/// signed-out credential, and offers the sign-in of that credential.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_signed_out_closure_credential_names_its_user_and_offers_its_sign_in()
 -> anyhow::Result<()> {
@@ -714,8 +723,8 @@ async fn a_signed_out_closure_credential_names_its_user_and_offers_its_sign_in()
     assert_no_secret(&ws, &run)
 }
 
-/// A source's stderr is kept to its last lines: the end of a long one, and
-/// how much was left out.
+/// heph keeps only the last lines of a long stderr of a source, and says how
+/// much it left out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_long_stderr_is_capped_to_its_tail() -> anyhow::Result<()> {
     let ws = workspace(
@@ -732,9 +741,9 @@ async fn a_long_stderr_is_capped_to_its_tail() -> anyhow::Result<()> {
     assert_no_secret(&ws, &run)
 }
 
-/// A source that hangs is stopped at its `timeout` and fails saying so: a
-/// failure, not a cancellation. It prints the planted secret first, so a
-/// timeout message carrying its stderr unredacted fails the secret search.
+/// heph stops a source that hangs at its `timeout`. The message says so, and it
+/// is a failure, not a cancellation. The source prints the planted secret first,
+/// so a timeout message with its unredacted stderr fails the secret search.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_hung_source_times_out() -> anyhow::Result<()> {
     let ws = workspace(
@@ -753,9 +762,9 @@ async fn a_hung_source_times_out() -> anyhow::Result<()> {
     assert_no_secret(&ws, &run)
 }
 
-/// 8: Ctrl-C while a credential source runs is a cancellation: the request
-/// says so, the consumer's entry is `cancelled`, no box is printed and no
-/// failure slot is written.
+/// Ctrl-C while a credential source runs is a cancellation. The request says so,
+/// and the consumer's entry is `cancelled`. heph prints no box and writes no
+/// failure slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cancel_during_a_credential_source_is_a_cancellation() -> anyhow::Result<()> {
     let marker_dir = tempfile::tempdir()?;
@@ -810,8 +819,8 @@ fn serve_status(status: &'static str) -> String {
     url
 }
 
-/// `//auth:c`, whose token is [`SECRET`], presented as the netrc entry for
-/// 127.0.0.1, and `//app:use`, an `http_fetch` of `url` sending it.
+/// `//auth:c`, whose token is [`SECRET`], is presented as the netrc entry for
+/// 127.0.0.1. `//app:use` is an `http_fetch` of `url` that sends it.
 fn fetch_workspace(url: &str) -> Workspace {
     let ws = Workspace::new();
     ws.write_build_file(
@@ -837,8 +846,8 @@ target(name = "use", driver = "http_fetch", url = "{url}", credentials = ["//aut
     ws
 }
 
-/// What a refused fetch's message must not carry: the HTTP library's own
-/// text and where the download was going.
+/// What the message of a refused fetch must not hold: the text of the HTTP
+/// library and the destination of the download.
 const FETCH_NOISE: [&str; 6] = [
     "client error",
     "Unauthorized",
@@ -848,9 +857,9 @@ const FETCH_NOISE: [&str; 6] = [
     "sandbox",
 ];
 
-/// 4: a server refusing the credential sent says so first, with the
-/// response's status: the credential named, the url once, and nothing of the
-/// HTTP library's text or the sandbox.
+/// When a server refuses the credential, the message starts with that and the
+/// status of the response. It names the credential, and gives the url once. It
+/// holds nothing of the HTTP library's text or of the sandbox.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refused_credential_leads_with_the_status() -> anyhow::Result<()> {
     for (line, code) in [("401 Unauthorized", 401), ("403 Forbidden", 403)] {
@@ -871,8 +880,8 @@ async fn a_refused_credential_leads_with_the_status() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// 7′: a 404 to a request that carried a credential says the credential was
-/// sent: GitHub answers 404 for a repository the token cannot see.
+/// The message for a 404 says that the request sent a credential, if it did.
+/// GitHub answers 404 for a repository that the token cannot see.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_404_with_a_credential_says_it_was_sent() -> anyhow::Result<()> {
     let url = format!("{}/x", serve_status("404 Not Found"));
@@ -955,9 +964,9 @@ fn serve_recording_hosts() -> (u16, std::sync::mpsc::Receiver<(String, String)>)
     (port, rx)
 }
 
-/// 6a: two netrc credentials covering two hosts work on one consumer: their
-/// presentations merge into one netrc, and each request sends the entry of
-/// the credential that covers its host.
+/// Two netrc credentials for two hosts work on one consumer. Their
+/// presentations merge into one netrc, and each request sends the entry of the
+/// credential that covers its host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_netrc_credentials_for_two_hosts_each_send_their_own() -> anyhow::Result<()> {
     let (port, seen) = serve_recording_hosts();
@@ -991,8 +1000,8 @@ async fn two_netrc_credentials_for_two_hosts_each_send_their_own() -> anyhow::Re
     Ok(())
 }
 
-/// 6a: a 401 on a consumer holding two netrc credentials names the one whose
-/// entry was sent, and only that one.
+/// When a consumer holds two netrc credentials, the message for a 401 names
+/// only the credential whose entry was sent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refusal_names_the_netrc_credential_that_was_sent() -> anyhow::Result<()> {
     let url = format!("{}/x", serve_status("401 Unauthorized"));
@@ -1007,8 +1016,8 @@ async fn a_refusal_names_the_netrc_credential_that_was_sent() -> anyhow::Result<
     assert_no_secret(&ws, &run)
 }
 
-/// 6a: two netrc credentials covering one machine are refused before
-/// anything is acquired, naming both and the machine.
+/// Two netrc credentials for one machine are refused before heph acquires
+/// anything. The refusal names both credentials and the machine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_machine_in_two_netrc_credentials_is_refused() -> anyhow::Result<()> {
     let ws = two_netrc_workspace(
@@ -1032,9 +1041,9 @@ async fn one_machine_in_two_netrc_credentials_is_refused() -> anyhow::Result<()>
 /// that says what is wrong.
 const PRODUCER_SAYS: &str = "mint: the session expired, sign in again";
 
-/// `//auth:c` minted by `//auth:mint`, which prints the held credential's
-/// material, then [`PRODUCER_SAYS`], to its stderr and exits 1; `//app:use`
-/// holds `//auth:c`, and `//app:tool`, an entrypoint, does too.
+/// `//auth:mint` produces the material of `//auth:c`. It prints the material of
+/// the held credential, then [`PRODUCER_SAYS`], to its stderr and exits 1.
+/// `//app:use` and the entrypoint `//app:tool` both hold `//auth:c`.
 fn failing_producer_workspace() -> Workspace {
     let ws = Workspace::new();
     ws.write_build_file(
@@ -1063,12 +1072,13 @@ target(name = "tool", driver = "bash", entrypoint = True, credentials = ["//auth
     ws
 }
 
-/// A credential's producer that failed shows its log tail in its box,
-/// scrubbed of the material the producer held, and ends it as every box
-/// with a log does, with a `log:` row: in the box printed as it failed and
-/// in the report alike. Its log never reached the disk, so the row says
-/// none was kept and why, rather than offering a `heph log` that finds
-/// nothing.
+/// The box of a failed credential producer shows the end of its log, without the
+/// material that the producer held. Like every box with a log, it ends with a
+/// `log:` row. This holds for the box printed at the failure and for the
+/// report.
+///
+/// heph never writes this log to disk. So the row says that no log was kept and
+/// why, and does not offer a `heph log` that finds nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failing_producer_shows_its_log_in_its_box() -> anyhow::Result<()> {
     let ws = failing_producer_workspace();
@@ -1084,15 +1094,16 @@ async fn a_failing_producer_shows_its_log_in_its_box() -> anyhow::Result<()> {
     assert_no_secret_for(&ws, &run, &["//app:use", "//auth:mint"])
 }
 
-/// A credential's producer that exits non-zero is the failure's culprit, as
-/// a failing dependency is: its box is headed by the producer and its own
-/// exit, and the consumer, which never ran, is skipped naming it. Never
-/// `✗ //app:use · exit status 1`, which says the consumer's command exited 1.
+/// When the producer of a credential exits non-zero, it is the culprit, as a
+/// failing dependency is. The header of its box holds the producer and its own
+/// exit. The consumer never ran, so it is skipped and names the producer. The
+/// header is never `✗ //app:use · exit status 1`, which would say that the
+/// command of the consumer exited 1.
 ///
-/// The box reads as a failing dependency's: the header, then `reached by:`
-/// and `took down:`. No `credential //auth:c via target(//auth:mint)` line
-/// between them: that is how the consumer reached the producer, which
-/// `reached by:` already says.
+/// The box has the same parts as that of a failing dependency: the header, then
+/// `reached by:` and `took down:`. There is no
+/// `credential //auth:c via target(//auth:mint)` line between them, because
+/// `reached by:` already says how the consumer reached the producer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failing_producer_is_the_culprit_not_its_consumer() -> anyhow::Result<()> {
     let ws = failing_producer_workspace();
@@ -1128,9 +1139,9 @@ async fn a_failing_producer_is_the_culprit_not_its_consumer() -> anyhow::Result<
     assert_no_secret_for(&ws, &run, &["//app:use", "//auth:mint"])
 }
 
-/// An invocation whose credential's producer failed: the error heph prints
-/// names the producer's run and shows its log tail, scrubbed of the material
-/// the producer held, as a failure box shows it.
+/// The producer of a credential fails under an invocation. The error that heph
+/// prints names the run of the producer and shows the end of its log, without
+/// the material that the producer held, as a failure box does.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failing_producer_shows_its_log_under_an_invocation() -> anyhow::Result<()> {
     use heph::engine::{InvokeOutcome, InvokeRequest};

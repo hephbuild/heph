@@ -1,11 +1,11 @@
 //! Per-target cache accounting over the real engine and BUILD files.
 //!
 //! The engine emits one `CacheOutcome` per cacheable target per request
-//! (`LocalHit`, `RemoteHit` or `Miss`), and that — never the tier events
-//! `LocalCacheMiss` / `RemoteCacheMiss` — is what a hit rate is folded from.
-//! The tier events fire per tier consulted, so a remote hit is also a local
-//! miss: folding them counted every remote-served target as a miss, which is
-//! how CI reported a cold cache on a fully cached build.
+//! (`LocalHit`, `RemoteHit` or `Miss`). A hit rate is folded from that event,
+//! never from the tier events `LocalCacheMiss` / `RemoteCacheMiss`. The tier
+//! events fire per tier consulted, so a remote hit is also a local miss. A hit
+//! rate folded from them would count every target served by the remote as a
+//! miss, and report a cold cache on a fully cached build.
 
 use crate::common::{build_engine, build_engine_with_remote, run_drain_events};
 use hcore::events::{CacheCounts, CacheOutcomeKind};
@@ -35,7 +35,7 @@ fn pkg() -> Matcher {
     Matcher::Package(PkgBuf::from("pkg"))
 }
 
-/// `heph r //pkg/...`-ish: run every target of `pkg` on one request.
+/// Run every target of `pkg` on one request, as `heph r //pkg/...` does.
 async fn run_pkg(engine: &Arc<Engine>) -> Vec<BuildEvent> {
     let (res, events) = run_drain_events(engine, &pkg()).await;
     let batch = res.expect("run pkg");
@@ -92,9 +92,9 @@ async fn warm_local_run_is_all_local_hits() {
     assert_eq!((counts.hits(), counts.misses()), (3, 0));
 }
 
-/// The CI bug: a fresh machine with an empty local cache, every target on the
-/// remote. Each target misses locally — a `LocalCacheMiss` per target — and
-/// is still a hit.
+/// A fresh CI machine: the local cache is empty and every target is on the
+/// remote. Each target misses locally, with one `LocalCacheMiss`, and is still
+/// a hit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_hits_are_not_misses() {
     let root = tempfile::tempdir().expect("root tempdir");
@@ -175,8 +175,8 @@ async fn miss_without_remote_is_still_a_miss() {
     );
 }
 
-/// Two output variants of one addr in one request — the whole target and one
-/// of its groups, resolved concurrently — are one target and one outcome.
+/// One request resolves two output variants of one addr concurrently: the whole
+/// target and one of its groups. They are one target and one outcome.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn variants_share_one_outcome() {
     let root = tempfile::tempdir().expect("root tempdir");
@@ -247,10 +247,9 @@ async fn uncacheable_emits_no_outcome() {
     }
 }
 
-/// I5 over the real stream: on a mixed graph — cacheable and uncacheable
-/// targets, with deps between them — the fold's `consulted()` is the number
-/// of distinct cacheable addrs the request resolved, and each of them has
-/// exactly one outcome, cold and warm.
+/// The graph mixes cacheable and uncacheable targets, with deps between them.
+/// The fold's `consulted()` is the number of distinct cacheable addrs that the
+/// request resolved. Each of them has exactly one outcome, cold and warm.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn counts_add_up_over_the_real_stream() {
     let root = tempfile::tempdir().expect("root tempdir");

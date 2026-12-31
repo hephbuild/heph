@@ -1,6 +1,7 @@
-//! A provider asks heph for a target and hands on what that ended with: the
-//! target that needed the answer is laid to the one that was stopped, or that
-//! failed, over the plugin interface as linked in.
+//! A provider asks heph for a target and returns the error that the target ended
+//! with. heph then blames the target that was stopped or that failed, and not
+//! the one that needed the answer. This is the same over the plugin interface as
+//! with the plugin linked in.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -34,11 +35,11 @@ const SEAMS: [(&str, Seam); 2] = [
     ("protocol", plugin_testkit::over),
 ];
 
-/// Has the targets of `//gen`: it knows each only once heph has built another,
-/// as Go's does with a package's listing.
+/// A provider of the targets of `//gen`. It knows each one only after heph has
+/// built another, as Go's provider does with a package's listing.
 struct Asks;
 
-/// The target that has to be built before heph hears of `//gen:<name>`.
+/// The target that must be built before the provider returns `//gen:<name>`.
 fn asked_for(name: &str) -> Option<&'static str> {
     match name {
         "near" => Some("//app:low"),
@@ -103,12 +104,13 @@ impl Provider for Asks {
     }
 }
 
-/// What a build came to.
+/// How a build ended.
 #[derive(Debug, PartialEq)]
 struct Came {
-    /// By target: whether it was stopped, and the one it names as its cause.
+    /// Each target that ended with an error: whether it was stopped, and the
+    /// target it names as its cause.
     ends: BTreeMap<String, (bool, Option<String>)>,
-    /// What the user sees a failure of.
+    /// The targets that the user sees a failure of.
     failures: Vec<String>,
 }
 
@@ -121,8 +123,9 @@ fn came<const N: usize>(ends: [(&str, bool, Option<&str>); N], failures: &[&str]
     }
 }
 
-/// Builds `//app:top`, which needs `//gen:far`, over `seam`. `//app:low` runs
-/// `low` after it has made the file `ran`; `stop` is a Ctrl-C while it does.
+/// Builds `//app:top`, which needs `//gen:far`, over `seam`. `//app:low` makes
+/// the file `ran` and then runs `low`. With `stop`, the request is cancelled
+/// during that run, as by a Ctrl-C.
 async fn build(seam: Seam, low: &str, stop: bool) -> anyhow::Result<Came> {
     let ws = WorkspaceBuilder::new()?
         .with_provider(|init| buildfile_provider(init.root.to_path_buf(), init))
@@ -185,9 +188,9 @@ target(name = "top", driver = "bash", run = "true", deps = ["//gen:far"])
     Ok(Came { ends, failures })
 }
 
-/// Ctrl-C while the target runs that the provider asked for: each one that
-/// waited names that target, and no other. So the report has one stopped
-/// target and those behind it, and not an entry for each.
+/// Ctrl-C while the target that the provider asked for runs: only that target
+/// ends as stopped, and there is no failure. The targets that waited for it get
+/// no entry of their own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_stop_names_the_target_that_a_provider_asked_for() -> anyhow::Result<()> {
     for (seam, over) in SEAMS {
@@ -200,7 +203,8 @@ async fn a_stop_names_the_target_that_a_provider_asked_for() -> anyhow::Result<(
     Ok(())
 }
 
-/// And if it fails: it is the one failure.
+/// When the target that the provider asked for fails, it is the only failure.
+/// `//app:top` names it as its cause.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failure_is_that_of_the_target_that_a_provider_asked_for() -> anyhow::Result<()> {
     for (seam, over) in SEAMS {

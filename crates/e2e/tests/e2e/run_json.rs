@@ -1,11 +1,11 @@
-//! `heph run --json` over a real engine and BUILD files: the entries the
-//! request's own events fold into, and when the list is closed.
+//! `heph run --json` over a real engine and BUILD files: the entries that the
+//! request's own events make, and when the list is closed with its `]`.
 //!
-//! The command wraps exactly this: it hands the request a channel of its own,
-//! runs the build as `run_json::collect`'s future, and closes the list when
-//! `Collected::may_close` says so. Each test drives that seam directly, with
-//! the build future spelled as `RunApp` spells it; the process boundary (the
-//! exit code, Ctrl-C, the entrypoint refusal) is `crates/bin-e2e`'s.
+//! The command gives the request a channel of its own and runs the build as the
+//! future of `run_json::collect`. It closes the list when `Collected::may_close`
+//! allows it. Each test calls that code directly, with the same build future as
+//! `RunApp`. `crates/bin-e2e` tests what needs a process: the exit code, Ctrl-C
+//! and the entrypoint refusal.
 
 use crate::common::{build_engine, build_engine_with_remote, drain, run_drain_events};
 use anyhow::Context as _;
@@ -136,8 +136,8 @@ pub(crate) async fn run_json_with(
     run_json_full(engine, m, flags, &cancel, fail_fast, false, None).await
 }
 
-/// [`run_json`], cancelled (Ctrl-C) once `marker` exists: for a stop in
-/// something that is not a target's run (a credential source), which no
+/// [`run_json`], cancelled (Ctrl-C) once `marker` exists. It is for a stop
+/// outside a target's run, such as in a credential source, which no
 /// `ExecuteStart` announces.
 pub(crate) async fn run_json_cancel_on_file(
     engine: &Arc<Engine>,
@@ -148,9 +148,9 @@ pub(crate) async fn run_json_cancel_on_file(
     run_json_full(engine, m, flags, &|_, _| {}, false, false, Some(marker)).await
 }
 
-/// [`run_json_with`], calling `on_event` with each event the display sees;
-/// with `cancel_first`, the request is cancelled before the build starts, so
-/// the walk never runs; with `cancel_on`, once that file exists.
+/// [`run_json_with`], calling `on_event` with each event the display sees. With
+/// `cancel_first`, the request is cancelled before the build starts, so the walk
+/// never runs. With `cancel_on`, it is cancelled once that file exists.
 async fn run_json_full(
     engine: &Arc<Engine>,
     m: &Matcher,
@@ -163,7 +163,7 @@ async fn run_json_full(
     let args = RunArgs::try_parse_from(flags).expect("run flags");
     let out = &args.out;
     assert!(out.enabled(), "{flags:?}");
-    // The display's end of the fold: it sees every event, after the fold.
+    // The display's channel gets every event after `collect` has read it.
     let (forward, mut shown) =
         tokio::sync::mpsc::unbounded_channel::<heph::engine::event::BuildEvent>();
     let (tx, rx) = request_events(out.enabled(), Some(forward.clone()));
@@ -237,8 +237,8 @@ async fn run_json_full(
         }
         (closed, c.res.map(drop), events)
     };
-    // The failure boxes the text run prints, from the same request, and
-    // what `--fail-fast` stopped after them.
+    // The failure boxes that the text run prints for the same request, and after
+    // them what `--fail-fast` stopped.
     let mut printed = Vec::new();
     drop(heph::commands::errors::FailedTargets::reported_in(
         rs.failures(),
@@ -299,8 +299,9 @@ fn keys(v: &Value) -> Vec<&str> {
     keys
 }
 
-/// D7: ran (a miss), cached (local), failed, blocked; the default set and the
-/// opt-in `outputs` and `hashin`; the list closed although targets failed.
+/// One entry for each outcome: ran (a miss), cached (local), failed and blocked.
+/// The entries hold the default fields, and `outputs` and `hashin` on request.
+/// The list is closed although targets failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn run_json_entries() {
     let root = tempfile::tempdir().expect("root tempdir");
@@ -392,8 +393,8 @@ async fn run_json_entries_remote_hit() {
     let root = tempfile::tempdir().expect("root tempdir");
     let remote = tempfile::tempdir().expect("remote tempdir");
     let remote_uri = format!("file://{}", remote.path().display());
-    // Over 1 MiB: smaller outputs are downloaded by the presence probe itself,
-    // under its one span (`a_small_hits_outputs_come_in_one_remote_read`).
+    // The output is over 1 MiB. The presence probe itself downloads smaller
+    // outputs, in its one span (`a_small_hits_outputs_come_in_one_remote_read`).
     write_pkg(
         root.path(),
         "p",
@@ -410,8 +411,8 @@ async fn run_json_entries_remote_hit() {
     };
     rm_local();
 
-    // One remote read span is the hit's presence probe; a second is its
-    // blobs being pulled.
+    // The first remote read span is the presence probe of the hit. A second one
+    // is the download of its blobs.
     let remote_reads = |run: &JsonRun| {
         run.events
             .iter()
@@ -438,7 +439,8 @@ async fn run_json_entries_remote_hit() {
     drop(engine);
     rm_local();
 
-    // `outputs` is what pulls them: its cost, off by default.
+    // The `outputs` field pulls the blobs. Because of that cost it is off by
+    // default.
     let engine = build_engine(root.path(), &remote_uri);
     let pulled = run_json(&engine, &addr("//p:ok"), &["--fields", "+outputs"], None).await;
     assert!(pulled.res.is_ok(), "{:?}", pulled.res);
@@ -490,7 +492,7 @@ async fn a_small_hits_outputs_come_in_one_remote_read() {
     assert_eq!(reads, 1, "{:?}", pulled.events);
 }
 
-/// Ctrl-C: the running target's entry says `cancelled`, and the list is left
+/// On Ctrl-C, the running target's entry says `cancelled`, and the list is left
 /// without its `]`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn run_json_entries_cancelled() {
@@ -516,15 +518,15 @@ async fn run_json_entries_cancelled() {
     assert!(e["exit_code"].is_null(), "{e}");
 }
 
-/// RUN-24's graph: `bad` fails (exit 3) after `slow` has started, and `slow`
-/// would run for a minute.
+/// `bad` fails (exit 3) after `slow` has started, and `slow` would run for a
+/// minute.
 const FAIL_FAST: &str = r#"
 target(name = "bad", driver = "bash", run = "sleep 1; echo oops; exit 3", out = "bad.txt")
 target(name = "slow", driver = "bash", run = "sleep 60; echo > $OUT", out = "slow.txt")
 "#;
 
-/// `heph run --fail-fast --json //p:` over [`FAIL_FAST`], bounded so a
-/// sibling fail-fast never stopped fails the test rather than hanging it.
+/// `heph run --fail-fast --json //p:` over [`FAIL_FAST`], with a time limit. If
+/// `--fail-fast` does not stop the sibling, the test fails and does not hang.
 async fn fail_fast_run() -> JsonRun {
     let root = tempfile::tempdir().expect("root tempdir");
     write_pkg(root.path(), "p", FAIL_FAST);
@@ -543,10 +545,10 @@ async fn fail_fast_run() -> JsonRun {
     .expect("fail-fast stops the sibling")
 }
 
-/// RUN-24: `--fail-fast` stops the running sibling once `bad` fails. The
-/// sibling ends cancelled, in its event and its record, and is neither
-/// blamed nor boxed: the one failure is `bad`'s. One line after the box
-/// says it was stopped while running.
+/// `--fail-fast` stops the running sibling once `bad` fails. The sibling ends
+/// cancelled, in its event and its record. It is not blamed and gets no box: the
+/// one failure is `bad`'s. One line after the box says that the sibling was
+/// stopped while running.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fail_fast_siblings_are_cancelled_and_listed() {
     let run = fail_fast_run().await;
@@ -590,9 +592,9 @@ async fn fail_fast_siblings_are_cancelled_and_listed() {
     );
 }
 
-/// RUN-24 / JSON_OUTPUT.md: under `--fail-fast --json` the failure's record
-/// and the stopped sibling's `cancelled` record are written, then the list
-/// is left without its `]`.
+/// `--fail-fast --json` writes the failure's record and the stopped sibling's
+/// `cancelled` record, then leaves the list without its `]`. See
+/// `docs/JSON_OUTPUT.md`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn fail_fast_json_cancelled_records_then_unterminated() {
     let run = fail_fast_run().await;
@@ -658,9 +660,9 @@ async fn run_json_entries_zero_matches() {
     assert!(none.res.is_err(), "a selector that chose nothing fails");
 }
 
-/// D10: a package whose BUILD does not evaluate is skipped under keep-going,
-/// so the list is not whole: the healthy package's entries are printed, the
-/// `]` is not, and the run fails.
+/// A package whose BUILD does not evaluate is skipped under keep-going, so the
+/// list is not whole. The entries of the healthy package are printed, the `]` is
+/// not, and the run fails.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_json_entries_broken_package() {
     let root = tempfile::tempdir().expect("root tempdir");
@@ -692,12 +694,12 @@ async fn run_json_entries_broken_package() {
     );
 }
 
-/// Two requested targets of one broken `d/BUILD`, under the default
-/// keep-going walk: the walk's probe of `d` fails, and the file is blamed
-/// rather than left a gap (D5, U2): the file's record (`addr: null`), then
-/// both targets skipped because of it, each reaching the file through
-/// itself, and the list closed. One requested target is the file's entry:
-/// the same file record, then the target, closed.
+/// Two targets of one broken `d/BUILD` are requested by address, under the default
+/// keep-going walk. The walk's probe of `d` fails, and the file is blamed, so the
+/// selection has no gap. The list holds the file's record (`addr: null`), then
+/// both targets, skipped because of the file. The path of each target to the file
+/// starts at the target itself. The list is closed. With one requested target,
+/// the list holds the same file record, then the target, and is closed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_json_broken_build_two_requested_targets() {
     let root = tempfile::tempdir().expect("root tempdir");
@@ -772,8 +774,8 @@ async fn run_json_broken_build_two_requested_targets() {
     assert_eq!(t1["path"], serde_json::json!(["//d:t1"]), "{t1}");
 }
 
-/// I6: `--json` reaches no cache key, so the plain run after it is a local
-/// hit and runs nothing.
+/// `--json` reaches no cache key, so a plain run after it is a local hit and
+/// executes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn json_flag_keeps_cache_hit() {
     let root = tempfile::tempdir().expect("root tempdir");
@@ -822,8 +824,8 @@ fn bash(name: &str, extra: &str) -> String {
     )
 }
 
-/// D5: a culprit the selection did not name still has its record, with
-/// `selected: false`, and the selected target it took down names it.
+/// A culprit that the selection did not name still has its record, with
+/// `selected: false`. The selected target that was skipped because of it names it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unselected_culprit_emitted_selected_false() {
     let root = tempfile::tempdir().expect("root tempdir");
@@ -846,7 +848,7 @@ async fn unselected_culprit_emitted_selected_false() {
     );
     assert_eq!(bad["exit_code"], 3, "{bad}");
     assert!(bad["failure"]["log"].is_string(), "{bad}");
-    // The record's facts: a run failure names no place in a BUILD file.
+    // A run failure names no place in a BUILD file.
     assert_eq!(bad["stage"], "run", "{bad}");
     assert!(bad["location"].is_null(), "{bad}");
     let blk = run.entry("//p:blk");
@@ -855,11 +857,11 @@ async fn unselected_culprit_emitted_selected_false() {
     assert_eq!(blk["root"], "//p:bad", "{blk}");
 }
 
-/// D5 / U2: `//a:t1` and `//a:t2` both reach `//d:t` through `//b:t` and
-/// `//c:t`, and `d/BUILD` does not parse. One record for the file:
-/// `addr: null`, `file` set, its own root, never selected, with the path
-/// from a requested address to the address that led into it; the box, drawn
-/// at the request end, has the one from the smaller address. Each requested
+/// `//a:t1` and `//a:t2` both reach `//d:t` through `//b:t` and `//c:t`, and
+/// `d/BUILD` does not parse. The file has one record: `addr` is null, `file` is
+/// set, it is its own root, and it is never selected. Its path goes from a
+/// requested address to the address that led into the file. The box is drawn at
+/// the end of the request, with the path from the smaller address. Each requested
 /// target is skipped because of the file, with its full path.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_culprit_record_shape() {
@@ -897,7 +899,7 @@ async fn file_culprit_record_shape() {
     );
     assert_eq!(file["file"], "d/BUILD", "{file}");
     assert_eq!(file["outcome"], "failed", "{file}");
-    // The record's facts: an evaluation error, where its parser stopped.
+    // An evaluation error is located where the parser stopped.
     assert_eq!(file["stage"], "eval", "{file}");
     assert_eq!(file["location"]["file"], "d/BUILD", "{file}");
     assert!(file["location"]["line"].is_number(), "{file}");
@@ -907,8 +909,8 @@ async fn file_culprit_record_shape() {
     );
     assert!(file["root"].is_null(), "{file}");
     assert_eq!(file["selected"], false, "a file is never selected: {file}");
-    // Written when the file failed, before `//a:t1` was sure to have reached
-    // it (`file_culprit_path_is_the_one_known_when_it_failed`).
+    // The record is written when the file fails, and `//a:t1` may not have reached
+    // it by then (`file_culprit_path_is_the_one_known_when_it_failed`).
     assert!(
         ["//a:t1", "//a:t2"]
             .iter()
@@ -948,11 +950,11 @@ async fn file_culprit_record_shape() {
     }
 }
 
-/// A culprit's record is written when it fails, so its `path` starts at a
-/// requested target known to reach it by then: `//a:t1` resolves only once
-/// `d/BUILD`'s failure is announced, so the record starts at `//a:t2`. What
-/// is read at the request end, the box and the skipped records, does not
-/// depend on that order: the box starts at the smaller `//a:t1`.
+/// A culprit's record is written when the culprit fails, so its `path` starts at a
+/// requested target known to reach it by then. Here `//a:t1` resolves only once
+/// the failure of `d/BUILD` is announced, so the record starts at `//a:t2`. The box
+/// and the skipped records are made at the end of the request and do not depend on
+/// that order: the box starts at the smaller `//a:t1`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_culprit_path_is_the_one_known_when_it_failed() {
     let target = |addr: &str, dep: &str| heph::pluginstatictarget::Target {
@@ -1022,12 +1024,12 @@ async fn file_culprit_path_is_the_one_known_when_it_failed() {
     }
 }
 
-/// D5 under a package matcher: `//q:a` and `//q:b` both depend on `//d:t`,
-/// and `d/BUILD` does not parse. Their defs fail before a result scope
-/// opens, on another culprit. The file's record, then both selected targets
-/// skipped because of it, and the list closed: every requested target is
-/// accounted for. The text run prints one box, the file's. The same
-/// selection by address takes the same path.
+/// A package matcher selects `//q:a` and `//q:b`, which both depend on `//d:t`, and
+/// `d/BUILD` does not parse. Their defs fail because of another culprit, before a
+/// result scope opens. The list holds the file's record, then both selected
+/// targets, skipped because of the file. It is closed, because every requested
+/// target has a record. The text run prints one box, the file's. The same
+/// selection by address gives the same result.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn package_matcher_broken_dep_file() {
     let root = tempfile::tempdir().expect("root tempdir");
@@ -1080,10 +1082,10 @@ async fn package_matcher_broken_dep_file() {
     }
 }
 
-/// A BUILD file that does not parse, for the keep-going blame rows below.
+/// A BUILD file that does not parse.
 const BROKEN_BUILD: &str = "target(name = \"t\"\nbroken(\n";
 
-/// Whether any `FileFailed` was announced for `file`.
+/// How many `FileFailed` events were announced for `file`.
 fn file_failed(run: &JsonRun, file: &str) -> usize {
     run.events
         .iter()
@@ -1091,11 +1093,10 @@ fn file_failed(run: &JsonRun, file: &str) -> usize {
         .count()
 }
 
-/// U2 under a selection that does not name its targets only by address:
-/// `//d:t` beside a package or a label. What else `d` held is unknown, so
-/// its gap is kept (the list stays open, the selection is incomplete) and
-/// nothing is recorded for the named address, which never had a scope. The
-/// healthy part of the selection still runs.
+/// The selection names `//d:t`, in a broken package, beside a package or a label.
+/// The other targets of `d` are unknown, so the selection is incomplete and the
+/// list stays open. Nothing is recorded for the named address, which never had a
+/// scope. The healthy part of the selection still runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broken_named_package_beside_a_package_or_label_keeps_its_gap() {
     let root = tempfile::tempdir().expect("root tempdir");
@@ -1133,9 +1134,9 @@ async fn broken_named_package_beside_a_package_or_label_keeps_its_gap() {
     }
 }
 
-/// U2 with a healthy named sibling: `//d:t` in a broken package and
-/// `//q:ok`. The sibling runs, the file is recorded once and takes `//d:t`
-/// down, and every named address is accounted for: the list closes.
+/// The selection names `//d:t`, in a broken package, and the healthy `//q:ok`.
+/// `//q:ok` runs. The file is recorded once, and `//d:t` is skipped because of it.
+/// Every named address has a record, so the list is closed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broken_named_package_beside_a_healthy_named_sibling() {
     let root = tempfile::tempdir().expect("root tempdir");
@@ -1163,9 +1164,9 @@ async fn broken_named_package_beside_a_healthy_named_sibling() {
     assert_eq!(run.box_count(), 1, "{}", run.boxes);
 }
 
-/// U2 for an address the broken package may not even declare: whether it
-/// exists is unknowable while the file does not evaluate, so it is the
-/// file's, as a declared one would be, and the list closes.
+/// The selection names an address that the broken package may not declare. heph
+/// cannot know that while the file does not evaluate. So the file is blamed, as
+/// for a declared address, and the list is closed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broken_named_package_missing_address_is_the_files() {
     let root = tempfile::tempdir().expect("root tempdir");
@@ -1184,8 +1185,8 @@ async fn broken_named_package_missing_address_is_the_files() {
     assert_eq!(file_failed(&run, "d/BUILD"), 1);
 }
 
-/// A request cancelled before its walk blames no file: the run is a
-/// cancel, nothing is recorded, nothing announced, and the list is open.
+/// A request cancelled before its walk blames no file. The run ends as a
+/// cancellation, nothing is recorded or announced, and the list stays open.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn broken_named_package_cancelled_before_the_walk() {
     let root = tempfile::tempdir().expect("root tempdir");
@@ -1214,9 +1215,9 @@ async fn broken_named_package_cancelled_before_the_walk() {
     assert_eq!(run.box_count(), 0, "{}", run.boxes);
 }
 
-/// D5: whichever order the selection names them in, a culprit's record is
-/// written before the records of the targets it took down: a reader that
-/// meets a `root` has already read it.
+/// A culprit's record is written before the records of the targets skipped because
+/// of it, whatever the order of the selection. A reader that finds a `root` has
+/// then already read the record of that root.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn culprit_record_precedes_its_skipped_records() {
     let root = tempfile::tempdir().expect("root tempdir");
@@ -1260,11 +1261,11 @@ async fn culprit_record_precedes_its_skipped_records() {
     }
 }
 
-/// U3, U23: a 500-deep chain to a culprit. The text box elides the path;
-/// the culprit's JSON record carries all of it: 501 entries, from the
-/// requested target to the culprit. A skipped record's path is elided by the
-/// text's rule, `path_elided` counting what it dropped (a short one, whole
-/// and without it, is `finish_pure_chain_output_size`'s).
+/// A chain of 500 targets leads to a culprit. The text box shortens the path. The
+/// culprit's JSON record carries all 501 entries, from the requested target to the
+/// culprit. The path of a skipped record is shortened by the same rule as the text,
+/// and `path_elided` counts the dropped entries. `finish_pure_chain_output_size`
+/// covers a short path, which is whole and has no `path_elided`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn long_chain_elided_in_text_and_skipped_json() {
     const DEPTH: usize = 500;
@@ -1313,10 +1314,9 @@ async fn long_chain_elided_in_text_and_skipped_json() {
     assert!(!run.boxes.contains("//a:n250"), "elided: {}", run.boxes);
 }
 
-/// GRAPH-07: a target that depends on itself is a failure, never a green
-/// run. Its end carries the cycle as its own error (not a stop, not
-/// collateral), the TUI's fold counts it as one root, and the text run
-/// prints one box for it.
+/// A target that depends on itself fails the run. Its end event carries the cycle
+/// as the target's own error, not as a stop and not as the failure of another
+/// target. The TUI counts it as one root, and the text run prints one box for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn self_cycle_counts_as_failed() {
     let root = tempfile::tempdir().expect("root tempdir");

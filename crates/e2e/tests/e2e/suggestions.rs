@@ -1,8 +1,7 @@
-//! "Did you mean" (error-reporting D4, F4, I4): an error naming an unknown
-//! thing suggests the nearest known one, as `DidYouMean` hints on the
-//! recorded failure's diagnostic. The near-miss helper itself is unit-tested
-//! in `hcore::suggest`; these pin what each error site feeds it and what the
-//! record carries.
+//! "Did you mean": an error that names an unknown thing suggests the nearest
+//! known one, as `DidYouMean` hints on the recorded failure's diagnostic. The
+//! function that finds the nearest name is unit-tested in `hcore::suggest`.
+//! These tests pin what each error site gives it and what the record carries.
 
 use crate::source_location::{at, fail, loc, one, t, text, triple, ws_with};
 use hcore::diagnostic::{Hint, HintKind, Stage};
@@ -18,9 +17,9 @@ fn hints(f: &hplugin::error::TargetFailure, kind: HintKind) -> Vec<String> {
         .collect()
 }
 
-/// OPT-01 through the engine: an in-process driver's unknown option is a
-/// diagnostic naming the driver, the nearest option and the valid ones,
-/// still pointing at the misspelled keyword.
+/// An unknown option of an in-process driver is a diagnostic that names the
+/// driver, the nearest option and the valid ones. It still points at the
+/// misspelled keyword.
 #[tokio::test]
 async fn unknown_option_suggests_nearest_option() {
     let (ws, src) = ws_with("dep = []");
@@ -45,12 +44,13 @@ async fn unknown_option_suggests_nearest_option() {
         "{}",
         text(&f)
     );
-    // The diagnostic restates the refusal under it: not shown again as causes.
+    // The diagnostic already says what the error under it says, so that error
+    // is not shown again as a cause.
     assert!(d.restates_source);
     assert_eq!(f.record.causes, Vec::<String>::new());
 }
 
-/// OPT-28 / EVAL-14: a driver name no plugin registered suggests the nearest
+/// For a driver name that no plugin registered, the error suggests the nearest
 /// registered one, and still points at the `driver` option.
 #[tokio::test]
 async fn unknown_driver_suggests_nearest() {
@@ -66,13 +66,14 @@ async fn unknown_driver_suggests_nearest() {
         "{}",
         text(&f)
     );
-    // The diagnostic restates the refusal under it: not shown again as causes.
+    // The diagnostic already says what the error under it says, so that error
+    // is not shown again as a cause.
     assert!(f.record.diagnostic.restates_source);
     assert_eq!(f.record.causes, Vec::<String>::new());
 }
 
-/// CLI-27: a typo'd plugin option in `.hephconfig` names the nearest option
-/// when the engine applies the plugin, and still lists the allowed ones.
+/// For a misspelled plugin option in `.hephconfig`, the error names the nearest
+/// option when the engine applies the plugin, and still lists the allowed ones.
 #[tokio::test]
 async fn plugin_option_typo_suggests() {
     use heph::commands::bootstrap;
@@ -109,8 +110,7 @@ const PRINTS: &str = concat!(
     "\n",
 );
 
-/// EVAL-18 / U12: `print` exists, and an ordinary run (no debug logging)
-/// shows nothing of it.
+/// `print` exists, and an ordinary run (no debug logging) shows nothing of it.
 #[tokio::test]
 async fn print_silent_in_ordinary_run() {
     let ws = crate::common::Workspace::new();
@@ -124,8 +124,8 @@ async fn print_silent_in_ordinary_run() {
     assert!(!log.contains("hello"), "{log}");
 }
 
-/// EVAL-18 / U12: with debug logging, `print` is one debug line with the
-/// call's file and line, its values joined as starlark's `print` joins them.
+/// With debug logging, `print` gives one debug line with the call's file and
+/// line. Its values are joined as starlark's `print` joins them.
 #[tokio::test]
 async fn print_debug_line_with_file_line() {
     let ws = crate::common::Workspace::new();
@@ -142,9 +142,9 @@ async fn print_debug_line_with_file_line() {
     assert!(line.contains("DEBUG"), "{line}");
     assert!(line.contains("site=c/BUILD:2"), "{line}");
 }
-/// `a`, requested by address as `heph run //p:x` asks for it, in request
-/// `rs`: the failures it recorded. (A matcher is a query, which skips an
-/// address that does not exist.)
+/// Requests `a` by address in request `rs`, as `heph run //p:x` does, and
+/// returns the failures it recorded. A matcher would not do: it is a query,
+/// which skips an address that does not exist.
 async fn missing_in(
     ws: &htestkit::Workspace,
     rs: &std::sync::Arc<heph::engine::request_state::RequestState>,
@@ -179,9 +179,9 @@ fn c_with(names: &[&str]) -> crate::common::Workspace {
     ws
 }
 
-/// GRAPH-01: a target missing from a package that exists keeps its message,
-/// and suggests the nearest target as a full address, then lists the
-/// package's targets, at most 5, the rest counted.
+/// For a target missing from a package that exists, the error keeps its message
+/// and suggests the nearest target as a full address. Then it lists at most 5 of
+/// the package's targets and counts the rest.
 #[tokio::test]
 async fn missing_target_suggests_nearest_and_lists_5() {
     let ws = c_with(&["test", "build", "lint", "fmt", "deploy", "docs", "bench"]);
@@ -206,7 +206,8 @@ async fn missing_target_suggests_nearest_and_lists_5() {
     );
 }
 
-/// A package's targets that fit in the listing name no command.
+/// When all of a package's targets fit in the listing, the error names no
+/// command to list the rest.
 #[tokio::test]
 async fn missing_target_short_listing_names_no_command() {
     let ws = c_with(&["test", "build"]);
@@ -249,9 +250,9 @@ fn bash(a: &str, labels: &[&str]) -> heph::pluginstatictarget::Target {
     }
 }
 
-/// FQ-2: a not-found that is control flow (a listed candidate that does not
-/// resolve, which the selection drops) records nothing, so nothing is
-/// listed for a suggestion: the run lists the package once, for its walk.
+/// A listed candidate that does not resolve is dropped by the selection. That
+/// not-found is not a failure and records nothing, so nothing is listed for a
+/// suggestion: the run lists the package once, for its walk.
 #[tokio::test]
 async fn a_dropped_candidate_lists_nothing_for_suggestions() {
     use std::sync::atomic::Ordering;
@@ -312,10 +313,10 @@ async fn a_dropped_candidate_lists_nothing_for_suggestions() {
     assert_eq!(lists.load(Ordering::SeqCst), phantom, "list calls");
 }
 
-/// HERM-3, I4: a provider that needs a callback to list (go reads
-/// `states_under` for its variants) cannot list for a suggestion, which
-/// builds and reads nothing: the listing fails, and nothing is suggested
-/// rather than a name from a short list.
+/// A suggestion builds and reads nothing. So a provider that needs a callback to
+/// list (go reads `states_under` for its variants) cannot list for one. The
+/// listing fails, and nothing is suggested, because a name from an incomplete
+/// list could be wrong.
 #[tokio::test]
 async fn a_listing_that_needs_a_callback_suggests_nothing() {
     let (ws, _) = faulty(
@@ -335,11 +336,10 @@ async fn a_listing_that_needs_a_callback_suggests_nothing() {
     assert!(f.record.diagnostic.hints.is_empty(), "{}", text(&f));
 }
 
-/// Review round 2 (#716): the not-found listing is bounded by
-/// `LISTING_TIMEOUT`. A listing slower than that suggests nothing (fail
-/// closed), and the failure is recorded once the bound passes, not once the
-/// listing would have finished. The same provider listing promptly
-/// suggests, so the empty hints are the timeout's.
+/// `LISTING_TIMEOUT` bounds the listing for a not-found. A slower listing
+/// suggests nothing, and the failure is recorded when the bound passes, not when
+/// the listing finishes. The same provider with a fast listing gives a
+/// suggestion, so the timeout is what leaves the hints empty.
 #[tokio::test]
 async fn a_slow_listing_times_out_and_suggests_nothing() {
     let slow = std::time::Duration::from_secs(30);
@@ -382,8 +382,8 @@ async fn a_slow_listing_times_out_and_suggests_nothing() {
     assert!(f.record.diagnostic.hints.is_empty(), "{}", text(&f));
 }
 
-/// D4 on a declared dependency: the declarer's record names the nearest
-/// target in the dependency's package, and lists nothing (hints only).
+/// For a missing declared dependency, the declarer's record names the nearest
+/// target in the dependency's package. It has only the hint, and no listing.
 #[tokio::test]
 async fn missing_dep_suggests_nearest_hints_only() {
     let ws = crate::common::Workspace::new();
@@ -407,9 +407,9 @@ async fn missing_dep_suggests_nearest_hints_only() {
     assert!(hints(&f, HintKind::ValidValues).is_empty(), "{}", text(&f));
 }
 
-/// GRAPH-02, and the D4 adversarial row "`//libb:a`, package `//lib`
-/// memoized": a package that the request's own walk shows does not exist
-/// says so, and suggests the nearest package with the target name kept.
+/// The request's own walk memoized the packages, and shows that the package of
+/// `//libb:a` does not exist. The error says so, and suggests the nearest
+/// package, `//lib`, with the target name kept.
 #[tokio::test]
 async fn missing_package_suggests_from_memoized_packages() {
     let ws = crate::common::Workspace::new();
@@ -429,9 +429,8 @@ async fn missing_package_suggests_from_memoized_packages() {
     assert_eq!(hints(&f, HintKind::DidYouMean), vec!["//lib:a".to_owned()]);
 }
 
-/// The D4 adversarial row "`//libb:a`, nothing memoized": no walk proves
-/// the package absent, so the message is the plain not-found and nothing is
-/// suggested.
+/// With no memoized packages, no walk proves that the package of `//libb:a` is
+/// absent. So the message is the plain not-found, and nothing is suggested.
 #[tokio::test]
 async fn missing_package_nothing_memoized_no_suggestion() {
     let ws = crate::common::Workspace::new();
@@ -446,8 +445,8 @@ async fn missing_package_nothing_memoized_no_suggestion() {
     assert!(f.record.diagnostic.hints.is_empty(), "{}", text(&f));
 }
 
-/// I4: suggesting, for a root and for a declared dependency, never walks
-/// the workspace for packages (`list_packages`), and never builds.
+/// A suggestion, for a root or for a declared dependency, never walks the
+/// workspace for packages (`list_packages`), and never builds.
 #[tokio::test]
 async fn suggestion_never_calls_list_packages() {
     use heph::engine::fault_provider::{FaultProvider, Faults};
@@ -490,8 +489,8 @@ async fn suggestion_never_calls_list_packages() {
     assert_eq!(packages.load(Ordering::SeqCst), 0, "package walks");
 }
 
-/// D4: a not-found in a package whose file does not evaluate is the
-/// evaluation's failure, intact, with nothing suggested.
+/// When the package's file does not evaluate, the error is the evaluation's
+/// failure, unchanged, and nothing is suggested.
 #[tokio::test]
 async fn broken_build_package_no_suggestion_error_intact() {
     let ws = crate::common::Workspace::new();

@@ -1,8 +1,9 @@
-//! What a finished target produced, for a viewer's Outputs tab: the
-//! `ResultOutputs` event an executed target sends before its `ResultEnd` (a
-//! cache hit sends none), the declared group names on `ExecuteStart`, and the
-//! per-file rows `Engine::output_listing` and `Engine::failure_outputs` read
-//! from the cache entry and the failure slot.
+//! What a finished target produced, for the Outputs tab of a viewer:
+//! - the `ResultOutputs` event that an executed target sends before its
+//!   `ResultEnd` (a cache hit sends none);
+//! - the declared group names on `ExecuteStart`;
+//! - the rows, one per file, that `Engine::output_listing` reads from the cache
+//!   entry and `Engine::failure_outputs` from the failure slot.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -17,8 +18,8 @@ use heph::htaddr::parse_addr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// `addr` asked for `outputs` in a request with an event stream, and every
-/// event of it, through its end.
+/// Asks for `outputs` of `addr` in a request with an event stream. Returns the
+/// result and every event of the request, up to its end.
 async fn events(
     engine: &Arc<Engine>,
     addr: &str,
@@ -93,11 +94,10 @@ const BUILD: &str = r#"target(name = "t", driver = "bash",
     out = {"a": "a.txt", "b": "b/", "e": "empty/"},
     run = "printf aaaa > a.txt; mkdir -p b/sub empty; printf 1 > b/one.txt; printf 22 > b/sub/two.txt")"#;
 
-/// A run sends the declared group names on `ExecuteStart` and every group,
-/// with its stored size and hash, on `ResultOutputs`; a cache hit sends none;
-/// the listing holds the groups the run reported and reads each file's path,
-/// kind and size from the tar headers, with no row for a directory that holds
-/// files.
+/// A run sends the declared group names on `ExecuteStart`, and every group with
+/// its stored size and hash on `ResultOutputs`. A cache hit sends none. The
+/// listing holds the groups that the run reported. It reads each file's path, kind
+/// and size from the tar headers, and has no row for a directory that holds files.
 #[tokio::test]
 async fn executed_sends_result_outputs_a_hit_none_and_the_listing_reads_files() -> anyhow::Result<()>
 {
@@ -124,8 +124,8 @@ async fn executed_sends_result_outputs_a_hit_none_and_the_listing_reads_files() 
         assert!(g.hash.as_ref().is_some_and(|h| !h.is_empty()), "{g:?}");
     }
 
-    // A hit sends none: a warm build pays nothing for it. Its outputs are
-    // read on demand, from the listing below.
+    // A hit sends none, so that a warm build does no work for it. A viewer reads
+    // its outputs on demand, from the listing below.
     let (res, hit) = events(&ws.engine, "//p:t", OutputMatcher::Exact(vec!["a".into()])).await?;
     res?;
     assert!(
@@ -139,8 +139,8 @@ async fn executed_sends_result_outputs_a_hit_none_and_the_listing_reads_files() 
         "a hit sends no ResultOutputs: {hit:#?}"
     );
 
-    // The listing of the hit's entry, asked for one group: every group of
-    // the entry, as the run reported them.
+    // The hit asked for one group, but the listing holds every group of the
+    // entry, as the run reported them.
     let addr = parse_addr("//p:t")?;
     let listing = ws
         .engine
@@ -176,7 +176,7 @@ async fn executed_sends_result_outputs_a_hit_none_and_the_listing_reads_files() 
         [],
         "the packer keeps no entry for an empty directory: its group is listed, with no rows"
     );
-    // By input hash: the same entry; an unknown one is none.
+    // A lookup by input hash gives the same entry. An unknown hash gives none.
     let same = ws
         .engine
         .output_listing(&addr, Some(&listing.hashin))?
@@ -190,8 +190,8 @@ async fn executed_sends_result_outputs_a_hit_none_and_the_listing_reads_files() 
     Ok(())
 }
 
-/// A failure sends no `ResultOutputs`; what its `failure_out` kept is read
-/// from the failure slot, file by file.
+/// A failure sends no `ResultOutputs`. The files that its `failure_out` kept are
+/// listed from the failure slot, one row per file.
 #[tokio::test]
 async fn a_failure_sends_none_and_its_kept_files_are_listed() -> anyhow::Result<()> {
     let ws = Workspace::new();

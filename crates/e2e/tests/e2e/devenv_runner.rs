@@ -5,33 +5,34 @@
 
 //! The `devenv.runner` driver against a **real** `devenv`.
 //!
-//! The unit tests prove the pieces — the env-0 parse, the fingerprint's
-//! sensitivity and stability, the mode parse. What they cannot prove is that
-//! `devenv shell -- env -0` produces what the driver assumes, that the captured
-//! environment actually reaches a target, or that the fingerprint is stable
-//! across two independent evaluations of the same environment. That last one is
-//! the quiet catastrophe of the whole feature: if it drifts, every consumer in
-//! the workspace full-misses forever, nothing errors, and nobody traces it back
-//! here.
+//! The unit tests cover the parts: the `env -0` parse, the mode parse, and what
+//! moves the fingerprint and what does not. They cannot prove these three
+//! things:
+//!
+//! - `devenv shell -- env -0` produces what the driver assumes.
+//! - The captured environment reaches a target.
+//! - The fingerprint is the same across two independent evaluations of the same
+//!   environment. If it is not, every consumer in the workspace misses the cache
+//!   on every build, and no error points to the cause.
 //!
 //! # Opt-in, not auto-skip
 //!
 //! Unlike the docker suite, this one does not run just because the tool is
-//! present. A devenv environment nix has never evaluated costs **~2m40s**; the
-//! same environment a second time costs ~4s, because nix's eval cache is keyed
-//! on content. CI runners are ephemeral, so the honest expectation there is the
-//! cold number, on every push, on three platforms.
+//! present. A devenv environment that nix has never evaluated costs **~2m40s**.
+//! The second time it costs ~4s, because nix's eval cache is keyed on content.
+//! CI runners are ephemeral, so CI would pay the first number on every push, on
+//! three platforms.
 //!
-//! So it is gated on `HEPH_E2E_DEVENV=1` and skips loudly otherwise. Run it
-//! when touching the devenv driver:
+//! So these tests run only with `HEPH_E2E_DEVENV=1`, and print a message when
+//! they skip. Run them when you change the devenv driver:
 //!
 //! ```sh
 //! HEPH_E2E_DEVENV=1 cargo test -p e2e --test e2e devenv_runner::
 //! ```
 //!
-//! CI never sets `HEPH_E2E_DEVENV`: its Go smoke test opts in with
-//! `HEPH_E2E_DEVENV_GO_SMOKE`, which only `plugingo-e2e` reads, so these run
-//! locally, by hand, and nowhere else.
+//! CI never sets `HEPH_E2E_DEVENV`, so these tests only run locally, by hand.
+//! CI's Go smoke test opts in with `HEPH_E2E_DEVENV_GO_SMOKE`, which only
+//! `plugingo-e2e` reads.
 
 use crate::common;
 
@@ -41,10 +42,10 @@ use htestkit::WorkspaceBuilder;
 
 /// The environment every fixture evaluates.
 ///
-/// Deliberately identical across tests: nix caches an evaluation by content, so
-/// one environment shared between them costs one evaluation rather than one
-/// each. `env.*` is the cheapest thing devenv can be asked to contribute — no
-/// packages means no store paths to realise.
+/// All tests use the same one on purpose. nix caches an evaluation by content,
+/// so a shared environment costs one evaluation, not one per test. `env.*` is
+/// the cheapest thing devenv can contribute: without packages, there are no
+/// store paths to realise.
 const DEVENV_NIX: &str = r#"{ pkgs, ... }: {
   env.XR_DEVENV_MARKER = "hello-from-devenv";
 }
@@ -55,8 +56,8 @@ const DEVENV_YAML: &str = r#"inputs:
     url: github:cachix/devenv-nixpkgs/rolling
 "#;
 
-/// Skip unless explicitly opted in — see the module header for why this is not
-/// a capability probe.
+/// Skips the test unless the user opted in. The module header says why this does
+/// not check for the tool instead.
 macro_rules! skip_unless_opted_in {
     () => {
         if std::env::var_os("HEPH_E2E_DEVENV").is_none() {
@@ -84,8 +85,8 @@ fn workspace() -> htestkit::Workspace {
     workspace_recording(None)
 }
 
-/// [`workspace`], recording into `declared` the `host_paths` every run of the
-/// runner driver returns, when one is given.
+/// [`workspace`]. When `declared` is given, it records the `host_paths` that
+/// every run of the runner driver returns.
 fn workspace_recording(declared: Option<Declared>) -> htestkit::Workspace {
     WorkspaceBuilder::new()
         .expect("workspace tempdir")
@@ -114,11 +115,11 @@ fn workspace_recording(declared: Option<Declared>) -> htestkit::Workspace {
         .expect("build workspace")
 }
 
-/// The host paths runs declared, in run order.
+/// The host paths that the runs declared, in run order.
 type Declared = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
-/// The runner driver, recording the `host_paths` each run returns: what the
-/// engine is handed to check on every later hit.
+/// The runner driver, which also records the `host_paths` each run returns. The
+/// engine checks those paths on every later hit.
 struct RecordsHostPaths {
     inner: plugindevenv::Driver,
     declared: Declared,
@@ -163,11 +164,14 @@ impl ManagedDriver for RecordsHostPaths {
     }
 }
 
-/// The `/nix/store/<hash>-` prefix of every store path `text` names, read the
-/// way nix forms one: a nix32 hash part (no `e`, `o`, `t`, `u`, so a dev
-/// environment's `/nix/store/eeee…` output placeholders are skipped) and a `-`.
-/// By hash rather than whole path, so a path followed by a byte nix allows in a
-/// name (`<path>=<flag value>`) still matches the path itself.
+/// The `/nix/store/<hash>-` prefix of every store path that `text` names. The
+/// hash part must be nix32, as nix writes it. nix32 has no `e`, `o`, `t` or `u`,
+/// so the `/nix/store/eeee…` output placeholders of a dev environment are
+/// skipped.
+///
+/// The prefix stops at the hash because the path can be followed by a byte that
+/// nix allows in a name, as in `<path>=<flag value>`. The whole path would then
+/// not match.
 fn store_hash_prefixes(text: &str) -> std::collections::BTreeSet<&str> {
     const STORE: &str = "/nix/store/";
     const NIX32: &[u8] = b"0123456789abcdfghijklmnpqrsvwxyz";
@@ -181,7 +185,7 @@ fn store_hash_prefixes(text: &str) -> std::collections::BTreeSet<&str> {
         .collect()
 }
 
-/// Write the devenv files plus a `devenv.runner` target over them.
+/// Writes the devenv files and a `devenv.runner` target over them.
 fn write_env(ws: &htestkit::Workspace, mode: &str, extra: &str) {
     ws.write_file("env/devenv.nix", DEVENV_NIX);
     ws.write_file("env/devenv.yaml", DEVENV_YAML);
@@ -201,10 +205,10 @@ target(
     );
 }
 
-/// Wrap mode, end to end: the environment devenv describes reaches the target.
+/// In wrap mode, the environment that devenv describes reaches the target.
 ///
-/// The marker is set by `devenv.nix` and by nothing else, so a target that sees
-/// it can only have got it through the capture.
+/// Only `devenv.nix` sets the marker, so a target that sees it got it through
+/// the capture.
 #[tokio::test]
 async fn wrap_mode_puts_the_devenv_environment_in_the_target() -> anyhow::Result<()> {
     skip_unless_opted_in!();
@@ -231,17 +235,15 @@ target(
     Ok(())
 }
 
-/// **The one that matters.** Two independent evaluations of the same
-/// environment must produce byte-identical output.
+/// Two independent evaluations of the same environment must produce
+/// byte-identical output. This is the most important test here.
 ///
-/// If one ambient value leaks into the capture — a temp path, a pid, a
-/// timestamp — the runner's hashout moves on every build and every consumer in
-/// the workspace misses forever. Nothing fails; the build is just always cold,
-/// and the cause is nowhere near the symptom.
+/// If one ambient value (a temp path, a pid, a timestamp) gets into the capture,
+/// the runner's hashout moves on every build. Every consumer in the workspace
+/// then misses the cache on every build, and no error says why.
 ///
-/// Two separate workspaces, so the tree paths differ too: a capture that
-/// embedded its own sandbox path would pass a same-directory check and fail
-/// this one.
+/// The test uses two workspaces so that the tree paths differ too. In a single
+/// directory, a capture that holds its own sandbox path would pass.
 #[tokio::test]
 async fn the_runner_output_is_identical_across_two_workspaces() -> anyhow::Result<()> {
     skip_unless_opted_in!();
@@ -271,9 +273,9 @@ async fn the_runner_output_is_identical_across_two_workspaces() -> anyhow::Resul
 }
 
 /// Session mode emits a `session` config whose launch enters devenv, and a
-/// fingerprint derived the same way wrap's is — it pays one evaluation it does
-/// not strictly need so that the fingerprint describes the environment rather
-/// than the paperwork.
+/// fingerprint derived in the same way as in wrap mode. Session mode needs the
+/// evaluation only for the fingerprint, which must describe the environment
+/// itself and not the files that declare it.
 #[tokio::test]
 async fn session_mode_emits_a_launch_and_the_same_fingerprint() -> anyhow::Result<()> {
     skip_unless_opted_in!();
@@ -294,9 +296,9 @@ async fn session_mode_emits_a_launch_and_the_same_fingerprint() -> anyhow::Resul
     );
 
     // Both modes derive the fingerprint from the resolved environment, so the
-    // same environment fingerprints the same either way. The *configs* differ,
-    // so the hashouts still differ — which is right: a target's output can
-    // depend on process ancestry, so the two modes must not share cache
+    // same environment has the same fingerprint in both. The *configs* differ,
+    // so the hashouts still differ. That is correct: a target's output can
+    // depend on its parent processes, so the two modes must not share cache
     // entries.
     let fp = |doc: &str| {
         doc.lines()
@@ -313,12 +315,13 @@ async fn session_mode_emits_a_launch_and_the_same_fingerprint() -> anyhow::Resul
     Ok(())
 }
 
-/// Against the real `nix`: the run declares one host path, it exists, the
+/// With the real `nix`, the run declares one host path. The path exists, the
 /// gcroot under heph's home links it, and its closure holds every store path
-/// `runner.json` names — so a `nix-collect-garbage` cannot take anything a
-/// cached `runner.json` hands its consumers. The unit tests prove the same
-/// with a fake `nix`; only this one proves `builtins.toFile` over
-/// `builtins.storePath` really references what it was given.
+/// that `runner.json` names. So a `nix-collect-garbage` cannot remove anything
+/// that a cached `runner.json` gives its consumers.
+///
+/// The unit tests prove the same with a fake `nix`. Only this test proves that
+/// `builtins.toFile` over `builtins.storePath` references what it was given.
 #[tokio::test]
 async fn the_declared_root_is_rooted_and_its_closure_covers_runner_json() -> anyhow::Result<()> {
     skip_unless_opted_in!();

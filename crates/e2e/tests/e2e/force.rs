@@ -31,22 +31,23 @@ fn bash(addr: &str, run: &str, deps: &[(&str, &str)], labels: &[&str]) -> Target
     }
 }
 
-/// `heph r nix //... --force` over the chain `T1 (label nix) → T2 → T3`, where
-/// resolving T3's spec builds T2. T1's cached output is stale and T2 fails on
-/// it. The walk has to resolve T3's spec to check its label, so it reaches T1
-/// as a dependency before it reaches it as a match. Forcing T1 only at the
-/// top-level call left that first touch a stale cache hit: T2 failed, so T3's
-/// spec failed, so the walk failed, and T1 was never re-run.
+/// `heph r nix //... --force` over the chain `//nix:t1` (label `nix`) →
+/// `//b:t2` → `//a:t3`. To resolve the spec of `t3`, the provider builds `t2`.
+/// The cached output of `t1` is stale, and `t2` fails on it. The walk must
+/// resolve the spec of `t3` to check its label, so it reaches `t1` as a
+/// dependency before it reaches it as a match. If only the top-level call
+/// forced `t1`, that first use would be a stale cache hit. Then `t2`, the spec
+/// of `t3` and the walk would all fail, and `t1` would never run again.
 #[tokio::test]
 async fn forced_selector_repairs_a_stale_target_that_discovery_depends_on() -> anyhow::Result<()> {
-    // State T1 reads but its input hash does not cover, so its cache entry can
-    // go stale — what an out-of-date nix target looks like from the engine.
+    // `t1` reads this state, but its input hash does not cover it, so its cache
+    // entry can go stale. To the engine, an out-of-date nix target is the same.
     let state = tempfile::tempdir()?;
     let state_file = state.path().join("state");
     std::fs::write(&state_file, "stale")?;
 
-    // Resolving `//a:t3` builds `//b:t2` first: the go provider's shape, where
-    // resolving a package's targets runs that package's `_golist`.
+    // Resolving `//a:t3` builds `//b:t2` first. The go provider does the same:
+    // to resolve a package's targets, it runs that package's `_golist`.
     let provider = FaultProvider::new(
         vec![
             bash(
@@ -73,7 +74,7 @@ async fn forced_selector_repairs_a_stale_target_that_discovery_depends_on() -> a
         .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
         .build()?;
 
-    // Cache T1 as stale, then move the state on under it.
+    // Cache `t1`, then change the state so that the entry is stale.
     drop(ws.run("//nix:t1").await?);
     std::fs::write(&state_file, "fresh")?;
 
@@ -86,11 +87,11 @@ async fn forced_selector_repairs_a_stale_target_that_discovery_depends_on() -> a
         ..Default::default()
     };
     let results = ws.run_matcher_with(&nix, &forced).await?;
-    assert_eq!(results.len(), 1, "only T1 carries the label");
+    assert_eq!(results.len(), 1, "only //nix:t1 has the label");
     assert_eq!(
         common::artifact_string(&results[0]).trim(),
         "fresh",
-        "T1 was served from cache instead of re-run"
+        "//nix:t1 was served from cache instead of re-run"
     );
     Ok(())
 }

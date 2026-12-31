@@ -1,11 +1,12 @@
-//! A credentialed remote cache's closure set (stage 3, D36, I13, D34, I5).
+//! The closure set of a remote cache that needs a credential.
 //!
-//! The first local miss that needs the cache walks its credential's closure:
-//! every target its fetch can reach, over every source. Those targets skip the
-//! cache until it is enabled, so nothing the fetch waits on waits on the
-//! fetch; a closure that consumes the credential turns the cache off for the
-//! request, reported once with its path. The cache here is a small HTTP
-//! key-value server that refuses any request without the credential's bearer.
+//! The first local miss that needs the cache walks the closure of its
+//! credential: every target that the fetch of the credential can reach, over
+//! every source. Those targets skip the cache until it is enabled, so nothing
+//! that the fetch waits on waits on the fetch. A closure that consumes the
+//! credential turns the cache off for the request, and heph reports that once,
+//! with the path. The cache here is a small HTTP key-value server that refuses
+//! any request without the credential's bearer.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -74,7 +75,7 @@ impl Cache {
                 for stream in listener.incoming().flatten() {
                     let (seen, store, ran) = (Arc::clone(&seen), Arc::clone(&store), ran.clone());
                     std::thread::spawn(move || {
-                        // A dropped connection is the client's business.
+                        // The client may drop its connection.
                         if serve(stream, &seen, &store, &ran).is_err() {}
                     });
                 }
@@ -421,9 +422,10 @@ fn setup(dep_extra: &str) -> Fixture {
 
 // ---------------------------------------------------------------- tests
 
-/// D36, I5, D10/D34: the tool and its dependency miss locally, are in the
-/// closure set and skip the unenabled cache; the many apps fetch once; the
-/// cache sees no request before the credential ran, and none unsigned.
+/// The tool and its dependency miss locally. They are in the closure set, so
+/// they skip the cache, which is not enabled yet. The four apps cause one
+/// fetch. The cache sees no request before the credential ran, and none
+/// without the bearer.
 #[tokio::test]
 async fn a_tool_under_a_fetch_skips_the_cache_it_unlocks() -> anyhow::Result<()> {
     let f = setup("");
@@ -451,9 +453,9 @@ async fn a_tool_under_a_fetch_skips_the_cache_it_unlocks() -> anyhow::Result<()>
     Ok(())
 }
 
-/// I13, D36 (T-Y row 1): a tool's dependency names the cache credential.
-/// The walk finds it; the cache is off for the run, reported once with the
-/// path; the build goes on and the credential never runs.
+/// A dependency of the tool names the cache credential, and the walk finds it.
+/// The cache is off for the run, reported once with the path. The build goes on
+/// and the credential never runs.
 #[tokio::test]
 async fn a_cache_closure_cycle_is_reported_once() -> anyhow::Result<()> {
     let f = setup(r#"credentials = ["//auth:cache"],"#);
@@ -477,7 +479,7 @@ async fn a_cache_closure_cycle_is_reported_once() -> anyhow::Result<()> {
             disabled.push((cache, credential, phase.as_str(), reason, remedy));
         }
     }
-    assert_eq!(disabled.len(), 1, "one D28 event: {disabled:?}");
+    assert_eq!(disabled.len(), 1, "one disabled event: {disabled:?}");
     let (cache, credential, phase, reason, remedy) = &disabled[0];
     assert_eq!(
         (cache.as_str(), credential.as_str(), *phase),
@@ -499,7 +501,7 @@ async fn a_cache_closure_cycle_is_reported_once() -> anyhow::Result<()> {
     Ok(())
 }
 
-// ------------------------------------------------- fetch_cycles (T-Y, cache)
+// -------------------------------------------------------------- fetch_cycles
 
 /// What the warning for a closure that consumes its credential says.
 const CYCLE: &str = "is needed to fetch itself";
@@ -516,9 +518,9 @@ fn file_source(ws: &TkWorkspace, name: &str) -> String {
     )
 }
 
-/// `//app:all` in a request of its own: the cache is off for it, the cycle
-/// warned once with `path`; the credential never ran, the cache saw nothing,
-/// and the build went on.
+/// Run `//app:all` in a request of its own. The cache is off for it, and one
+/// warning names the cycle with `path`. The credential never ran, the cache saw
+/// nothing, and the build went on.
 async fn assert_cycle(f: &Fixture, path: &str) -> anyhow::Result<()> {
     let (closure, log) =
         capture_warnings(run(&f.ws.engine, "//app:all", "//auth:cache", false)).await;
@@ -531,7 +533,7 @@ async fn assert_cycle(f: &Fixture, path: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `//app:all` in a request of its own: no cycle is reported, the credential
+/// Run `//app:all` in a request of its own. No cycle is reported, the credential
 /// ran once and the cache is on. Returns the closure set.
 async fn assert_fetched(f: &Fixture) -> anyhow::Result<Vec<Addr>> {
     let (closure, log) =
@@ -543,7 +545,7 @@ async fn assert_fetched(f: &Fixture) -> anyhow::Result<Vec<Addr>> {
     Ok(closure)
 }
 
-/// T-Y: a cache credential that is its own source.
+/// A cache credential that is its own source is a cycle.
 #[tokio::test]
 async fn fetch_cycles_a_credential_that_is_its_own_source() -> anyhow::Result<()> {
     let f = setup("");
@@ -551,7 +553,8 @@ async fn fetch_cycles_a_credential_that_is_its_own_source() -> anyhow::Result<()
     assert_cycle(&f, "(//auth:cache → //auth:cache)").await
 }
 
-/// T-Y: the cycle through a source's own credentials; every hop named.
+/// The cycle goes through a source's own credentials. The warning names every
+/// hop.
 #[tokio::test]
 async fn fetch_cycles_through_a_sources_nested_credentials() -> anyhow::Result<()> {
     let f = setup("");
@@ -568,7 +571,8 @@ async fn fetch_cycles_through_a_sources_nested_credentials() -> anyhow::Result<(
     assert_cycle(&f, "(//auth:cache → //auth:inner → //auth:cache)").await
 }
 
-/// T-Y: the cycle through a target source's deps; every hop named.
+/// The cycle goes through the deps of a target source. The warning names every
+/// hop.
 #[tokio::test]
 async fn fetch_cycles_through_a_target_sources_deps() -> anyhow::Result<()> {
     let f = setup(r#"credentials = ["//auth:cache"],"#);
@@ -580,8 +584,8 @@ async fn fetch_cycles_through_a_target_sources_deps() -> anyhow::Result<()> {
     .await
 }
 
-/// T-Y: two caches sharing one credential: not a cycle; fetched once, and
-/// both caches are on.
+/// Two caches that share one credential are not a cycle. The credential is
+/// fetched once, and both caches are on.
 #[tokio::test]
 async fn fetch_cycles_two_caches_sharing_one_credential() -> anyhow::Result<()> {
     let f = setup_with("", false, &[("two", "//auth:cache")]);
@@ -590,9 +594,9 @@ async fn fetch_cycles_two_caches_sharing_one_credential() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// T-Y: a tool naming a different credential no cache names: not a cycle;
-/// that credential is in the closure, and is fetched on its own edge when the
-/// tool builds.
+/// A tool that names a different credential, which no cache names, is not a
+/// cycle. That credential is in the closure, and is fetched on its own edge when
+/// the tool builds.
 #[tokio::test]
 async fn fetch_cycles_a_tool_naming_a_different_non_cache_credential() -> anyhow::Result<()> {
     let f = setup(r#"credentials = ["//auth:other"],"#);
@@ -604,9 +608,9 @@ async fn fetch_cycles_a_tool_naming_a_different_non_cache_credential() -> anyhow
     Ok(())
 }
 
-/// T-Y: `//auth:cache` and `//auth:cache2`, the cycle only through the
-/// second: the warning names `//auth:cache2`, not the near-miss, whose cache
-/// stays on.
+/// The credentials are `//auth:cache` and `//auth:cache2`, and only the second
+/// has a cycle. The warning names `//auth:cache2`, not `//auth:cache`, whose
+/// cache stays on.
 #[tokio::test]
 async fn fetch_cycles_the_near_miss_credential_is_not_blamed() -> anyhow::Result<()> {
     let f = setup_with("", false, &[("two", "//auth:cache2")]);
@@ -638,8 +642,9 @@ async fn fetch_cycles_the_near_miss_credential_is_not_blamed() -> anyhow::Result
     Ok(())
 }
 
-/// T-Y: a cycle only through a source that does not win here: found, since
-/// the walk covers every source (D36), so CI and a laptop agree.
+/// The cycle goes only through a source that does not win here. The walk still
+/// finds it, because it covers every source. So CI and a laptop, where
+/// different sources win, agree.
 #[tokio::test]
 async fn fetch_cycles_a_cycle_only_through_a_non_winning_source() -> anyhow::Result<()> {
     let f = setup(r#"credentials = ["//auth:cache"],"#);
@@ -652,8 +657,8 @@ async fn fetch_cycles_a_cycle_only_through_a_non_winning_source() -> anyhow::Res
     .await
 }
 
-/// T-Y: a diamond, two tools in the closure sharing a dependency: not a
-/// cycle; the shared target is built once.
+/// Two tools in the closure that share a dependency are not a cycle. The shared
+/// target is built once.
 #[tokio::test]
 async fn fetch_cycles_a_diamond() -> anyhow::Result<()> {
     let f = setup("");
@@ -698,7 +703,7 @@ fn write_chain(f: &Fixture, cycle: bool) -> Vec<String> {
     (0..HOPS).map(|i| format!("//chain:h{i}")).collect()
 }
 
-/// T-Y: a chain of 50 hops without a cycle at its end: accepted.
+/// A chain of 50 hops without a cycle at its end is accepted.
 #[tokio::test]
 async fn fetch_cycles_a_50_hop_chain() -> anyhow::Result<()> {
     let f = setup(r#"deps = ["//chain:h0"],"#);
@@ -710,7 +715,8 @@ async fn fetch_cycles_a_50_hop_chain() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// T-Y: a chain of 50 hops with a cycle at its end: all 50 hops named.
+/// For a chain of 50 hops with a cycle at its end, the warning names all 50
+/// hops.
 #[tokio::test]
 async fn fetch_cycles_a_50_hop_chain_with_a_cycle() -> anyhow::Result<()> {
     let f = setup(r#"deps = ["//chain:h0"],"#);
@@ -722,8 +728,8 @@ async fn fetch_cycles_a_50_hop_chain_with_a_cycle() -> anyhow::Result<()> {
     assert_cycle(&f, &path).await
 }
 
-/// T-Y: a cycle through a `${read://}` edge: found; that hop is named as a
-/// read.
+/// The walk finds a cycle through a `${read://}` edge, and the warning names that
+/// hop as a read.
 #[tokio::test]
 async fn fetch_cycles_a_cycle_through_a_read() -> anyhow::Result<()> {
     let f = setup(r#"deps = ["//gen:reader"],"#);
@@ -741,9 +747,9 @@ target(name = "src", driver = "bash", out = "s.txt", credentials = ["//auth:cach
     .await
 }
 
-/// T-Y: a package in the closure is missing: the cache is off for the
-/// request, the warning names the package and the credential that reaches
-/// it, and it is not reported as a cycle.
+/// A package in the closure is missing. The cache is off for the request. The
+/// warning names the package and the credential that reaches it, and does not
+/// report a cycle.
 #[tokio::test]
 async fn fetch_cycles_a_missing_package() -> anyhow::Result<()> {
     let f = setup(r#"deps = ["//nope:x"],"#);
@@ -759,11 +765,11 @@ async fn fetch_cycles_a_missing_package() -> anyhow::Result<()> {
     Ok(())
 }
 
-// ------------------------------------------------------------ other D36 tests
+// ---------------------------------------------------------- the closure set
 
-/// D36: the walk covers every source, winning or not. Here the file source
-/// wins, so the tool never builds and the CLI never runs, but the tool and
-/// its dependency are in the set all the same.
+/// The walk covers every source, whether it wins or not. Here the file source
+/// wins, so the tool never builds and the CLI never runs. The tool and its
+/// dependency are still in the set.
 #[tokio::test]
 async fn the_cache_closure_covers_non_winning_sources() -> anyhow::Result<()> {
     let f = setup("");
@@ -780,10 +786,10 @@ async fn the_cache_closure_covers_non_winning_sources() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D36: the set is per request, never kept on the engine. In one long-lived
-/// engine, a request after a BUILD file edit walks again and follows the
-/// edit: the closure the first request could not resolve resolves now, and
-/// the cache is enabled.
+/// The set belongs to a request and is never kept on the engine. In one
+/// long-lived engine, a request after an edit of a BUILD file walks again and
+/// follows the edit. The first request cannot resolve the closure. The second
+/// one can, and the cache is enabled.
 ///
 /// The edit fixes a broken package rather than removing a cycle: the
 /// buildfile provider keeps a package that evaluated for its own lifetime
@@ -818,9 +824,9 @@ async fn the_closure_set_follows_a_build_file_change_in_a_long_lived_engine() ->
     Ok(())
 }
 
-/// T-Y: `--force` on the tool, whose dependency looks in the cache: not a
-/// cycle; the dependency is in the closure set and skips the cache until it
-/// is enabled; no hang.
+/// `--force` on the tool, whose dependency looks in the cache, is not a cycle.
+/// The dependency is in the closure set and skips the cache until it is
+/// enabled, so the run does not hang.
 #[tokio::test]
 async fn a_forced_tool_rebuild_with_a_credentialed_cache_does_not_hang() -> anyhow::Result<()> {
     let f = setup("");
@@ -838,8 +844,8 @@ async fn a_forced_tool_rebuild_with_a_credentialed_cache_does_not_hang() -> anyh
     Ok(())
 }
 
-/// D34: two requests on one engine miss at once. Neither waits on the
-/// other's fetch, which it cannot see; both finish and the cache is on.
+/// Two requests on one engine miss at once. Neither waits on the other's fetch,
+/// which it cannot see. Both finish and the cache is on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_request_does_not_block_on_a_fetch_it_cannot_see() -> anyhow::Result<()> {
     let f = setup_with("", true, &[]);
@@ -864,8 +870,8 @@ async fn a_second_request_does_not_block_on_a_fetch_it_cannot_see() -> anyhow::R
     Ok(())
 }
 
-/// Round 1 (G1): a run in which every target is a local hit fetches nothing
-/// and evaluates no credential package: the package would fail to evaluate.
+/// A run in which every target is a local hit fetches nothing and evaluates no
+/// credential package. Here that package would fail to evaluate.
 #[tokio::test]
 async fn a_fully_local_run_evaluates_no_credential_package() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -888,18 +894,18 @@ async fn a_fully_local_run_evaluates_no_credential_package() -> anyhow::Result<(
     Ok(())
 }
 
-// ------------------------------------------- a provider's executor (T-Y)
+// ------------------------------------------------- a provider's executor
 
 /// What the [`FaultProvider`] serving `//gen:a` and `//gen:b` does.
 #[derive(Default)]
 struct Gen {
-    /// `get` of `//gen:b` waits for a permit here: with `build`, a walk held
-    /// on a target a provider builds under it, whose dependencies the graph
-    /// learns only once the test releases it.
+    /// `get` of `//gen:b` waits for a permit here. With `build`, this holds the
+    /// walk on a target that a provider builds under it. The graph learns that
+    /// target's dependencies only once the test releases it.
     b_held: Option<Arc<tokio::sync::Semaphore>>,
-    /// `//tools:dep` depends on a label query instead of on `//gen:a`, and
-    /// the generated targets are listed without their labels: the query
-    /// resolves each of them, `//gen:a` included, only to look.
+    /// `//tools:dep` depends on a label query instead of on `//gen:a`. The
+    /// generated targets are listed without their labels, so the query resolves
+    /// each of them, `//gen:a` included, only to look at it.
     through_query: bool,
     /// The engine's parallelism; the machine's by default.
     parallelism: Option<usize>,
@@ -908,11 +914,12 @@ struct Gen {
     /// `get` of `//gen:a` builds `//gen:b` through the executor first, during
     /// the walk.
     build: bool,
-    /// `get` of `//gen:a` notes a dependency on each of these, building none:
-    /// the graph knows it needs them, the closure walk's set does not.
+    /// `get` of `//gen:a` notes a dependency on each of these and builds none.
+    /// The graph knows that it needs them, but the closure walk's set does not
+    /// hold them.
     a_notes: &'static [&'static str],
-    /// `get` of `//gen:a` waits for a permit here: a walk held until the
-    /// test releases it, which builds nothing.
+    /// `get` of `//gen:a` waits for a permit here. This holds a walk that builds
+    /// nothing until the test releases it.
     held: Option<Arc<tokio::sync::Semaphore>>,
     /// `//gen:d`'s dependencies.
     d_deps: &'static [&'static str],
@@ -1095,8 +1102,8 @@ fn puts(seen: &[Seen]) -> usize {
     seen.iter().filter(|s| s.put()).count()
 }
 
-/// T-Y: a provider builds a target through its executor during the closure
-/// walk: that target skips the cache (`closure_pending`) and joins the set.
+/// A provider builds a target through its executor during the closure walk.
+/// That target skips the cache (`closure_pending`) and joins the set.
 /// It needs none of the apps, so their lookups wait for the walk, fetch the
 /// credential once and use the cache.
 #[tokio::test]
@@ -1124,9 +1131,9 @@ async fn a_target_built_by_a_providers_executor_during_the_walk_joins_the_set() 
     Ok(())
 }
 
-/// D36: a provider building through its executor under the walk itself
-/// releases no lookup its target does not need. The walk is held on that
-/// target until all four apps wait on the walk; none of them skips.
+/// When a provider builds a target through its executor under the walk, that
+/// releases only the lookups that the target needs. The walk is held on that
+/// target until all four apps wait on the walk. None of them skips.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lookups_wait_while_a_provider_builds_under_the_walk() -> anyhow::Result<()> {
     let b_held = Arc::new(tokio::sync::Semaphore::new(0));
@@ -1160,12 +1167,11 @@ async fn lookups_wait_while_a_provider_builds_under_the_walk() -> anyhow::Result
     Ok(())
 }
 
-/// D2: a target outside the closure waits for the walk instead of skipping,
-/// for as long as the walk takes (no clock), and gets its remote hit. The
-/// walk is held on `//gen:a`'s `get` until every app's lookup is waiting on
-/// it, and builds nothing. One workspace warms the
-/// cache; a second, with a cold local cache (the next machine), pulls every
-/// app instead of running it.
+/// A target outside the closure does not skip. It waits for as long as the walk
+/// takes, with no time limit, and gets its remote hit. The walk is held on
+/// `//gen:a`'s `get` until every app's lookup waits on it, and builds nothing.
+/// One workspace warms the cache. A second one, with a cold local cache like
+/// that of another machine, pulls every app instead of running it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_target_outside_the_closure_waits_for_the_walk_and_gets_its_remote_hit()
 -> anyhow::Result<()> {
@@ -1226,10 +1232,11 @@ async fn a_target_outside_the_closure_waits_for_the_walk_and_gets_its_remote_hit
     Ok(())
 }
 
-/// The regression: a provider build that needs none of the waiting targets
-/// releases none of them. `//gen:c`'s `get` builds `//gen:d`, held on a gate
-/// for the whole of the apps' run, while the walk is held on another. The
-/// apps wait for the walk, and are pulled instead of run.
+/// A provider build that needs none of the waiting targets releases none of
+/// them. `//gen:c`'s `get` builds `//gen:d`, held on a gate for the whole of the
+/// apps' run, while the walk is held on another gate. The apps wait for the
+/// walk, and are pulled. If the build released them, they would skip the cache
+/// and run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_unrelated_provider_build_does_not_make_lookups_skip() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -1437,8 +1444,9 @@ async fn events_of(engine: &Arc<Engine>, target: &str) -> anyhow::Result<Vec<Bui
     Ok(received(&mut rx))
 }
 
-/// A lookup outside the closure set whose fetch turns out to need it: the
-/// fetch is refused as a cycle, and the wait, answered, is one `closure` skip.
+/// A lookup is outside the closure set, but its fetch needs its target. The
+/// fetch is refused as a cycle. The wait ends `answered`, and the lookup is one
+/// `closure` skip.
 #[tokio::test]
 async fn a_lookup_whose_fetch_reaches_it_skips_as_a_member() -> anyhow::Result<()> {
     let (ws, counters, _cache, _dir) = setup_gen(&Gen {
@@ -1471,9 +1479,9 @@ async fn a_lookup_whose_fetch_reaches_it_skips_as_a_member() -> anyhow::Result<(
     Ok(())
 }
 
-/// A lookup made while another's fetch runs, which the fetch already needs:
-/// its own edge to the credential is refused, so it skips at once, with no
-/// wait. The credential's command is parked throughout.
+/// A lookup starts while the fetch for another lookup runs, and that fetch
+/// already needs its target. Its own edge to the credential is refused, so it
+/// skips at once, with no wait. The credential's command is parked throughout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lookup_a_running_fetch_needs_skips_without_waiting() -> anyhow::Result<()> {
     let (ws, counters, _cache, dir) = setup_gen(&Gen {
@@ -1625,8 +1633,8 @@ async fn a_wait_and_a_skip_are_one_event_each() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A wait a provider's need cuts short ends `released`, then its lookup is
-/// one skip naming the target that needed it.
+/// When a provider needs a waiting target, the wait ends `released`. Its lookup
+/// is then one skip, which names the target that needed it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_released_wait_ends_then_skips() -> anyhow::Result<()> {
     let events = events_of_a_held_walk(&["//app:a1"]).await?;
@@ -1671,10 +1679,10 @@ async fn a_cancelled_wait_still_ends() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The same cycle through a query: the walk resolves a label query, which
-/// resolves `//gen:a` only to look at it (speculatively), and that builds
-/// `//gen:b`, which needs `//app:a1`. A speculative build records no edge to
-/// what it waits on, so `//app:a1` is recorded as needed in its own right.
+/// The walk and `//app:a1` need each other through a query. The walk resolves a
+/// label query, which resolves `//gen:a` only to look at it (speculatively).
+/// That builds `//gen:b`, which needs `//app:a1`. A speculative build records no
+/// edge to what it waits on, so `//app:a1` is recorded as needed separately.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_target_needed_only_through_a_query_is_released() -> anyhow::Result<()> {
     let b_held = Arc::new(tokio::sync::Semaphore::new(0));
@@ -1708,11 +1716,11 @@ async fn a_target_needed_only_through_a_query_is_released() -> anyhow::Result<()
 
 /// `//gen:a`'s `get` builds `//gen:b`, which needs `//app:a1` and, through
 /// `//mid:via` and `//gen:d`, `//tools:dep`. `//app:a1` starts the walk under
-/// that very `get`, and the walk resolves `//tools:dep`, whose label query is
-/// shared with the request, before the build does (`get` of `//gen:d` is
-/// held). A walk that did not skip the provider, as the build does, would
-/// have the query resolve `//gen:a`: it would wait for the `get`, and the
-/// `get` for the query.
+/// that same `get`. The walk resolves `//tools:dep` before the build does,
+/// because `get` of `//gen:d` is held. The label query of `//tools:dep` is
+/// shared with the request. The walk skips the provider, as the build does.
+/// Otherwise the query would resolve `//gen:a` and wait for the `get`, while
+/// the `get` waits for the query.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_walk_never_queries_the_provider_whose_build_started_it() -> anyhow::Result<()> {
     let d_held = Arc::new(tokio::sync::Semaphore::new(0));
@@ -1749,9 +1757,10 @@ target(name = "next", driver = "bash", deps = ["//gen:d"], out = "next.txt", run
     Ok(())
 }
 
-/// Lookups waiting on the walk hold every slot a selection's targets are
-/// admitted through (16 at a parallelism of 1), with more behind them. The
-/// provider's build the walk waits on takes none, so everything finishes.
+/// The targets of a selection are admitted through a fixed number of slots, 16 at
+/// a parallelism of 1. Lookups that wait on the walk hold every slot, and more
+/// lookups queue behind them. The provider's build that the walk waits on takes
+/// no slot, so everything finishes.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn waiting_lookups_past_the_spawn_limit_do_not_block_a_provider_build() -> anyhow::Result<()>
 {
@@ -1799,14 +1808,16 @@ async fn waiting_lookups_past_the_spawn_limit_do_not_block_a_provider_build() ->
     Ok(())
 }
 
-/// Two requests, on one engine or one each, waiting on what the other holds. A runs
-/// `//app:ta`, whose execute holds a read on `//app:d1` while its runtime
-/// dependency `//app:xa` (in no key, so resolved only now) waits on A's
-/// closure walk; B the same with `tb`, `d2` and `xb`. Both walks build
-/// `//gen:b`, which needs `d1` and `d2`, and both entries went stale meanwhile
-/// (the host path each declares is gone), so A's walk rebuilds `d2`, which B
-/// reads, and B's `d1`, which A reads. No request's graph shows that cycle. A
-/// rebuild waits for no reader, so it closes on neither.
+/// Two requests, on one engine or one each, each need what the other holds.
+///
+/// Request A runs `//app:ta`, whose execute holds a read on `//app:d1`. Its
+/// runtime dependency `//app:xa` is in no key, so it is resolved only at that
+/// point, and it waits on A's closure walk. Request B does the same with `tb`,
+/// `d2` and `xb`. Both walks build `//gen:b`, which needs `d1` and `d2`. Both
+/// entries are stale by then, because the host path each declares is gone. So
+/// A's walk rebuilds `d2`, which B reads, and B's walk rebuilds `d1`, which A
+/// reads. The graph of neither request shows that cycle. A rebuild waits for no
+/// reader, so neither request hangs.
 async fn a_lock_cycle_between_two_requests(two_engines: bool) -> anyhow::Result<()> {
     let host = tempfile::tempdir()?;
     let (p1, p2) = (host.path().join("d1"), host.path().join("d2"));
@@ -1903,8 +1914,8 @@ async fn two_engines_whose_walks_need_what_the_other_reads_both_finish() -> anyh
     a_lock_cycle_between_two_requests(true).await
 }
 
-/// A provider's build of a target with its cache off waits for that target's
-/// lock, which another build of it has: it is announced.
+/// A provider builds a target whose cache is off, and waits for that target's
+/// lock, which another build of it holds. That wait is announced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_needed_cache_off_target_waiting_for_its_lock_is_announced() -> anyhow::Result<()> {
     let (ws, _counters, _cache, _dir) = setup_gen(&Gen {
@@ -1936,8 +1947,8 @@ async fn a_needed_cache_off_target_waiting_for_its_lock_is_announced() -> anyhow
 }
 
 /// A provider's build needs a credential whose producer another engine on the
-/// same home is running: its own flight waits for the credential's lock, and
-/// that is announced.
+/// same home is running. The build's own fetch waits for the credential's lock,
+/// and that wait is announced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_needed_credential_another_process_is_producing_is_announced() -> anyhow::Result<()> {
     let spec = Gen {
@@ -1972,9 +1983,9 @@ async fn a_needed_credential_another_process_is_producing_is_announced() -> anyh
     Ok(())
 }
 
-/// `//cons:u1` and `//cons:u2`, which present `//cons:c`, whose material
-/// `//cons:p` writes: a run of it is counted in `ran`, then waits for `gate`
-/// to exist. None of them uses the remote cache.
+/// `//cons:u1` and `//cons:u2` present `//cons:c`, whose material `//cons:p`
+/// writes. A run of `//cons:p` is counted in `ran`, then waits for `gate` to
+/// exist. None of them uses the remote cache.
 fn write_producer(ws: &TkWorkspace, ran: &Path, gate: &Path) {
     ws.write_build_file(
         "cons",
@@ -2001,9 +2012,10 @@ impl Drop for OpenOnDrop {
     }
 }
 
-/// A credential fetch another request owns runs where this one's graph does
-/// not see: while a provider's build waits on it, this request's lookups let
-/// go. `//app:a1` finishes with the other request's producer still parked.
+/// This request's graph does not show a credential fetch that another request
+/// owns. While a provider's build waits on such a fetch, this request's lookups
+/// stop waiting. `//app:a1` finishes with the other request's producer still
+/// parked.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_walk_waiting_on_another_requests_fetch_releases_lookups() -> anyhow::Result<()> {
     let (ws, _counters, _cache, dir) = setup_gen(&Gen {
@@ -2059,9 +2071,9 @@ async fn a_walk_waiting_on_another_requests_fetch_releases_lookups() -> anyhow::
     Ok(())
 }
 
-/// The same fetch, joined within the request that owns it: its graph has
-/// every edge, so nothing is announced and `//app:a1`, which the fetch does
-/// not need, waits for the walk.
+/// The provider's build waits on a credential fetch that its own request owns.
+/// The graph has every edge, so nothing is announced. `//app:a1`, which the
+/// fetch does not need, waits for the walk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_walk_waiting_on_its_own_requests_fetch_releases_nothing() -> anyhow::Result<()> {
     let (ws, _counters, cache, dir) = setup_gen(&Gen {
@@ -2116,13 +2128,15 @@ async fn a_walk_waiting_on_its_own_requests_fetch_releases_nothing() -> anyhow::
     Ok(())
 }
 
-/// A deferred value is one engine-wide cell, but each request resolves its
-/// producer on its own graph before it joins. `reader` reads `//cons:v` first,
-/// whose lookup waits on `reader`'s closure walk, held. In `presenter`, a
-/// provider needs `//cons:u`, so `//cons:v` does not wait there; `//cons:u`
-/// then holds the only cpu while its credential presents the value. Were the
-/// producer built inside the cell, it would wait there for `reader`'s walk,
-/// which can need that cpu. It runs with that walk still held.
+/// A deferred value is one cell for the whole engine, but each request resolves
+/// its producer on its own graph before it joins the cell.
+///
+/// `reader` reads `//cons:v` first, whose lookup waits on `reader`'s closure
+/// walk, which the test holds. In `presenter`, a provider needs `//cons:u`, so
+/// `//cons:v` does not wait there. `//cons:u` then holds the only cpu while its
+/// credential presents the value. If the producer were built inside the cell,
+/// `//cons:u` would wait there for `reader`'s walk, which can need that cpu.
+/// The test checks that `//cons:u` runs with that walk still held.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_deferred_value_never_waits_on_another_requests_walk() -> anyhow::Result<()> {
     let held = Arc::new(tokio::sync::Semaphore::new(0));
@@ -2238,11 +2252,11 @@ async fn a_skipped_lookup_is_logged_with_its_target_and_reason() -> anyhow::Resu
     Ok(())
 }
 
-/// I12: `//app:a1`, which the walk needs, is not looked up and runs; then its
-/// upload fetches the credential, whose first source's tool fails to build.
-/// The target has run, so nothing fails: its result stays in the local cache
-/// and the log has one error, which names the failed target, the cache and
-/// how to see why.
+/// The walk needs `//app:a1`, so `//app:a1` is not looked up and runs. Its upload
+/// then fetches the credential, and the tool of the first source fails to build.
+/// The target has already run, so the run does not fail. The result stays in the
+/// local cache. The log has one error, which names the failed target, the cache
+/// and how to see why.
 #[tokio::test]
 async fn an_upload_never_fails_for_a_broken_fetch_tool() -> anyhow::Result<()> {
     let (ws, counters, cache, _dir) = setup_gen(&Gen {
@@ -2304,13 +2318,13 @@ async fn an_upload_never_fails_for_a_broken_fetch_tool() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D2, the cycle the spec feared: `//app:a1` starts the walk and would wait
-/// on it; the walk resolves `//gen:a`, whose provider builds `//gen:b`
-/// through its executor; `//gen:b` depends on `//app:a1`. Walk → provider
-/// `get` → `//gen:b` → `//app:a1` → walk. The provider needs `//app:a1`, so
-/// it does not wait, or stops as soon as the graph says so (it skips,
-/// `closure_pending`), and the run finishes. The wait has no clock: were it
-/// not released, the run would hang until [`BOUND`].
+/// `//app:a1` starts the walk and would wait on it. The walk resolves `//gen:a`,
+/// whose provider builds `//gen:b` through its executor, and `//gen:b` depends on
+/// `//app:a1`. The cycle is walk → provider `get` → `//gen:b` → `//app:a1` →
+/// walk. The provider needs `//app:a1`, so `//app:a1` does not wait, or stops
+/// waiting as soon as the graph shows that need. It skips the cache
+/// (`closure_pending`), and the run finishes. The wait has no time limit, so
+/// without the release the run would hang until [`BOUND`].
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_walk_never_waits_on_a_target_waiting_on_it() -> anyhow::Result<()> {
     let (ws, counters, cache, _dir) = setup_gen(&Gen {

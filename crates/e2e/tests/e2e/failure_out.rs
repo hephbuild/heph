@@ -1,9 +1,8 @@
 //! `failure_out`: what a failed run leaves behind, kept in its failure slot as
-//! `out/<workspace-relative path>`. Collected only on a process exit (a code
-//! from 1 to 255 or a signal) or the run's own `timeout`, never on success or
-//! cancellation; copied, never
-//! linked; following no link out of the sandbox. Every test has its own
-//! `TempDir` home.
+//! `out/<workspace-relative path>`. It is collected only on a process exit (a
+//! code from 1 to 255 or a signal) or the run's own `timeout`, never on success
+//! or cancellation. The files are copied, never linked, and no link out of the
+//! sandbox is followed. Every test has its own `TempDir` home.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -171,7 +170,8 @@ async fn collected_into_slot_on_failure() -> anyhow::Result<()> {
         "{}",
         render(&f)
     );
-    // Unpacked out of the sandbox before it was removed, not raced by it.
+    // The files are unpacked before the sandbox is removed, so they are still
+    // there after it.
     removed(sandbox_ws(&ws.engine, "p", "t").parent().expect("sandbox")).await;
     assert_eq!(read(out.join("p/report.txt")), "report-bytes");
     Ok(())
@@ -265,12 +265,12 @@ async fn collected_on_timeout() -> anyhow::Result<()> {
 /// Fail-fast cancels a running sibling: its process is killed, and that is a
 /// cancellation, not a failure, so it keeps nothing.
 ///
-/// The sibling never ends on its own: only being killed stops it. Fail-fast
-/// drops its last caller, and the abort of its execute cannot land while exec
-/// holds the thread for the process's output (`block_in_place`, on macOS), so
-/// the kill has to come through the run's token, from the memo cell being
-/// abandoned. Without that, the process ran until it was released, and a
-/// failure it reached after the stop could be kept as its own.
+/// The sibling never ends on its own: only a kill stops it. Fail-fast drops its
+/// last caller. The abort of its execute cannot take effect while exec holds the
+/// thread for the process's output (`block_in_place`, on macOS). So the kill has
+/// to come through the run's token, which is cancelled when the memo cell is
+/// abandoned. Without that, the process runs until the test releases it, and a
+/// failure it reaches after the stop can be kept as its own.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn nothing_on_cancel() -> anyhow::Result<()> {
     nothing_on_cancel_of("").await
@@ -318,9 +318,9 @@ target(name = "grp", driver = "group", deps = [":slow", ":fast"])
     common::drain(rs).await;
     assert!(ctl.path().join("started").exists(), "the sibling ran");
     let pid: libc::pid_t = read(ctl.path().join("pid")).trim().parse()?;
-    // The cancelled sibling's execute may unwind after the request returned.
-    // A fill happens under its execute lock, so once that lock is free again
-    // any late (wrong) fill has landed.
+    // The cancelled sibling's execute may end after the request returned. A
+    // slot is filled under the execute lock, so once that lock is free again,
+    // any late (wrong) fill is done.
     let slow = parse_addr("//p:slow")?;
     let let_go = wait_until(30, || {
         matches!(ws.engine.result_lock().try_lock_execute(&slow), Ok(Some(_)))
@@ -354,14 +354,13 @@ target(name = "grp", driver = "group", deps = [":slow", ":fast"])
 /// The request is dropped and cancelled while its `failure_out` is being
 /// collected. The collect and the slot fill each run as one blocking job that
 /// finishes even when its caller is gone, so no `.tmp-` slot is ever left
-/// behind, whichever of them the drop lands in.
+/// behind, whichever of them is running at the drop.
 ///
-/// A "no hang, nothing half-made" test, deterministic in its assertion, not in
-/// where the drop lands: thousands of matches make the managed layer's collect
-/// long enough that the drop, made as soon as the `failure_out` tar appears,
-/// usually lands inside it, but a run that finished first is accepted too. The
-/// engine's fill window (a few renames) is pinned down by an engine unit test,
-/// not here.
+/// What the test asserts is deterministic, but the moment of the drop is not.
+/// The drop is made as soon as the `failure_out` tar appears. Thousands of
+/// matches make the managed layer's collect long, so the drop usually happens
+/// during it, but a run that finished first is accepted too. The engine's slot
+/// fill is only a few renames, and an engine unit test covers a drop there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_mid_collect_leaves_no_tmp_dir() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -395,8 +394,8 @@ async fn cancel_mid_collect_leaves_no_tmp_dir() -> anyhow::Result<()> {
         }
     });
     let deadline = Instant::now() + Duration::from_secs(120);
-    // Whether the collect (or the fill after it) was seen running, rather
-    // than the run finishing before the poll caught it.
+    // Whether the poll saw the collect (or the fill after it) running. It is
+    // false when the run finished first.
     let seen_collect = loop {
         if packs_failure_out(&sandbox) || has_tmp(&root) {
             break true;
@@ -460,7 +459,7 @@ target(name = "none", driver = "bash", failure_out = ["missing.txt", "*.nope"],
         render(&f)
     );
 
-    // Nothing matched at all: the log slot as before, and no `out/`.
+    // Nothing matched at all: the slot has the log and no `out/`.
     let f = failures(&ws.engine, "//p:none", &ResultOptions::default()).await?;
     let addr = parse_addr("//p:none")?;
     let slot = ws.engine.failure_slots().slot_dir(&addr);
@@ -575,10 +574,10 @@ async fn directory_is_copied_whole() -> anyhow::Result<()> {
 }
 
 /// Names with spaces, non-ASCII and non-UTF-8 bytes, and a deep path: the
-/// slot's tree is the run's tree, byte for byte, but for a non-UTF-8 name,
-/// which a tar member cannot carry and is skipped (as an `out` path would be
-/// mangled). Linux filesystems take the non-UTF-8 name; APFS refuses it
-/// (`EILSEQ`), which the run records in `nonutf8-refused`, outside
+/// slot's tree is the run's tree, byte for byte, except for a non-UTF-8 name.
+/// A tar member cannot carry such a name, so it is skipped. (In an `out` path
+/// it would be mangled.) Linux filesystems take the non-UTF-8 name. APFS
+/// refuses it (`EILSEQ`), which the run records in `nonutf8-refused`, outside
 /// `failure_out`.
 #[tokio::test]
 async fn odd_names() -> anyhow::Result<()> {
@@ -664,9 +663,9 @@ async fn overlapping_out_is_independent() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A `read_only_deps` input is linked into the sandbox from the shared stage;
-/// the slot gets a copy of it, never a link that would let an edit in the
-/// slot change the staged input under its key (D5).
+/// A `read_only_deps` input is linked into the sandbox from the shared stage.
+/// The slot gets a copy of it, never a link: through a link, an edit in the
+/// slot would change the staged input under its key.
 #[tokio::test]
 async fn matched_input_is_copied_not_linked() -> anyhow::Result<()> {
     // Kept: the test reads the run's copy of the input in the failed sandbox.
@@ -683,7 +682,7 @@ target(name = "t", driver = "bash", deps = {"r": ":data"}, read_only_deps = ["r"
     let stage = ws.engine.home.join("stage");
     let staged: Vec<PathBuf> = files_containing(&stage, "staged-input-marker");
     assert!(!staged.is_empty(), "the input was staged: {staged:?}");
-    // Non-vacuous: the run's copy of the input really is the stage's file.
+    // The test proves something only if the run's input is the stage's file.
     let in_sandbox = sandbox_ws(&ws.engine, "p", "t").join("p/ro.txt");
     let real = std::fs::metadata(&in_sandbox)?;
     assert!(
@@ -765,16 +764,16 @@ async fn replaced_by_next_failure() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A credential source's `failure_out` is kept (what a target lists there is
-/// its author's to judge), its log is not written, and its sandbox is torn
-/// down once the slot is filled.
+/// A credential source's `failure_out` is kept, because its author decides what
+/// the target lists there. Its log is not written, and its sandbox is removed
+/// once the slot is filled.
 #[tokio::test]
 async fn kept_for_material() -> anyhow::Result<()> {
     kept_for_material_in(Workspace::new(), false).await
 }
 
 /// `--keep-failed-sandboxes` keeps no credential material: the material
-/// producer's sandbox is torn down all the same, and the box says why.
+/// producer's sandbox is still removed, and the box says why.
 #[tokio::test]
 async fn kept_for_material_when_keeping_failed_sandboxes() -> anyhow::Result<()> {
     kept_for_material_in(Workspace::keeping_failed_sandboxes(), true).await
@@ -826,7 +825,8 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:fetch"],
         !sandbox.exists()
     })
     .await;
-    // Still there once the sandbox is gone: a move, not a view of it.
+    // Still there once the sandbox is gone, so the slot holds its own file and
+    // not a link into the sandbox.
     assert_eq!(
         read(slot.join(OUT).join("auth/report.txt")),
         "material-report"

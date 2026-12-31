@@ -109,11 +109,10 @@ target(
     Ok(())
 }
 
-/// A tool that finds its own files relative to where it lives: `sdk/bin/hello`
-/// reads `sdk/lib/data.txt` through `readlink -f "$0"`, the shape of an SDK
-/// launcher. Its support files must land in the same tree as its outputs
-/// (`exec_tools/`), so the layout between the two matches the producer's own
-/// sandbox.
+/// A tool that finds its own files relative to its own path, as an SDK launcher
+/// does: `sdk/bin/hello` reads `sdk/lib/data.txt` through `readlink -f "$0"`. Its
+/// support files must be staged in the same tree as its outputs (`exec_tools/`),
+/// so that the layout between the two matches the producer's own sandbox.
 const SDK_TOOL_BUILD: &str = r#"
 target(
     name = "tool",
@@ -153,11 +152,12 @@ target(
 }
 
 /// A tool the target declares itself (`tools = …`) is staged once into the
-/// shared stage and linked into each consumer's sandbox, exactly like a tool
-/// reached through a dependency's transitive closure — not copied into every
-/// sandbox. Shaped like an SDK: an entry binary plus a `support_files` tree,
-/// and the tree reaches each sandbox as a subtree symlink, not one link per
-/// file — a gcloud SDK is ~57k files, and linking each costs what copying did.
+/// shared stage and linked into each consumer's sandbox, not copied into it. A
+/// tool reached through a dependency's transitive closure is staged the same way.
+///
+/// The tool here is like an SDK: an entry binary plus a `support_files` tree. The
+/// tree reaches each sandbox as one symlink to a subtree, not one link per file. A
+/// gcloud SDK has ~57k files, and linking each one costs as much as copying it.
 #[tokio::test]
 async fn a_declared_tool_is_staged_once_for_every_consumer() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -221,8 +221,8 @@ target(
     Ok(())
 }
 
-/// Shaped like `protoc`: a binary plus a data directory the consumer passes on
-/// its command line. `greet` prints `$1/greeting.txt`.
+/// A tool like `protoc`: a binary plus a data directory that the consumer passes
+/// on its command line. `greet` prints `$1/greeting.txt`.
 const GREET_SDK_BUILD: &str = r#"
 target(
     name = "sdk",
@@ -322,9 +322,9 @@ const PLAIN_TOOL_BUILD: &str = r#"
 target(name = "t", driver = "bash", run = "echo hi > $OUT", out = "t")
 "#;
 
-/// `tools = {"": …, "root": …}`: the unnamed group's root and group `root`'s
-/// tool list are both `TOOL_ROOT`. Refused when the target is parsed, naming
-/// both groups the way the BUILD file spells them.
+/// With `tools = {"": …, "root": …}`, the unnamed group's root and group `root`'s
+/// tool list are both `TOOL_ROOT`. The target is refused when it is parsed, and
+/// the error names both groups the way the BUILD file spells them.
 #[tokio::test]
 async fn tool_root_colliding_with_a_group_is_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -352,11 +352,12 @@ target(
     Ok(())
 }
 
-/// The target's own `env`, `runtime_env` or `runtime_pass_env` naming a root
-/// heph sets is refused rather than silently replaced. (`pass_env` is refused
-/// by its host snapshot, which needs the host to export the name:
-/// `pluginexec`'s `tool_root_pass_env_snapshot_is_refused`, since `set_var` is
-/// process-global and this binary is shared.)
+/// A target whose own `env`, `runtime_env` or `runtime_pass_env` names a root that
+/// heph sets is refused. heph does not silently replace the value.
+///
+/// `pass_env` is refused by its host snapshot, which needs the host to export the
+/// name. `set_var` is process-global and other tests share this binary, so
+/// `pluginexec`'s `tool_root_pass_env_snapshot_is_refused` tests that case.
 #[tokio::test]
 async fn tool_root_claimed_by_own_env_is_refused() -> anyhow::Result<()> {
     for (field, decl) in [
@@ -436,8 +437,9 @@ target(
     Ok(())
 }
 
-/// A dependency's `transitive` env literal reaches the consumer's env after
-/// parse; it is refused once applied, saying where the name came from.
+/// A dependency's `transitive` env literal reaches the consumer's env after the
+/// parse. It is refused when it is applied, and the error says where the name
+/// came from.
 #[tokio::test]
 async fn tool_root_claimed_by_transitive_env_is_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -529,8 +531,8 @@ target(
     Ok(())
 }
 
-/// A tool handed down through a dependency's `transitive` tools gets a root
-/// in the consumer like a tool it declares itself.
+/// A tool that comes from a dependency's `transitive` tools gets a root in the
+/// consumer, like a tool that the consumer declares itself.
 #[tokio::test]
 async fn tool_root_of_a_transitive_tool() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -560,8 +562,8 @@ target(
     Ok(())
 }
 
-/// A tool in the root package roots the whole staged tree, spelled without a
-/// trailing slash.
+/// The root of a tool in the root package is the whole staged tree, spelled
+/// without a trailing slash.
 #[tokio::test]
 async fn tool_root_of_a_root_package_tool() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -654,8 +656,8 @@ target(
     Ok(())
 }
 
-/// Shaped like an npm CLI wrapper: a launcher script that reads a file shipped
-/// beside it, finding it through `$HEPH_TOOLS_DIR` and its own package path.
+/// A tool like an npm CLI wrapper: a launcher script that reads a file shipped
+/// beside it. It finds the file through `$HEPH_TOOLS_DIR` and its own package path.
 const GREET_LAUNCHER_BUILD: &str = r#"
 target(
     name = "cli",
@@ -671,11 +673,11 @@ target(
 )
 "#;
 
-/// `$HEPH_TOOLS_DIR` does not depend on how a consumer lists the tool: alone in
-/// the unnamed group, beside another tool, under a named group, and reached
-/// through another tool's `transitive` tools, the same launcher finds its
-/// files. `$TOOL_ROOT` fails the second (a space-joined list) and the third
-/// (unset).
+/// `$HEPH_TOOLS_DIR` does not depend on how a consumer lists the tool. The same
+/// launcher finds its files in four cases: alone in the unnamed group, beside
+/// another tool, under a named group, and through another tool's `transitive`
+/// tools. `$TOOL_ROOT` does not work in the second case (it is a list joined with
+/// spaces) or in the third (it is unset).
 #[tokio::test]
 async fn tools_dir_finds_a_launchers_files_however_it_is_listed() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -716,10 +718,10 @@ target(name = "tool_of_a_tool", driver = "bash", run = "wrap > $OUT",
     Ok(())
 }
 
-/// heph owns `HEPH_TOOLS_DIR` for a target with tools: the target's own `env`
-/// naming it is refused at parse rather than silently replaced. (The other
-/// ways of setting it share `TOOL_<G>_ROOT`'s check, unit-tested in
-/// `pluginexec`.)
+/// heph owns `HEPH_TOOLS_DIR` for a target with tools. A target whose own `env`
+/// names it is refused at parse, and heph does not silently replace the value. The
+/// other ways of setting it share the check of `TOOL_<G>_ROOT`, which is
+/// unit-tested in `pluginexec`.
 #[tokio::test]
 async fn tools_dir_claimed_by_own_env_is_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -749,8 +751,8 @@ target(
     Ok(())
 }
 
-/// A target without tools is not heph's to police: its own `HEPH_TOOLS_DIR`
-/// reaches its command unchanged.
+/// heph does not own `HEPH_TOOLS_DIR` for a target without tools: the target's own
+/// value reaches its command unchanged.
 #[tokio::test]
 async fn tools_dir_is_the_targets_own_without_tools() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -772,10 +774,10 @@ target(
     Ok(())
 }
 
-/// A tool with several outputs, one a glob: the glob output is counted on
-/// its own artifacts when the consumer runs, beside a file output linking
-/// already counted. One file in the glob links both onto `PATH`; two fail,
-/// naming that output.
+/// A tool has several outputs, and one is a glob. The files of the glob output are
+/// counted on its own artifacts when the consumer runs. The file output beside it
+/// is already counted at link time. With one file in the glob, both outputs are on
+/// `PATH`. With two, the run fails and names that output.
 #[tokio::test]
 async fn a_multi_output_tool_counts_its_glob_output_at_run() -> anyhow::Result<()> {
     let build = |files: &str| {

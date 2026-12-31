@@ -4,9 +4,9 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-//! The approval gate end to end: a gated target's request names where each
-//! notice's text is kept — artifacts in the local store, or a source file in
-//! the workspace — and never carries or writes the text itself. Every reader,
+//! The approval gate end to end. A gated target's request names where each
+//! notice's text is kept: artifacts in the local store, or a source file in
+//! the workspace. It never carries or writes the text itself. Every reader,
 //! the live view included, reads it from there through one capped reader
 //! (`read_notice_from_store`). A `cache = False` input is spilled into the
 //! durable store before the gate asks, so it reads like any other.
@@ -37,8 +37,8 @@ struct Seen {
     texts: Vec<Option<String>>,
 }
 
-/// Reads every notice while the gate waits on it — what the live view does —
-/// then approves, keeping what it saw for the test.
+/// Reads every notice while the gate waits on it, as the live view does. Then
+/// it approves, and keeps what it saw for the test.
 struct Recording {
     cap: Option<usize>,
     seen: Mutex<Vec<Seen>>,
@@ -198,13 +198,11 @@ async fn a_reader_reads_the_notice_from_the_store() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A `cache = False` input keeps its revision only in the run's memory; the
+/// A `cache = False` input keeps its revision only in the run's memory. The
 /// gate spills it into the durable store under its own `{hashin}_{nanos}`
-/// key before asking, so the notice reads from the store like any other —
-/// while the gate is pending, and to another reader after.
-///
-/// Red before the spill: this was `an_uncached_input_reads_as_unavailable`,
-/// asserting `read_notice_from_store(..) == None` for the same input.
+/// key before asking. The notice then reads from the store like any other,
+/// while the gate is pending and to another reader after. Without the spill,
+/// `read_notice_from_store` returns `None` for this input.
 #[tokio::test]
 async fn a_cache_false_input_is_readable_while_the_gate_is_pending() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -320,8 +318,9 @@ async fn a_notice_shows_the_inputs_the_target_named_so() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A notice the target named nothing by is refused, before anything runs: the
-/// driver's own id for the input (`dep|plan`) and its parts are no names.
+/// A notice that matches no name the target gave is refused before anything
+/// runs. The driver's own id for the input (`dep|plan`) and its parts are not
+/// names.
 #[tokio::test]
 async fn a_notice_naming_no_input_is_refused() -> anyhow::Result<()> {
     for (deps, notice) in [
@@ -511,8 +510,8 @@ async fn an_entrypoint_with_approval_and_nobody_to_ask_does_not_run() -> anyhow:
     Ok(())
 }
 
-/// The shell opens in the entrypoint's sandbox, with its credentials: it is
-/// asked for like a run.
+/// The shell opens in the entrypoint's sandbox, with its credentials, so it
+/// needs the same approval as a run.
 #[tokio::test]
 async fn a_shell_into_an_entrypoint_asks() -> anyhow::Result<()> {
     let (_ws, engine) = dev_workspace(&gated_dev("True"))?;
@@ -589,8 +588,8 @@ async fn an_entrypoints_notice_naming_no_dep_fails_with_the_def() -> anyhow::Res
 }
 
 /// A "no" comes before the run takes anything: its credential, its scratch
-/// directory and its sandbox. The "yes" after it takes all three, so the
-/// three observations can see one.
+/// directory and its sandbox. The "yes" after it takes all three, which shows
+/// that the test can observe each of them.
 #[tokio::test]
 async fn a_no_takes_no_credential_scratch_or_sandbox() -> anyhow::Result<()> {
     let ws = crate::common::Workspace::new();
@@ -635,7 +634,7 @@ target(name = "dev", driver = "bash", entrypoint = True, approval = True,
     Ok(())
 }
 
-/// `approval` that asks for nothing is no declaration of it.
+/// An `approval` that requires nothing is the same as no `approval`.
 #[tokio::test]
 async fn an_entrypoint_that_requires_no_approval_runs() -> anyhow::Result<()> {
     for approval in ["False", r#"{"required": False}"#] {
@@ -692,8 +691,8 @@ target(name = "dev", driver = "bash", entrypoint = True, deps = [":confirm"],
 }
 
 /// A notice whose input is a workspace source file is read in place, from the
-/// workspace root — never copied into a cache — and only while the file still
-/// hashes to what the gate saw.
+/// workspace root, and never copied into a cache. It is readable only while the
+/// file still hashes to what the gate saw.
 #[tokio::test]
 async fn a_source_file_notice_reads_from_the_workspace() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -719,8 +718,8 @@ target(
     };
     assert_eq!(path, "p/TERMS", "recorded relative to the workspace root");
 
-    // The file changed since the gate: what a reader would show is no
-    // longer what was approved, so it reads as unavailable.
+    // The file changed after the gate asked, so a reader would show something
+    // that was not approved. It reads as unavailable instead.
     std::fs::write(ws.path().join("p/TERMS"), "terms v2\n")?;
     let roots = seen.req.roots.clone();
     let sources = notice.sources.clone();

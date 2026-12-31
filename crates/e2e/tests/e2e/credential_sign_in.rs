@@ -152,8 +152,8 @@ pub(crate) const FORCE: LoginRequest = LoginRequest {
     rechoose: true,
 };
 
-/// §4, I-S7: a login bumps the generation before it calls the source and
-/// again after, forgets what was held, and records the report.
+/// A login bumps the generation before it calls the source and again after.
+/// It also forgets what was held, and records the report.
 #[tokio::test]
 async fn login_drives_component_source() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -198,7 +198,7 @@ async fn login_drives_component_source() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D65.3, §1: never signed in, a build fails with the sign-in hint, not
+/// When nobody ever signed in, a build fails with the sign-in hint, not with
 /// "no source applies", and names why.
 #[tokio::test]
 async fn signed_out_component_shows_login_hint() {
@@ -212,8 +212,8 @@ async fn signed_out_component_shows_login_hint() {
     assert_eq!(control.acquires.load(Ordering::SeqCst), 0);
 }
 
-/// I-S7: a state with no generation is signed out before the store is
-/// looked at: material stored under the old generation is not served.
+/// A state with no generation counts as signed out before the store is
+/// read, so material stored under the old generation is not served.
 #[tokio::test]
 async fn absent_generation_is_signed_out_before_store() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -244,9 +244,9 @@ async fn sign_in_status(
     ws.engine.sign_in_status(&rs, &addr(name), src).await
 }
 
-/// Accounts sharing session `s1`: each reports its own account and its own
-/// stored role, or none chosen, whichever signed in last; all three name the
-/// same state; signed out, none reports a sign-in.
+/// Three accounts share session `s1`. Each reports its own account and its
+/// own stored role, or that none is chosen, whichever signed in last. All
+/// three name the same state. After a sign-out, none reports a sign-in.
 #[tokio::test]
 async fn sign_in_status_is_each_credentials_own() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -287,8 +287,8 @@ async fn sign_in_status_is_each_credentials_own() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I-S7: a run reads a state's generation once, whatever number of
-/// credentials and consumers share it.
+/// A run reads a state's generation once, however many credentials and
+/// consumers share it.
 #[tokio::test]
 async fn generation_read_once_per_run() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -318,8 +318,8 @@ target(name = "use", driver = "bash", out = "o.txt",
     Ok(())
 }
 
-/// I-S7: a login landing mid-run does not split the run's keys; the next
-/// run keys apart.
+/// A login that lands during a run does not split the run's keys. The next
+/// run has different keys.
 #[tokio::test]
 async fn generation_change_mid_run_does_not_split_keys() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -338,7 +338,7 @@ async fn generation_change_mid_run_does_not_split_keys() -> anyhow::Result<()> {
     ws.engine
         .acquire_credential(&run, &addr("a"), &Chain::root())
         .await?;
-    // Another `heph auth login` lands now.
+    // Another `heph auth login` lands while the run is open.
     signed_in(login(&ws, "a", FORCE, &ScriptedTerminal::none()).await?);
     let b_in_run = ws
         .engine
@@ -350,8 +350,8 @@ async fn generation_change_mid_run_does_not_split_keys() -> anyhow::Result<()> {
         b_in_run.key, b_next.key,
         "the next run reads the new generation"
     );
-    // The run's key is the one it began with: its `b` is keyed as `a` was,
-    // under the generation read before the login.
+    // The run keeps the generation it read before the login: its `b` is keyed
+    // under it, as its `a` was.
     next_invocation(&ws);
     let again = ws
         .engine
@@ -361,11 +361,11 @@ async fn generation_change_mid_run_does_not_split_keys() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I-S1, I-S5: a build's acquire cannot prompt. A choice no login made is
-/// "sign in", and only a login answers it (here with no terminal: the typed
-/// refusal naming the variable). The refusal of `choose` over the plugin
-/// interface itself is `the_terminal_and_a_choice_are_refused_outside_a_login`
-/// in plugin-runtime.
+/// A build's acquire cannot prompt. When no login made a choice, the build
+/// asks for a sign-in, and only a login can make the choice. A login without
+/// a terminal gets the typed refusal that names the variable. The test
+/// `the_terminal_and_a_choice_are_refused_outside_a_login` in plugin-runtime
+/// covers the refusal of `choose` over the plugin interface itself.
 #[tokio::test]
 async fn choose_unavailable_outside_login() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -390,8 +390,8 @@ async fn choose_unavailable_outside_login() -> anyhow::Result<()> {
             .is_some_and(|r| r.contains("no role chosen")),
         "{e:#}"
     );
-    // A missing choice is not a lapsed session: the login that makes it
-    // does not sign in again.
+    // A missing choice is not an expired session: the login that makes the
+    // choice does not sign in again.
     signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::tty(&["dev"])).await?);
     assert_eq!(
         control.requests.lock().last().map(|r| r.reauth),
@@ -400,8 +400,9 @@ async fn choose_unavailable_outside_login() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I-S10 in process as across the seam: a refusal the source ignores still
-/// ends the login with it, and nothing is recorded as signed in.
+/// A refusal that the source ignores still ends the login with that refusal,
+/// and nothing is recorded as signed in. This holds for an in-process source
+/// as it does over the plugin interface.
 #[tokio::test]
 async fn swallowed_refusal_still_ends_the_login() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -426,8 +427,8 @@ async fn swallowed_refusal_still_ends_the_login() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I-S7: a login that stores a choice and then fails leaves the old
-/// material unreachable: the next acquire runs the source.
+/// A login that stores a choice and then fails leaves the old material
+/// unreachable: the next acquire runs the source.
 #[tokio::test]
 async fn cancelled_login_does_not_serve_old_role() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -450,16 +451,16 @@ async fn cancelled_login_does_not_serve_old_role() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// How a login that a run acquired during ends.
+/// How a login ends when another run acquired material during it.
 #[derive(Clone, Copy)]
 enum Ends {
     Fails,
     Cancelled,
 }
 
-/// I-S7: material another run mints while a login is under way, from the
-/// state as it was (the old token and role), is never served once that
-/// login has ended, however it ended.
+/// While a login is in progress, another run can mint material from the
+/// state as it was (the old token and role). That material is never served
+/// once the login has ended, however it ended.
 async fn login_ending_rekeys_material_minted_during_it(ends: Ends) -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
     let ws = workspace(&control, &[("a", account("111", &["dev", "ops"], ""))]);
@@ -555,8 +556,9 @@ fn cli_with_login(dir: &Path, body: &str) -> PathBuf {
     path
 }
 
-/// The user's Ctrl-C at an interactive sign-in command, by the signal or by
-/// the CLI's own exit 130, cancels the login (exit 130), not "failed".
+/// The user's Ctrl-C at an interactive sign-in command cancels the login
+/// (exit 130) and does not report it as failed. This holds whether the CLI
+/// dies of the signal or exits with 130 itself.
 #[tokio::test]
 async fn interactive_ctrl_c_cancels_the_login() -> anyhow::Result<()> {
     for body in ["kill -INT $$", "exit 130"] {
@@ -619,8 +621,8 @@ async fn dropped_interactive_command_is_killed_before_the_terminal_returns() -> 
     Ok(())
 }
 
-/// I-S7: material a run acquires after a login landed is filed under the
-/// generation the run read first, and never served as current.
+/// Material that a run acquires after a login landed is filed under the
+/// generation the run read first, and is never served as current.
 #[tokio::test]
 async fn generation_read_before_choice() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -657,8 +659,8 @@ async fn generation_read_before_choice() -> anyhow::Result<()> {
 }
 
 /// Accounts `111` (`//auth:a`, roles dev and ops) and `222` (`//auth:b`,
-/// role dev) in one session, `b` signed in and acquired once; `a_extra` is
-/// appended to `a`'s config.
+/// role dev) in one session, with `b` signed in and acquired once. `a_extra`
+/// is appended to `a`'s config.
 async fn shared_session(
     control: &Arc<Control>,
     a_extra: &str,
@@ -685,9 +687,9 @@ async fn b_again(ws: &Workspace, control: &Control) -> anyhow::Result<(bool, Acq
     Ok((control.acquires.load(Ordering::SeqCst) != acquires, b))
 }
 
-/// I3: a login that only chooses for its own account (the session's person
-/// cannot have changed) re-keys that account's credentials alone; another
-/// account on the same session is still served from the store.
+/// A login that only chooses for its own account cannot change who is signed
+/// in to the session. So it re-keys that account's credentials alone, and
+/// another account on the same session is still served from the store.
 #[tokio::test]
 async fn a_login_choosing_for_one_account_keeps_another_served() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -700,7 +702,6 @@ async fn a_login_choosing_for_one_account_keeps_another_served() -> anyhow::Resu
     Ok(())
 }
 
-/// I3: `--rechoose` of one account re-keys that account only.
 #[tokio::test]
 async fn a_rechoose_rekeys_its_own_account_only() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -724,8 +725,8 @@ async fn a_rechoose_rekeys_its_own_account_only() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I3: a login that re-authenticates may sign someone else in: every
-/// account on the session re-keys.
+/// A login that re-authenticates may sign someone else in, so every account
+/// on the session re-keys.
 #[tokio::test]
 async fn a_forced_login_rekeys_every_account() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -737,8 +738,8 @@ async fn a_forced_login_rekeys_every_account() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I3: a login that ran an interactive command (a human signed in to
-/// something, maybe as someone else) re-keys every account on the session.
+/// A login that ran an interactive command re-keys every account on the
+/// session, because the user may have signed in as someone else.
 #[tokio::test]
 async fn an_interactive_login_rekeys_every_account() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -767,8 +768,8 @@ async fn an_interactive_login_rekeys_every_account() -> anyhow::Result<()> {
     })
     .await
     .expect("the command started");
-    // Already while the command runs: a login killed outright here leaves
-    // nothing minted before it served.
+    // `b` re-keys already while the command runs. So if the login is killed
+    // here, nothing minted before it is served.
     let (ran, during) = b_again(&ws, &control).await?;
     assert!(ran, "b re-keyed as the command started");
     assert_ne!(during.key, b.key);
@@ -784,9 +785,9 @@ async fn an_interactive_login_rekeys_every_account() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I3: a source choosing, or reading a choice, in a scope its sign-in does
-/// not declare is refused: that material would not re-key when the choice
-/// moves.
+/// A source is refused when it makes or reads a choice in a scope that its
+/// sign-in does not declare. Its material would not re-key when that choice
+/// changes.
 #[tokio::test]
 async fn a_choice_outside_the_declared_scopes_is_refused() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -809,8 +810,8 @@ async fn a_choice_outside_the_declared_scopes_is_refused() -> anyhow::Result<()>
     Ok(())
 }
 
-/// O1: a credential derived from one that signs in is keyed under its
-/// parent's key, and so under the generation: a re-login re-keys it.
+/// A credential derived from one that signs in is keyed under its parent's
+/// key, and so under the generation: a new login re-keys it.
 #[tokio::test]
 async fn relogin_rekeys_derived_credentials() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -864,9 +865,9 @@ fn store_files_of(ws: &Workspace, addr: &Addr) -> anyhow::Result<Vec<PathBuf>> {
     Ok(files)
 }
 
-/// `heph auth login --force` removes what was derived under the credential
-/// from disk, not only re-keys it: the file of an entry minted under the old
-/// session is gone, rather than left unreachable until it expires.
+/// `heph auth login --force` re-keys what was derived under the credential
+/// and also removes it from disk. Otherwise the file of an entry minted under
+/// the old session stays there, unreachable, until it expires.
 #[tokio::test]
 async fn a_forced_login_removes_derived_entries_from_disk() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -897,22 +898,22 @@ target(name = "d", driver = "auth.credential", ttl = "1h",
     Ok(())
 }
 
-/// What brings `heph auth login` to sign `//auth:a` in again, once
-/// a credential derived under it is on disk.
+/// Why `heph auth login` signs `//auth:a` in again, once a credential
+/// derived under it is on disk.
 #[derive(Clone, Copy, Debug)]
 enum SignsInAgain {
     /// The session was logged out: the source has nothing to read.
     SignedOut,
     /// The login fails after its sign-in step.
     Fails,
-    /// The session hands back material that has already lapsed: the
-    /// re-check finds it and signs in again, re-authenticating.
+    /// The session returns material that has already expired. The re-check
+    /// finds this and signs in again, with a new authentication.
     Lapsed,
 }
 
-/// Every way a login other than `--force` signs in again removes what was
-/// derived under the credential from disk, as `--force` does: a plain login
-/// on a signed-out session, and a login that ends without finishing.
+/// Every login that signs in again without `--force` removes from disk what
+/// was derived under the credential, as `--force` does. That includes a login
+/// that ends without finishing.
 async fn a_plain_login_removes_derived_entries(why: SignsInAgain) -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
     let ws = workspace(&control, &[("a", account("111", &["dev"], ""))]);
@@ -942,7 +943,8 @@ target(name = "d", driver = "auth.credential", ttl = "1h",
         }
         SignsInAgain::Fails => {
             control.fail_after_choice.store(true, Ordering::SeqCst);
-            // Re-choosing skips the re-check, which finds the session fine.
+            // `rechoose` skips the re-check, which would find the session
+            // valid.
             let rechoose = LoginRequest {
                 reauth: false,
                 rechoose: true,
@@ -952,9 +954,9 @@ target(name = "d", driver = "auth.credential", ttl = "1h",
                 .expect_err("fails after the choice");
         }
         SignsInAgain::Lapsed => {
-            // `a`'s own entry gone (expired, or swept) while `d`'s is still
-            // on disk: the re-check acquires `a` from its session rather
-            // than being served the entry the first login left.
+            // `a`'s own entry is gone (expired, or swept) while `d`'s is still
+            // on disk. So the re-check acquires `a` from its session, and is
+            // not served the entry the first login left.
             let own = store_files_of(&ws, &addr("a"))?;
             assert!(!own.is_empty(), "`a`'s entry is on disk");
             for f in own {
@@ -992,10 +994,10 @@ async fn a_login_on_a_lapsed_session_removes_derived_entries_from_disk() -> anyh
     a_plain_login_removes_derived_entries(SignsInAgain::Lapsed).await
 }
 
-/// A credential a producer target mints from one account of a shared
-/// session is keyed under that account's key, and so under the session's
-/// generation: logging out another account of the session, and signing that
-/// one in again, leaves nothing the old session minted servable.
+/// A producer target mints a credential from one account of a shared session.
+/// The credential is keyed under that account's key, and so under the
+/// session's generation. After another account of the session logs out and
+/// signs in again, nothing that the old session minted is served.
 #[tokio::test]
 async fn a_producer_credential_from_a_shared_session_does_not_outlive_it() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -1028,8 +1030,8 @@ target(name = "kcb", driver = "auth.credential", sources = ["//kube:mint"],
     let old = field(&acquire(&ws, "b").await?, "token");
     assert_eq!(field(&first, "token"), format!("kc-{old}"));
 
-    // `heph auth logout //auth:a`: a's material, and the session it signs
-    // in through, which is b's too.
+    // `heph auth logout //auth:a` removes a's material, and the session it
+    // signs in through, which is b's too.
     next_invocation(&ws);
     ws.engine.forget_credential(&addr("a"))?;
     let rs = ws.engine.new_state();
@@ -1046,8 +1048,8 @@ target(name = "kcb", driver = "auth.credential", sources = ["//kube:mint"],
     assert!(ws.engine.logout_sign_in_state(&rs, &state, || {}).await?);
     signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
 
-    // b was never forgotten, but the session it signed in through is gone:
-    // what it minted under the old one is not served, b asks for a sign-in.
+    // Nobody logged b out, but the session it signed in through is gone. What
+    // it minted under that session is not served, and b asks for a sign-in.
     next_invocation(&ws);
     let e = match ws
         .engine
@@ -1079,8 +1081,8 @@ target(name = "kcb", driver = "auth.credential", sources = ["//kube:mint"],
     Ok(())
 }
 
-/// I-S8: files without a `generation` are signed out, and the next login
-/// empties them first.
+/// A state directory with files but no `generation` counts as signed out, and
+/// the next login empties it first.
 #[tokio::test]
 async fn stateless_resurrection_wiped() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -1097,9 +1099,10 @@ async fn stateless_resurrection_wiped() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A fake vendor CLI: `login` clears `$HOME/expired`, `acquire` fails while
-/// it is there. Each records its environment and working directory under
-/// `$HOME`, and both fail on `AWS_PROFILE`, which never reaches them.
+/// A fake vendor CLI: `login` removes `$HOME/expired`, and `acquire` fails
+/// while that file exists. Each records its environment and working directory
+/// under `$HOME`. Both fail if `AWS_PROFILE` is set, because it must never
+/// reach them.
 fn fake_cli(ws: &Workspace) -> PathBuf {
     let path = ws.dir.path().join("fake-cli");
     std::fs::write(
@@ -1122,8 +1125,9 @@ exit 0
     path
 }
 
-/// A failing command of a signed-in source is a sign-in hint, and a plain
-/// login (no flag) repairs it: its re-check under the lock finds it due.
+/// When the command of a signed-in source fails, the build hints to sign in.
+/// A plain login (no flag) repairs it, because its re-check finds that a
+/// sign-in is due.
 #[tokio::test]
 async fn session_ended_build_hints_login_and_plain_login_repairs() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -1146,8 +1150,8 @@ async fn session_ended_build_hints_login_and_plain_login_repairs() -> anyhow::Re
     );
     signed_in(login(&ws, "a", PLAIN, &ScriptedTerminal::none()).await?);
     let dir = state_dir(&ws, "a").await;
-    // The session ends at the IdP: the token is still there (the probe
-    // applies), and the CLI now fails.
+    // The session ends at the identity provider: the token is still there
+    // (the probe applies), but the CLI fails.
     std::fs::write(dir.join("home").join("expired"), b"")?;
     let e = acquire(&ws, "a").await.expect_err("the session ended");
     let failed = hcore::hmemoizer::find::<AcquireFailed>(&e)
@@ -1167,8 +1171,8 @@ async fn session_ended_build_hints_login_and_plain_login_repairs() -> anyhow::Re
     Ok(())
 }
 
-/// I-S9: login and acquire run the CLI in the same confined environment;
-/// login adds only the display set, and runs in the state.
+/// Login and acquire run the CLI in the same confined environment. Login adds
+/// only the display variables, and runs in the state directory.
 #[tokio::test]
 async fn login_env_matches_acquire_env() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -1177,8 +1181,8 @@ async fn login_env_matches_acquire_env() -> anyhow::Result<()> {
         ..Default::default()
     });
     let cli = fake_cli(&ws);
-    // A variable of this test process no allowlist names, passed through
-    // by the declaration: the one ambient value either command gets.
+    // A variable of this test process that no allowlist names. The declaration
+    // passes it through, so it is the only ambient value either command gets.
     let ambient: Vec<String> = std::env::vars()
         .map(|(k, _)| k)
         .filter(|k| k.starts_with("CARGO") || k.starts_with("NEXTEST") || k.starts_with("RUST"))
@@ -1250,9 +1254,9 @@ async fn login_env_matches_acquire_env() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I-S9 with tools: the tools' `transitive` env reaches the sign-in command
-/// as it reaches acquire's, under the source's own `env` (the fixture's
-/// `HOME`, which a tool's `HOME` does not move).
+/// The tools' `transitive` env reaches the sign-in command as it reaches
+/// acquire's. The source's own `env` wins over it: a tool's `HOME` does not
+/// replace the fixture's `HOME`.
 #[tokio::test]
 async fn login_gets_the_tools_transitive_env_like_acquire() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -1306,7 +1310,7 @@ async fn login_gets_the_tools_transitive_env_like_acquire() -> anyhow::Result<()
     Ok(())
 }
 
-/// X3: the scratch a login wrote is gone however it ends.
+/// The temporary files a login wrote are gone however it ends.
 #[tokio::test]
 async fn login_tmp_swept_cancelled_mid_role_list() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -1363,8 +1367,8 @@ async fn login_tmp_swept_stale_tmp_swept_on_next_login() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I-S4: a second login on the same state waits, saying so; cancelling it
-/// leaks no lock.
+/// A second login on the same state waits, and says so. Cancelling it leaks
+/// no lock.
 #[tokio::test]
 async fn second_login_waits_then_cancel_releases_lock() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -1413,8 +1417,8 @@ async fn second_login_waits_then_cancel_releases_lock() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// §4: two accounts on one session sign in once (one token), and each
-/// stores its own role.
+/// Two accounts on one session sign in once (one token), and each stores its
+/// own role.
 #[tokio::test]
 async fn concurrent_logins_two_accounts_one_start_url() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -1443,7 +1447,7 @@ async fn concurrent_logins_two_accounts_one_start_url() -> anyhow::Result<()> {
 }
 
 /// Accounts `111` (`//auth:a`) and `222` (`//auth:b`) on one session, both
-/// signed in with role `dev`, and nothing held in this process: `a`'s next
+/// signed in with role `dev`. Nothing is held in this process, so `a`'s next
 /// plain login re-checks its source (its probe, then its acquire).
 async fn two_signed_in_accounts(control: &Arc<Control>) -> anyhow::Result<Workspace> {
     let ws = workspace(
@@ -1459,10 +1463,10 @@ async fn two_signed_in_accounts(control: &Arc<Control>) -> anyhow::Result<Worksp
     Ok(ws)
 }
 
-/// `//auth:a`'s plain login, its re-check paused at each round's probe: in
-/// each of the first `bumps` rounds `//auth:b` signs in with `bump`, to the
-/// end, before the round goes on. Returns the login's outcome and how many
-/// rounds it ran. Bounded: a deadlock fails the test.
+/// Runs `//auth:a`'s plain login, and pauses its re-check at each round's
+/// probe. In each of the first `bumps` rounds, `//auth:b` completes a sign-in
+/// with `bump` before the round goes on. Returns the login's outcome and how
+/// many rounds it ran. It has a time limit, so a deadlock fails the test.
 async fn a_login_bumped_during_recheck(
     ws: &Workspace,
     control: &Control,
@@ -1482,8 +1486,8 @@ async fn a_login_bumped_during_recheck(
                 () = control.probe_entered.notified() => {
                     rounds += 1;
                     if rounds <= bumps {
-                        // `a` holds no lock while it re-checks: `b` signs
-                        // in to the same session meanwhile.
+                        // `a` holds no lock while it re-checks, so `b` can
+                        // sign in to the same session.
                         signed_in(login(ws, "b", bump, &ScriptedTerminal::tty(&["dev"])).await?);
                     }
                     permits.add_permits(1);
@@ -1507,9 +1511,9 @@ fn generations(dir: &Path) -> anyhow::Result<[Option<String>; 3]> {
     Ok([text(file.get("generation")), scope("111"), scope("222")])
 }
 
-/// D-S3: the re-check runs with the state's lock dropped, so another login
-/// that moves the session meanwhile makes its answer stale: the re-check
-/// runs again, and the second answer (the source applies) is the login's.
+/// The re-check runs without the state's lock, so another login can move the
+/// session during it and make its answer stale. The re-check then runs again,
+/// and the login uses the second answer (the source applies).
 #[tokio::test]
 async fn a_session_moved_during_the_recheck_runs_it_again() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -1527,8 +1531,8 @@ async fn a_session_moved_during_the_recheck_runs_it_again() -> anyhow::Result<()
     Ok(())
 }
 
-/// D-S3: a re-check overtaken by another sign-in in each of its rounds
-/// ends, after three, in the typed `SignInRecheckRaced` instead of looping.
+/// When another sign-in overtakes the re-check in every round, the login ends
+/// after three rounds with the typed `SignInRecheckRaced` and does not loop.
 #[tokio::test]
 async fn a_recheck_raced_three_times_fails_typed() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -1544,8 +1548,8 @@ async fn a_recheck_raced_three_times_fails_typed() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D-S3, I3: only this source's generation counts. Another account's login
-/// that moves its own scope alone (a rechoose) leaves `a`'s answer current:
+/// Only this source's generation counts. When another account's login moves
+/// its own scope alone (a rechoose), `a`'s answer stays current and there is
 /// no second round.
 #[tokio::test]
 async fn another_accounts_scope_moved_during_the_recheck_is_not_a_race() -> anyhow::Result<()> {
@@ -1596,7 +1600,7 @@ async fn logout_state_missing_ok() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I-S4: logout waits for a login in progress, then removes what it made.
+/// Logout waits for a login in progress, then removes what it made.
 #[tokio::test]
 async fn logout_waits_for_login_lock() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -1625,10 +1629,10 @@ async fn logout_waits_for_login_lock() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I-S4: a login cancelled while one of its state writes is in flight (a
-/// blocking job the cancel does not stop) keeps the state's lock until that
-/// write has ended. A logout waits for it, and removes the state only
-/// after: nothing the cancelled login writes outlives the logout.
+/// A cancel does not stop a state write that is in flight, because the write
+/// is a blocking job. So the cancelled login keeps the state's lock until
+/// that write has ended. A logout waits for the lock and only then removes
+/// the state: nothing the cancelled login writes outlives the logout.
 #[tokio::test]
 async fn cancelled_login_keeps_the_lock_until_its_write_ends() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -1664,8 +1668,8 @@ async fn cancelled_login_keeps_the_lock_until_its_write_ends() -> anyhow::Result
     Ok(())
 }
 
-/// I-S3: the generation keys only a source that signs in itself. A builtin
-/// source acquired beside one keys exactly as the store always filed it.
+/// The generation is only in the key of a source that signs in itself. The
+/// key of a builtin source acquired beside one holds no generation.
 #[tokio::test]
 async fn builtin_resolution_keys_unchanged() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -1701,9 +1705,9 @@ async fn builtin_resolution_keys_unchanged() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I-S7, O1, I3: a signing-in component's key is the usual one with its
-/// state's session generation, and each declared scope's, beside the
-/// parents' keys.
+/// The key of a component that signs in is the usual key, plus the session
+/// generation of its state and the generation of each declared scope. These
+/// go beside the parents' keys.
 #[tokio::test]
 async fn generic_component_key_folds_the_generation() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -1738,8 +1742,8 @@ async fn generic_component_key_folds_the_generation() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The same login served over the plugin interface: the decl, the
-/// prompt, the state calls and the report all cross.
+/// The same login over the plugin interface: the declaration, the prompt, the
+/// state calls and the report all cross it.
 #[tokio::test]
 async fn login_drives_component_source_over_the_protocol() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -1794,11 +1798,11 @@ async fn login_drives_component_source_over_the_protocol() -> anyhow::Result<()>
     Ok(())
 }
 
-/// `Engine::stored_key`, what `heph auth status` and `explain` read the
-/// store with, is the key acquisition files under: for a source that signs
-/// in itself, the generation folded in; for a source naming one, its key,
-/// generation included, folded in. A target source has none to give without
-/// acquiring.
+/// `heph auth status` and `explain` read the store with `Engine::stored_key`,
+/// which is the key acquisition files under. For a source that signs in
+/// itself, that key includes the generation. For a source that names such a
+/// credential, it includes that credential's key, and so the generation. A
+/// target source has no key to give without acquiring.
 #[tokio::test]
 async fn stored_key_is_the_key_acquisition_files_under() -> anyhow::Result<()> {
     let control = Arc::new(Control::default());
@@ -1836,8 +1840,8 @@ target(name = "alias", driver = "auth.credential", sources = ["//auth:a"],
     assert_ne!(again.key, got.key, "the generation moved the key");
     assert_eq!(first_source(addr("a")).await?, Some(again.key));
 
-    // A source naming a credential that signs in itself: keyed under that
-    // one's key, the generation folded in, computed without acquiring it.
+    // A source that names a credential that signs in itself is keyed under
+    // that credential's key, generation included, without acquiring it.
     let derived = parse_addr("//derived:d")?;
     let rs = ws.engine.new_state();
     let d = ws

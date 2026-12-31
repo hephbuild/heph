@@ -1,12 +1,13 @@
-//! Golden resolution keys of the vendor plugins' functions and presets (D3,
-//! D8, D21), moved out of the engine's unit tests so the generic engine does
-//! not depend on the vendor plugins (G11). The keys are the engine's own
+//! Golden resolution keys of the vendor plugins' functions and presets. They
+//! are not in the engine's unit tests, because the generic engine must not
+//! depend on the vendor plugins. The keys are the engine's own
 //! (`source_config_key`, then `resolution_key`), for `//auth:cred` in the
-//! workspace `/ws` with no parent credentials. The tables below were recorded
-//! when the credential store's `KEY_FORMAT` became 2: a moved key is a forced
-//! re-acquire (and maybe a re-login) for every user on upgrade.
+//! workspace `/ws` with no parent credentials.
 //!
-//! The plumbing below may follow the code; the tables may not.
+//! The tables below hold the keys of the credential store's `KEY_FORMAT` 2.
+//! When a key moves, every user must acquire again on upgrade, and maybe log in
+//! again. So the helper code below may follow the code it calls, but the tables
+//! must not change.
 #![expect(
     clippy::panic,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -39,11 +40,11 @@ pub(crate) fn call(name: &str, positional: Vec<Value>, named: &[(&str, Value)]) 
     call_fn("auth", name, positional, named)
 }
 
-/// `heph.<plugin>.<name>(...)`, from a sealed registry holding `auth`'s
-/// functions and the vendor plugins' (`gh`, `aws`, `gcp`, `oci`, `azure`), with the
-/// identity-token providers `gh`'s presenter declares, as the engine
-/// registers them: `heph.auth.oidc("gh.actions")` calls
-/// `heph.gh.actions_id_token` through it (G8).
+/// `heph.<plugin>.<name>(...)`, from a sealed registry that holds the functions
+/// of `auth` and of the vendor plugins (`gh`, `aws`, `gcp`, `oci`, `azure`). As
+/// in the engine, the registry also holds the identity-token providers that
+/// `gh`'s presenter declares: `heph.auth.oidc("gh.actions")` calls
+/// `heph.gh.actions_id_token` through it.
 pub(crate) fn call_fn(
     plugin: &str,
     name: &str,
@@ -113,8 +114,7 @@ fn key_of(source: &Value) -> String {
     hengine::engine::credential_store::resolution_key("//auth:cred", &config, &[])
 }
 
-/// A source carrying a per-source presentation: what a preset reaches the key
-/// through.
+/// `source` with its own presentation, which is how a preset reaches the key.
 fn with_present(mut source: Value, present: Value) -> Value {
     if let Value::Map(m) = &mut source {
         m.insert("present".to_string(), present);
@@ -161,8 +161,8 @@ fn literal(v: &str) -> Value {
     call("literal", vec![s(v)], &[])
 }
 
-/// D8: the vendor row of the engine's builtin source kinds keeps its key
-/// bytes: `oidc("gh.actions")` reaches `heph.gh.actions_id_token`.
+/// `oidc("gh.actions")`, the one builtin source kind that reaches a vendor
+/// function (`heph.gh.actions_id_token`), keeps its key bytes.
 #[test]
 fn vendor_source_resolution_keys_are_unchanged() {
     let cases: Vec<(&str, Value)> = vec![(
@@ -176,10 +176,10 @@ fn vendor_source_resolution_keys_are_unchanged() {
     check(cases, GOLDEN_SOURCES);
 }
 
-/// G8, D3: `heph.auth.oidc("gh.actions", audience = a)` is
-/// `heph.gh.actions_id_token(audience = a)`, the function gh declares for the
-/// provider, and both are the `heph.auth.http`
-/// source a BUILD file could write by hand: one declaration, one key.
+/// `heph.auth.oidc("gh.actions", audience = a)` is
+/// `heph.gh.actions_id_token(audience = a)`, the function that gh declares for
+/// the provider. Both have the key of the `heph.auth.http` source that a BUILD
+/// file could write by hand.
 #[test]
 fn oidc_github_actions_maps_to_the_gh_http_source() {
     let aud = s("api://a b/$x");
@@ -210,7 +210,7 @@ fn oidc_github_actions_maps_to_the_gh_http_source() {
     assert_eq!(key_of(&gh), key_of(&by_hand));
 }
 
-/// D21: every vendor presentation preset, on a source, keeps its key bytes.
+/// Every vendor presentation preset, on a source, keeps its key bytes.
 #[test]
 fn golden_keys_for_every_vendor_preset() {
     let presets: Vec<(&str, Value)> = vec![
@@ -272,7 +272,7 @@ fn golden_keys_for_every_vendor_preset() {
 }
 
 /// `heph.<plugin>.<name>(...)` of a vendor plugin, as a BUILD file calls it:
-/// the arguments checked against its signature, defaults filled in.
+/// the arguments are checked against its signature and defaults are filled in.
 pub(crate) fn vendor_call(
     defs: Vec<hplugin::function::PluginFnDef>,
     name: &str,
@@ -304,9 +304,9 @@ pub(crate) fn vendor_call(
     .unwrap_or_else(|e| panic!("{name}: {e:#}"))
 }
 
-/// D3: a vendor function expands to the `heph.auth.exec(...)` an author
-/// would write by hand (each docs/plugins/<plugin>.md writes them out), "and so does
-/// its key": the dicts are equal and the resolution keys are the same bytes.
+/// A vendor function expands to the `heph.auth.exec(...)` that an author would
+/// write by hand, as each docs/plugins/<plugin>.md shows. The dicts are equal
+/// and the resolution keys are the same bytes.
 #[test]
 fn vendor_functions_key_as_the_hand_written_exec() {
     let aws = || hplugin_aws::functions::functions("aws");
@@ -543,11 +543,11 @@ fn vendor_functions_key_as_the_hand_written_exec() {
     }
 }
 
-/// D3: `heph.gcp.token_env()` and `token_env(adc = False)` are the
-/// presentations docs/plugins/gcp.md writes out, and a source presenting
-/// either keys as one presenting it by hand. The default and an explicit
-/// `adc = True` are one presentation, so one key. The keys are pinned:
-/// moving one re-acquires every credential that presents it.
+/// `heph.gcp.token_env()` and `token_env(adc = False)` are the presentations
+/// that docs/plugins/gcp.md writes out. A source with either has the same key
+/// as a source with the hand-written presentation. The default and an explicit
+/// `adc = True` are one presentation, so one key. The keys are pinned: when
+/// one moves, every credential that presents it is acquired again.
 #[test]
 fn gcp_token_env_keys_as_the_hand_written_presentations() {
     let gcp = || hplugin_gcp::functions::functions("gcp");
@@ -611,8 +611,9 @@ fn gcp_token_env_keys_as_the_hand_written_presentations() {
     );
 }
 
-/// `heph.gh.netrc(hosts)` is `heph.auth.netrc(hosts, login =
-/// "x-access-token")`, value and key, so moving to it acquires nothing again.
+/// `heph.gh.netrc(hosts)` has the value and the key of `heph.auth.netrc(hosts,
+/// login = "x-access-token")`. So a workspace that switches to it acquires
+/// nothing again.
 #[test]
 fn gh_netrc_is_auth_netrc() {
     for hosts in [
@@ -631,11 +632,11 @@ fn gh_netrc_is_auth_netrc() {
     }
 }
 
-/// The default host is the API's: `heph.gh.netrc()` keys as that host's
-/// `heph.auth.netrc`.
+/// The default host is the API's: `heph.gh.netrc()` has the key of
+/// `heph.auth.netrc` for that host.
 #[test]
 fn gh_netrc_defaults_to_the_api_host() {
-    // The host fills a default in from the signature before it calls.
+    // The host fills in a default from the signature before it calls.
     let def = hplugin_gh::credential::functions("gh")
         .into_iter()
         .find(|d| d.name == "netrc")
@@ -652,9 +653,9 @@ fn gh_netrc_defaults_to_the_api_host() {
     );
 }
 
-/// `heph.gh.app_token(...)` keys as the component dict an author could write
-/// by hand, and the key is pinned: a credential derived through the token is
-/// stored under a key that includes this one.
+/// `heph.gh.app_token(...)` has the key of the component dict that an author
+/// could write by hand. The key is pinned, because a credential derived
+/// through the token is stored under a key that includes this one.
 #[test]
 fn gh_app_token_resolution_key() {
     let declared = call_fn(
@@ -692,11 +693,11 @@ fn gh_app_token_resolution_key() {
 
 const GOLDEN_GH_APP_TOKEN: &[(&str, &str)] = &[("gh_app_token", "a5f5ef2db4dffec2")];
 
-/// `heph.aws.sso_account(...)`'s source keys as the component dict an
-/// author could write by hand, its config keys in any order (the config is
-/// keyed with its maps sorted), and the key is pinned. The sign-in
-/// generation joins it per user at acquire, beside the parents; it is not
-/// part of this key.
+/// The source of `heph.aws.sso_account(...)` has the key of the component dict
+/// that an author could write by hand. The order of the config keys does not
+/// matter, because the config is keyed with its maps sorted. The key is pinned.
+/// The sign-in generation is not part of this key: acquire adds it per user,
+/// beside the parents.
 #[test]
 fn sso_account_resolution_key() {
     let aws = || hplugin_aws::functions::functions("aws");
@@ -711,7 +712,7 @@ fn sso_account_resolution_key() {
             ("role", s("Developer")),
         ],
     );
-    // Written out, config keys in reverse order.
+    // The dict written by hand, with its config keys in reverse order.
     let by_hand = map(&[
         ("kind", s("aws.sso_account")),
         (
@@ -757,8 +758,8 @@ const GOLDEN_SSO_ACCOUNT: &[(&str, &str)] = &[
     ("aws_sso_account_no_role", "bdc5f69a008f3233"),
 ];
 
-// The source these present, `heph.gcp.access_token`, is in each key with the
-// flags and the `pass_env` it declares.
+// Each key includes the source of these presentations,
+// `heph.gcp.access_token`, with the flags and the `pass_env` it declares.
 const GOLDEN_VENDOR_PRESENTATIONS: &[(&str, &str)] = &[
     // `adc = True` is the default.
     ("gcp_token_env", "a5c2e6570e99139c"),

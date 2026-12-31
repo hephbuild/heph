@@ -1,7 +1,7 @@
-//! `//@heph/plugin/<plugin>:file@path=…` asset targets over the real engine:
-//! a `url` asset's hashout comes from the manifest alone, its bytes are
-//! fetched lazily when a consumer is staged, once per engine, off the async
-//! workers, and staged from the store entry the artifact names.
+//! `//@heph/plugin/<plugin>:file@path=…` asset targets over the real engine.
+//! The hashout of a `url` asset comes from the manifest alone. Its bytes are
+//! fetched when a consumer is staged, once per engine, off the async workers.
+//! They are staged from the store entry the artifact names.
 //!
 //! The fixture is plugin `p`, loaded from a `path:` manifest whose assets a
 //! local counting HTTP server serves: start-up asset `lib` (the `drivers`
@@ -341,9 +341,9 @@ fn text(err: &anyhow::Error) -> String {
     format!("{err:#}")
 }
 
-/// Nothing is fetched at load (the start-up asset only) or by resolving a
-/// consumer; the tool is fetched once, when its first consumer is staged,
-/// and runs.
+/// Loading fetches the start-up asset only, and resolving a consumer fetches
+/// nothing. The tool is fetched once, when its first consumer is staged, and
+/// runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lazy_asset_fetched_on_first_use() {
     let fx = Fx::new();
@@ -358,10 +358,10 @@ async fn lazy_asset_fetched_on_first_use() {
     assert_eq!(fx.server.total(), 2);
 }
 
-/// A consumer's key needs no download; a cache hit in a second engine
-/// downloads nothing. The asset's checksum and the relpath move the key (an
-/// unpack version moves the store key, which the hashout folds in:
-/// `asset_hashout_pinned`, and the store's key tests).
+/// A consumer's key needs no download, and a cache hit in a second engine
+/// downloads nothing. The asset's checksum and the relpath move the key. An
+/// unpack version moves it too, through the store key in the hashout:
+/// `asset_hashout_pinned` and the store's key tests cover that.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn asset_hashout_without_download() {
     let fx = Fx::new();
@@ -417,9 +417,9 @@ async fn asset_url_change_keeps_key() {
     assert_eq!(fx.server.hits("/mirror/x"), 0, "a cache hit");
 }
 
-/// The asset target is never cached: no cache outcome is reported for it,
-/// and with its store entry gone and the server down, a later engine cannot
-/// produce it, while its consumer is a cache hit.
+/// The asset target is never cached, and no cache outcome is reported for it.
+/// With its store entry gone and the server down, a later engine cannot
+/// produce it, but its consumer is a cache hit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn url_asset_target_not_cached() {
     use heph::engine::event::BuildEventKind;
@@ -448,8 +448,9 @@ async fn url_asset_target_not_cached() {
     assert!(text(&err).contains("fetching its asset"), "{err:#}");
 }
 
-/// A new release of `src` that leaves `scripts/build.sh` alone moves that
-/// file's consumer key; the unchanged file asset `x` keeps its key (D39).
+/// A new release of `src` moves the key of a consumer of `scripts/build.sh`,
+/// even when that file is unchanged. A consumer of the unchanged file asset
+/// `x` keeps its key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn archive_file_rekeyed_by_release() {
     let fx = Fx::new();
@@ -467,8 +468,8 @@ async fn archive_file_rekeyed_by_release() {
 }
 
 /// The engine stages the entry the artifact names, from the manifest read at
-/// load: a manifest rewritten after load, naming other bytes already in the
-/// store, changes nothing (I21 a).
+/// load. A manifest rewritten after load, naming other bytes already in the
+/// store, changes nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn staging_uses_planned_entry() {
     let fx = Fx::new();
@@ -491,9 +492,9 @@ async fn staging_uses_planned_entry() {
     assert_eq!(hashin(&e, "//pkg:c").await, key);
 }
 
-/// Wrong bytes fail the consumer at staging; no other source is tried,
-/// nothing is cached, the plugin stays loaded, and the next run fetches
-/// again and succeeds (I21 b, e).
+/// Wrong bytes fail the consumer at staging. No other source is tried,
+/// nothing is cached, and the plugin stays loaded. The next run fetches again
+/// and succeeds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn staging_checksum_mismatch_no_fallback() {
     let fx = Fx::new();
@@ -516,8 +517,8 @@ async fn staging_checksum_mismatch_no_fallback() {
 }
 
 /// A relpath is looked up byte for byte in the entry's file list and must
-/// be a regular file: a case variant, a directory and a missing file fail at
-/// staging, before the consumer runs (I21 c, e).
+/// be a regular file. A case variant, a directory and a missing file fail at
+/// staging, before the consumer runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn staging_relpath_from_file_list() {
     let fx = Fx::new();
@@ -565,8 +566,8 @@ async fn query_all_skips_plugin_assets() {
     assert_eq!(fx.server.total(), 1, "the start-up asset only");
 }
 
-/// A trickled lazy fetch does not block the async workers: on a one-worker
-/// runtime, a 1 ms heartbeat keeps beating while a consumer waits on it.
+/// A slow lazy fetch does not block the async workers. On a one-worker
+/// runtime, a 1 ms heartbeat continues while a consumer waits on the fetch.
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn lazy_fetch_does_not_stall_reactor() {
     let fx = Fx::new();
@@ -621,10 +622,9 @@ async fn two_consumers_one_lazy_fetch() {
     assert_eq!(e.plugin_file_counters().fetches, 1);
 }
 
-/// On a downstream cache hit the plugin store is never reached (no fetch is
-/// started, and the asset's entry may be gone), the hashout is built once
-/// per path in a request, and resolving the address walks no package
-/// listing.
+/// On a downstream cache hit the plugin store is never reached: no fetch is
+/// started, and the asset's entry may be gone. The hashout is built once per
+/// path in a request, and resolving the address lists no packages.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn asset_warm_run_counters() {
     use heph::engine::fault_provider::{FaultProvider, Faults};
@@ -714,7 +714,7 @@ async fn lazy_fetch_wait_cancellable() {
     });
     // Time for the second request to join the first's fetch. Nothing
     // observes the join, so on a slow runner it may be cancelled before it
-    // joins: the test then passes without exercising the wait, never fails.
+    // joins. The test then passes without exercising the wait.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let cancelled = Instant::now();
     rs.ctoken().cancel();
@@ -733,9 +733,10 @@ async fn lazy_fetch_wait_cancellable() {
     assert_eq!(fx.server.hits("/x"), 1);
 }
 
-/// The same plugin from a `path:` manifest with absolute urls and from two
-/// `url:` manifests with relative urls under two bases: one consumer key,
-/// one store entry (I21, I24).
+/// The url of an asset reaches neither the consumer's key nor the store key.
+/// The same plugin from a `path:` manifest with absolute urls, and from two
+/// `url:` manifests with relative urls under two bases, gives one consumer
+/// key and one store entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn relative_url_hashes_unchanged() {
     let fx = Fx::new();
@@ -792,7 +793,7 @@ async fn asset_target_hash_home_independent() {
 
 /// Plugin `p` from a `local` manifest in `<tmp>/lp/`: start-up asset `lib`
 /// (`lib.txt`), file asset `x` (`x.txt`) and tree asset `src` (`tree/`,
-/// holding `scripts/build.sh`). The spec, and the plugin's directory.
+/// holding `scripts/build.sh`). Returns the spec and the plugin's directory.
 fn local_spec(fx: &Fx, remote_cache_writes: bool) -> (PluginSpec, PathBuf) {
     let dir = fx.dir.path().join("lp");
     std::fs::create_dir_all(dir.join("tree/scripts")).expect("mkdir tree");
@@ -821,7 +822,7 @@ fn local_spec(fx: &Fx, remote_cache_writes: bool) -> (PluginSpec, PathBuf) {
 }
 
 /// Editing a `local` asset file's bytes moves its consumer's key, within one
-/// engine (I21).
+/// engine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_asset_content_moves_key() {
     let fx = Fx::new();
@@ -834,7 +835,7 @@ async fn local_asset_content_moves_key() {
     assert_eq!(fx.server.total(), 0, "a local plugin fetches nothing");
 }
 
-/// The same bytes with the exec bit flipped move the consumer's key (I21).
+/// The same bytes with the exec bit flipped move the consumer's key.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_asset_exec_bit_moves_key() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -847,8 +848,9 @@ async fn local_asset_exec_bit_moves_key() {
     assert_ne!(hashin(&e, "//pkg:c").await, key);
 }
 
-/// A `local` edit between two runs reruns the consumer with the new bytes;
-/// only the consumer reaches the cache, with D30's opt-in or without.
+/// A `local` edit between two runs reruns the consumer with the new bytes.
+/// Only the consumer reaches the cache, whether or not the plugin's entry
+/// sets `remote_cache_writes`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_asset_never_cached() {
     use heph::engine::event::BuildEventKind;
@@ -878,10 +880,10 @@ async fn local_asset_never_cached() {
     }
 }
 
-/// In a `local` tree, a directory beside one of the same name after case
-/// folding (`scripts`, `Scripts`), and an NFC/NFD pair, are refused when a
-/// path through them is reached. A filesystem that folds the pair into one
-/// name cannot hold it; that case is skipped there.
+/// In a `local` tree, two directories whose names are equal after case
+/// folding (`scripts`, `Scripts`) are refused when a path through them is
+/// reached. So is an NFC/NFD pair. A filesystem that folds the pair into one
+/// name cannot hold it, so that case is skipped there.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn local_parent_collision_refused() {
     let fx = Fx::new();
@@ -919,9 +921,9 @@ async fn local_parent_collision_refused() {
     }
 }
 
-/// A `url` asset with a variant for another platform only: the plugin loads
-/// and its other assets work; a consumer of that asset fails when it is
-/// staged, naming the platform, and nothing is fetched for it.
+/// A plugin loads, and its other assets work, when a `url` asset has a
+/// variant for another platform only. A consumer of that asset fails when it
+/// is staged, naming the platform, and nothing is fetched for it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lazy_asset_missing_variant_at_use() {
     let fx = Fx::new();
@@ -981,10 +983,10 @@ async fn requested_asset_target_is_fetched() {
     assert!(text(&err).contains("reading the outputs of"), "{err:#}");
 }
 
-/// What a selection (`Engine::result`) hands back is fetched as a target
-/// requested alone is. No pattern matches an asset target, so it is the assets
-/// the matched groups collect. A missing file is the failure of the group that
-/// hands it out.
+/// The assets a selection (`Engine::result`) hands back are fetched, as for a
+/// target requested alone. No pattern matches an asset target, so these are
+/// the assets that the matched groups collect. A missing file fails the group
+/// that hands it out.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn assets_of_selected_groups_are_fetched() {
     let fx = Fx::new();
@@ -1019,9 +1021,9 @@ async fn assets_of_selected_groups_are_fetched() {
     assert_eq!(got, ["build\n", "x-bytes\n"]);
 }
 
-/// A `${read://}` value is an asset's content though nothing staged the asset
-/// before the read. The consumer's key needs no download, nor does its hit in
-/// a second engine.
+/// A `${read://}` value is an asset's content even when nothing staged the
+/// asset before the read. The consumer's key needs no download, and neither
+/// does its cache hit in a second engine.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn asset_read_as_a_value_is_fetched() {
     let fx = Fx::new();
@@ -1047,8 +1049,8 @@ async fn asset_read_as_a_value_is_fetched() {
     assert_eq!(fx.server.hits("/x"), 1, "a hit fetches nothing");
 }
 
-/// An entrypoint is invoked, not executed, and its tool is fetched all the
-/// same: the script exits with an error unless the tool printed its line.
+/// An entrypoint is invoked, not executed, and its tool is still fetched. The
+/// script exits with an error unless the tool printed its line.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn asset_as_an_entrypoints_tool_is_fetched() {
     use heph::engine::{InvokeOutcome, InvokeRequest};
@@ -1097,9 +1099,10 @@ target(name = "u", driver = "bash", out = "u.txt", cache = False, credentials = 
     assert_eq!(fx.server.hits("/login"), 1);
 }
 
-/// A host running `drivers` entries that keeps what the plugin reads its own
-/// assets through, [`CreateCx::assets`](plugin_testkit::CreateCx): they are
-/// asked for and answered over the plugin interface, as a loaded library's are.
+/// A host running `drivers` entries. It keeps the plugin's
+/// [`CreateCx::assets`](plugin_testkit::CreateCx), through which the plugin
+/// reads its own assets. Those calls cross the plugin interface, as a loaded
+/// library's do.
 #[derive(Default)]
 struct CtxHost {
     ctx: Arc<std::sync::Mutex<Option<Assets>>>,
@@ -1133,7 +1136,7 @@ impl PluginHost for CtxHost {
 }
 
 /// An engine loading plugin `p` through [`CtxHost`] (host `ctx.c`), its
-/// store at `store`: the engine and the plugin's `ctx`.
+/// store at `store`. Returns the engine and the plugin's `ctx`.
 fn ctx_engine(fx: &Fx, store: &Path) -> (Arc<Engine>, Assets) {
     let mut m = manifest(&fx.server.url("/"));
     m.as_object_mut()
@@ -1158,10 +1161,10 @@ fn ctx_engine(fx: &Fx, store: &Path) -> (Arc<Engine>, Assets) {
     (Arc::new(e), ctx)
 }
 
-/// Ten concurrent `ctx.asset("x")` make one fetch, each answered with a
-/// verified one-file tree named by the asset; a start-up asset answers with
-/// no fetch; a failed fetch is not kept, the next call retries; an archive
-/// asset reads verified.
+/// Ten concurrent `ctx.asset("x")` calls make one fetch. Each gets a verified
+/// one-file tree named by the asset. A start-up asset needs no fetch. A failed
+/// fetch is not kept, so the next call retries. An archive asset's files are
+/// verified when read.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ctx_asset_once_per_engine() {
     let fx = Fx::new();
@@ -1218,7 +1221,7 @@ async fn ctx_asset_once_per_engine() {
 }
 
 /// A cancelled `ctx.asset` caller gets `Cancelled` promptly while the shared
-/// fetch goes on for another caller; a fetch no caller waits on any more is
+/// fetch goes on for another caller. A fetch that no caller waits on is
 /// aborted, so the next call fetches again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ctx_asset_cancelled() {
@@ -1242,8 +1245,8 @@ async fn ctx_asset_cancelled() {
         async move { ctx.asset_cancellable("x", &token).await.map(|_| ()) }
     });
     // Time for the caller to join the fetch. Nothing observes the join, so
-    // on a slow runner it may be cancelled before it joins: the test then
-    // passes without exercising the wait, never fails.
+    // on a slow runner it may be cancelled before it joins. The test then
+    // passes without exercising the wait.
     tokio::time::sleep(Duration::from_millis(300)).await;
     let at = Instant::now();
     token.cancel();
@@ -1262,7 +1265,7 @@ async fn ctx_asset_cancelled() {
     assert_eq!(x, X);
     assert_eq!(fx.server.hits("/x"), 1);
 
-    // A lone caller, cancelled: its fetch is aborted, the next call fetches.
+    // Cancelling the only caller aborts its fetch, and the next call fetches.
     fx.server.set(
         "/x",
         vec![
@@ -1281,8 +1284,9 @@ async fn ctx_asset_cancelled() {
     token.cancel();
     let err = lone.await.expect("join").expect_err("cancelled");
     assert!(hplugin::error::is_cancelled(&err), "{err:#}");
-    // Straight away: the cancelled caller's drop took the fetch out of the
-    // registry, so this call cannot join it however slowly it is torn down.
+    // This call answers at once. Dropping the cancelled caller took the fetch
+    // out of the registry, so this call cannot join it, however slowly the
+    // fetch ends.
     let at = Instant::now();
     let x = ctx.asset("x").await.expect("x");
     assert_eq!(x.read("x").expect("read x"), X);
@@ -1358,8 +1362,8 @@ fn decl_engine(fx: &Fx, store: &Path, spec: PluginSpec) -> Arc<Engine> {
 
 /// A native plugin's dep built with `plugin_file` is the address a BUILD
 /// file names (what `heph.plugin.file` gives), and resolves to the asset's
-/// file. Its consumer's key moves with a `local` file's bytes and exec bit
-/// (I21), and with a `url` asset's checksum.
+/// file. Its consumer's key moves with a `local` file's bytes and exec bit,
+/// and with a `url` asset's checksum.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn native_plugin_declares_asset_dep() {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1417,9 +1421,9 @@ async fn native_plugin_declares_asset_dep() {
     assert_ne!(keys[0], keys[1], "the checksum moves the key");
 }
 
-/// A local HTTP/1.1 server: each path answers from its list in order, the
-/// last answer repeating; an unrouted path gets a 404. It records every
-/// request's path.
+/// A local HTTP/1.1 server. Each path answers from its list in order, and
+/// repeats the last answer. A path with no list gets a 404. The server records
+/// every request's path.
 pub(crate) mod server {
     use std::collections::{HashMap, VecDeque};
     use std::io::{Read, Write};
@@ -1555,9 +1559,9 @@ pub(crate) mod server {
 
         /// Waits until `path` has had at least `n` requests. A request is
         /// counted when it arrives, before any of its answer is written, so
-        /// on return `n` of them are in flight or done. It polls rather than
-        /// sleeping a fixed time, which a slow runner outlasted; the
-        /// deadline is generous for the same reason.
+        /// on return `n` of them are in flight or done. It polls, because on a
+        /// slow runner a fixed sleep can end too early. The deadline is long
+        /// for the same reason.
         pub(crate) async fn wait_for_hits(&self, path: &str, n: usize) {
             let deadline = std::time::Instant::now() + Duration::from_secs(30);
             loop {

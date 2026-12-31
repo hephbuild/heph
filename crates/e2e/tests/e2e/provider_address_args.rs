@@ -4,9 +4,9 @@
 )]
 
 //! Each builtin provider's address args ([`Provider::address_args`]) through
-//! the real engine: an address carrying one of them resolves, and one carrying
-//! any other arg is refused at `get`, typed, naming what the target takes.
-//! plugin-go's are covered by `plugingo-e2e`.
+//! the real engine. An address with one of them resolves. An address with any
+//! other arg is refused at `get`, with a typed error that names the args the
+//! target takes. `plugingo-e2e` covers the args of plugin-go.
 //!
 //! [`Provider::address_args`]: hplugin::provider::Provider::address_args
 

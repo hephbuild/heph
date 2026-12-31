@@ -1,7 +1,6 @@
 //! `heph validate` over a whole workspace, through the engine the command
-//! builds (error-reporting D8, CLI-17 / STAGE-21): each problem is one box,
-//! drawn as `heph run` draws a failure's, and one `--json` object with
-//! `run --json`'s fields.
+//! builds. Each problem is one box, drawn as `heph run` draws a failure's, and
+//! one `--json` object with `run --json`'s fields.
 //!
 //! One test per kind of problem:
 //!
@@ -52,13 +51,13 @@ fn count_lines(lines: &[String], needle: &str) -> usize {
     lines.iter().filter(|l| l.contains(needle)).count()
 }
 
-/// D8: validate draws a failure its link check met with `heph run`'s box:
-/// what `heph run //a:top` reports for the same broken BUILD file is
-/// validate's box plus exactly one row, `took down: //a:top`, drawn from the
-/// run's typed `took_down` fact. That row says what the failure skipped in
-/// that run, so validate, which runs nothing, has none. Before, validate
-/// printed the error's chain, with the engine's boundary names
-/// (`get_def: //a:top: get spec: …`).
+/// Validate draws a failure that its link check met with `heph run`'s box, and
+/// never prints the engine's boundary names (`get_def: //a:top: get spec: …`).
+///
+/// For the same broken BUILD file, `heph run //a:top` reports validate's box
+/// plus exactly one row, `took down: //a:top`, drawn from the run's typed
+/// `took_down` fact. That row says what the failure skipped in that run.
+/// Validate runs nothing, so it has no such row.
 #[tokio::test]
 async fn validate_box_is_runs_box_less_its_took_down_row() {
     let dir = workspace(&[
@@ -134,9 +133,9 @@ async fn validate_box_is_runs_box_less_its_took_down_row() {
     );
 }
 
-/// CLI-17 / STAGE-21: a cause reached from several targets, and by several of
-/// validate's checks, was listed once per path: four problems for one broken
-/// BUILD file, and a `codegen:` warning for each target it broke.
+/// Several targets, and several of validate's checks, can reach one cause. It
+/// is one problem. Without this, one broken BUILD file gives a problem for each
+/// path to it, and a `codegen:` warning for each target it broke.
 #[tokio::test]
 async fn validate_reports_each_cause_once() {
     let Validated { view, text } = validate(&[
@@ -169,7 +168,7 @@ target(name = "other", driver = "bash", run = "true", deps = ["//b:missing"])
     }
     assert_eq!(problems.len(), 3, "one problem per cause: {problems:#?}");
     assert!(problems.iter().all(|p| p.check == Check::Link));
-    // Each named by its culprit, never by an engine boundary.
+    // Each problem names its culprit, never an engine boundary.
     let named: Vec<_> = problems
         .iter()
         .map(|p| p.addr.clone().or_else(|| p.file.clone()))
@@ -190,9 +189,10 @@ target(name = "other", driver = "bash", run = "true", deps = ["//b:missing"])
     );
 }
 
-/// CLI-17: a fresh workspace with no codegen target and no `.gitignore`
-/// failed validate until `heph tool codegen gitignore` wrote an empty section.
-/// A stale section is a `gitignore` problem about `.gitignore`.
+/// A fresh workspace with no codegen target and no `.gitignore` passes
+/// validate. Otherwise its user would have to run `heph tool codegen gitignore`
+/// only to write an empty section. A stale section is a `gitignore` problem
+/// about `.gitignore`.
 #[tokio::test]
 async fn validate_skips_gitignore_check_without_codegen() {
     let Validated { view, text } = validate(&[
@@ -207,7 +207,7 @@ async fn validate_skips_gitignore_check_without_codegen() {
     assert_eq!(view.warnings, Vec::<String>::new());
     assert_eq!(text, None);
 
-    // A section left behind by codegen targets that are gone is still stale.
+    // A section that remains after its codegen targets are gone is still stale.
     let Validated { view, text } = validate(&[
         (".hephconfig", CONFIG),
         (
@@ -234,8 +234,8 @@ async fn validate_skips_gitignore_check_without_codegen() {
     assert!(text.starts_with("✗ .gitignore\n"), "{text}");
 }
 
-/// Two `codegen = "copy"` targets writing one file: a `codegen_overlap`
-/// problem about the first, naming both.
+/// Two `codegen = "copy"` targets that write one file are a `codegen_overlap`
+/// problem about the first, which names both.
 #[tokio::test]
 async fn validate_reports_a_codegen_overlap() {
     let copy = |name: &str| {
@@ -261,9 +261,9 @@ async fn validate_reports_a_codegen_overlap() {
     assert!(text.contains("✗ //p:a\n"), "{text}");
 }
 
-/// A target that shadows a BUILD-file check: a `shadowed_check` problem at
-/// the declaration, a typed location both outputs carry: the box's excerpt
-/// and `--json`'s `location`.
+/// A target that shadows a BUILD-file check is a `shadowed_check` problem at
+/// the declaration. Both outputs carry the typed location: the box in its
+/// excerpt, and `--json` in `location`.
 #[tokio::test]
 async fn validate_locates_a_shadowed_check() {
     let Validated { view, text } = validate(&[

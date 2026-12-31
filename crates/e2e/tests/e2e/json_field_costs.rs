@@ -1,11 +1,11 @@
-//! I4: a `--json` field costs what its tier declares, and nothing is computed
-//! for a field that is not selected.
+//! A `--json` field costs what its tier declares, and nothing is computed for
+//! a field that is not selected.
 //!
-//! Table-driven over `QueryRow::FIELDS`, the only record with fields that
-//! cost anything (every other record's fields are `free`, which
-//! `json_contract::default_fields_are_free` and the field snapshot pin): each
-//! field is selected alone, on a fresh engine, and the provider's spec gets,
-//! the driver's parses and its runs are counted against the tier.
+//! The test selects each field of `QueryRow::FIELDS` alone, on a fresh engine.
+//! It checks the provider's spec gets, the driver's parses and its runs against
+//! the field's tier. No other record has fields that cost anything:
+//! `json_contract::default_fields_are_free` and the field snapshot pin them as
+//! `free`.
 //!
 //! | Tier | spec gets | def parses | runs |
 //! |---|---|---|---|
@@ -100,8 +100,8 @@ struct Cost {
 /// what it cost.
 async fn query_cost(field: &str) -> anyhow::Result<(Vec<serde_json::Value>, Cost)> {
     // Every target declares meta, so `doc` (null for a target that declares
-    // none) is computed too, and `endpoints` is computed as `[]`: only an
-    // entrypoint may declare one (EP2), and these are a dep and its user.
+    // none) is computed too. `endpoints` is computed as `[]`: only an
+    // entrypoint may declare one, and these are a dep and its user.
     // The params all have defaults: neither target is a family.
     let meta = Arc::new(
         TargetMeta::check(&MetaDecl {

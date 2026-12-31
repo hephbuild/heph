@@ -1,6 +1,7 @@
 //! What `heph auth status` and `explain` read for a credential whose source
-//! names another credential: the entry a run filed under the key that folds
-//! in the parent's, found without acquiring the parent.
+//! names another credential, its parent. A run stores the entry under a key that
+//! includes the parent's key. The commands find that entry without acquiring
+//! the parent.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -17,10 +18,13 @@ use std::time::Duration;
 const CHILD: &str = "//auth:child";
 const CONTROL: &str = "//auth:control";
 
-/// `//auth:parent`, a passthrough of `parent_file` (never stored: it has no
-/// expiry); `//auth:child`, an `exec` source naming it, kept for an hour, so
-/// its entry is keyed on the parent's key; `//auth:control`, the same with
-/// no parent.
+/// Three credentials:
+///
+/// - `//auth:parent` passes `parent_file` through. It has no expiry, so it is
+///   never stored.
+/// - `//auth:child` is an `exec` source that names the parent. It is kept for
+///   an hour, so its entry is keyed on the parent's key.
+/// - `//auth:control` is the same as the child, with no parent.
 fn auth_build(parent_file: &str) -> String {
     format!(
         r#"
@@ -66,9 +70,9 @@ async fn stored(engine: &Arc<Engine>, addr: &str) -> anyhow::Result<StoreLookup>
     engine.stored_hit(&rs, &addr, source).await
 }
 
-/// The repro: a run files `//auth:child`'s material under a key that folds
-/// in `//auth:parent`'s, and another process finds that entry, as it finds
-/// `//auth:control`'s.
+/// A run stores the material of `//auth:child` under a key that includes the
+/// key of `//auth:parent`. Another process finds that entry, as it finds the
+/// entry of `//auth:control`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_derived_credentials_entry_is_found_without_acquiring_its_parent() -> anyhow::Result<()> {
     let ws = workspace();
@@ -90,10 +94,11 @@ async fn a_derived_credentials_entry_is_found_without_acquiring_its_parent() -> 
     assert_eq!(child.derived_from, vec!["//auth:parent".to_owned()]);
     assert!(child.material.expires_at.is_some(), "kept for an hour");
 
-    // The parent's declaration changes, so its key does, and the child's: a
-    // run would acquire again, and the old entry is not reported as the one
-    // it would use. The store still holds it, so the lookup says the key
-    // depends on the parent rather than that nothing is held.
+    // The declaration of the parent changes, so its key and the child's key
+    // change too. A run would acquire again, so the lookup must not report the
+    // old entry as the one a run would use. The store still holds that entry,
+    // so the lookup says that the key depends on the parent, not that nothing
+    // is held.
     let other = ws.dir.path().join("secrets/other.txt");
     ws.write_build_file("auth", &auth_build(&other.display().to_string()));
     let engine = ws.reopen()?;
@@ -105,9 +110,9 @@ async fn a_derived_credentials_entry_is_found_without_acquiring_its_parent() -> 
     Ok(())
 }
 
-/// `heph auth status` of the repro: the derived credential's entry is held,
-/// with its expiry, as the control's is; once the parent's key moves, the
-/// row says the key depends on the parent instead of a bare `not checked`.
+/// `heph auth status` shows the entry of the derived credential as held, with
+/// its expiry, as it does for the control. After the parent's key changes, the
+/// row says that the key depends on the parent, not only `not checked`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn status_reads_a_derived_credentials_entry_or_says_it_depends_on_its_parent()
 -> anyhow::Result<()> {
@@ -149,8 +154,8 @@ async fn status_reads_a_derived_credentials_entry_or_says_it_depends_on_its_pare
     Ok(())
 }
 
-/// A source naming a credential `persist = False` keeps nothing on disk: the
-/// lookup finds nothing, whatever the store holds.
+/// A source that names a credential with `persist = False` keeps nothing on
+/// disk. The lookup finds nothing, whatever the store holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_credential_derived_from_a_memory_only_one_is_never_found() -> anyhow::Result<()> {
     let ws = workspace();

@@ -154,9 +154,10 @@ target(name = "skip", driver = "bash", run = "echo skip_val > $OUT", out = "skip
     Ok(())
 }
 
-// Query target used as dep: consumer sees all matched artifacts via $SRC_<KEY>.
-// `exclude_provider=__none__` opts out of the auto-injected exclusion of the
-// dest's producing provider — required to enumerate sibling buildfile targets.
+// A consumer with a query dep sees all matched artifacts through $SRC_<KEY>.
+// By default a query dep excludes the provider that made the consumer.
+// `exclude_provider=__none__` turns that off, so the query can list the sibling
+// buildfile targets.
 #[tokio::test]
 async fn test_query_as_dep_in_consumer() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -188,7 +189,7 @@ target(
     Ok(())
 }
 
-// Empty query (no targets match) produces empty group — no error
+// A query that matches no target gives an empty group, not an error
 #[tokio::test]
 async fn test_query_no_match_empty_group() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -295,8 +296,8 @@ target(name = "c", driver = "bash", run = "echo c > $OUT", out = "c.txt", labels
     Ok(())
 }
 
-// The BUILD-file `query(...)` builtin composes a @heph/query dep that a group
-// expands to the matched targets — same shape as `file()`/`glob()`.
+// The BUILD-file `query(...)` builtin returns a @heph/query dep, as `file()` and
+// `glob()` return a dep. A group expands it to the matched targets.
 #[tokio::test]
 async fn test_buildfile_query_builtin_resolves() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -334,14 +335,15 @@ target(
     Ok(())
 }
 
-/// Discovery now overlaps package evaluation, so which BUILD file finishes first
-/// is a race. The order the matched addrs come back in must not be: it becomes
-/// `plugingroup`'s `deps`, folded in order into the group's def hash. A
-/// `buffer_unordered` fan-out would make that hash a function of scheduling.
+/// Packages are evaluated while discovery still runs, so which BUILD file
+/// finishes first is a race. The order of the matched addrs must not depend on
+/// that race. It becomes the `deps` of `plugingroup`, which go in order into the
+/// group's def hash. With a `buffer_unordered` fan-out, scheduling would change
+/// that hash.
 ///
-/// Built as several independent workspaces from byte-identical sources, with
-/// deliberately uneven per-package evaluation cost so the completion order does
-/// differ between runs. The emitted sequence must still be identical every time.
+/// The test builds several independent workspaces from byte-identical sources.
+/// The evaluation cost differs per package, so the completion order differs
+/// between runs. The emitted sequence must be identical every time.
 #[tokio::test]
 async fn test_query_dep_order_is_stable_across_runs() -> anyhow::Result<()> {
     // Uneven Starlark work per package: every third package spins a loop before
@@ -392,8 +394,8 @@ target(
         runs.push(dep_strs);
     }
 
-    // Sorted package listing order, verbatim — not "the same set", the same
-    // sequence, because the sequence is what is hashed.
+    // The exact order of the sorted package listing. An equal set is not
+    // enough, because the sequence is what is hashed.
     let expected: Vec<String> = (0..PKGS).map(|i| format!("//scan/p{i:02}:t")).collect();
     for (n, got) in runs.iter().enumerate() {
         assert_eq!(got, &expected, "run {n} emitted a different dep order");

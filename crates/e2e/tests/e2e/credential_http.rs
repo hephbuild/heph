@@ -1,10 +1,11 @@
-//! D22 through the engine: material a source derived from host environment
-//! values its declaration names is never written to the disk tier, whatever
-//! its expiry, so a reused machine's next job never gets this job's
-//! identity. An `http` source with a `$NAME` in its request is one; the same
-//! source reading no variable is persisted and read back.
+//! A source can derive its material from host environment values that its
+//! declaration names. heph never writes that material to the disk tier,
+//! whatever its expiry. Otherwise the next job on a reused machine could get
+//! the identity of this job. An `http` source with a `$NAME` in its request is
+//! such a source. The same source without a variable is persisted and read
+//! back.
 //!
-//! The variable is `HOME`, which every test process has: these tests set
+//! The variable is `HOME`, which every test process has, so these tests set
 //! nothing in the process environment.
 #![expect(
     clippy::panic_in_result_fn,
@@ -18,7 +19,6 @@ use std::io::{Read as _, Write as _};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// The credential.
 const CRED: &str = "//auth:c";
 
 /// A loopback token endpoint: every request gets `{"token": "t",
@@ -116,8 +116,8 @@ fn home() -> String {
     std::env::var("HOME").expect("HOME is set in every test process")
 }
 
-/// An http source whose `X-Who` header is `$HOME`, with a credential ttl:
-/// without D22 this is exactly the material the store keeps.
+/// An http source whose `X-Who` header is `$HOME`, with a credential ttl. The
+/// ttl alone would make the store keep the material. The variable prevents it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_env_reading_http_source_is_never_persisted() -> anyhow::Result<()> {
     let ep = Endpoint::start()?;
@@ -153,8 +153,8 @@ async fn an_env_reading_http_source_is_never_persisted() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The converse: the same source reading no variable is persisted, and a
-/// new process reads it back without a request.
+/// The same source without a variable is persisted, and a new process reads it
+/// back without a request.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_http_source_reading_no_env_is_persisted() -> anyhow::Result<()> {
     let ep = Endpoint::start()?;
@@ -182,10 +182,10 @@ async fn an_http_source_reading_no_env_is_persisted() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Any kind, whatever gives the material its expiry: a credential ttl on
-/// an `env` source, a source ttl on an http source, and an expiry the
-/// http response itself reports. None is written to disk, and each new
-/// process acquires afresh.
+/// The rule holds for any kind of source, whatever gives the material its
+/// expiry: a credential ttl on an `env` source, a source ttl on an http source,
+/// or an expiry that the http response reports. None is written to disk, and
+/// each new process acquires again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_env_reading_source_with_a_ttl_is_never_persisted() -> anyhow::Result<()> {
     let ep = Endpoint::start()?;
@@ -235,11 +235,13 @@ async fn an_env_reading_source_with_a_ttl_is_never_persisted() -> anyhow::Result
     Ok(())
 }
 
-/// The digest an env-derived key folds in is keyed with the home's secret
-/// (`<home>/auth.key`): stable for one home across processes, apart for
-/// another home over the same values, and moved by nothing but that secret
-/// when the values stay put, so it is not a plain digest of the values a
-/// reader of the key could confirm a guess against.
+/// A key derived from the environment includes a digest that is keyed with the
+/// secret of the home (`<home>/auth.key`). For the same values, the digest is
+/// the same across processes of one home, and different in another home. Only a
+/// new secret changes it.
+///
+/// So it is not a plain digest of the values. With a plain digest, a reader of
+/// the key could check a guess of the values against it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_env_derived_key_is_keyed_per_home() -> anyhow::Result<()> {
     let (source, extra, field) = (r#"heph.auth.env(["HOME"])"#, r#"ttl = "10m","#, "home");

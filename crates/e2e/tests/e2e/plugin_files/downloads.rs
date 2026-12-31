@@ -1,4 +1,4 @@
-//! An on-demand asset download as its build events tell it, and its retries.
+//! The build events of an on-demand asset download, and its retries.
 
 use heph::engine::event::{BuildEvent, BuildEventKind as K};
 use heph::engine::request_state::RequestState;
@@ -93,9 +93,9 @@ fn wait(what: &str, addr: &str) -> Value {
     json!({"type": format!("PluginAssetWait{what}"), "addr": addr})
 }
 
-/// The target that waits is named, the bytes go up to the announced size at a
-/// bounded rate, and an asset that is there already has no events, in this
-/// engine and in the next.
+/// The events name the waiting target. The bytes go up to the announced size,
+/// with a bounded rate of events. An asset that is already there has no
+/// events, in this engine and in the next.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_download_tells_its_start_progress_and_end() {
     let fx = Fx::new();
@@ -145,7 +145,8 @@ async fn a_download_tells_its_start_progress_and_end() {
     assert_eq!(fx.server.hits("/x"), 1);
 }
 
-/// A burst of errors on demand is ridden out, as at start-up, and told.
+/// An on-demand download retries after transient errors, as at start-up, and
+/// its events report the retries.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_transient_error_on_demand_is_retried() {
     let fx = Fx::new();
@@ -171,9 +172,9 @@ async fn a_transient_error_on_demand_is_retried() {
     assert!(events.iter().any(again), "the wait's end: {events:?}");
 }
 
-/// Two targets of one request wait for one download; a second request that
-/// joins hears of the same one, and of its end once it is cancelled, while it
-/// goes on for the first.
+/// Two targets of one request wait for one download. A second request that
+/// joins gets the events of the same download. When the second request is
+/// cancelled, it gets an end event, and the download goes on for the first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn waiting_targets_share_one_download() {
     let fx = Fx::new();
@@ -247,8 +248,8 @@ async fn a_cancelled_run_stops_the_retry() {
     assert_eq!(fx.server.hits("/x"), 1);
 }
 
-/// A failure says why in words, and no event holds any part of a url: not its
-/// user, its password, its query or its host.
+/// A failure gives its reason in words. No event holds any part of a url: not
+/// its user, its password, its query or its host.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_failed_download_tells_why_and_no_secret() {
     let fx = Fx::new();
@@ -277,14 +278,15 @@ async fn a_failed_download_tells_why_and_no_secret() {
         let all = json!(told).to_string();
         assert!(all.contains("PluginAssetDownloadRetry"), "{all}");
         for secret in ["bob", "hunter2", "token", "s3cret", "http", host] {
-            // "http" is a url's: the words say `HTTP 404`.
+            // Lowercase "http" can only come from a url: the reason says
+            // `HTTP 404`.
             assert!(!all.contains(secret), "{secret} in {all}");
         }
     }
 }
 
-/// A plugin's own `ctx.asset` is told to the requests there are, with no
-/// waiting target: heph is not told of one.
+/// The events of a plugin's own `ctx.asset` download go to every open request.
+/// They name no waiting target, because heph does not know of one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_plugins_own_download_is_told_without_a_target() {
     let fx = Fx::new();

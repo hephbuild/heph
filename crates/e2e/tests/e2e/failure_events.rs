@@ -1,7 +1,7 @@
-//! Every failure the run reports at its end is announced as it happens, by
-//! a `ResultEnd` the live views (the TUI's rows and Log tab, the CI line's
-//! block, a session, a hook) read — and that event says root or collateral
-//! by the same rule that decides what the run records as a root.
+//! Every failure the run reports at its end is announced as it happens, by a
+//! `ResultEnd`. The live views read it: the TUI's rows and Log tab, the CI
+//! line's block, a session, a hook. The event says root or collateral by the
+//! same rule that decides what the run records as a root.
 #![expect(
     clippy::panic,
     clippy::panic_in_result_fn,
@@ -132,9 +132,9 @@ fn owned(v: &[&str]) -> Vec<String> {
 }
 
 /// A target whose def does not resolve fails before its result scope opens.
-/// In a selection it never even reached `result_addr`: the entrypoint check
-/// resolved the def first and handed its error straight to the batch. Both
-/// ways, the failure reached only the end-of-run report.
+/// In a selection it does not even reach `result_addr`: the entrypoint check
+/// resolves the def first and hands its error to the batch. Without an event
+/// of its own, either failure reaches only the end-of-run report.
 #[tokio::test]
 async fn a_def_that_does_not_resolve_is_announced() -> anyhow::Result<()> {
     let targets = || {
@@ -173,10 +173,11 @@ async fn a_def_that_does_not_resolve_is_announced() -> anyhow::Result<()> {
 
 /// A dependent that failed only because its dependency did names that root,
 /// though its error reaches the end wrapped in a `meta` stage frame around
-/// the memoizer's shared copy of the marker. Read off the chain, the end
-/// stopped at that copy and every view showed the dependent as a failure of
-/// its own — one the end-of-run report, which records only roots, never
-/// listed. The end's message leaves the stage frame out and names the root.
+/// the memoizer's shared copy of the marker. An end that read the root off the
+/// chain would stop at that copy, and every view would show the dependent as a
+/// failure of its own. The end-of-run report records only roots, so it would
+/// not list that failure. The end's message leaves the stage frame out and
+/// names the root.
 #[tokio::test]
 async fn a_meta_failure_names_its_root() -> anyhow::Result<()> {
     let ws = workspace(vec![
@@ -195,8 +196,8 @@ async fn a_meta_failure_names_its_root() -> anyhow::Result<()> {
 }
 
 /// Two failing dependencies (fail-fast off) reach the dependent as one
-/// aggregate the chain never looks inside: it is still collateral, naming
-/// one of its roots.
+/// aggregate, and a walk of the error chain does not look inside it. The
+/// dependent is still collateral and names one of its roots.
 #[tokio::test]
 async fn an_aggregate_of_dependency_failures_names_a_root() -> anyhow::Result<()> {
     let ws = workspace(vec![
@@ -212,10 +213,10 @@ async fn an_aggregate_of_dependency_failures_names_a_root() -> anyhow::Result<()
     Ok(())
 }
 
-/// A failing run's `ResultEnd` names its log and never carries it (P13,
-/// D7b): no tail on the end, and none of the log's text anywhere in the end
-/// as a session records it (`events.ndjson` is these events, serialized).
-/// The record's reference reads back the run's own log from its slot.
+/// A failing run's `ResultEnd` names its log and never carries it. The end has
+/// no tail, and none of the log's text is anywhere in the end as a session
+/// records it (`events.ndjson` is these events, serialized). The record's
+/// reference reads back the run's own log from its slot.
 #[tokio::test(flavor = "multi_thread")]
 async fn result_end_carries_log_reference_not_text() -> anyhow::Result<()> {
     let ws = workspace(vec![bash(

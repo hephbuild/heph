@@ -23,9 +23,9 @@ use std::sync::Arc;
 
 /// A target that uppercases its own source in place.
 ///
-/// `mutate` is bash spliced in after the transform: the test uses it to move the
-/// tree *while the target runs*, standing in for the editor save / `git checkout`
-/// / concurrent run that the write-back guard exists to catch.
+/// `mutate` is bash spliced in after the transform. The test uses it to change the
+/// tree *while the target runs*. It stands for an editor save, a `git checkout`
+/// or a concurrent run, which the write-back guard must catch.
 fn build_file(mutate: &str) -> String {
     format!(
         r#"
@@ -41,10 +41,10 @@ target(
     )
 }
 
-/// The happy path: a settled tree is transformed and written back, and running
-/// again over the already-transformed tree is a clean no-op. The second run is
-/// what proves the guard doesn't false-positive on the write-back's *own*
-/// change to the tree.
+/// When nothing else changes the tree, it is transformed and written back. A
+/// second run over the transformed tree changes nothing. The second run proves
+/// that the guard does not take the write-back's *own* change for a concurrent
+/// one.
 #[tokio::test]
 async fn in_place_writes_back_and_reruns_clean() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -68,17 +68,17 @@ async fn in_place_writes_back_and_reruns_clean() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The guard: when the source moves between being hashed and being written back,
-/// the transform is stale — it was computed from the older bytes. Writing it
-/// would silently discard the newer ones, so the run fails and the tree is left
-/// exactly as the concurrent writer left it.
+/// When the source changes between its hash and the write-back, the transform is
+/// stale, because it was computed from the older bytes. Writing it would silently
+/// discard the newer ones. So the run fails and the tree stays exactly as the
+/// concurrent writer left it.
 #[tokio::test]
 async fn in_place_refuses_to_write_back_over_a_changed_source() -> anyhow::Result<()> {
     let ws = Workspace::new();
     let src = ws.dir.path().join("fix/src.txt");
-    // Absolute path: this write deliberately escapes the sandbox to model an
-    // *external* edit landing mid-run, which is exactly what the guard watches
-    // for. No ordinary target may do this.
+    // The path is absolute, so this write deliberately escapes the sandbox. It
+    // stands for an *external* edit during the run, which the guard must catch.
+    // No ordinary target may do this.
     ws.write_build_file(
         "fix",
         &build_file(&format!(
@@ -175,8 +175,8 @@ async fn resolve_failing(
     })
 }
 
-/// The error chain the record carries under "fixes not written" (U43), a
-/// frame per error.
+/// The error chain that the record carries under "fixes not written", one frame
+/// per error.
 fn not_written_detail(f: &TargetFailure) -> &[String] {
     match f.record.left_behind.as_ref().and_then(|l| l.fixes.as_ref()) {
         Some(hcore::events::FixesData::NotWritten { detail, .. }) if !detail.is_empty() => {
@@ -252,9 +252,9 @@ fn written(root: &Path, paths: &[&str], list: Option<PathBuf>) -> Option<Failure
     })
 }
 
-/// An exit code from 1 to 127: the fixes reach the tree, and the target still
-/// fails (D3, D12). Nothing is cached at the failed run's `hashin` (I4): a run
-/// over the same inputs again executes, and fails, rather than being served.
+/// After an exit code from 1 to 127, the fixes reach the tree and the target still
+/// fails. Nothing is cached at the failed run's `hashin`, so another run over the
+/// same inputs executes and fails again.
 #[tokio::test]
 async fn writes_fixes_on_failure_and_fails() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -285,7 +285,7 @@ async fn writes_fixes_on_failure_and_fails() -> anyhow::Result<()> {
         Vec::<PathBuf>::new(),
         "a failed run's fixes never reach the cache"
     );
-    // Written back from the sandbox before it was removed, not raced by it.
+    // The write-back finished before the sandbox was removed.
     crate::failure_slot::removed(&crate::failure_slot::sandbox_dir(
         &ws.engine, "fix", "upper",
     ))
@@ -308,7 +308,7 @@ async fn writes_fixes_on_failure_and_fails() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The two ways a [`Fixer`] is had: linked in, as a builtin, and loaded, over
+/// The two ways to register a [`Fixer`]: linked in, as a builtin, and loaded, over
 /// the plugin interface that a library's driver crosses.
 pub(crate) const FIXERS: [&str; 2] = ["builtin", "loaded"];
 
@@ -435,11 +435,11 @@ target(
     Ok(ws)
 }
 
-/// What becomes of a failed run's fixes goes by how its process ended (D8),
-/// for a loaded plugin's driver as for a builtin: after an exit code from 1 to
-/// 127 heph writes them over the tree, after a signal or a shell's report of
-/// one it does not and says so, and a run that failed though its process
-/// passed leaves none.
+/// How the process of a failed run ended decides what heph does with its fixes.
+/// The rule is the same for a loaded plugin's driver and for a builtin. After an
+/// exit code from 1 to 127, heph writes them over the tree. After a signal, or an
+/// exit code by which a shell reports one, heph does not write them and says so.
+/// A run that failed although its process passed leaves no fixes.
 #[tokio::test]
 async fn a_loaded_drivers_fixes_are_written_as_a_builtins() -> anyhow::Result<()> {
     let signal = FailureFixes::NotWritten(FixesNotWritten::Signal(9));
@@ -470,8 +470,8 @@ async fn a_loaded_drivers_fixes_are_written_as_a_builtins() -> anyhow::Result<()
     Ok(())
 }
 
-/// A fixer that died before writing one of its files must not lose the others
-/// (D18):a declared output missing from the sandbox is skipped, and the tree's
+/// A fixer that died before it wrote one of its files must not lose the others. A
+/// declared output that is missing from the sandbox is skipped, and the tree's
 /// copy of it is left alone.
 #[tokio::test]
 async fn failure_with_some_outputs_missing_still_writes_the_rest() -> anyhow::Result<()> {
@@ -510,7 +510,7 @@ target(
     Ok(())
 }
 
-/// The opt-out keeps today's behaviour: a failed run writes nothing.
+/// With `in_place_on_success`, a failed run writes nothing.
 #[tokio::test]
 async fn on_success_writes_nothing_on_failure() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -527,8 +527,8 @@ async fn on_success_writes_nothing_on_failure() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A killed fixer may have half-written a file (D8): nothing is written, and
-/// the failure says why.
+/// A killed fixer may have half-written a file, so nothing is written, and the
+/// failure says why.
 #[tokio::test]
 async fn skips_write_back_on_signal() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -546,8 +546,8 @@ async fn skips_write_back_on_signal() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Bash reports a killed child as 128+n (137: SIGKILL, an OOM kill): counted
-/// as a signal (D8).
+/// Bash reports a killed child as 128+n, for example 137 for SIGKILL after an OOM
+/// kill. Such an exit code counts as a signal.
 #[tokio::test]
 async fn skips_write_back_on_exit_137() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -565,13 +565,13 @@ async fn skips_write_back_on_exit_137() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The moved-source guard holds on failure exactly as on success (I5): the
+/// The guard against a changed source holds on failure exactly as on success. The
 /// newer bytes survive, and the guard's error is reported beside the tool's.
 #[tokio::test]
 async fn write_back_on_failure_respects_moved_source_guard() -> anyhow::Result<()> {
     let ws = Workspace::new();
     let src = ws.dir.path().join("fix/src.txt");
-    // Absolute path: an external edit landing mid-run (see
+    // The absolute path stands for an external edit during the run (see
     // `in_place_refuses_to_write_back_over_a_changed_source`).
     ws.write_build_file(
         "fix",
@@ -587,8 +587,7 @@ async fn write_back_on_failure_respects_moved_source_guard() -> anyhow::Result<(
 
     let failed = resolve_failing(&ws.engine, ADDR, &ResultOptions::default()).await?;
     assert_eq!(std::fs::read_to_string(&src)?, "edited by someone else");
-    // The guard's error is the record's typed detail, never in its message
-    // (U43).
+    // The guard's error is the record's typed detail, never in its message.
     let detail = not_written_detail(failed.of(ADDR));
     assert!(
         says(detail, "changed while it ran"),
@@ -606,11 +605,11 @@ async fn write_back_on_failure_respects_moved_source_guard() -> anyhow::Result<(
     Ok(())
 }
 
-/// `--json` says why a failed `in_place` run's write-back was refused, typed:
-/// `run --json`'s failure entry and `inspect failure --json` each carry
-/// `fixes_not_written` with the cause's name and the guard's detail, and
-/// `not_kept` null (its `failure_out` had nothing to fail on). The message
-/// says neither (U43), so these fields are where a consumer reads it.
+/// `--json` says in typed fields why the write-back of a failed `in_place` run was
+/// refused. The failure entry of `run --json` and `inspect failure --json` each
+/// carry `fixes_not_written`, with the cause's name and the guard's detail. In
+/// both, `not_kept` is null, because nothing failed about `failure_out`. The
+/// message says neither, so a consumer must read these fields.
 #[tokio::test]
 async fn write_back_refusal_is_typed_in_json() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -659,11 +658,11 @@ async fn write_back_refusal_is_typed_in_json() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The write-back on failure reads the codegen index as a passing one does:
-/// a path another target recorded as its `copy` output is left to its owner
-/// (the file and its row untouched), while the target's source is fixed. An
-/// `in_place` file is a source, so the fixed one is read as source after the
-/// failure exactly as after a pass.
+/// The write-back on failure reads the codegen index as a passing one does. A path
+/// that another target recorded as its `copy` output is left to its owner, with
+/// the file and its row untouched. The target's own source is fixed. An
+/// `in_place` file is a source, so after the failure the fixed file is read as
+/// source, exactly as after a pass.
 #[tokio::test]
 async fn write_back_on_failure_leaves_another_targets_recorded_path() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -709,9 +708,10 @@ target(
     Ok(())
 }
 
-/// A target switched from `copy` to `in_place` refuses, on failure as on a
-/// pass, to rewrite a path recorded as its own `copy` output: the file is
-/// untouched and the refusal, naming `codegen keep`, joins the tool's error.
+/// For a target switched from `copy` to `in_place`, heph refuses to rewrite a path
+/// recorded as the target's own `copy` output, on failure as on a pass. The file
+/// is untouched. The refusal names `codegen keep` and is reported beside the
+/// tool's error.
 #[tokio::test]
 async fn write_back_on_failure_refuses_own_recorded_path() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -733,14 +733,14 @@ target(
     let e2 = ws.reopen()?;
     let failed = resolve_failing(&e2, "//p:t", &ResultOptions::default()).await?;
     assert_eq!(read(&ws, "p/src.txt"), "generated");
-    // The refusal is the record's typed detail, never in its message (U43).
+    // The refusal is the record's typed detail, never in its message.
     let detail = not_written_detail(failed.of("//p:t"));
     assert!(
         says(detail, "codegen keep") && says(detail, "p/src.txt"),
         "the refusal names the path and the way out: {detail:?}"
     );
     assert!(!failed.error.contains("codegen keep"), "{}", failed.error);
-    // A failed write, which the box says (U37).
+    // It counts as a failed write, and the failure box says so.
     assert_eq!(
         failed.of("//p:t").fixes,
         Some(FailureFixes::NotWritten(FixesNotWritten::WriteFailed))
@@ -749,7 +749,7 @@ target(
     Ok(())
 }
 
-/// `--frozen` verifies the tree, it never writes it (D11).
+/// `--frozen` verifies the tree and never writes it.
 #[tokio::test]
 async fn frozen_writes_nothing_on_failure() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -771,9 +771,9 @@ async fn frozen_writes_nothing_on_failure() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A failed run records no revision, so its write-back files no fixpoint: the
+/// A failed run records no revision, so its write-back records no fixpoint. The
 /// next run, over the fixed tree, executes instead of being served from the
-/// cache — the lint-fix loop (fail and fix, then pass).
+/// cache. A lint fixer works this way: it fails and fixes, then passes.
 #[tokio::test]
 async fn failure_registers_no_fixpoint() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -810,17 +810,17 @@ target(
     Ok(())
 }
 
-/// The "unavailable, rebuild" branch of `execute_and_cache` (D15): a hit whose
-/// bytes are gone is rebuilt, and when that rebuild fails its fixes go over
-/// the tree through the same single-flight cell as a passing write-back —
-/// one run, one write, however many output variants of the addr asked.
+/// The "unavailable, rebuild" branch of `execute_and_cache`: a hit whose bytes are
+/// gone is rebuilt. When that rebuild fails, its fixes go over the tree through
+/// the same single-flight cell as a passing write-back. So there is one run and
+/// one write, however many output variants of the addr were asked for.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn unavailable_rebuild_writes_once() -> anyhow::Result<()> {
     let remote = tempfile::tempdir()?;
     let remote_uri = format!("file://{}", remote.path().display());
-    // Outside both workspaces, and the same path in both: the run string is
-    // hashed, so this is what lets one revision pass in one and fail in the
-    // other.
+    // These files are outside the workspace. The run string is hashed, so it must
+    // stay the same: the flag file lets one revision pass in the first run and
+    // fail in the rebuild.
     let side = tempfile::tempdir()?;
     let (flag, count) = (side.path().join("fail"), side.path().join("count"));
     let build = format!(
@@ -840,11 +840,12 @@ target(
     let root = tempfile::tempdir()?;
     std::fs::create_dir_all(root.path().join("fix"))?;
     std::fs::write(root.path().join("fix/BUILD"), &build)?;
-    // Over the 1 MiB a hit's outputs may have to be downloaded before it is
-    // announced: the loss must be found after.
+    // A hit with up to 1 MiB of outputs to download is announced only after the
+    // download. This file is larger, so the loss is found after the hit is
+    // announced.
     std::fs::write(root.path().join("fix/src.txt"), "HELLO".repeat(1_000_000))?;
 
-    // A passing run files the revision on the remote...
+    // A passing run uploads the revision to the remote.
     let seeder = common::build_engine(root.path(), &remote_uri);
     let rs = seeder.new_state();
     seeder
@@ -859,10 +860,11 @@ target(
     common::drain(rs).await;
     drop(seeder);
 
-    // ...whose bytes then cannot be read: the local cache is gone, and the
-    // remote still lists its blobs but cannot serve them (a deleted blob
-    // reads as a plain miss on a `file://` remote). So the remote hit is
-    // taken back and rebuilt, and the rebuild fails.
+    // Then nothing can read the bytes of that revision. The local cache is gone.
+    // The remote still lists its blobs but cannot serve them. The test does not
+    // delete the blobs, because a deleted blob is a plain miss on a `file://`
+    // remote. So heph takes the remote hit back and rebuilds, and the rebuild
+    // fails.
     std::fs::remove_dir_all(HomeDir::for_tests(root.path()).join("cache"))?;
     let mut unreadable = 0;
     for f in walk(remote.path()) {
@@ -935,8 +937,8 @@ target(
     Ok(())
 }
 
-/// `--shell` with `exit 1` would otherwise write the shell sandbox's edits over
-/// the tree (D16).
+/// A `--shell` session that ends with `exit 1` writes nothing back. Otherwise the
+/// edits made in the shell's sandbox would go over the tree.
 #[tokio::test]
 async fn shell_exit_1_writes_nothing() -> anyhow::Result<()> {
     // Kept: the test reads the edit back out of the failed sandbox.
@@ -972,9 +974,9 @@ async fn shell_exit_1_writes_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `fixes.txt` in the slot lists every path written, one per line (D21), and
-/// the failure carries the same list and where it is. A file the fix left as
-/// it was is not written, so not listed.
+/// `fixes.txt` in the slot lists every path written, one per line. The failure
+/// carries the same list and the path of `fixes.txt`. A file that the fix left
+/// unchanged is not written, so it is not listed.
 #[tokio::test]
 async fn failure_box_lists_written_files() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1066,10 +1068,9 @@ target(
     Ok(())
 }
 
-/// A `failure_out` path inside an `in_place` output directory (I1): the report
-/// is kept in the slot and left out of the write-back, the fixes beside it in
-/// the same directory are written over the tree, and the slot holds none of
-/// the fixes.
+/// A `failure_out` path is inside an `in_place` output directory. The report is
+/// kept in the slot and left out of the write-back. The fixes beside it in the
+/// same directory are written over the tree, and the slot holds none of them.
 #[tokio::test]
 async fn failure_out_inside_in_place_output() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1117,9 +1118,9 @@ target(
     Ok(())
 }
 
-/// A run stopped by its own `timeout` was killed mid-write like a signalled
-/// one: the fix it already made never reaches the tree, and the failure does
-/// not report one written.
+/// A run stopped by its own `timeout` may be killed during a write, like a run
+/// stopped by a signal. The fix it already made never reaches the tree, and the
+/// failure does not report a written fix.
 #[tokio::test]
 async fn timeout_writes_nothing_back() -> anyhow::Result<()> {
     // Kept: the test reads the fix back out of the failed sandbox.

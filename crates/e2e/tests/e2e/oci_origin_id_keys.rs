@@ -1,9 +1,9 @@
 //! What an image's key holds of its deps (`docs/CACHE_KEYS.md`): which content
 //! fills which place, and not the address that produced it.
 //!
-//! `origin_id_keys` proves both halves for the builtin drivers. An image is where
-//! the first half matters most: two layers that trade places are the same
-//! bytes in the same number, and another image.
+//! `origin_id_keys` proves both halves for the builtin drivers. The first half
+//! matters most for an image: two layers that trade places are the same bytes,
+//! but another image.
 //!
 //! No docker: `docker_build` runs `crate::oci`'s fake, so for it the tests
 //! compare keys, not images.

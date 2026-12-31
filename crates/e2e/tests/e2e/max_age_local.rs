@@ -1,11 +1,13 @@
-//! `cache = {"max_age_local": …}` over the real engine and BUILD files (D17,
-//! D27, D28): a local entry older than the max age is a miss and the target
-//! re-runs; the remote cache is off for the target, read and write; `"remote":
-//! True` beside it is refused; and nothing about it reaches a hash.
+//! `cache = {"max_age_local": …}` over the real engine and BUILD files:
 //!
-//! The entry is aged with the engine's wall clock
-//! (`Engine::advance_wall_clock`), which stamps `written_at` and the root
-//! request's start, so no test waits.
+//! - A local entry older than the max age is a miss, and the target re-runs.
+//! - The remote cache is off for the target, for reads and writes.
+//! - `"remote": True` beside it is refused.
+//! - Nothing about it reaches a hash.
+//!
+//! The tests age an entry by moving the engine's wall clock
+//! (`Engine::advance_wall_clock`), so no test waits. That clock gives
+//! `written_at` and the start of the root request.
 
 use crate::common::{build_engine, build_engine_with_remote, run_drain_events};
 use hcore::events::CacheOutcomeKind;
@@ -141,20 +143,20 @@ fn rm_local_cache(root: &Path) {
     std::fs::remove_dir_all(HomeDir::for_tests(root).join("cache")).expect("rm local cache");
 }
 
-/// D17: a `max_age_local` target neither writes nor reads the remote cache.
+/// A `max_age_local` target neither writes nor reads the remote cache.
 ///
 /// Write: its first build and its re-run after expiry leave the remote empty,
-/// where an ordinary target on the same engine uploads.
+/// but an ordinary target on the same engine uploads.
 ///
-/// Read: the remote holds the target's entry under the same `hashin` (put
-/// there by the same target without `max_age_local`, which reaches no hash),
-/// the local cache is empty, and the target still builds rather than take the
-/// remote hit.
+/// Read: the local cache is empty, and the remote holds the target's entry
+/// under the same `hashin`. The same target without `max_age_local` put it
+/// there, because `max_age_local` reaches no hash. The target still builds and
+/// does not take the remote hit.
 ///
-/// A `file://` remote, not a request-recording HTTP server: the HTTP backend
-/// refuses a plaintext URL unless `HEPH_HTTP_ALLOW_HTTP` is in the process
-/// environment, which this binary's tests may not set, so every request would
-/// fail before reaching the server and "no request" would hold vacuously.
+/// The remote is a `file://` one, not an HTTP server that records requests. The
+/// HTTP backend refuses a plaintext URL unless `HEPH_HTTP_ALLOW_HTTP` is in the
+/// process environment, which this binary's tests may not set. Every request
+/// would fail before it reached the server, so "no request" would always hold.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn max_age_local_skips_the_remote_cache() {
     let root = tempfile::tempdir().expect("root tempdir");
@@ -180,9 +182,9 @@ async fn max_age_local_skips_the_remote_cache() {
         "the control target uploads, so the remote is live"
     );
 
-    // Read: seed the remote with `aged`'s entry, and prove the seed is a
-    // remote hit for a target without max_age_local. The local entry goes
-    // first: a local hit uploads nothing.
+    // Read: put `aged`'s entry in the remote, and check that it is a remote hit
+    // for a target without `max_age_local`. Delete the local entry first: a
+    // local hit uploads nothing.
     rm_local_cache(root.path());
     write_pkg(root.path(), &build_file("{}"));
     let seeder = build_engine(root.path(), &remote_uri);
@@ -252,9 +254,8 @@ async fn hashes(root: &Path) -> (Vec<u8>, String) {
     (def.target_def.hash.clone(), meta.hashin.to_string())
 }
 
-/// `max_age_local` is never hashed: setting, changing or removing it leaves
-/// the def hash and `hashin` alone, so it neither re-uses nor invalidates
-/// anything.
+/// `max_age_local` is never hashed: setting, changing or removing it does not
+/// move the def hash or `hashin`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn max_age_local_reaches_no_hash() {
     let root = tempfile::tempdir().expect("root tempdir");

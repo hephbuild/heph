@@ -1,7 +1,7 @@
-//! The log API (`Engine::open_log` / `follow_log`): a target's log by
-//! address, from whichever source is newest, followed live to its end,
-//! across engines through the session records, and fetched from a remote
-//! cache only when it is read.
+//! The log API (`Engine::open_log` / `follow_log`) gives a target's log by
+//! address, from whichever source is newest. It follows a live log to its end,
+//! also across engines, through the session records. It fetches a log from a
+//! remote cache only when the log is read.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -141,9 +141,9 @@ async fn poll_until(
     }
 }
 
-/// Wait until `addr`'s newest log is its run going on, holding `len` bytes:
-/// the driver writes the live file after the target printed, so a marker
-/// file the target writes does not say its bytes are in.
+/// Wait until `addr`'s newest log is that of its current run and holds `len`
+/// bytes. The driver writes the live file after the target prints, so a marker
+/// file that the target writes does not prove that its bytes are in the log.
 async fn wait_running(engine: &Arc<Engine>, addr: &str, len: usize) -> String {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
@@ -172,9 +172,9 @@ fn gated(name: &str, c: &Path, before: &str, after: &str, code: u8) -> String {
     )
 }
 
-/// spec `log_api_picks_latest_source`: each row of "Where a log comes from"
-/// (running, failed, succeeded, local hit, never ran), the newer of a
-/// failure and a success, and a `cache = false` success's kept live file.
+/// Each source a log can come from: running, failed, succeeded, local hit and
+/// never ran. Of a failure and a success, the newer one is read. A
+/// `cache = false` success reads its kept live file.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn log_api_picks_latest_source() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -258,7 +258,7 @@ target(name = "nocache", driver = "bash", cache = False, out = "n.txt", run = "e
         Some((LogSource::Cache { remote: false }, "ok-2\n".into()))
     );
 
-    // `cache = false`: the kept live file, while its heph lives ...
+    // `cache = false`: the kept live file, as long as its engine lives.
     build(&e, "//p:nocache").await?;
     assert_eq!(
         open(&e, "//p:nocache", &none).await?,
@@ -271,15 +271,14 @@ target(name = "nocache", driver = "bash", cache = False, out = "n.txt", run = "e
         ))
     );
     drop(e);
-    // ... and no log once it is swept.
+    // Once that file is swept, there is no log.
     let e = engine(root, None)?;
     assert_eq!(open(&e, "//p:nocache", &none).await?, None);
     Ok(())
 }
 
-/// spec `log_api_follow_ends_with_run`: following a running target yields
-/// its chunks in order and ends when the run ends; on a pending one it waits
-/// for the start.
+/// A follower of a running target yields its chunks in order and ends when the
+/// run ends. A follower of a pending target waits for the start.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn log_api_follow_ends_with_run() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -349,11 +348,11 @@ async fn wait_file(path: &Path) {
     }
 }
 
-/// A run of this engine that has written nothing is "no output yet", with
-/// no session at all: the engine knows its own runs, so neither
-/// `HEPH_NO_SESSION` nor a session not found reads it as "has not run".
-/// Followed, it waits for the first byte, or ends with a run that writes
-/// none; once over, the old answers hold.
+/// A run of this engine that has written nothing is "no output yet", even with
+/// no session at all. The engine knows its own runs, so neither
+/// `HEPH_NO_SESSION` nor a session that is not found makes it "has not run".
+/// A follower waits for the first byte, or ends with a run that writes none.
+/// After the run, the log is that of its cache entry, or there is none.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn own_quiet_run_is_started_without_a_session() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -472,11 +471,11 @@ fn chatty(name: &str, c: &Path, code: u8) -> String {
     )
 }
 
-/// spec `follow_survives_live_file_unlink`: a follower mid-read when the run
-/// ends and its live file is unlinked reads to the end, then what replaced
-/// it by the run's hashin (the entry on success, the slot on failure), with
-/// no gap, no repeated byte and no "no log". A follower that opens the
-/// record after the unlink, before the end record lands, gets the same.
+/// The run ends and its live file is unlinked while a follower still reads it.
+/// The follower reads that file to the end. Then it reads what replaced the
+/// file, found by the run's hashin: the entry on success, the slot on failure.
+/// It sees no gap, no repeated byte and no "no log". A follower that opens the
+/// record after the unlink, before the end record is written, gets the same.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn follow_survives_live_file_unlink() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -521,8 +520,9 @@ async fn follow_survives_live_file_unlink() -> anyhow::Result<()> {
         };
         assert_eq!(stored, expected, "{name}: what replaced the live file");
 
-        // Opened after the unlink, the record still Live in the session (no
-        // end recorded here: this slot runs no recorder of build events).
+        // Opened after the unlink, while the record is still Live in the
+        // session: this slot runs no recorder of build events, so no end is
+        // recorded here.
         let other = engine(ws.path(), None)?;
         let located = LogOptions {
             locator: Some(Arc::new(SessionRunLogLocator::new(sessions.clone()))),
@@ -622,11 +622,12 @@ fn append_record(dir: &Path, record: &SessionRecord) {
     writeln!(f, "{}", serde_json::to_string(record).expect("encode")).expect("write");
 }
 
-/// spec `log_follow_across_engines`: two engines on one home, each with a
-/// session. The second follows a run in the first to its end through the
-/// first's `RunLog` record; a record left by a killed process (lock free)
-/// reads as absent; a session whose `meta.json` names another workspace is
-/// ignored; a live session that recorded no `RunLog` reads as no log.
+/// Two engines share one home, each with a session. The second follows a run in
+/// the first to its end through the first's `RunLog` record.
+///
+/// - A record left by a killed process (its lock is free) reads as absent.
+/// - A session whose `meta.json` names another workspace is ignored.
+/// - A live session that recorded no `RunLog` reads as no log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn log_follow_across_engines() -> anyhow::Result<()> {
     let ws = tempfile::tempdir()?;
@@ -728,8 +729,8 @@ async fn log_follow_across_engines() -> anyhow::Result<()> {
     }
     assert_eq!(open(&b, "//p:elsewhere", &located).await?, None);
 
-    // A live session of this workspace that recorded no `RunLog` (an older
-    // heph's): nothing of it is followed, and no log reads as no log.
+    // A live session of this workspace that recorded no `RunLog`, as an older
+    // heph leaves: there is nothing to follow, and the target has no log.
     let old = copy_session(&dir_a, &sessions, SessionId::new(1_700_000_000_001, 8));
     let held = hold_lock(&old);
     assert_eq!(open(&b, "//p:never", &located).await?, None);
@@ -738,12 +739,12 @@ async fn log_follow_across_engines() -> anyhow::Result<()> {
             .await?
             .is_none()
     );
-    // A log heph holds is read beside it.
+    // Beside that session, a log in the cache is still read.
     assert_eq!(
         open(&b, "//p:g", &located).await?,
         Some((LogSource::Cache { remote: false }, "one\ntwo\n".into()))
     );
-    // A run going on in A that has written nothing yet: "no output yet".
+    // A current run in A that has written nothing: "no output yet".
     let quiet = parse_addr("//p:quiet")?;
     let execute = |kind| SessionRecord {
         at_unix_ms: hcore::events::now_unix_ms(),
@@ -827,12 +828,13 @@ async fn log_follow_across_engines() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// spec `log_remote_fetch_on_demand`: after a remote hit, opening the log
-/// fetches the entry's `Log` artifact once; a build that never opens it
-/// downloads no log; a remote manifest that differs from the local mirrored
-/// one is "log unavailable" and writes nothing. (That an `in_place` fixpoint
-/// copies the `Log` blob only when present is
-/// `duplicate_cache_entry_copies_log_only_when_present`.)
+/// After a remote hit, opening the log fetches the entry's `Log` artifact once.
+/// A build that never opens it downloads no log. When the remote manifest
+/// differs from the local copy of it, the log is "log unavailable" and nothing
+/// is written.
+///
+/// `duplicate_cache_entry_copies_log_only_when_present` tests that an
+/// `in_place` fixpoint copies the `Log` blob only when it is present.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn log_remote_fetch_on_demand() -> anyhow::Result<()> {
     let remote = tempfile::tempdir()?;
@@ -939,10 +941,10 @@ async fn log_remote_fetch_on_demand() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A follow waiting for the next run, which turns out to be another
-/// engine's remote hit: its log is not on disk and never gets there by
-/// itself. A follow that may fetch reads it through; one that may not fails
-/// with `LogUnavailable` rather than wait on it forever.
+/// A follower waits for the next run, which is another engine's remote hit. The
+/// log of that hit is not on disk, and nothing puts it there unless it is
+/// fetched. A follower that may fetch reads the whole log. One that may not
+/// fails with `LogUnavailable`, because it would wait forever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_waiting_follow_that_ends_in_a_remote_hit_fetches_or_fails() -> anyhow::Result<()> {
     let remote = tempfile::tempdir()?;
@@ -976,7 +978,8 @@ async fn a_waiting_follow_that_ends_in_a_remote_hit_fetches_or_fails() -> anyhow
     let builder = build_engine(reader.path(), &uri);
     run_drain(&builder, "//p:t").await;
 
-    // The refusing follow first: once the other fetched, the log is local.
+    // Poll the follower that may not fetch first: once the other has fetched,
+    // the log is local.
     let deadline = Instant::now() + Duration::from_secs(60);
     let err = loop {
         match refusing.poll() {

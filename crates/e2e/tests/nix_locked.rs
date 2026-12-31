@@ -1,7 +1,6 @@
 //! The builtin `nix` driver over the real engine, its registration and BUILD
-//! files (spec "published output hashes", I6 and I7): a target whose
-//! `nixpkgs` is locked to a commit does not run nix on a machine whose
-//! dependents are on the remote cache; one on a branch does.
+//! files. A target whose `nixpkgs` is locked to a commit does not run nix on a
+//! machine whose dependents are on the remote cache. One on a branch does.
 //!
 //! nix is a shell script that logs its calls, so nothing here needs nix.
 //!
@@ -165,8 +164,8 @@ async fn warm(nixpkgs_ref: &str) -> anyhow::Result<(hcore::fsutil::TempDir, [Str
     Ok((remote, hashins))
 }
 
-/// I6: with nix at another path, or with none, a cold machine computes the
-/// same keys and takes the dependent from the remote without running nix.
+/// With nix at another path, or with none, a cold machine computes the same
+/// keys and takes the dependent from the remote without running nix.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_nix_path_never_reaches_a_locked_key() -> anyhow::Result<()> {
     let _path = PATH_LOCK.lock().await;
@@ -194,8 +193,8 @@ async fn a_miss_over_a_locked_ref_runs_nix() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I7: a branch can name other packages on every machine, so nix runs before
-/// the dependent has a key at all.
+/// A branch can name other packages on every machine, so nix runs before the
+/// dependent has a key at all.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_unlocked_ref_runs_nix_on_every_machine() -> anyhow::Result<()> {
     let _path = PATH_LOCK.lock().await;

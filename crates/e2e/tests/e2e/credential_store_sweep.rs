@@ -1,7 +1,8 @@
-//! The credential store's sweep through the engine: the first acquisition an
-//! engine makes from the disk tier starts it, off the build, and it takes
-//! what no process can serve (a lapsed entry nothing will ask for again,
-//! files no entry reaches) while the entry that acquisition wrote stays.
+//! The credential store's sweep through the engine. The first acquisition an
+//! engine makes from the disk tier starts the sweep, and the build does not
+//! wait for it. The sweep removes what no process can serve: an expired entry
+//! that nothing will ask for again, and files that no entry reaches. The entry
+//! that the acquisition wrote stays.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -44,8 +45,8 @@ target(name = "c", driver = "auth.credential",
 "#,
     );
     let store = CredentialStore::new(&ws.engine.home);
-    // An entry a second fetch left under a key no chain produces any more:
-    // acquired two hours ago, lapsed one hour ago, with its files.
+    // An entry, with its files, under a key that no chain produces any more.
+    // It was acquired two hours ago and expired one hour ago.
     let now = SystemTime::now();
     let acquired = now - Duration::from_secs(7200);
     let lapsed = Material {

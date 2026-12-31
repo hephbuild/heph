@@ -1,16 +1,17 @@
 //! `heph tool codegen keep`, `discard` and `import`, end to end through the
-//! command functions and a real engine (spec: codegen file index — Commands,
-//! Upgrade from the xattr, Lifecycle rows 13, 16, 19, 20, 27 and 28, J5, J8,
-//! J9).
+//! command functions and a real engine.
 //!
-//! Each command runs in-process, the way `heph tool codegen <cmd>` runs it,
-//! and the assertions read its report, the db (opened fresh, as another
-//! process sees it), a snapshot's `status`, the files and `.gitignore`. A new
-//! engine over the same root (`Workspace::reopen`) is the next `heph`
-//! invocation: it re-reads the BUILD files, so a target removed from one is
-//! gone for it. Stamping a file with `user.heph.codegen` stands in for what an
-//! older heph wrote; a test that needs it skips, saying so, on a filesystem
-//! without xattrs, and fails instead in CI or with `HEPH_REQUIRE_XATTRS` set.
+//! Each command runs in-process, the way `heph tool codegen <cmd>` runs it.
+//! The assertions read its report, the db (opened fresh, as another process
+//! sees it), the `status` of a snapshot, the files and `.gitignore`. A new
+//! engine over the same root (`Workspace::reopen`) stands for the next `heph`
+//! invocation. It reads the BUILD files again, so it does not see a target that
+//! a test removed from one.
+//!
+//! A `user.heph.codegen` xattr on a file, called a stamp here, stands for what
+//! an older heph wrote. On a filesystem without xattrs, a test that needs a
+//! stamp prints a message and skips. In CI, or with `HEPH_REQUIRE_XATTRS` set,
+//! it fails instead.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -318,10 +319,10 @@ fn lose_db(engine: &Engine) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Two removable targets: `//p:a` writing `p/a.txt` and `//q:b` writing
-/// `q/b.txt`, both built, the section written from them, then both removed
-/// from their BUILD files (`//p:keep` stays so `p` still evaluates). Returns
-/// the next invocation's engine, which no longer sees them.
+/// Builds `//p:a`, which writes `p/a.txt`, and `//q:b`, which writes `q/b.txt`,
+/// and writes the section from them. Then it removes both targets from their
+/// BUILD files. `//p:keep` stays, so `p` still evaluates. Returns the engine of
+/// the next invocation, which does not see the two targets.
 async fn released_pair(ws: &Workspace) -> anyhow::Result<Arc<Engine>> {
     ws.write_build_file(
         "p",
@@ -363,9 +364,9 @@ impl Captured {
     }
 }
 
-/// Run `fut` with a thread-local `warn` subscriber capturing into the
-/// returned buffer. The callers run on a current-thread runtime, so every
-/// task the command spawns is polled on this thread.
+/// Run `fut` with a thread-local `warn` subscriber that captures into the
+/// returned buffer. The callers use a current-thread runtime, so this thread
+/// polls every task that the command spawns.
 async fn capture_warnings<F: std::future::Future>(fut: F) -> (F::Output, String) {
     let log = Captured::default();
     let writer = log.clone();
@@ -391,8 +392,8 @@ fn engine_with_home(root: &Path, home: &Path) -> anyhow::Result<Arc<Engine>> {
     Ok(Arc::new(unshared_engine(root, Some(home))?))
 }
 
-/// An engine over `root` (default home) whose xattr reads all go through
-/// `probe`: the next invocation, with the probe a test stands in.
+/// An engine over `root` (default home) that reads every xattr through `probe`.
+/// It stands for the next invocation.
 fn engine_with_probe(root: &Path, probe: Arc<dyn XattrProbe>) -> anyhow::Result<Arc<Engine>> {
     let mut e = unshared_engine(root, None)?;
     e.set_xattr_probe(probe);
@@ -432,9 +433,9 @@ impl XattrProbe for CountingProbe {
 }
 
 /// A probe whose first read blocks until an async task on the test's runtime
-/// answers it, then reports `stamped` as stamped with `addr` (and nothing
-/// else). Run on that runtime's only async worker, the read would block the
-/// task that answers it: it gives up after [`HANDSHAKE_TIMEOUT`] and fails.
+/// answers it. Then it reports `stamped`, and no other file, as stamped with
+/// `addr`. A read on the only async worker of that runtime would block the task
+/// that answers it, so the read gives up after [`HANDSHAKE_TIMEOUT`] and fails.
 struct HandshakeProbe {
     entered: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
     proceed: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
@@ -473,8 +474,8 @@ impl XattrProbe for HandshakeProbe {
 // keep
 // ---------------------------------------------------------------------------
 
-/// A path a current target declares as a `copy` output is refused, naming the
-/// target, the output and its BUILD file; nothing changes.
+/// `keep` refuses a path that a current target declares as a `copy` output. The
+/// refusal names the target, the output and its BUILD file. Nothing changes.
 #[tokio::test]
 async fn keep_refuses_declared_copy_path() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -582,8 +583,7 @@ async fn keep_prints_git_add() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// One refused path among kept ones: the others are kept, and the command
-/// exits 1.
+/// When `keep` refuses one of several paths, it keeps the others and exits 1.
 #[tokio::test]
 async fn keep_partial_refusal_exits_1() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -618,8 +618,9 @@ async fn keep_partial_refusal_exits_1() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// From a subdirectory, a root-relative spelling without `//` names nothing
-/// there: `unknown`, suggesting the root's path, and nothing is kept.
+/// In a subdirectory, a path relative to the root but without `//` names no
+/// file. `keep` reports it as `unknown`, suggests the path from the root, and
+/// keeps nothing.
 #[tokio::test]
 async fn keep_from_subdirectory_suggests_the_root_path() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -642,8 +643,9 @@ async fn keep_from_subdirectory_suggests_the_root_path() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A file no row records but a section line covers (an older heph's, before
-/// the import) is accepted; only its covering line is dropped.
+/// `keep` accepts a file that a section line covers but no row records, such as
+/// a file of an older heph before the import. It drops only the line that
+/// covers the file.
 #[tokio::test]
 async fn keep_accepts_unrecorded_path() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -669,7 +671,7 @@ async fn keep_accepts_unrecorded_path() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `keep` removes the provenance xattr, recorded path or unrecorded.
+/// `keep` removes the provenance xattr, whether or not a row records the path.
 #[tokio::test]
 async fn keep_strips_xattr() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -692,9 +694,9 @@ async fn keep_strips_xattr() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A command resolves its defs before it takes any codegen lock (J9): with
-/// the target's and the section's locks held and a BUILD file that fails to
-/// evaluate, `keep` fails on the BUILD file instead of waiting on a lock.
+/// A command resolves its defs before it takes any codegen lock. The test holds
+/// the locks of the target and of the section, and one BUILD file fails to
+/// evaluate. `keep` fails on the BUILD file instead of waiting for a lock.
 #[tokio::test]
 async fn keep_resolves_defs_before_locking() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -722,8 +724,8 @@ async fn keep_resolves_defs_before_locking() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Row 28: a kept file has no stamp, so a lost db and an import leave it
-/// source.
+/// A kept file has no stamp, so it stays source when the db is lost and an
+/// import runs.
 #[tokio::test]
 async fn keep_strips_xattr_so_reimport_leaves_file_source() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -755,9 +757,9 @@ async fn keep_strips_xattr_so_reimport_leaves_file_source() -> anyhow::Result<()
 // discard
 // ---------------------------------------------------------------------------
 
-/// Each refusal, with and without `--force`: a path a current target declares
-/// (rebuild instead) and a file heph never wrote are refused either way; an
-/// edited file only without `--force`.
+/// Each refusal, with and without `--force`. `discard` always refuses a path
+/// that a current target declares (the user must rebuild instead) and a file
+/// that heph never wrote. It refuses an edited file only without `--force`.
 #[tokio::test]
 async fn discard_refusals_and_force() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -809,7 +811,8 @@ async fn discard_refusals_and_force() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An edited file is refused without `--force`: bytes, row and line stay.
+/// Without `--force`, `discard` refuses an edited file. Its bytes, its row and
+/// its line stay.
 #[tokio::test]
 async fn discard_modified_without_force_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -827,8 +830,9 @@ async fn discard_modified_without_force_refused() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The delete is gated on a fresh hash, never the stat (J5): an edit that
-/// keeps the size, the inode and the mtime the row records is refused.
+/// `discard` hashes the file again before it deletes it, and never trusts the
+/// stat. So it refuses an edited file whose size, inode and mtime still match
+/// the row.
 #[tokio::test]
 async fn discard_hashes_fresh_before_delete() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -864,8 +868,8 @@ async fn discard_hashes_fresh_before_delete() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `--all` deletes every file no longer generated, in every package, and
-/// leaves what a current target produces.
+/// `--all` deletes, in every package, each generated file that no current
+/// target produces. It leaves what a current target produces.
 #[tokio::test]
 async fn discard_all_removes_every_released_file() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -897,8 +901,8 @@ async fn discard_all_removes_every_released_file() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// One refused path among discarded ones: the others are deleted, and the
-/// command exits 1.
+/// When `discard` refuses one of several paths, it deletes the others and
+/// exits 1.
 #[tokio::test]
 async fn discard_partial_refusal_exits_1() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -955,8 +959,8 @@ async fn discard_dry_run_changes_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Rows 13 and 16: `--all` drops the row of a file the user deleted, a
-/// current target's included, and keeps that target's line.
+/// `--all` drops the row of a file that the user deleted, even when a current
+/// target owns it. The section line of that target stays.
 #[tokio::test]
 async fn discard_all_drops_dangling_rows() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -981,7 +985,7 @@ async fn discard_all_drops_dangling_rows() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An `imported` row's file is deleted only with `--force` (J5).
+/// `discard` deletes the file of an `imported` row only with `--force`.
 #[tokio::test]
 async fn discard_imported_needs_force() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1007,8 +1011,8 @@ async fn discard_imported_needs_force() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A write-back that no longer produces an imported file leaves it on disk:
-/// only a `written` row's file is ever deleted on its record (J5).
+/// A write-back that does not produce an imported file leaves the file on disk.
+/// A record is a reason to delete a file only when its row is `written`.
 #[tokio::test]
 async fn imported_row_never_deleted_by_write_back() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1035,7 +1039,7 @@ async fn imported_row_never_deleted_by_write_back() -> anyhow::Result<()> {
 // import
 // ---------------------------------------------------------------------------
 
-/// Row 19: a lost db is rebuilt from the stamps the write-back set.
+/// The import rebuilds a lost db from the stamps that the write-back set.
 #[tokio::test]
 async fn codegen_import_rebuilds_lost_index_from_xattrs() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1122,8 +1126,8 @@ async fn codegen_import_with_stale_section_stays_excluded() -> anyhow::Result<()
     Ok(())
 }
 
-/// The import sets `seen_in_section` on each row a line covers, whether it
-/// creates the db or merges into it, and never on one no line covers.
+/// The import sets `seen_in_section` on exactly the rows that a line covers,
+/// whether it creates the db or merges into it.
 #[tokio::test]
 async fn codegen_import_sets_seen_in_section() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1188,8 +1192,8 @@ async fn codegen_import_reports_count_and_event() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Rows 19 and 20 before the import: a stamped file reads as `unrecorded`
-/// under a line and as `Source` without one; nothing imports on its own.
+/// Before the import, a stamped file reads as `unrecorded` under a line and as
+/// `Source` without one. No other command imports the stamps.
 #[tokio::test]
 async fn upgrade_before_import_reads_lines_as_unrecorded() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1249,8 +1253,8 @@ async fn status_hints_import_when_index_empty_and_lines_match() -> anyhow::Resul
     Ok(())
 }
 
-/// `why` adds the hint for a path a section line matches while the index is
-/// empty; not for a path no line matches.
+/// While the index is empty, `why` adds the hint for a path that a section line
+/// matches, and not for any other path.
 #[tokio::test]
 async fn why_hints_import_on_matched_path_with_empty_index() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1271,12 +1275,13 @@ async fn why_hints_import_on_matched_path_with_empty_index() -> anyhow::Result<(
     Ok(())
 }
 
-/// The hint counts section matches, never stamps: the files it counts are the
-/// ones a line covers, stamped or not, and the stamped files outside every
-/// line are neither counted nor recorded. And it reads no xattr: the engine's
-/// probe ([`Engine::xattr_probe`], the one every command reads a stamp
-/// through) counts 0 reads across `status` and `why` with the hint printed,
-/// while `import` on the same engine, the control, reads through it.
+/// The hint counts the files that a section line covers, stamped or not. It
+/// neither counts nor records a stamped file outside every line.
+///
+/// It also reads no xattr. Every command reads a stamp through the engine's
+/// probe ([`Engine::xattr_probe`]), and the probe counts 0 reads when `status`
+/// and `why` print the hint. `import` on the same engine is the control: it does
+/// read through the probe.
 #[tokio::test]
 async fn import_hint_probes_no_xattr() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1310,8 +1315,9 @@ async fn import_hint_probes_no_xattr() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Row 27: after N → N-1 → N, the import records the files N-1 wrote, and
-/// leaves N's verified rows as they are.
+/// A user goes back to the previous version of heph (N-1), then returns to this
+/// one (N). The import records the files that N-1 wrote, and leaves the
+/// verified rows of N as they are.
 #[tokio::test]
 async fn codegen_import_after_n_minus_1_records_its_files() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1412,8 +1418,8 @@ async fn codegen_import_exits_0_when_nothing_new() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Two imports at once (two `heph` invocations): one creates the db, the
-/// other waits on the import lock, then records nothing new.
+/// Two imports run at once, as two `heph` invocations would. One creates the db.
+/// The other waits for the import lock, then records nothing new.
 #[tokio::test]
 async fn concurrent_codegen_imports_record_once() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1438,9 +1444,9 @@ async fn concurrent_codegen_imports_record_once() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A write-back and an import both finding no db: one creates it under the
-/// import lock, the other commits or merges into it, and both kinds of row
-/// end up in the one db.
+/// A write-back and an import both find no db. One creates it under the import
+/// lock, and the other commits or merges into it. The one db then holds both
+/// kinds of row.
 #[tokio::test]
 async fn write_back_and_import_create_db_once() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1475,13 +1481,16 @@ async fn write_back_and_import_create_db_once() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The walk runs on the blocking pool (spec: How the import runs), shown
-/// without timing: on a current-thread runtime, the walk's first xattr read
-/// blocks until an async task spawned on that runtime answers it. On the
-/// blocking pool, the one async worker runs that task and the import
-/// completes; on the async worker, nothing could run it, the read gives up
-/// after [`HANDSHAKE_TIMEOUT`] and the import fails. Needs no xattr support:
-/// the probe stands in for the filesystem.
+/// The walk of the import runs on the blocking pool. The test shows this
+/// without measuring time. On a current-thread runtime, the first xattr read of
+/// the walk blocks until an async task on that runtime answers it.
+///
+/// - If the walk is on the blocking pool, the one async worker runs that task
+///   and the import completes.
+/// - If the walk is on the async worker, nothing can run the task. The read
+///   gives up after [`HANDSHAKE_TIMEOUT`] and the import fails.
+///
+/// The probe replaces the filesystem, so the test needs no xattr support.
 #[tokio::test(flavor = "current_thread")]
 async fn codegen_import_runs_on_blocking_pool() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1496,8 +1505,8 @@ async fn codegen_import_runs_on_blocking_pool() -> anyhow::Result<()> {
     };
     let engine = engine_with_probe(ws.dir.path(), Arc::new(probe))?;
 
-    // Answers the probe only once it is blocked waiting: a send before the
-    // walk would let a walk on the async worker through.
+    // Answers the probe only once it is blocked. With an answer sent before the
+    // walk, a walk on the async worker would pass the test.
     let answer =
         tokio::spawn(async move { entered_rx.await.is_ok() && proceed_tx.send(()).is_ok() });
     let report = tokio::time::timeout(HANDSHAKE_TIMEOUT * 4, import(&engine))
@@ -1513,8 +1522,8 @@ async fn codegen_import_runs_on_blocking_pool() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A shared home: checkout B's import creates B's own db file although
-/// `codegen/` holds A's, and A's db is untouched.
+/// Two checkouts share a home. The import of checkout B creates B's own db file,
+/// although `codegen/` holds the db of A, and does not touch A's db.
 #[tokio::test]
 async fn shared_home_codegen_import_writes_its_own_db_file() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
@@ -1563,8 +1572,8 @@ async fn shared_home_codegen_import_writes_its_own_db_file() -> anyhow::Result<(
     Ok(())
 }
 
-/// A home that cannot be written fails the import with an error (exit 1), naming the
-/// path.
+/// When the home is not writable, the import fails with an error (exit 1) that
+/// names the path.
 #[tokio::test]
 async fn codegen_import_on_read_only_home_exits_2() -> anyhow::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
@@ -1609,9 +1618,9 @@ async fn codegen_import_on_read_only_home_exits_2() -> anyhow::Result<()> {
 // locks
 // ---------------------------------------------------------------------------
 
-/// Every section writer takes the section lock (J8, J9): with it held, `keep`
-/// and `discard` wait and `.gitignore` stays as it was; once it is released,
-/// both finish and neither loses the other's change.
+/// Every command that writes the section takes the section lock. While the test
+/// holds it, `keep` and `discard` wait and `.gitignore` does not change. After
+/// the release, both finish and neither loses the change of the other.
 #[tokio::test]
 async fn section_writers_are_serialised() -> anyhow::Result<()> {
     let ws = Workspace::new();

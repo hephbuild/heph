@@ -1,7 +1,7 @@
-//! `heph inspect failure <addr>` (D24): reads a target's failure slot, builds
-//! nothing. The command is a thin print over
-//! `heph::commands::inspect::failure::failure_view`, so the tests drive that
-//! against a real engine's slots, filled by real runs.
+//! `heph inspect failure <addr>` reads a target's failure slot and builds
+//! nothing. The command only prints what
+//! `heph::commands::inspect::failure::inspect_view` returns, so the tests call
+//! that function on the slots of a real engine, filled by real runs.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -81,8 +81,8 @@ fn assert_before_run(v: &FailureView) {
     );
 }
 
-/// STAGE-09: a BUILD file that raises while it evaluates (a runtime error,
-/// not a syntax one): the record is the file's, at the eval stage.
+/// A BUILD file raises an error while it evaluates (a runtime error, not a
+/// syntax one). The record is the file's, at the eval stage.
 #[tokio::test]
 async fn inspect_failure_after_eval_failure() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -100,7 +100,7 @@ async fn inspect_failure_after_eval_failure() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// STAGE-09: the driver refuses the target's options. The record is the
+/// The driver refuses the target's options. The record is the
 /// target's own, at the parse stage, with nothing about a run.
 #[tokio::test]
 async fn inspect_failure_after_parse_failure() -> anyhow::Result<()> {
@@ -118,7 +118,7 @@ async fn inspect_failure_after_parse_failure() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// STAGE-09: a dependency that does not exist. The record is the consumer's,
+/// The target names a dependency that does not exist. The record is the consumer's,
 /// at the link stage, with nothing about a run.
 #[tokio::test]
 async fn inspect_failure_after_link_failure() -> anyhow::Result<()> {
@@ -136,8 +136,8 @@ async fn inspect_failure_after_link_failure() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// RUN-19 / CLI-28: a run that printed nothing and failed still gets its
-/// slot: the run facts are there, and no log, since there is nothing in one.
+/// A run that printed nothing and failed still gets its slot. The slot has the
+/// run facts, and no log because the log would be empty.
 #[tokio::test]
 async fn inspect_failure_after_empty_log_failure() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -157,10 +157,10 @@ async fn inspect_failure_after_empty_log_failure() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// RUN-19: the slot of a run that wrote nothing holds only its manifest
-/// until the claim's `diagnostic.json` lands. Its manifest says the run
-/// wrote nothing, so `inspect failure` reads it as soon as the run has
-/// ended, with no wait for that write: never as no slot.
+/// The slot of a run that wrote nothing holds only its manifest until the
+/// claim's `diagnostic.json` is written. The manifest says that the run wrote
+/// nothing, so `inspect failure` can read the slot as soon as the run has ended.
+/// It does not wait for that write, and never reports that there is no slot.
 #[tokio::test]
 async fn inspect_failure_reads_an_empty_runs_slot_before_its_diagnostic() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -177,7 +177,7 @@ async fn inspect_failure_reads_an_empty_runs_slot_before_its_diagnostic() -> any
     Ok(())
 }
 
-/// A dependency failed and took its consumer down.
+/// A workspace where `//d:dep` failed, so its consumer `//d:c` was skipped.
 async fn skipped_consumer() -> anyhow::Result<Workspace> {
     let ws = Workspace::new();
     ws.write_build_file(
@@ -192,8 +192,8 @@ target(name = "c", driver = "bash", out = "c.txt", deps = [":dep"], run = "cp $S
     Ok(ws)
 }
 
-/// U16: a skipped target keeps no record, so `inspect failure` answers
-/// `null` for it; its culprit has one.
+/// A skipped target keeps no record, so `inspect failure` answers `null` for
+/// it. Its culprit has a record.
 #[tokio::test]
 async fn inspect_failure_of_skipped_target_is_null() -> anyhow::Result<()> {
     let ws = skipped_consumer().await?;
@@ -203,9 +203,9 @@ async fn inspect_failure_of_skipped_target_is_null() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// U16: in text, the skipped target's answer is an error that says a skipped
-/// target has no record and points at the run's `--json`; with `--json` it is
-/// `null`, exit 0.
+/// In text, the answer for a skipped target is an error. It says that a skipped
+/// target has no record, and points at the run's `--json`. With `--json` the
+/// answer is `null`, and the exit code is 0.
 #[tokio::test]
 async fn inspect_failure_of_skipped_target_text_points_at_json() -> anyhow::Result<()> {
     use heph::commands::inspect::failure::{no_record_message, print_to};
@@ -232,8 +232,8 @@ async fn inspect_failure_of_skipped_target_text_points_at_json() -> anyhow::Resu
     Ok(())
 }
 
-/// D5: an `in_place` target that wrote its fixes back while failing: the
-/// view points at the slot's `fixes.txt` as well as its log.
+/// An `in_place` target wrote its fixes back while failing. The view points at
+/// the slot's `fixes.txt` as well as its log.
 #[tokio::test]
 async fn inspect_failure_keeps_slot_out_fixes() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -271,9 +271,9 @@ target(
     Ok(())
 }
 
-/// D5: a target's own slot (here a link failure) is gone once the fix
-/// resolves and runs green, in a new heph as the next command is. The file
-/// slot's half is in
+/// A target's own slot (here a link failure) is gone after the fixed target
+/// resolves and its run passes. That run is in a new engine, as the next
+/// command's is. The same for a file's slot is in
 /// [`inspect_failure_of_target_in_broken_file_returns_file_record`].
 #[tokio::test]
 async fn slot_cleared_after_fix_and_green_run() -> anyhow::Result<()> {
@@ -304,10 +304,10 @@ async fn slot_cleared_after_fix_and_green_run() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D5: `heph query <addr>` on a target whose BUILD file does not evaluate
-/// records the file as the request's culprit (what gives `query` its one box
-/// and exit 1); a target that is merely missing records nothing. The
-/// command's exit and stdout are in bin-e2e `query_on_broken_file_*`.
+/// `heph query <addr>` on a target whose BUILD file does not evaluate records
+/// the file as the request's culprit. That record is why `query` prints one
+/// failure box and exits with 1. A target that is only missing records nothing.
+/// The `query_on_broken_file_*` tests of bin-e2e cover the exit code and stdout.
 #[tokio::test]
 async fn query_records_the_broken_file_as_culprit() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -343,9 +343,9 @@ async fn inspect_failure_finds_the_slot() -> anyhow::Result<()> {
     let ws = Workspace::new();
     let ctl = tempfile::tempdir()?;
     let c = ctl.path().display();
-    // Fails while `<ctl>/fail` exists, leaving a trace under `r/`; passes
-    // once it is gone. The switch sits outside the workspace, where no hash
-    // sees it.
+    // Fails while `<ctl>/fail` exists, and leaves a trace under `r/`. Passes
+    // when that file is gone. The file is outside the workspace, so it is in no
+    // hash.
     ws.write_build_file(
         "p",
         &format!(
@@ -412,7 +412,8 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:fetch"],
          fixes_not_written: {json}"
     );
     assert_eq!(json["stage"], "run", "{json}");
-    // A plain exit's message is its end, said typed (R6-7).
+    // The message of a plain exit says only how the process ended, and the typed
+    // field says so.
     assert_eq!(json["message_is_end"], true, "{json}");
     assert!(json["message_without_end"].is_null(), "{json}");
     assert_eq!(json["file"], serde_json::Value::Null, "{json}");
@@ -422,13 +423,13 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:fetch"],
     assert!(json["not_kept"].is_null(), "{json}");
     assert!(json["fixes_not_written"].is_null(), "{json}");
 
-    // A passing run clears the slot: nothing recorded any more.
+    // A passing run clears the slot.
     std::fs::remove_file(ctl.path().join("fail"))?;
     ws.run("//p:t").await?;
     assert_eq!(view(&ws.engine, "//p:t")?, None);
 
-    // A credential producer's failure keeps no log (its output is material),
-    // but its `failure_out` is the author's to declare (I6) and is kept.
+    // A credential producer's failure keeps no log, because its output is secret
+    // material. Its `failure_out` is kept, because the author declared it.
     fail(&ws.engine, "//app:a").await?;
     let v = view(&ws.engine, "//auth:fetch")?.expect("a recorded failure");
     assert_eq!(v.log, None, "a material target keeps no log");

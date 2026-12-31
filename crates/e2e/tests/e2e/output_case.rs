@@ -1,5 +1,5 @@
-//! A target whose output has two paths that are one file on a Mac: it fails
-//! there, and on Linux it has two files, which every consumer gets.
+//! A target whose output has two paths that are one file on a Mac. On a Mac the
+//! target fails. On Linux it has two files, and every consumer gets both.
 
 use crate::common;
 use heph::{pluginbuildfile, pluginexec};
@@ -20,9 +20,9 @@ fn workspace() -> htestkit::Workspace {
         .expect("an engine")
 }
 
-/// Declared files, a folder, support files, two deps, an archive made and
-/// unpacked: whoever takes them sees both, each with its own bytes, of a run
-/// and of the cache.
+/// A consumer sees both files, each with its own bytes, from a run and from the
+/// cache. This holds for declared files, a folder, support files, two deps, and
+/// an archive that is made and unpacked.
 #[tokio::test(flavor = "multi_thread")]
 #[cfg_attr(target_os = "macos", ignore = "a Mac refuses such names")]
 async fn both_files_arrive_on_linux() {

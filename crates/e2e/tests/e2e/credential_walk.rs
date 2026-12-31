@@ -1,13 +1,13 @@
-//! A credential none of whose sources applies here (finding 1a): the
-//! failure carries the chain's walk typed — `credential_walk` and
-//! `boundary: "credentials"` in `run --json` and `inspect failure --json`,
-//! each skipped source's fix a `credential_source` hint — and every
-//! renderer draws one row per source, the credential named once. No secret
-//! the workspace holds reaches any of it.
+//! A credential with no source that applies here. The failure carries the
+//! chain's walk typed: `run --json` and `inspect failure --json` have
+//! `credential_walk` and `boundary: "credentials"`, and the fix of each skipped
+//! source is a `credential_source` hint. Every renderer draws one row per
+//! source and names the credential once.
 //!
-//! The secrets: the material of a credential the consumer holds first
-//! (`//auth:held`), which the scrub knows, and the contents of a file one of
-//! the sources names, which a probe must never read.
+//! No secret of the workspace reaches any of this output. There are two
+//! secrets. One is the material of a credential the consumer holds first
+//! (`//auth:held`), which the scrub knows. The other is the contents of a file
+//! that one of the sources names, which a probe must never read.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -20,18 +20,20 @@ use heph::htaddr::parse_addr;
 use heph::htmatcher::Matcher;
 use serde_json::Value;
 
-/// The held credential's material.
+/// The material of `//auth:held`.
 const HELD_SECRET: &str = "CRED-WALK-HELD-SECRET-7";
-/// The contents of the file the gated source names.
+/// The contents of the file that the source with a `when` names.
 const FILE_SECRET: &str = "CRED-WALK-FILE-SECRET-3";
 
 /// The consumer.
 const USE: &str = "//app:use";
 
-/// `//auth:held`, whose material is [`HELD_SECRET`]; `//auth:tok`, whose
-/// sources are an unset variable, a file holding [`FILE_SECRET`] behind an
-/// unset `when`, a file that does not exist and a program that is not
-/// installed; and [`USE`], which holds both.
+/// A workspace with three targets:
+/// - `//auth:held`, whose material is [`HELD_SECRET`].
+/// - `//auth:tok`, whose sources are an unset variable, a file holding
+///   [`FILE_SECRET`] with a `when` that is not set, a file that does not exist
+///   and a program that is not installed.
+/// - [`USE`], which holds both credentials.
 fn workspace() -> Workspace {
     let ws = Workspace::new();
     ws.write_file("secrets/token.txt", FILE_SECRET);
@@ -65,7 +67,7 @@ target(name = "use", driver = "bash", out = "o.txt", credentials = ["//auth:held
     ws
 }
 
-/// `heph run //app:use --json`, which must fail; its slot written.
+/// Runs `heph run //app:use --json`, which must fail and write its slot.
 async fn failed(ws: &Workspace) -> JsonRun {
     let m = Matcher::Addr(parse_addr(USE).expect("addr"));
     let run = tokio::time::timeout(
@@ -96,9 +98,9 @@ fn inspect_json(ws: &Workspace) -> anyhow::Result<String> {
     Ok(String::from_utf8(buf)?)
 }
 
-/// `entry`'s walk as `(index, source, chosen, skipped is set)` per source,
-/// after checking every field's type and that each skipped source's hint is
-/// one of `entry`'s `credential_source` hints, in order.
+/// `entry`'s walk as `(index, source, chosen, skipped is set)` per source. It
+/// first checks the type of every field. It also checks that the skipped
+/// sources' hints are `entry`'s `credential_source` hints, in order.
 fn typed_walk(entry: &Value) -> Vec<(u64, String, bool, bool)> {
     let walk = &entry["credential_walk"];
     assert_eq!(walk["addr"], "//auth:tok", "{entry}");
@@ -131,8 +133,8 @@ fn typed_walk(entry: &Value) -> Vec<(u64, String, bool, bool)> {
         .collect()
 }
 
-/// The walk the fixture's chain makes here: four sources, none chosen, a
-/// path in the workspace said relative to it as every `--json` path is.
+/// The walk of the fixture's chain: four sources, none chosen. A path in the
+/// workspace is relative to it, as every `--json` path is.
 fn expected_walk() -> Vec<(u64, String, bool, bool)> {
     [
         "env(HEPH_E2E_WALK_TOKEN,VALUE)",
@@ -146,9 +148,9 @@ fn expected_walk() -> Vec<(u64, String, bool, bool)> {
     .collect()
 }
 
-/// `run --json` and `inspect failure --json` carry the walk typed, the
-/// boundary, and one `credential_source` hint per skipped source; the
-/// message names the credential once and holds no walk.
+/// `run --json` and `inspect failure --json` carry the typed walk, the
+/// boundary, and one `credential_source` hint per skipped source. The message
+/// names the credential once and does not contain the walk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_walk_is_typed_in_run_and_inspect_json() -> anyhow::Result<()> {
     let ws = workspace();
@@ -170,9 +172,8 @@ async fn the_walk_is_typed_in_run_and_inspect_json() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The CI box and the interactive report draw one row per source, each
-/// with its fix, and no fix again as a hint row; the credential is named
-/// once in each.
+/// The CI box and the interactive report draw one row per source with its fix,
+/// and do not repeat a fix as a hint row. Each names the credential once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn every_renderer_draws_one_row_per_source() -> anyhow::Result<()> {
     let ws = workspace();
@@ -184,8 +185,8 @@ async fn every_renderer_draws_one_row_per_source() -> anyhow::Result<()> {
     for (what, text) in [("the CI boxes", &run.boxes), ("the report", &run.report)] {
         assert_eq!(text.matches("//auth:tok").count(), 1, "{what}:\n{text}");
         for (n, s) in sources.iter().enumerate() {
-            // A renderer may relativize or redact a path in the hint; its
-            // words past the last path separator are drawn as they are.
+            // A renderer may redact a path in the hint or make it relative. The
+            // words after the last path separator are drawn unchanged.
             let hint = s["hint"].as_str().expect("hint");
             let tail = hint.rsplit('/').next().unwrap_or(hint);
             let rows: Vec<&str> = text
@@ -194,8 +195,8 @@ async fn every_renderer_draws_one_row_per_source() -> anyhow::Result<()> {
                 .filter(|l| l.contains(tail))
                 .collect();
             assert_eq!(rows.len(), 1, "{what}: {tail:?} once:\n{text}");
-            // Its kind, `file(`: the path in it is the workspace's, which
-            // `--json` says relative and the CI line need not.
+            // Compare only the kind, such as `file(`. `--json` prints the path
+            // in it relative to the workspace, and the CI line may not.
             let source = s["source"].as_str().expect("source");
             let head = source.split_inclusive('(').next().unwrap_or(source);
             assert!(

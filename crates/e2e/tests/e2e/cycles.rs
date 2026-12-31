@@ -1,6 +1,5 @@
-//! Dependency cycles (error-reporting D8, GRAPH-05/06/07): every entry point
-//! that walks the graph detects a cycle instead of waiting on itself, and the
-//! error names the whole cycle.
+//! Dependency cycles. Every entry point that walks the graph detects a cycle
+//! instead of waiting on itself, and the error names the whole cycle.
 #![expect(
     clippy::panic,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -47,8 +46,8 @@ fn cyc_ws() -> Workspace {
     ws
 }
 
-/// `heph inspect hashin <a>`: `meta` on a fresh request, which must fail
-/// with a [`CycleError`] well within 5 s rather than wait on itself.
+/// Does what `heph inspect hashin <a>` does: `meta` on a fresh request. It must
+/// fail with a [`CycleError`] within 5 s, and not wait on itself.
 async fn hashin_errors_with_cycle(a: &str) -> CycleError {
     let ws = cyc_ws();
     let res = tokio::time::timeout(
@@ -69,21 +68,18 @@ fn path_of(c: &CycleError) -> Vec<String> {
     c.path.iter().map(Addr::format).collect()
 }
 
-/// GRAPH-06, a 1-cycle.
 #[tokio::test]
 async fn hashin_on_1_cycle_errors() {
     let c = hashin_errors_with_cycle("//cyc:self").await;
     assert_eq!(path_of(&c), ["//cyc:self", "//cyc:self"]);
 }
 
-/// GRAPH-06, a 2-cycle.
 #[tokio::test]
 async fn hashin_on_2_cycle_errors() {
     let c = hashin_errors_with_cycle("//cyc:p").await;
     assert_eq!(path_of(&c), ["//cyc:p", "//cyc:q", "//cyc:p"]);
 }
 
-/// GRAPH-06, a 4-cycle.
 #[tokio::test]
 async fn hashin_on_4_cycle_errors() {
     let c = hashin_errors_with_cycle("//cyc:w").await;
@@ -113,10 +109,12 @@ async fn run(ws: &Workspace, a: &str) -> (anyhow::Error, Vec<Arc<TargetFailure>>
 }
 
 /// A cycle through `runtime_deps` alone is refused before the build takes any
-/// target's lock. No key reads such an edge, so nothing meets the cycle while
-/// hashing; met halfway, by a run already holding some of its targets, it
-/// would wait forever on another run holding the rest. Here another engine
-/// holds every target of the cycle, so a run that took or awaited one hangs.
+/// target's lock. No key reads such an edge, so hashing does not find the
+/// cycle. A run that found it while it held some of the targets could wait
+/// forever on another run that holds the rest.
+///
+/// Here another engine holds every target of the cycle, so a run that takes or
+/// awaits one of the locks hangs.
 #[tokio::test(flavor = "multi_thread")]
 async fn runtime_cycle_refused_before_any_lock_across_two_engines() {
     let build = [
@@ -129,8 +127,8 @@ async fn runtime_cycle_refused_before_any_lock_across_two_engines() {
     assert_refused_while_held(&build, &["a", "b", "c", "d"], &["a", "c"]).await;
 }
 
-/// The same through `${runtime_read://…}`: the producer is built while the
-/// reader holds its lock.
+/// A cycle through `${runtime_read://…}` is refused in the same way. The
+/// producer is built while the reader holds its lock.
 #[tokio::test(flavor = "multi_thread")]
 async fn runtime_read_cycle_refused_before_any_lock_across_two_engines() {
     let reading = |name: &str, dep: &str| {
@@ -143,10 +141,12 @@ async fn runtime_read_cycle_refused_before_any_lock_across_two_engines() {
     assert_refused_while_held(&build, &["a", "b", "c"], &["a", "b"]).await;
 }
 
-/// The same for a cache hit whose blobs turn out to be gone, which is rebuilt.
-/// `:a` was built before `:x`, which its credential's tool hands down, came to
-/// need it. No key reads that, and hashing `:a` walks no credential, so it is
-/// still a hit.
+/// A cycle is refused in the same way when a cache hit has to be rebuilt
+/// because its blobs are gone.
+///
+/// The tool of `:a`'s credential hands down `:x`. `:a` is built first, and only
+/// then does `:x` get a dep on `:a`. No key reads that dep, and hashing `:a`
+/// walks no credential, so `:a` is still a hit.
 #[tokio::test(flavor = "multi_thread")]
 async fn credential_cycle_refused_when_a_hit_has_to_be_rebuilt() {
     // Large enough, compressed too, for the cache to store it as a file.
@@ -166,7 +166,8 @@ target(name = "cli", driver = "bash", out = "cli", transitive = {{"tools": [":x"
 
     ws.write_build_file("rt", &[declared, needing("x", "a")].join("\n"));
     let rebuilt = ws.reopen().expect("an engine that reads the edit");
-    // Only what is stored as a file: the manifest is a row, and stays.
+    // This removes only what is stored as a file. The manifest is a database
+    // row, and stays.
     let blobs = ws.local_cache_dir().join("blobs/rt/__target_a");
     std::fs::remove_dir_all(blobs).expect("the output is a file, removed");
 
@@ -198,8 +199,8 @@ target(name = "c", driver = "auth.credential", sources = [{sources}],
     )
 }
 
-/// The source running `:cli`, whose build needs nothing and which hands down
-/// `:x` as a tool, and `:x`'s own dep on the consumer.
+/// The source that runs `:cli`. The build of `:cli` needs nothing, but `:cli`
+/// hands down `:x`, which depends on the consumer.
 const TOOL_SOURCE: &str = r#"heph.auth.exec(["cli"], fields = {"t": "t"}, tools = ["//rt:cli"])"#;
 
 /// The credential `:c2`, which a source of another credential needs.
@@ -217,8 +218,8 @@ fn cli_handing_down(what: &str) -> String {
     )
 }
 
-/// The same through what a credential's tools hand down: the build of the
-/// consumer holds its lock while the credential's tools build.
+/// A cycle through what a credential's tools hand down is refused in the same
+/// way. The consumer holds its lock while the credential's tools build.
 #[tokio::test(flavor = "multi_thread")]
 async fn credential_tools_cycle_refused_before_any_lock_across_two_engines() {
     for what in ["tools", "deps"] {
@@ -232,8 +233,9 @@ async fn credential_tools_cycle_refused_before_any_lock_across_two_engines() {
     }
 }
 
-/// The same through a credential's producer, which runs while its consumer
-/// holds its lock, and through a credential of that producer's.
+/// A cycle through a credential's producer is refused in the same way, and so
+/// is one through a credential of that producer. The producer runs while the
+/// consumer holds its lock.
 #[tokio::test(flavor = "multi_thread")]
 async fn credential_producer_cycle_refused_before_any_lock_across_two_engines() {
     let mint = |more: &str| {
@@ -261,25 +263,26 @@ async fn credential_producer_cycle_refused_before_any_lock_across_two_engines() 
     assert_refused_while_held(&nested, &["a", "mint", "cli", "x"], &["a", "x"]).await;
 }
 
-/// Only the source a credential uses is part of a cycle: one that does not
-/// apply here is never built, so a chain naming it builds.
+/// Only the source that a credential uses can be part of a cycle. A source that
+/// does not apply here is never built, so a chain that names it builds.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cycle_through_a_source_that_does_not_apply_is_no_error() {
-    // Known without a probe.
+    // heph knows without a probe that this source does not apply.
     assert_builds_past_source(
         r#"heph.auth.exec(["cli"], fields = {"t": "t"}, tools = [":cli"],
                           when = "env:HEPH_E2E_NEVER_SET")"#,
     )
     .await;
-    // Known only by probing it: its program is not on the host.
+    // Only a probe shows that this one does not apply: its program is not on
+    // the host.
     assert_builds_past_source(
         r#"heph.auth.exec(["heph-e2e-no-such-program"], fields = {"t": "t"}, credentials = [":c2"])"#,
     )
     .await;
 }
 
-/// `:a` and `:x`, whose runs need each other through `source` of `:c`, build
-/// with the source below it.
+/// Checks that `:a` and `:x` build. Their runs need each other through `source`
+/// of `:c`, but `:c` has a second source that applies.
 async fn assert_builds_past_source(source: &str) {
     let ws = Workspace::new();
     ws.write_build_file(
@@ -366,9 +369,9 @@ async fn assert_engine_refuses_while_held(
     drop(held);
 }
 
-/// GRAPH-05/07: a cycle is one record, against the requested target, whose
-/// text names the whole cycle once; a self-cycle is recorded the same way,
-/// so it is counted as failed rather than shown as done.
+/// A cycle is one record, against the requested target, and its text names the
+/// whole cycle once. A self-cycle is recorded in the same way. Without a
+/// record, the target is shown as done instead of failed.
 #[tokio::test]
 async fn cycle_reported_once_with_whole_path() {
     let ws = cyc_ws();
@@ -390,10 +393,12 @@ async fn cycle_reported_once_with_whole_path() {
     }
 }
 
-/// `rt/BUILD` for [`crossed_walks`]: `:t` uses `:ca` and `:cb`. `:ca`'s first
-/// source is never used, but may be until it is probed, and reaches `//gen:ta`.
-/// `:r1` and `:r2`, which `get` of `//gen:ta` and of `//gen:tb` builds, each
-/// use the credential the other one's walk is for.
+/// `rt/BUILD` for [`crossed_walks`]. `:t` uses `:ca` and `:cb`. `:ca`'s first
+/// source reaches `//gen:ta`. It is never used, but heph only knows that once
+/// it has probed it.
+///
+/// The `get` of `//gen:ta` builds `:r1`, and the `get` of `//gen:tb` builds
+/// `:r2`. Each of them uses the credential that the other one's walk is for.
 fn crossed_build(cb: &str) -> String {
     format!(
         r#"UNUSED = lambda via: [
@@ -415,7 +420,8 @@ fn crossed_build(cb: &str) -> String {
 }
 
 /// An engine builder over [`crossed_build`], with `//gen:ta` and `//gen:tb`,
-/// whose `get`s wait for a permit of `held`. `//gen:tb` needs `:x`, so `:t`.
+/// whose `get`s wait for a permit of `held`. `//gen:tb` needs `:x`, and so
+/// `:t`.
 fn crossed_walks(held: &Arc<Semaphore>) -> anyhow::Result<(WorkspaceBuilder, Arc<GetLog>)> {
     let tool = |name: &str, deps: &[&str]| Target {
         addr: format!("//gen:{name}"),
@@ -451,8 +457,8 @@ fn crossed_walks(held: &Arc<Semaphore>) -> anyhow::Result<(WorkspaceBuilder, Arc
     Ok((builder, gets))
 }
 
-/// Build `//rt:t` of [`crossed_build`], letting the two `get`s go on only once
-/// both walks wait in one. Another engine holds the locks of `held`.
+/// Builds `//rt:t` of [`crossed_build`]. The two `get`s go on only once each
+/// walk waits in one of them. Another engine holds the locks of `held`.
 async fn build_crossed(cb: &str, held: &[&str]) -> anyhow::Result<anyhow::Result<()>> {
     let gate = Arc::new(Semaphore::new(0));
     let (builder, gets) = crossed_walks(&gate)?;
@@ -493,10 +499,10 @@ async fn build_crossed(cb: &str, held: &[&str]) -> anyhow::Result<anyhow::Result
     Ok(res.map(drop))
 }
 
-/// The walks of `:t`'s two credentials each build, in a provider's `get`, a
-/// target that uses the other credential, so neither ends while both nested
-/// builds wait for one. A cycle below the tool one walk was stuck at is still
-/// refused before any lock.
+/// The walk of each of `:t`'s two credentials builds, in a provider's `get`, a
+/// target that uses the other credential. So neither walk can end while both
+/// nested builds wait for one. A cycle below the tool where one walk was stuck
+/// is still refused before any lock.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cycle_below_two_walks_that_wait_on_each_other_is_refused() -> anyhow::Result<()> {
     let cb = r#"[heph.auth.exec(["tb"], fields = {"t": "t"}, tools = ["//gen:tb"])]"#;
@@ -508,7 +514,8 @@ async fn a_cycle_below_two_walks_that_wait_on_each_other_is_refused() -> anyhow:
     Ok(())
 }
 
-/// The same walks, but no source that is used comes back to `:t`.
+/// The same two walks, but no source that is used leads back to `:t`, so there
+/// is no cycle.
 #[tokio::test(flavor = "multi_thread")]
 async fn two_walks_that_wait_on_each_other_do_not_stop_a_build() -> anyhow::Result<()> {
     build_crossed(r#"UNUSED(":cb2")"#, &[]).await?

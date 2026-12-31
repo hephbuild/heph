@@ -6,16 +6,18 @@
 
 //! End-to-end coverage for credentials as targets.
 //!
-//! These go through the real `Engine` — provider, BUILD-file evaluation, driver
-//! registry, `get_def`, `execute` — rather than calling the driver directly,
-//! because what is being tested is the *wiring*: that a declaration resolves,
-//! that a reference is an edge the cache key cannot see, that the chosen source's
-//! material reaches the target's environment, and that a mistake fails where a
-//! BUILD author will see it.
+//! These tests go through the real `Engine` (provider, BUILD-file evaluation,
+//! driver registry, `get_def`, `execute`) and do not call the driver directly,
+//! because they test how the parts work together:
 //!
-//! The chain is exercised through the `env` and `file` source kinds, which need
-//! no network and no vendor CLI. `oidc` is covered by its probe (there is no
-//! endpoint here) and `exec` by a command the test writes itself.
+//! - a declaration resolves;
+//! - a reference is an edge that the cache key does not hold;
+//! - the material of the chosen source reaches the target's environment;
+//! - a mistake fails where the author of the BUILD file sees it.
+//!
+//! Most tests of the chain use the `env` and `file` source kinds, which need no
+//! network and no vendor CLI. A test that needs an endpoint or a command
+//! supplies its own.
 
 mod common;
 
@@ -35,11 +37,10 @@ fn expect_err<T>(r: anyhow::Result<T>, what: &str) -> anyhow::Error {
 
 /// Set a host variable for the duration of one test.
 ///
-/// The chain reads the *process* environment, which is what makes an `env` source
-/// mean anything — so a test that exercises one has to touch it. Restored to
-/// its previous value on drop, so a failure does not leak into another test and
-/// a variable the runner itself sets (`CI`, `GITHUB_ACTIONS` on GitHub) is put
-/// back.
+/// An `env` source reads the environment of the process, so a test of one has to
+/// change it. The drop restores the previous value. A failure then does not leak
+/// into another test, and a variable that the runner itself sets (`CI`,
+/// `GITHUB_ACTIONS` on GitHub) is put back.
 struct EnvVar(&'static str, Option<std::ffi::OsString>);
 
 impl EnvVar {
@@ -100,8 +101,8 @@ async fn hashin(engine: &Arc<heph::engine::Engine>, addr: &str) -> anyhow::Resul
 // The declaration
 // ---------------------------------------------------------------------------
 
-/// The driver is registered and a declaration resolves. Without this, everything
-/// downstream fails with "driver not found" and no test says why.
+/// The driver is registered and a declaration resolves. Without this, every
+/// other test fails with "driver not found" and none says why.
 #[tokio::test]
 async fn a_credential_declaration_resolves_through_the_engine() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -122,10 +123,9 @@ target(
     Ok(())
 }
 
-/// The `auth` plugin is a driver plus functions and nothing else: `heph.auth.*`
-/// resolves from the plugin's functions, `auth.credential` runs the
-/// declaration, and the provider listing no longer carries an inert `auth`
-/// provider that served no targets.
+/// The `auth` plugin has a driver and functions, and no provider: `heph.auth.*`
+/// resolves from the plugin's functions, and `auth.credential` runs the
+/// declaration.
 #[tokio::test]
 async fn credential_driver_and_auth_functions_come_from_the_auth_bundle() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -146,16 +146,16 @@ async fn credential_driver_and_auth_functions_come_from_the_auth_bundle() -> any
         .map(String::as_str)
         .collect();
     providers.sort_unstable();
-    // `plugin` is the engine's own plugin file provider, registered in every
-    // engine; what matters here is that no `auth` provider is listed.
+    // `plugin` is the engine's own provider of plugin files, registered in
+    // every engine. The point is that no `auth` provider is listed.
     assert_eq!(providers, ["buildfile", "fs", "plugin", "query"]);
     assert!(ws.engine.function_registry().get("auth", "oidc").is_some());
     Ok(())
 }
 
-/// A declaration produces no artifacts, so resolving one directly yields an empty
-/// result rather than an error — and, critically, acquires nothing. Running
-/// `heph run //auth:aws` must not sign anyone in.
+/// A declaration produces no artifacts, so resolving one directly gives an empty
+/// result, not an error. It also acquires nothing: `heph run //auth:aws` must not
+/// sign anyone in.
 #[tokio::test]
 async fn resolving_a_declaration_directly_acquires_nothing() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -165,15 +165,15 @@ async fn resolving_a_declaration_directly_acquires_nothing() -> anyhow::Result<(
        sources = [heph.auth.env(["ABSENT_EVERYWHERE"])],
        present = {"env": {"T": "${absent_everywhere}"}})"#,
     );
-    // The chain cannot be satisfied here, and that is precisely the point: a
-    // declaration is inert, so this succeeds anyway.
+    // No source of this chain applies here. The run still succeeds, because it
+    // does not walk the chain.
     let result = ws.run("//auth:t").await?;
     assert!(result.artifacts.is_empty());
     Ok(())
 }
 
-/// An empty chain can never be acquired anywhere, so it fails at the declaration
-/// rather than at the first consumer.
+/// An empty chain can never give a credential, so it fails at the declaration
+/// and not at the first consumer.
 #[tokio::test]
 async fn an_empty_chain_fails_at_the_declaration() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -186,9 +186,8 @@ async fn an_empty_chain_fails_at_the_declaration() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The sharpest rule in the design, enforced by the vocabulary rather than by a
-/// check: a presentation carries material and handles only, so a region — which
-/// *selects bytes* — has nowhere to go.
+/// A presentation carries only material and handles. A region selects content, so
+/// a presentation has no key for one and refuses it as an unknown key.
 #[tokio::test]
 async fn configuration_has_nowhere_to_hide_in_a_presentation() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -203,9 +202,8 @@ async fn configuration_has_nowhere_to_hide_in_a_presentation() -> anyhow::Result
         "a region must not be a presentation",
     );
     let msg = format!("{err:#}");
-    // The `SpecStruct` derive names the offending key; the driver's context,
-    // kept as a hint beside the suggestions, says where configuration does
-    // belong.
+    // The `SpecStruct` derive names the unknown key. The driver's context, kept
+    // as a hint beside the suggestions, says where configuration belongs.
     assert!(msg.contains("region"), "{msg}");
     // The recorded failure, as a renderer reads it: `run` flattens it to its
     // message.
@@ -241,19 +239,13 @@ async fn configuration_has_nowhere_to_hide_in_a_presentation() -> anyhow::Result
     Ok(())
 }
 
-/// **The limit of the structural guard, pinned deliberately.**
+/// The parser refuses a key like `region` (the test above), but it does not refuse
+/// a value that selects content: `present = {"env": {"AWS_REGION": "eu-west-1"}}`
+/// is accepted. `heph.aws.web_identity` carries a role ARN in the same shape. An
+/// ARN is a handle and not a selector, and heph cannot tell the two apart.
 ///
-/// The vocabulary stops a *key* like `region` (the test above). It does not stop
-/// a content-selecting *value* — `present = {"env": {"AWS_REGION": "eu-west-1"}}`
-/// is accepted, and by design: the same shape is how `heph.aws.web_identity`
-/// carries a role ARN, which is a handle rather than a selector, and heph cannot
-/// tell those apart from the outside.
-///
-/// What keeps that sound is the contract, not the parser: a target whose *output*
-/// depends on which identity ran it is not cacheable and says so with
-/// `cache = False`. This test exists so the boundary between "enforced" and
-/// "conventional" is written down where someone reading the parser will find it,
-/// rather than implied by a doc sentence.
+/// So this part of the rule is a convention: a target whose output depends on
+/// which identity ran it is not cacheable, and says so with `cache = False`.
 #[tokio::test]
 async fn a_literal_value_in_a_presentation_is_accepted_and_is_a_convention_not_a_check()
 -> anyhow::Result<()> {
@@ -278,9 +270,9 @@ async fn a_literal_value_in_a_presentation_is_accepted_and_is_a_convention_not_a
     Ok(())
 }
 
-/// A reference to something that is not a credential is a BUILD-file mistake that
-/// would otherwise surface much later as a target with no identity. Name both
-/// ends.
+/// A reference to a target that is not a credential is a mistake in the BUILD
+/// file. Without this check it shows only later, as a target with no identity.
+/// The error names both targets.
 #[tokio::test]
 async fn referencing_a_non_credential_target_names_both_ends() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -301,9 +293,8 @@ target(name = "a", driver = "bash", run = "true", credentials = ["//app:notacred
     Ok(())
 }
 
-/// A BUILD-file mistake surfaces at `get_def`, so `heph query` and
-/// `heph inspect def` report it — where the author is still looking at the file
-/// — rather than only when something eventually executes.
+/// `get_def` fails on a mistake in the BUILD file, so `heph query` and
+/// `heph inspect def` report it before anything executes.
 #[tokio::test]
 async fn a_bad_reference_is_caught_without_executing_anything() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -326,15 +317,14 @@ target(name = "a", driver = "bash", run = "true", credentials = ["//app:notacred
 }
 
 // ---------------------------------------------------------------------------
-// The cache-key boundary — the load-bearing claim
+// A credential and the cache key
 // ---------------------------------------------------------------------------
 
-/// **Nothing about a credential enters the consumer's key.** Not the reference,
+/// **Nothing about a credential enters the consumer's key**: not the reference,
 /// not the declaration, not the names of the variables it presents.
 ///
-/// Structural rather than conventional: `hashin` is computed over `hashed: true`
-/// inputs, and a credential reference sets both flags false. This is the test a
-/// reviewer should attack first.
+/// `hashin` covers only the inputs with `hashed: true`, and a credential
+/// reference sets both `hashed` and `runtime` to false.
 #[tokio::test]
 async fn referencing_a_credential_does_not_change_the_consumer_hash() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -371,10 +361,9 @@ async fn referencing_a_credential_does_not_change_the_consumer_hash() -> anyhow:
     Ok(())
 }
 
-/// The declaration's *contents* are equally invisible. Changing which variable a
-/// credential presents, or which sources it has, must not rebuild its consumers:
-/// a target's outputs are required to be identical whichever identity satisfied
-/// its requirement.
+/// The contents of the declaration are not in the key either. A change to the
+/// variable a credential presents, or to its sources, must not rebuild its
+/// consumers: the outputs of a target must be the same whichever identity it got.
 #[tokio::test]
 async fn changing_the_declaration_does_not_rebuild_consumers() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -407,9 +396,9 @@ async fn changing_the_declaration_does_not_rebuild_consumers() -> anyhow::Result
     Ok(())
 }
 
-/// The edge exists even though it is invisible to the key — which is what makes
-/// `heph query revdeps` answer "who needs this identity?" and turns a bad addr
-/// into an ordinary resolution failure rather than a 403 much later.
+/// The edge is in the graph although it is not in the key. So `heph query revdeps`
+/// can say who needs an identity, and a wrong address is an ordinary resolution
+/// failure, not a 403 much later.
 #[tokio::test]
 async fn a_credential_reference_is_an_edge_the_graph_can_see() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -446,7 +435,7 @@ async fn a_credential_reference_is_an_edge_the_graph_can_see() -> anyhow::Result
 }
 
 /// A duplicate reference presents one set of variables twice, which does nothing.
-/// Naming it beats quietly collapsing it.
+/// The error names it, so that the author can remove it.
 #[tokio::test]
 async fn a_duplicate_reference_is_rejected() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -465,8 +454,8 @@ async fn a_duplicate_reference_is_rejected() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Two credentials on one target claiming one variable leaves one of them
-/// inoperative with nothing to see. Refuse rather than resolve.
+/// If two credentials of one target present the same variable, one of them has no
+/// effect and nothing shows it. So heph refuses the target.
 #[tokio::test]
 async fn two_credentials_claiming_one_variable_are_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -495,8 +484,8 @@ target(name = "b", driver = "auth.credential",
 // The chain, and what reaches the target
 // ---------------------------------------------------------------------------
 
-/// The acceptance scenario, minus the clouds: a chain whose first source does not
-/// apply here and whose second does, presenting material the target can read.
+/// The first source of the chain does not apply here and the second does. The
+/// target can read the material of the second.
 #[tokio::test]
 async fn the_first_applicable_source_wins_and_its_material_reaches_the_target() -> anyhow::Result<()>
 {
@@ -533,8 +522,8 @@ target(
     Ok(())
 }
 
-/// The commonest failure in CI, and today an unreadable one. The error prints the
-/// walk, with the fix attached to the line that failed.
+/// When no source applies, which is a common failure in CI, the failure says why
+/// each source was skipped and how to fix it.
 #[tokio::test]
 async fn a_chain_that_applies_nowhere_prints_the_walk_and_the_fix() -> anyhow::Result<()> {
     // Its oidc source's `when` reads `GITHUB_ACTIONS`, which another test
@@ -564,9 +553,9 @@ target(
     let err = expect_err(ws.run("//app:a").await, "no source applies");
     let msg = format!("{err:#}");
     assert!(msg.contains("no source applies here"), "{msg}");
-    // The walk is carried typed in the failure's record, which every
-    // renderer draws from, not in the error's text: `run` flattens a
-    // failure to its message, so read the recorded failure itself.
+    // The walk is a typed field of the failure's record, which every renderer
+    // draws from. It is not in the error's text: `run` flattens a failure to
+    // its message, so read the recorded failure itself.
     let rs = ws.engine.new_state();
     let addr = heph::htaddr::parse_addr("//app:a")?;
     let run = ws
@@ -588,9 +577,9 @@ target(
         .as_ref()
         .with_context(|| format!("a typed walk: {:?}", failure.record))?;
     assert_eq!(walk.addr, "//auth:t");
-    // Every source, in order, with why it was skipped …
+    // Every source, in order, with why it was skipped.
     let sources: Vec<_> = walk.sources.iter().map(|s| s.source.as_str()).collect();
-    // `oidc("gh.actions")` is `heph.gh.actions_id_token`'s http source (D7).
+    // `oidc("gh.actions")` is the http source of `heph.gh.actions_id_token`.
     assert_eq!(
         sources,
         [
@@ -601,30 +590,29 @@ target(
     );
     assert!(walk.sources.iter().all(|s| !s.chosen), "{walk:?}");
     let oidc = &walk.sources[0];
-    // Outside Actions its `when` fails; inside (GitHub CI) the job's token
-    // endpoint is unset.
+    // Outside GitHub Actions its `when` fails. Inside, the job's token endpoint
+    // is unset.
     assert!(
         oidc.skipped.as_deref().is_some_and(
             |s| s.contains("GITHUB_ACTIONS") || s.contains("ACTIONS_ID_TOKEN_REQUEST_URL")
         ),
         "{oidc:?}"
     );
-    // … and the fix, on the source that failed.
+    // The fix, on the source that it is for.
     assert!(oidc.hint.contains("id-token: write"), "{oidc:?}");
     Ok(())
 }
 
-/// An acquire failure is **terminal, not a fallthrough**. If a chain fell through
-/// on failure, a misconfigured role in CI would silently fall back to whatever
-/// ambient identity the runner happened to have — precisely the accident this
-/// feature exists to prevent.
+/// When a source applies but fails to acquire, the chain stops. If it went on to
+/// the next source, a wrong role in CI would silently give the target whatever
+/// ambient identity the runner has.
 #[tokio::test]
 async fn an_acquire_failure_does_not_fall_through_to_the_next_source() -> anyhow::Result<()> {
     let ws = Workspace::new();
-    // A `file` source whose path exists — so it is applicable — but whose
-    // contents are not the JSON its `fields` map promises. The probe passes, the
-    // acquire fails, and the chain must stop. The fallback yields `token` too:
-    // a source whose fields never meet the presentation is refused at parse.
+    // The path of the `file` source exists, so the source applies, but the file
+    // is not the JSON that its `fields` map needs. The probe passes, the acquire
+    // fails, and the chain must stop. The fallback yields `token` too, because a
+    // source whose fields never meet the presentation is refused at parse.
     ws.write_file("secrets/creds.json", "this is not json");
     let root = ws.dir.path().display().to_string();
     ws.write_build_file(
@@ -659,8 +647,8 @@ target(
     Ok(())
 }
 
-/// `when` is policy, not logic: a fixed vocabulary heph evaluates. A source whose
-/// `when` does not hold here is skipped before its probe runs.
+/// `when` is a fixed set of conditions that heph evaluates. A source whose `when`
+/// does not hold here is skipped before its probe runs.
 #[tokio::test]
 async fn when_selects_a_source_before_any_probe() -> anyhow::Result<()> {
     let _guard = EnvVar::set("HEPH_E2E_LAPTOP_TOKEN", "laptop");
@@ -699,10 +687,10 @@ target(
     Ok(())
 }
 
-/// A `files` presentation lands **beside** the workspace directory, never inside
-/// it — because output collection is rooted at the workspace directory and packs
-/// every regular file it walks. A token file inside it would land in the local
-/// cache and be pushed to the shared remote automatically.
+/// heph writes a presented file **beside** the workspace directory, never inside
+/// it. The collection of outputs walks the workspace directory and packs every
+/// regular file that matches. A token file inside it would go into the local
+/// cache, and from there to the shared remote cache.
 #[tokio::test]
 async fn a_presented_file_is_never_collected_as_an_output() -> anyhow::Result<()> {
     let _guard = EnvVar::set("HEPH_E2E_FILE_TOKEN", "file-material");
@@ -714,8 +702,8 @@ async fn a_presented_file_is_never_collected_as_an_output() -> anyhow::Result<()
        present = {"files": {"tok": "${heph_e2e_file_token}"},
                   "env":   {"TOKFILE": "${file:tok}"}})"#,
     );
-    // A `**/*` output glob: the greediest collection there is. If the presented
-    // file were inside the workspace directory, this is what would pack it.
+    // The output glob `**/*` collects everything, so it would pack a presented
+    // file that was inside the workspace directory.
     ws.write_build_file(
         "app",
         r#"target(name = "a", driver = "bash", out = "**/*", cache = False,
@@ -724,7 +712,7 @@ async fn a_presented_file_is_never_collected_as_an_output() -> anyhow::Result<()
     );
     let result = ws.run("//app:a").await?;
     let paths = common::artifact_paths(&result);
-    // The target really did read the file …
+    // The target read the file.
     let seen = paths
         .iter()
         .any(|p| p.to_string_lossy().ends_with("seen.txt"));
@@ -732,7 +720,7 @@ async fn a_presented_file_is_never_collected_as_an_output() -> anyhow::Result<()
         seen,
         "the target must have read the presented file: {paths:?}"
     );
-    // … and no artifact is the token file itself.
+    // No artifact is the token file itself.
     for p in &paths {
         let s = p.to_string_lossy();
         assert!(
@@ -744,13 +732,13 @@ async fn a_presented_file_is_never_collected_as_an_output() -> anyhow::Result<()
     Ok(())
 }
 
-/// Material never reaches `log.txt`, the TUI, the failure event or the cache —
-/// because it is scrubbed at the tee, before any of them.
+/// Material never reaches `log.txt`, the TUI, the failure event or the cache,
+/// because heph scrubs a target's output before it goes to any of them.
 ///
-/// Asserted on a **failing** target deliberately. That is the case where the
-/// captured log matters most (it is lifted into the failure event, the JSON
-/// output and the CI report) and it is also the one where the sandbox can
-/// survive (`--keep-failed-sandboxes`), so `log.txt` can be read back.
+/// The target of this test fails on purpose. The log of a failed run is copied
+/// into the failure event, the JSON output and the CI report. The sandbox of a
+/// failed run can also survive (`--keep-failed-sandboxes`), so the test can read
+/// `log.txt` back.
 #[tokio::test]
 async fn credential_material_is_scrubbed_from_a_targets_output() -> anyhow::Result<()> {
     let _guard = EnvVar::set("HEPH_E2E_LOUD_TOKEN", "extremely-secret-value");
@@ -761,8 +749,8 @@ async fn credential_material_is_scrubbed_from_a_targets_output() -> anyhow::Resu
        sources = [heph.auth.env(["HEPH_E2E_LOUD_TOKEN"])],
        present = {"env": {"TOKEN": "${heph_e2e_loud_token}"}})"#,
     );
-    // A build step that echoes its own credential — the motivating accident —
-    // and then fails, which is when the log is lifted into an event.
+    // A build step that prints its own credential and then fails, which is when
+    // the log is copied into an event.
     ws.write_build_file(
         "app",
         r#"target(name = "a", driver = "bash", out = [], cache = False,
@@ -776,8 +764,8 @@ async fn credential_material_is_scrubbed_from_a_targets_output() -> anyhow::Resu
         "a token echoed by a build step must not reach the failure: {msg}"
     );
 
-    // The run's log is the engine's now: a failed run keeps it in its
-    // failure slot. A sandbox `log.txt` is a driver's own.
+    // The engine keeps the log of a failed run in the target's failure slot. A
+    // `log.txt` in the sandbox is the driver's own.
     let mut found = false;
     let logs = ["sandbox", "failures"]
         .into_iter()
@@ -803,10 +791,9 @@ async fn credential_material_is_scrubbed_from_a_targets_output() -> anyhow::Resu
     Ok(())
 }
 
-/// The floor is a stated limit, not a hidden one: material shorter than
-/// `REDACT_MIN_LEN` is **not** scrubbed, because a substring replacement over a
-/// byte stream cannot remove `"1"` without corrupting every number a build
-/// prints.
+/// Material shorter than `REDACT_MIN_LEN` is **not** scrubbed. The scrubbing
+/// replaces substrings, so to remove `"1"` it would corrupt every number that a
+/// build prints.
 #[tokio::test]
 async fn a_secret_below_the_length_floor_is_documented_as_not_scrubbed() -> anyhow::Result<()> {
     let _guard = EnvVar::set("HEPH_E2E_TINY_TOKEN", "abc");
@@ -822,7 +809,7 @@ async fn a_secret_below_the_length_floor_is_documented_as_not_scrubbed() -> anyh
         r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
        credentials = ["//auth:t"], run = ["printf '%s' \"$TOKEN\" > o.txt"])"#,
     );
-    // The material still reaches the target — only the scrubbing declines.
+    // The material still reaches the target. Only the scrubbing skips it.
     assert_eq!(common::artifact_string(&*ws.run("//app:a").await?), "abc");
     assert_eq!(heph::engine::driver::REDACT_MIN_LEN, 8);
     Ok(())
@@ -847,9 +834,9 @@ fn walkdir(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     out
 }
 
-/// A presented file may name another presented file — Google's
-/// `external_account` document points at the token file beside it — so the
-/// rendering pass retries until it makes no progress.
+/// A presented file may name another presented file: Google's `external_account`
+/// document points at the token file beside it. So heph renders the files in
+/// passes until a pass makes no progress.
 #[tokio::test]
 async fn a_presented_file_can_name_another_presented_file() -> anyhow::Result<()> {
     let _guard = EnvVar::set("HEPH_E2E_CHAIN_TOKEN", "chained");
@@ -874,8 +861,9 @@ async fn a_presented_file_can_name_another_presented_file() -> anyhow::Result<()
     Ok(())
 }
 
-/// A typo in a presented file's template reports *that*, not a generic "does not
-/// resolve" — the retry loop must carry the real error out.
+/// The error for a misspelled field in a presented file's template names the
+/// field, not a generic "does not resolve". The retry loop must return the real
+/// error.
 #[tokio::test]
 async fn a_bad_field_in_a_presented_file_names_the_field() -> anyhow::Result<()> {
     let _guard = EnvVar::set("HEPH_E2E_TYPO_TOKEN", "v");
@@ -902,10 +890,10 @@ async fn a_bad_field_in_a_presented_file_names_the_field() -> anyhow::Result<()>
     Ok(())
 }
 
-/// A presentation failing half-way takes the files already written with it:
-/// the first credential's token file is written, the second credential's
-/// template fails, and the failed run's sandbox, kept by
-/// `--keep-failed-sandboxes`, holds no `tok`.
+/// When a presentation fails half-way, heph removes the files it already wrote.
+/// Here the first credential's token file is written and the second credential's
+/// template fails. The sandbox of the failed run, kept by
+/// `--keep-failed-sandboxes`, must hold no `tok`.
 #[tokio::test]
 async fn a_presentation_failing_half_way_removes_the_files_already_written() -> anyhow::Result<()> {
     let _good = EnvVar::set("HEPH_E2E_HALF_GOOD", "half-way-material");
@@ -949,15 +937,14 @@ target(name = "z_bad", driver = "auth.credential",
 }
 
 // ---------------------------------------------------------------------------
-// The chain refuses to eat itself
+// Credentials that depend on themselves
 // ---------------------------------------------------------------------------
 
 /// A credential that names itself must **fail**, not hang.
 ///
-/// The guard has to run before anything takes the per-address cell, or the
-/// recursion parks on a lock it is itself holding — a one-line BUILD typo turning
-/// into a wedged build with no diagnostic and no timeout. The `timeout` here is
-/// what makes a regression fail rather than hang the whole suite.
+/// The guard has to run before anything takes the per-address cell. Otherwise the
+/// recursion waits on a lock that it holds itself, and the build hangs with no
+/// error. The `timeout` makes a regression fail instead of hanging the suite.
 #[tokio::test]
 async fn a_credential_that_is_its_own_source_fails_rather_than_hanging() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1016,8 +1003,8 @@ target(name = "b", driver = "auth.credential", sources = ["//auth:a"],
 // The rest of the source vocabulary
 // ---------------------------------------------------------------------------
 
-/// `passthrough` exposes host files **in place** — nothing is copied into the
-/// credential store — and the presentation points a variable at the path.
+/// `passthrough` exposes host files **in place**: nothing is copied into the
+/// credential store, and the presentation points a variable at the path.
 #[tokio::test]
 async fn a_passthrough_source_exposes_a_host_path_in_place() -> anyhow::Result<()> {
     let host = tempfile::tempdir().expect("tempdir");
@@ -1045,13 +1032,13 @@ async fn a_passthrough_source_exposes_a_host_path_in_place() -> anyhow::Result<(
         common::artifact_string(&*ws.run("//app:a").await?),
         "vendor session state"
     );
-    // Exposed, not copied: the host file is still the one the target read.
+    // The host file is still in its place.
     assert!(cfg.exists());
     Ok(())
 }
 
-/// A `passthrough` whose path is absent is skipped, not failed — that is what
-/// makes it usable as the laptop half of a chain whose other half is CI.
+/// A `passthrough` whose path is absent is skipped, not failed. So one chain can
+/// hold a `passthrough` for laptops and another source for CI.
 #[tokio::test]
 async fn a_passthrough_with_a_missing_path_is_skipped() -> anyhow::Result<()> {
     let _guard = EnvVar::set("HEPH_E2E_PT_FALLBACK", "fallback");
@@ -1078,14 +1065,14 @@ async fn a_passthrough_with_a_missing_path_is_skipped() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The `generic` OIDC provider: a token some other CI system already put where
-/// heph can find it. Deliberately generic — a provider list has no end.
+/// The `generic` OIDC provider reads a token that a CI system already put where
+/// heph can find it. It serves every CI system that has no provider of its own.
 #[tokio::test]
 async fn a_generic_oidc_token_is_read_from_its_file_and_trimmed() -> anyhow::Result<()> {
     let _oidc = GENERIC_OIDC.lock().await;
     let dir = tempfile::tempdir().expect("tempdir");
     let token = dir.path().join("token");
-    // A trailing newline is what every CI system writes.
+    // CI systems write a trailing newline.
     std::fs::write(&token, "jwt-value\n").expect("write");
     let _guard = EnvVar::set("HEPH_OIDC_TOKEN_FILE", &token.to_string_lossy());
 
@@ -1109,10 +1096,10 @@ async fn a_generic_oidc_token_is_read_from_its_file_and_trimmed() -> anyhow::Res
 }
 
 /// A bare `heph.auth.oidc(audience = …)` names no provider, and there is no
-/// default: it is refused when the BUILD file evaluates, whatever this
-/// process's environment holds (an identity token set here changes
-/// nothing), naming the form to write and every provider configured here,
-/// the `gh` plugin's included. Nothing is acquired.
+/// default. The evaluation of the BUILD file refuses it, whatever the process's
+/// environment holds: an identity token set here changes nothing. The error names
+/// the form to write and every configured provider, the `gh` plugin's included.
+/// Nothing is acquired.
 #[tokio::test]
 async fn a_bare_oidc_is_refused_at_evaluation_naming_the_providers() -> anyhow::Result<()> {
     let _oidc = GENERIC_OIDC.lock().await;
@@ -1136,9 +1123,9 @@ async fn a_bare_oidc_is_refused_at_evaluation_naming_the_providers() -> anyhow::
     Ok(())
 }
 
-/// A one-route stand-in for the GitHub Actions token endpoint: answers every
-/// request with `{"value": token}` and sends each request's head on the
-/// returned channel. The thread outlives the test, blocked on `accept`.
+/// A fake of the GitHub Actions token endpoint. It answers every request with
+/// `{"value": token}` and sends each request's head on the returned channel. The
+/// thread outlives the test, blocked on `accept`.
 fn actions_endpoint(token: &'static str) -> (u16, std::sync::mpsc::Receiver<String>) {
     actions_endpoint_minting(move || token.to_string())
 }
@@ -1177,14 +1164,14 @@ fn actions_endpoint_minting(
     (port, rx)
 }
 
-/// D7: `heph.auth.oidc("gh.actions")` is `heph.gh.actions_id_token`'s
-/// `http` source. One GET of `$ACTIONS_ID_TOKEN_REQUEST_URL` with the
-/// audience appended and the job's bearer; the target sees the token, and
-/// nothing of it is written under `<home>/auth` (D22: env-derived material
-/// is never persisted).
+/// `heph.auth.oidc("gh.actions")` is the `http` source of
+/// `heph.gh.actions_id_token`: one GET of `$ACTIONS_ID_TOKEN_REQUEST_URL` with
+/// the audience appended and the job's bearer. The target sees the token.
+/// Nothing of it is written under `<home>/auth`, because material derived from
+/// the environment is never persisted.
 ///
-/// A given `when` stands in for `GITHUB_ACTIONS`, which the other tests of
-/// this binary read, and which is set in GitHub CI anyway.
+/// The source has its own `when` in place of the one on `GITHUB_ACTIONS`, which
+/// other tests of this binary read and which GitHub sets in CI.
 #[tokio::test]
 async fn oidc_github_actions_maps_to_the_gh_http_source() -> anyhow::Result<()> {
     const TOKEN: &str = "jwt-from-the-actions-endpoint";
@@ -1255,7 +1242,7 @@ fn actions_job(port: u16) -> [EnvVar; 3] {
 }
 
 /// A JWT whose payload is `claims`. Header and signature are arbitrary:
-/// heph parses the claims and never verifies them (R-D11).
+/// heph parses the claims and never verifies them.
 fn jwt(claims: &str) -> String {
     use base64::Engine as _;
     let b = base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -1303,9 +1290,8 @@ async fn acquire_actions_token(
     .await?
 }
 
-/// R-D11: `heph.gh.actions_id_token`'s material expires at its JWT's `exp`,
-/// read through the engine from what the endpoint answered; and it is still
-/// never persisted (D22), expiry or not.
+/// The material of `heph.gh.actions_id_token` expires at the `exp` of the JWT that
+/// the endpoint answered. It is never persisted, with or without an expiry.
 #[tokio::test]
 async fn a_gh_id_token_expires_at_its_jwt_exp() -> anyhow::Result<()> {
     let _job_env = ACTIONS_JOB.lock().await;
@@ -1333,15 +1319,15 @@ async fn a_gh_id_token_expires_at_its_jwt_exp() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// R-D11: a token with no usable `exp` (here an opaque one) is still the
-/// credential, with no expiry: a snapshot. The target gets it.
+/// A token with no usable `exp` (here an opaque one) is still the credential. It
+/// has no expiry, so it is a snapshot. The target gets it.
 ///
-/// "Says so": the material this process then holds names why the JWT gave
-/// no expiry, and the prediction `heph auth explain` makes from it is a
-/// snapshot for want of one, even through a presented file. The explain
-/// text and JSON over that note are the heph crate's
+/// The material that the process then holds says why the JWT gave no expiry. So
+/// `heph auth explain` predicts a snapshot because there is no expiry, even
+/// through a presented file. In the heph crate,
 /// `auth_explain_json_has_refresh_and_expiry` and
-/// `the_explain_refresh_lines_render_unchanged`.
+/// `the_explain_refresh_lines_render_unchanged` test the text and the JSON that
+/// explain prints for it.
 #[tokio::test]
 async fn an_id_token_without_exp_is_a_snapshot_and_says_so() -> anyhow::Result<()> {
     const TOKEN: &str = "an-opaque-token-not-a-jwt";
@@ -1406,10 +1392,10 @@ async fn an_id_token_without_exp_is_a_snapshot_and_says_so() -> anyhow::Result<(
     Ok(())
 }
 
-/// R-D11 with refresh-ahead: the web identity token file a long run reads is
-/// rewritten with a newer id_token before the first one's `exp`. The
-/// endpoint mints a JWT living 90s, numbered, per request; the target waits
-/// for the file to change, bounded, and writes both tokens out.
+/// During a long run, heph rewrites the web identity token file with a newer
+/// id_token before the `exp` of the first one. The endpoint mints a numbered JWT
+/// that lives 90s for each request. The target waits for the file to change, up
+/// to a limit, and writes both tokens out.
 #[tokio::test]
 async fn id_token_with_exp_refreshes_the_web_identity_file() -> anyhow::Result<()> {
     let _job_env = ACTIONS_JOB.lock().await;
@@ -1450,7 +1436,7 @@ async fn id_token_with_exp_refreshes_the_web_identity_file() -> anyhow::Result<(
     Ok(())
 }
 
-/// A workspace with the auth bundle and `bash`, and no `gh` plugin:
+/// A workspace with the `auth` plugin and `bash`, and no `gh` plugin:
 /// `common::Workspace` configures `gh`.
 fn workspace_without_gh() -> anyhow::Result<htestkit::Workspace> {
     htestkit::WorkspaceBuilder::new()?
@@ -1461,10 +1447,10 @@ fn workspace_without_gh() -> anyhow::Result<htestkit::Workspace> {
         .build()
 }
 
-/// G8: `gh.actions` is an identity-token provider the `gh` plugin
-/// declares. Without the plugin, `heph.auth.oidc("gh.actions")` fails at
-/// BUILD evaluation listing the providers there are and where the plugins
-/// are listed, rather than at acquire time in CI.
+/// The `gh` plugin declares `gh.actions`, a provider of identity tokens. Without
+/// the plugin, `heph.auth.oidc("gh.actions")` fails when the BUILD file
+/// evaluates, not when CI acquires the token. The error lists the registered
+/// providers and says where the plugins are listed.
 #[tokio::test]
 async fn a_github_actions_oidc_without_the_gh_plugin_is_refused_naming_it() -> anyhow::Result<()> {
     let ws = workspace_without_gh()?;
@@ -1529,10 +1515,11 @@ async fn presented_under(when: &str) -> anyhow::Result<String> {
     Ok(common::artifact_string(&*ws.run("//app:a").await?))
 }
 
-/// G8: `ci:gh.actions` asks the detector the `gh` plugin registers,
-/// `GITHUB_ACTIONS=true` (ASCII case folded); anything else falls through
-/// to the next source. The detector is named as every plugin component is,
-/// so the bare local name is no detector, and its refusal lists `gh.actions`.
+/// `ci:gh.actions` asks the detector that the `gh` plugin registers. It holds for
+/// `GITHUB_ACTIONS=true`, in any ASCII case. For any other value the chain goes on
+/// to the next source. A detector has its plugin's name in front, as every plugin
+/// component has, so the local name alone is refused. The error lists
+/// `gh.actions`.
 #[tokio::test]
 async fn ci_gh_actions_asks_the_gh_plugins_detector() -> anyhow::Result<()> {
     let _ci = CI_JOB.lock().await;
@@ -1568,10 +1555,10 @@ async fn ci_gh_actions_asks_the_gh_plugins_detector() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// G8: with no plugin registering it, `ci:gh.actions` is refused when a
-/// consumer's def resolves the credential, before anything is probed, naming
-/// the detectors there are and where the plugins are listed — not skipped
-/// quietly in CI.
+/// When no plugin registers its detector, `ci:gh.actions` is refused, not silently
+/// skipped in CI. The refusal comes when a consumer's def resolves the
+/// credential, before any probe. It lists the registered detectors and says where
+/// the plugins are listed.
 #[tokio::test]
 async fn ci_gh_actions_without_the_gh_plugin_is_refused_at_parse() -> anyhow::Result<()> {
     let _fallback = EnvVar::set("HEPH_E2E_CI_UNREGISTERED", "x");
@@ -1588,7 +1575,7 @@ async fn ci_gh_actions_without_the_gh_plugin_is_refused_at_parse() -> anyhow::Re
         r#"target(name = "a", driver = "bash", run = "true", out = [], cache = False,
        credentials = ["//auth:t"])"#,
     );
-    // The consumer's def resolves its credentials: nothing is probed yet.
+    // The consumer's def resolves its credentials and probes nothing.
     let addr = heph::htaddr::parse_addr("//app:a")?;
     let err = expect_err(
         ws.engine
@@ -1607,8 +1594,8 @@ async fn ci_gh_actions_without_the_gh_plugin_is_refused_at_parse() -> anyhow::Re
     Ok(())
 }
 
-/// G8: plain `ci` is the conventional `CI` — set, non-empty and not `false`
-/// in any case — or any registered detector.
+/// Plain `ci` holds when the conventional variable `CI` is set, not empty and not
+/// `false` in any case, or when any registered detector holds.
 #[tokio::test]
 async fn plain_ci_follows_the_conventional_variable_or_a_detector() -> anyhow::Result<()> {
     let _ci = CI_JOB.lock().await;
@@ -1641,10 +1628,10 @@ async fn plain_ci_follows_the_conventional_variable_or_a_detector() -> anyhow::R
     Ok(())
 }
 
-/// I0, I7: `heph.gh.cli_token` runs `gh auth token` from its tool and yields a
-/// bearer with no expiry, so the token reaches the consumer and is never
-/// written under `<home>/auth`. The fake `gh` builds the token at run time,
-/// so the staged script itself does not hold it.
+/// `heph.gh.cli_token` runs `gh auth token` from its tool and yields a bearer with
+/// no expiry. The token reaches the consumer and is never written under
+/// `<home>/auth`. The fake `gh` builds the token at run time, so the staged script
+/// itself does not hold it.
 #[tokio::test]
 async fn gh_cli_token_has_no_expiry_and_stays_off_disk() -> anyhow::Result<()> {
     const BIN: &str = "heph-e2e-fake-gh";
@@ -1743,7 +1730,7 @@ async fn gcp_access_token_passes_the_hosts_gcloud_config_by_default() -> anyhow:
 }
 
 /// The default `pass_env` also hands gcloud the host's
-/// `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`, the credentials file
+/// `CLOUDSDK_AUTH_CREDENTIAL_FILE_OVERRIDE`. It names the credentials file that
 /// `google-github-actions/auth` writes, so CI needs no `gcloud auth login
 /// --cred-file` step before heph runs.
 #[tokio::test]
@@ -1785,8 +1772,8 @@ async fn gcp_access_token_with_an_empty_pass_env_passes_nothing() -> anyhow::Res
 // The helper presentations
 // ---------------------------------------------------------------------------
 
-/// Read a file the credential presented, from inside the target, by copying it
-/// to an output. The sandbox is gone by the time a test could look.
+/// A target that copies a file the credential presented to an output. A test
+/// cannot read the file itself, because the sandbox is gone after the run.
 fn cat_target(var: &str) -> String {
     format!(
         r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
@@ -1818,9 +1805,10 @@ async fn the_aws_helper_writes_a_config_naming_the_callback() -> anyhow::Result<
     Ok(())
 }
 
-/// A target's one AWS credential is its default too, though it names a
-/// profile: a tool that names none (`aws ecr get-login-password`, a
-/// kubeconfig's `aws eks get-token`) reaches it with no `default = True`.
+/// When a target has one AWS credential, that credential is also the default
+/// profile, even if it names a profile. A tool that names none (`aws ecr
+/// get-login-password`, a kubeconfig's `aws eks get-token`) then reaches it with
+/// no `default = True`.
 #[tokio::test]
 async fn one_aws_credential_is_the_default_profile() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1854,10 +1842,10 @@ async fn one_aws_credential_is_the_default_profile() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Two AWS accounts on one target: each credential is a profile in the one
-/// config the target sees. Both used to set `AWS_CONFIG_FILE`, and the run was
-/// refused. The CI half is a web identity in that same file, so a target using
-/// two accounts works under OIDC too, not only on a laptop.
+/// Two AWS accounts on one target: each credential is a profile in the one config
+/// file that the target sees. With a file each, both would set `AWS_CONFIG_FILE`
+/// and the run would be refused. A web identity is a profile in the same file, so
+/// a target with two accounts works under OIDC in CI too.
 #[tokio::test]
 async fn two_aws_credentials_are_two_profiles_in_one_config() -> anyhow::Result<()> {
     let _guard2 = EnvVar::set("HEPH_E2E_AWS_JWT", "jwt-material");
@@ -1962,8 +1950,8 @@ target(name = "b", driver = "auth.credential",
 
 /// `heph.azure.workload` is Azure's federated credential: the token as a
 /// `0600` file named by `AZURE_FEDERATED_TOKEN_FILE`, with the client and
-/// tenant ids the author passed, verbatim, beside it. The azure plugin's
-/// function, called through the stable ABI as its cdylib hands it over.
+/// tenant ids the author passed, verbatim, beside it. The test calls the azure
+/// plugin's function over the plugin protocol, as a loaded library's is called.
 #[tokio::test]
 async fn azure_workload_presents_token_file_and_ids() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -1993,8 +1981,8 @@ target(name = "t", driver = "auth.credential",
 }
 
 /// An `exec` source's `env` reaches its command, with `${workspace}` as the
-/// workspace root: a repository can commit the AWS config its credential
-/// command reads, instead of every user writing one into `~/.aws`.
+/// workspace root. So a repository can commit the AWS config that its credential
+/// command reads, and no user has to write one into `~/.aws`.
 #[tokio::test]
 async fn an_exec_source_env_reaches_its_command_with_the_workspace_root() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2025,10 +2013,10 @@ target(name = "t", driver = "auth.credential",
     Ok(())
 }
 
-/// An `exec` source's `env` and a credential presented to its command both
-/// setting one variable is refused, as two credentials on a target are: the
-/// `aws` helper presents `AWS_CONFIG_FILE`, and the source already points it
-/// elsewhere.
+/// If an `exec` source's `env` and a credential presented to its command set the
+/// same variable, the source is refused, as two such credentials on a target are.
+/// Here the `aws` helper presents `AWS_CONFIG_FILE`, and the source already points
+/// it at another file.
 #[tokio::test]
 async fn an_exec_source_env_colliding_with_a_credential_it_names_is_refused() -> anyhow::Result<()>
 {
@@ -2063,8 +2051,8 @@ target(name = "t", driver = "auth.credential",
 }
 
 /// The GCP helper writes an `external_account` document whose
-/// `credential_source.executable` names the callback — and sets the opt-in
-/// without which no Google SDK will run an executable credential source at all.
+/// `credential_source.executable` names the callback. It also sets the opt-in
+/// variable without which no Google SDK runs an executable credential source.
 #[tokio::test]
 async fn the_gcp_helper_writes_an_executable_sourced_external_account() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2102,10 +2090,10 @@ async fn the_gcp_helper_writes_an_executable_sourced_external_account() -> anyho
     Ok(())
 }
 
-/// The Docker helper writes a `credHelpers` config, a per-credential
-/// `docker-credential-heph-<id>` shim, and puts the shim's directory on `PATH` —
-/// which is the only presentation that touches `PATH`, because Docker resolves a
-/// helper by executable name.
+/// The Docker helper writes a `credHelpers` config and a
+/// `docker-credential-heph-<id>` shim for each credential, and puts the shim's
+/// directory on `PATH`. No other presentation changes `PATH`. This one does
+/// because Docker finds a helper by the name of its executable.
 #[tokio::test]
 async fn the_docker_helper_writes_a_shim_and_puts_it_on_path() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2137,10 +2125,10 @@ async fn the_docker_helper_writes_a_shim_and_puts_it_on_path() -> anyhow::Result
     Ok(())
 }
 
-/// Two credentials presented through `oci.docker` for different registries
-/// reach a `docker`-shaped consumer as one `DOCKER_CONFIG`, whose
-/// `credHelpers` names both registries: Docker reads one config, which holds
-/// any number of them (pull from GHCR, push to ECR).
+/// Two credentials presented through `oci.docker` for different registries reach
+/// the consumer as one `DOCKER_CONFIG`, whose `credHelpers` names both. Docker
+/// reads one config, which can hold any number of registries (for example, to pull
+/// from GHCR and push to ECR).
 #[tokio::test]
 async fn two_docker_credentials_for_two_registries_share_one_config() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2183,9 +2171,9 @@ target(name = "ecr", driver = "auth.credential",
     Ok(())
 }
 
-/// One registry presented by two credentials is a real conflict: Docker asks
-/// one helper for it, and which identity answers is not the target's to
-/// guess. The refusal names both credentials and the registry.
+/// Two credentials that present the same registry are refused: Docker asks one
+/// helper for a registry, and nothing says which of the two identities must
+/// answer. The error names both credentials and the registry.
 #[tokio::test]
 async fn two_docker_credentials_for_one_registry_are_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2259,12 +2247,12 @@ async fn wait_for(path: &std::path::Path) -> anyhow::Result<String> {
     }
 }
 
-/// A bearer token presented with `username` answers the docker helper as
-/// basic auth under that name: what Docker (and the registry) gets for
-/// `registry.example`. In-process the shim cannot run (it calls back into
-/// the current exe, this test binary), so the consumer publishes its shim and
-/// waits, and the test asks the run's socket as `heph __auth-helper
-/// oci.docker` would.
+/// A bearer token presented with `username` reaches Docker, and so the registry,
+/// as basic auth under that name.
+///
+/// The shim calls the current executable, which here is this test binary, so it
+/// cannot run in process. Instead the consumer publishes its shim and waits, and
+/// the test asks the socket of the run as `heph __auth-helper oci.docker` does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_bearer_token_answers_docker_under_the_configured_username() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2327,9 +2315,8 @@ i=0; while [ ! -e '{go}' ] && [ "$i" -lt 600 ]; do sleep 0.1; i=$((i+1)); done""
     Ok(())
 }
 
-/// The same bearer token without `username` is refused before anything
-/// runs: the declaration accepts only basic material then, and the refusal
-/// says what to set.
+/// The same bearer token without `username` is refused before anything runs. The
+/// declaration then accepts only basic material, and the error says what to set.
 #[tokio::test]
 async fn a_bearer_token_to_docker_without_a_username_is_refused_before_the_run()
 -> anyhow::Result<()> {
@@ -2373,8 +2360,8 @@ async fn a_bearer_token_to_docker_without_a_username_is_refused_before_the_run()
     Ok(())
 }
 
-/// The git helper is injected entirely through `GIT_CONFIG_*`, so no gitconfig is
-/// written and the developer's own is never touched.
+/// The git helper is set only through `GIT_CONFIG_*`, so heph writes no gitconfig
+/// and never changes the developer's own.
 #[tokio::test]
 async fn the_git_helper_is_environment_only() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2409,8 +2396,8 @@ async fn the_git_helper_is_environment_only() -> anyhow::Result<()> {
 
 /// Two credentials presented through `gh.git` for two hosts (github.com and a
 /// GitHub Enterprise host) reach one consumer as one indexed `GIT_CONFIG_*`
-/// set: git reads one count, so the hosts are merged, in host order, each
-/// pointing at its own credential's helper.
+/// set. git reads one count, so the hosts are merged, in host order. Each host
+/// points at the helper of its own credential.
 #[tokio::test]
 async fn two_git_credentials_for_two_hosts_share_one_git_config() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2451,9 +2438,9 @@ target(name = "ghe", driver = "auth.credential",
     Ok(())
 }
 
-/// One host presented by two credentials is a real conflict: git asks one
-/// helper per host, and which identity answers is not the target's to guess.
-/// The refusal names both credentials and the host.
+/// Two credentials that present the same host are refused: git asks one helper
+/// for a host, and nothing says which of the two identities must answer. The
+/// error names both credentials and the host.
 #[tokio::test]
 async fn two_git_credentials_for_one_host_are_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2485,8 +2472,9 @@ target(name = "dev", driver = "auth.credential",
     Ok(())
 }
 
-/// The `k8s.kubernetes` presenter writes no document of its own: the author templates the
-/// kubeconfig and places the callback with `${helper:command}` / `${helper:args}`.
+/// The `k8s.kubernetes` presenter writes no document of its own. The author writes
+/// a template of the kubeconfig and places the callback with `${helper:command}`
+/// and `${helper:args}`.
 #[tokio::test]
 async fn the_kubernetes_helper_places_the_callback_in_the_authors_document() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2507,11 +2495,11 @@ async fn the_kubernetes_helper_places_the_callback_in_the_authors_document() -> 
     Ok(())
 }
 
-/// Two credentials presented through `heph.k8s.exec_credential` (two
-/// clusters' users) reach one consumer as one users-only kubeconfig in the
-/// presenter's own subdirectory, holding both users, each `exec` calling back
-/// for its own credential, and one `KUBECONFIG` naming it: what a target
-/// lists the clusters' file after (`KUBECONFIG=$KUBECONFIG:clusters.yaml`).
+/// Two credentials presented through `heph.k8s.exec_credential` (the users of two
+/// clusters) reach one consumer as one kubeconfig, in the presenter's own
+/// subdirectory. It holds only the two users, and the `exec` of each asks heph for
+/// its own credential. `KUBECONFIG` names the file, so a target adds its clusters
+/// with `KUBECONFIG=$KUBECONFIG:clusters.yaml`.
 #[tokio::test]
 async fn two_kubernetes_credentials_share_one_kubeconfig() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2572,10 +2560,10 @@ target(name = "prod", driver = "auth.credential",
     Ok(())
 }
 
-/// One kubeconfig user presented by two credentials is a real conflict:
-/// kubectl takes the first definition of a name, and which identity answers
-/// is not the target's to guess. The refusal names both credentials and the
-/// user, before anything is acquired.
+/// Two credentials that present the same kubeconfig user are refused: kubectl
+/// takes the first definition of a name, and nothing says which of the two
+/// identities must answer. The error comes before anything is acquired, and names
+/// both credentials and the user.
 #[tokio::test]
 async fn two_kubernetes_credentials_for_one_user_are_refused() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2608,8 +2596,7 @@ target(name = "dev", driver = "auth.credential",
 }
 
 /// A credential whose material has no expiry and no `ttl` is never written to
-/// disk: a long-lived API token under `<home>/auth/` is a durable secret at rest
-/// that nothing will ever clean up.
+/// disk. Nothing would ever delete a long-lived API token from `<home>/auth/`.
 #[tokio::test]
 async fn material_with_no_expiry_is_never_left_at_rest() -> anyhow::Result<()> {
     let _guard = EnvVar::set("HEPH_E2E_UNBOUNDED", "no-expiry-token");
@@ -2643,9 +2630,9 @@ async fn material_with_no_expiry_is_never_left_at_rest() -> anyhow::Result<()> {
 }
 
 /// A target used as a credential source must be `cache = False`: its outputs are
-/// material, and a cacheable target's outputs are written to the local cache and
-/// pushed to the shared remote automatically. Enforced at resolution rather than
-/// documented.
+/// material, and heph writes the outputs of a cacheable target to the local cache
+/// and pushes them to the shared remote. The resolution of the credential checks
+/// this.
 #[tokio::test]
 async fn a_cacheable_producer_is_refused_as_a_credential_source() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2673,9 +2660,8 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:fetch"],
     Ok(())
 }
 
-/// A source can be a target, and everything about how and where it runs is the
-/// exec driver's existing surface. Its `credential` output group is read as JSON
-/// into fields — one convention, not configuration.
+/// A source can be a target, which runs as any other target does. heph reads its
+/// `credential` output group as JSON into fields. The name of the group is fixed.
 #[tokio::test]
 async fn a_target_source_yields_its_credential_group_as_fields() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2701,9 +2687,9 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:fetch"],
     Ok(())
 }
 
-/// A credential naming another credential is a delegation: take that one's
-/// material, apply this one's presentation. No syntax of its own — the driver of
-/// the referenced target decides.
+/// A credential whose source is another credential is a delegation: it takes the
+/// material of that one and applies its own presentation. It has no syntax of its
+/// own, because the driver of the referenced target decides.
 #[tokio::test]
 async fn a_credential_can_delegate_to_another() -> anyhow::Result<()> {
     let _guard = EnvVar::set("HEPH_E2E_ROOT_TOKEN", "root-material");
@@ -2724,8 +2710,8 @@ target(name = "derived", driver = "auth.credential", sources = ["//auth:root"],
        credentials = ["//auth:derived"],
        run = ["printf '%s|%s' \"$DERIVED\" \"${ROOT:-unset}\" > o.txt"])"#,
     );
-    // The consumer gets the *derived* presentation and only that: delegation
-    // takes the material, not the parent's variable names.
+    // The consumer gets only the presentation of the delegating credential. A
+    // delegation takes the material, not the parent's variable names.
     assert_eq!(
         common::artifact_string(&*ws.run("//app:a").await?),
         "root-material|unset"
@@ -2733,10 +2719,9 @@ target(name = "derived", driver = "auth.credential", sources = ["//auth:root"],
     Ok(())
 }
 
-/// A source that shells out to a secret manager has to authenticate to the secret
-/// manager. That is not a second, private notion of "how the credential tool logs
-/// in" — it is the same presentation machinery, with the acquire subprocess as
-/// just another consumer.
+/// A source that runs the command of a secret manager has to authenticate to that
+/// secret manager. It names credentials as a target does, and heph presents them
+/// to the command in the same way.
 #[tokio::test]
 async fn a_source_can_declare_its_own_credentials() -> anyhow::Result<()> {
     let _guard = EnvVar::set("HEPH_E2E_VAULT_TOKEN", "vault-login");
@@ -2835,10 +2820,10 @@ async fn first_source_key(
     ))
 }
 
-/// A credential a source names is fetched once, under the chain it was first
-/// fetched with. Presenting it to the source's command reuses that fetch:
-/// re-acquiring it under the chain that already holds its own key ran its
-/// command a second time and filed a second entry nothing reads.
+/// A credential that a source names is fetched once, under the chain of its first
+/// fetch, and presenting it to the source's command reuses that fetch. A second
+/// fetch, under the chain that already holds its own key, would run its command
+/// again and file a second entry that nothing reads.
 #[tokio::test]
 async fn a_source_credential_is_fetched_once_under_its_first_fetch_key() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2879,10 +2864,9 @@ target(name = "a", driver = "auth.credential",
     Ok(())
 }
 
-/// With two credentials on a source, the second is fetched under the first's
-/// key — the chain its first fetch used — and each is fetched once: the
-/// presentation finds each one under the chain that was current when it was
-/// acquired, not the chain holding every key.
+/// With two credentials on a source, the second is fetched under the first's key,
+/// and each is fetched once. The presentation looks each one up under the chain
+/// that it was acquired with, not under the chain that holds every key.
 #[tokio::test]
 async fn each_source_credential_is_fetched_once_under_the_keys_before_it() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -2955,16 +2939,17 @@ fn store_entries(ws: &Workspace) -> anyhow::Result<Vec<(String, String)>> {
     Ok(entries)
 }
 
-/// Every store entry is written under a key some later run reads: a second
-/// fetch of a source's credential along another chain (the chain that already
-/// holds that credential's own key, as presenting it to the source's command
-/// once did) would file an entry no later run asks for, holding live material
-/// until it lapsed. Across every way a credential is reached — named by a
-/// consumer, by a source's `credentials` (two of them, the second keyed under
-/// the first), and through a delegation — one run files one entry per
-/// credential, and each entry is read again: removed and the run repeated
-/// from the disk tier, exactly that credential's source runs again and files
-/// it under the same key, and nothing else is written.
+/// Every store entry is written under a key that a later run reads. If a source's
+/// credential were fetched again under another chain (one that already holds its
+/// own key), that would file an entry no later run asks for, which holds live
+/// material until it lapses.
+///
+/// The test reaches a credential in each possible way: named by a consumer, by a
+/// source's `credentials` (two of them, the second keyed under the first), and
+/// through a delegation. One run files one entry for each credential. Then the
+/// test removes one entry at a time and repeats the run from the disk tier. Only
+/// that credential's source runs again, it files the entry under the same key, and
+/// nothing else is written.
 #[tokio::test]
 async fn every_store_entry_is_one_a_later_run_reads() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3050,14 +3035,13 @@ target(name = "d", driver = "auth.credential", sources = ["//auth:a"],
     Ok(())
 }
 
-/// One acquisition serves every **concurrent** consumer. This is a
-/// single-flighting property, not a memoization one — running the consumers one
-/// after another would prove only that the second read a cache the first filled,
-/// which is the easy half.
+/// One acquisition serves every **concurrent** consumer. If the consumers ran one
+/// after another, the test would prove only that the second reads what the first
+/// cached.
 ///
-/// T20. The command waits on a gate until all five consumers, each in its
-/// own request, wait on its flight: each request walks once, the command
-/// runs once, and no flight is left behind.
+/// So the command waits on a gate until all five consumers, each in its own
+/// request, wait on its flight. Each request walks once, the command runs once,
+/// and no flight is left behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_acquisition_serves_every_concurrent_consumer() -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(8)?;
@@ -3087,12 +3071,11 @@ async fn one_acquisition_serves_every_concurrent_consumer() -> anyhow::Result<()
     .await
 }
 
-/// Material that has lapsed is re-acquired rather than handed on.
+/// Material that has lapsed is acquired again, not handed on.
 ///
-/// This is the whole reason the process cache is not the engine's `Memoizer`: a
-/// memoized cell is computed once and kept forever, so a long build with a
-/// short-lived token would hand a target starting later material that expired
-/// before it did.
+/// This is why the process cache is not the engine's `Memoizer`, which computes a
+/// cell once and keeps it. In a long build with a short-lived token, it would hand
+/// expired material to a target that starts late.
 #[tokio::test]
 async fn lapsed_material_is_re_acquired_rather_than_handed_on() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3128,10 +3111,10 @@ target(name = "second", driver = "bash", out = "o.txt", cache = False,
 /// and yields the token `v<n>`; the first writes its absolute expiry, in unix
 /// seconds, to `expiry`.
 ///
-/// Three seconds is whole seconds from `date`, so a lifetime of two to three:
-/// `usable_at`'s margin (`min(60s, lifetime/2)`) leaves the material usable
-/// for at least a second after it is acquired, and certainly lapsed once the
-/// wall clock reaches what `expiry` holds.
+/// `date` gives whole seconds, so an expiry three seconds ahead is a lifetime of
+/// two to three seconds. With the margin of `usable_at` (`min(60s, lifetime/2)`),
+/// the material stays usable for at least a second after it is acquired. It has
+/// certainly lapsed once the wall clock reaches what `expiry` holds.
 fn lapsing_once_credential(counter: &std::path::Path, expiry: &std::path::Path) -> String {
     format!(
         r#"
@@ -3170,8 +3153,8 @@ async fn wait_past_expiry(expiry: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A second `heph` process reuses the first's material rather than re-acquiring
-/// it — which is what "sign in once a day" actually means.
+/// A second `heph` process reuses the material of the first and does not acquire
+/// it again. Without this, a user would sign in for every command.
 #[tokio::test]
 async fn a_second_process_reuses_the_disk_tier() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3196,9 +3179,9 @@ target(name = "t", driver = "auth.credential",
     );
     ws.run("//app:a").await?;
 
-    // A second engine over the same on-disk store: what the next `heph`
+    // A second engine over the same on-disk store is what the next `heph`
     // invocation sees. Its process tier starts empty, so a hit here can only
-    // have come from disk.
+    // come from the disk.
     let engine = ws.reopen()?;
     let addr = heph::htaddr::parse_addr("//app:a")?;
     Arc::clone(&engine)
@@ -3229,10 +3212,10 @@ fn store_files_holding(ws: &Workspace, needle: &str) -> Vec<std::path::PathBuf> 
         .collect()
 }
 
-/// `persist = False` keeps material in the acquiring process only: nothing
+/// `persist = False` keeps material only in the process that acquired it: nothing
 /// of it reaches the disk tier, the process reuses it, and the next process
-/// acquires it again. A default credential beside it is still written, so
-/// the store exists and the absence means something.
+/// acquires it again. A default credential beside it is still written. This proves
+/// that the store works, so the missing entry is not an accident.
 #[tokio::test]
 async fn a_persist_false_credential_stays_off_disk_and_each_process_acquires_it()
 -> anyhow::Result<()> {
@@ -3286,10 +3269,10 @@ target(name = "mem", driver = "auth.credential", persist = False,
     Ok(())
 }
 
-/// What is derived from a `persist = False` credential is not written
-/// either: a delegation to it, a producer whose closure uses it, and a
-/// source naming it in `credentials`, each persisted by default. The next
-/// process acquires each again, from the root's next token.
+/// What is derived from a `persist = False` credential is not written either,
+/// although each is persisted by default: a delegation to it, a producer whose
+/// closure uses it, and a source that names it in `credentials`. The next process
+/// acquires each again, from the root's next token.
 #[tokio::test]
 async fn what_is_derived_from_a_persist_false_credential_stays_off_disk() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3366,8 +3349,8 @@ target(name = "child", driver = "auth.credential",
     Ok(())
 }
 
-/// An entry written before the credential declared `persist = False` is not
-/// served after: the option is not in the key, so the store is not read.
+/// An entry written before the credential declared `persist = False` is not served
+/// after. The option is not in the key, so heph must not read the store at all.
 #[tokio::test]
 async fn persist_false_ignores_an_entry_written_before_it() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3415,9 +3398,9 @@ target(name = "child", driver = "auth.credential",
     )
 }
 
-/// A producer credential's entry written before it declared `persist =
-/// False` is not served after, as a command source's is not: its producer
-/// runs again, and the material is kept in memory only.
+/// The same holds when the source is a producer target and not a command: an entry
+/// written before the credential declared `persist = False` is not served after.
+/// The producer runs again, and the material is kept in memory only.
 #[tokio::test]
 async fn persist_false_on_a_producer_ignores_an_entry_written_before_it() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3463,12 +3446,15 @@ async fn what_is_derived_from_a_persist_false_producer_stays_off_disk() -> anyho
     Ok(())
 }
 
-/// Forgetting a credential (`heph auth logout <addr>`, `login --force`)
-/// drops what was derived under it too, in both tiers: a kubeconfig a
-/// producer target minted with `gcp`'s token, and a credential whose source
-/// consumed that kubeconfig, and a delegation to a delegation to `gcp`, are
-/// acquired again on their next use, from the new `gcp` token. A credential
-/// derived from nothing forgotten is kept.
+/// Forgetting a credential (`heph auth logout <addr>`, `login --force`) also drops
+/// what was derived from it, in both tiers. Three derived credentials are acquired
+/// again on their next use, from the new `gcp` token:
+///
+/// - a kubeconfig that a producer target minted with `gcp`'s token;
+/// - a credential whose source consumed that kubeconfig;
+/// - a delegation to a delegation to `gcp`.
+///
+/// A credential that is not derived from the forgotten one is kept.
 #[tokio::test]
 async fn forgetting_a_credential_drops_what_was_derived_under_it() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3543,10 +3529,10 @@ target(name = "alias2", driver = "auth.credential", sources = ["//auth:alias"],
     Ok(())
 }
 
-/// What a producer reads reaches its credential's key as well as what it
-/// says: editing the source file it reads (pointing it at another cluster)
-/// leaves its def hash as it was, and the next `heph` mints again rather
-/// than serving the other cluster's credential until it expires.
+/// The key of a producer's credential covers what the producer reads, not only its
+/// definition. An edit of the source file it reads (to name another cluster) does
+/// not change its def hash. Still, the next `heph` must mint again, and not serve
+/// the other cluster's credential until that expires.
 #[tokio::test]
 async fn editing_a_producers_source_file_mints_its_credential_again() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3565,13 +3551,13 @@ target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
         field_of(&acquire_on(&ws.engine, "//auth:kc").await?, "token"),
         "kc-prod"
     );
-    // Served from the store while nothing changed …
+    // Served from the store while nothing changed.
     let next = ws.reopen()?;
     assert_eq!(
         field_of(&acquire_on(&next, "//auth:kc").await?, "token"),
         "kc-prod"
     );
-    // … and minted again once the file it reads did.
+    // Minted again once the file it reads changed.
     ws.write_file("auth/cluster.txt", "staging");
     let next = ws.reopen()?;
     assert_eq!(
@@ -3582,9 +3568,9 @@ target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
     Ok(())
 }
 
-/// A `${read://}` value in a producer reaches its def hash only as the
-/// reference text; the value itself reaches the credential's key through the
-/// producer's inputs, so changing it mints again in the next `heph`.
+/// The value of a `${read://}` reference in a producer is not in its def hash. It
+/// reaches the credential's key through the producer's inputs, so when the value
+/// changes, the next `heph` mints again.
 #[tokio::test]
 async fn a_read_value_change_mints_a_producers_credential_again() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3618,9 +3604,9 @@ target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
     Ok(())
 }
 
-/// The credentials a producer's dependency closure uses: those of a dep's
-/// dep, of a tool, each once however many targets use it, sorted by address
-/// whatever order the producer declares its deps in.
+/// The credentials that a producer's dependency closure uses include those of a
+/// dep's dep and of a tool. Each is listed once, however many targets use it. They
+/// are sorted by address, whatever the order the producer declares its deps in.
 #[tokio::test]
 async fn a_producers_closure_reaches_deps_of_deps_and_tools_once_each() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3681,11 +3667,11 @@ target(name = "ba", driver = "bash", cache = False, deps = [":mid", ":also_z"],
     Ok(())
 }
 
-/// An uncached dep with inputs of its own does not key its producer's
-/// credential on its output: that need not be a function of its inputs, and
-/// keying on it would mint again in every process. Its definition and inputs
-/// are keyed instead, so a second process is served from the store, and
-/// editing what the dep reads mints again.
+/// When a producer has an uncached dep with inputs of its own, the credential's key
+/// does not hold the output of that dep. The output need not be a function of the
+/// dep's inputs, so with it in the key every process would mint again. The key
+/// holds the dep's definition and inputs instead: a second process is served from
+/// the store, and an edit of what the dep reads mints again.
 #[tokio::test]
 async fn an_uncached_dep_keys_its_producer_on_its_inputs_not_its_output() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3732,9 +3718,10 @@ target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
     Ok(())
 }
 
-/// A producer that names no credential itself, but depends on an uncached
-/// target that uses one and writes a token the producer embeds, is derived
-/// from that credential: forgetting it mints the producer's credential again.
+/// A producer can name no credential itself and still depend on an uncached target
+/// that uses one and writes a token which the producer embeds. The producer's
+/// credential is then derived from that credential, and forgetting that one mints
+/// the producer's again.
 #[tokio::test]
 async fn a_producer_is_derived_from_the_credentials_its_deps_use() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3778,14 +3765,18 @@ target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
     Ok(())
 }
 
-/// What a producer's credential is derived from is what its run held, not
-/// what a cell holds once the run ends: `j` is forgotten while the producer's
-/// dep runs, so the producer's run acquires it again, under its other source
-/// (another key, derived from `g2` rather than `g`), and forgotten again
-/// while the producer runs, so no cell holds it when the run ends. The
-/// credential is derived from `g2` all the same, so forgetting `g2` mints it
-/// again; and it is not written to disk under the key the first `j`
-/// computed, which a later run holding that `j` would be served it under.
+/// A producer's credential is derived from what the producer's run held, not from
+/// what a cell holds once the run ends.
+///
+/// - `j` is forgotten while the producer's dep runs. The producer's run then holds
+///   a `j` acquired from its other source: another key, derived from `g2` and not
+///   from `g`.
+/// - `j` is forgotten again while the producer runs, so no cell holds it when the
+///   run ends.
+///
+/// The credential is still derived from `g2`, so forgetting `g2` mints it again. It
+/// is not written to disk under the key computed from the first `j`, because a
+/// later run that holds the first `j` would be served it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_producer_is_derived_from_what_its_run_held() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3845,8 +3836,8 @@ target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
         ws.engine.forget_credential(&j)?;
         drop(first_source);
         // Another request acquires `j` again: j-g2, under another key, in
-        // the cell the producer's run reads. (`kc`'s own request would
-        // re-run the resolution its walk chose, under the same key.)
+        // the cell the producer's run reads. `kc`'s own request would run
+        // again the resolution that its walk chose, under the same key.
         assert_eq!(
             field_of(&acquire_on(&ws.engine, "//auth:j").await?, "token"),
             "j-g2"
@@ -3887,12 +3878,15 @@ target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
     Ok(())
 }
 
-/// A dep of the producer, not the producer, holds the other identity: `kc`'s
-/// key is computed from `j` = j-g, then `j` is forgotten and another request
-/// acquires it again before the dep runs, so the dep runs with j-g2, under
-/// another key, and the producer embeds what it wrote. The producer's own run
-/// held nothing, but `j`'s cell no longer holds the key `kc` was keyed on:
-/// not written to disk, where a later run holding j-g would be served it.
+/// Here a dep of the producer, not the producer, holds the other identity.
+///
+/// `kc`'s key is computed from `j` = j-g. Then `j` is forgotten, and another
+/// request acquires it again before the dep runs. So the dep runs with j-g2, under
+/// another key, and the producer embeds what the dep wrote.
+///
+/// The producer's own run held nothing, but `j`'s cell holds another key than the
+/// one in `kc`'s key. So `kc` is not written to disk, where a later run that holds
+/// j-g would be served it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dep_holding_another_identity_keeps_the_producers_credential_off_disk()
 -> anyhow::Result<()> {
@@ -3977,8 +3971,8 @@ target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
     Ok(())
 }
 
-/// A producer's non-`credential` output groups are material too, so the
-/// no-expiry-at-rest rule covers them.
+/// The other output groups of a producer are material too, so without an expiry
+/// they are not kept on disk either.
 #[tokio::test]
 async fn a_producers_files_are_not_left_at_rest_without_an_expiry() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -3997,13 +3991,13 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:mint"],
         r#"target(name = "a", driver = "bash", out = "o.txt", cache = False,
        credentials = ["//auth:t"], run = ["cat \"$KUBECONFIG\" > o.txt"])"#,
     );
-    // The material still reaches the target …
+    // The material still reaches the target.
     assert_eq!(
         common::artifact_string(&*ws.run("//app:a").await?),
         "token: unbounded-producer-secret"
     );
-    // … and the only copy at rest is the per-process staging directory, which
-    // the next `heph` sweeps. Nothing sits in the durable half of the store.
+    // The only copy on disk is in the staging directory of the process, which
+    // the next `heph` sweeps. The part of the store that lasts holds nothing.
     let auth = ws.engine.home.join("auth");
     let live = auth.join("files").join("live");
     let mut staged = 0usize;
@@ -4023,9 +4017,8 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:mint"],
     Ok(())
 }
 
-/// The same producer with a `ttl` **is** kept: a declared lifetime is what makes
-/// material cacheable at all, and is the difference between the two halves of the
-/// store.
+/// The files of the same producer with a `ttl` **are** kept: heph stores material
+/// for later runs only when it has a lifetime.
 #[tokio::test]
 async fn a_producers_files_are_kept_once_a_ttl_gives_them_a_lifetime() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -4062,9 +4055,9 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:mint"],
     Ok(())
 }
 
-/// One acquisition serves every consumer in a run. An `exec` source shelling out
-/// to a vendor CLI costs the better part of a second, and two hundred consumers
-/// must not pay it two hundred times.
+/// One acquisition serves every consumer in a run. An `exec` source that runs a
+/// vendor CLI can take most of a second, and two hundred consumers must not pay
+/// that two hundred times.
 #[tokio::test]
 async fn one_acquisition_serves_every_consumer() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -4110,9 +4103,8 @@ target(name = "t", driver = "auth.credential",
     Ok(())
 }
 
-/// A cache hit acquires nothing. That placement is what makes the "zero cost on a
-/// hit" claim structural rather than aspirational: a fully cached build never
-/// reaches the acquisition step at all.
+/// A cache hit acquires nothing, so a credential costs nothing in a fully cached
+/// build.
 #[tokio::test]
 async fn a_cache_hit_acquires_nothing() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -4130,7 +4122,7 @@ target(name = "t", driver = "auth.credential",
             c = counter.display()
         ),
     );
-    // Cacheable, deliberately: the output does not depend on the identity.
+    // Cacheable, because the output does not depend on the identity.
     ws.write_build_file(
         "app",
         r#"target(name = "a", driver = "bash", out = "o.txt",
@@ -4165,9 +4157,9 @@ target(name = "t", driver = "auth.credential",
 // A producer runs nested inside its consumer's run
 // ---------------------------------------------------------------------------
 
-/// Bound on a run whose failure mode is a hang: a nested producer waiting on a
-/// pool its consumer holds parks forever, and that must fail the test rather
-/// than the CI job.
+/// The limit of a run that hangs when it fails: a nested producer that waits on a
+/// pool its consumer holds waits forever. That must fail the test, not the CI
+/// job.
 const NESTED_DEADLINE: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// A producer target behind a credential, and a sandboxed consumer of it.
@@ -4249,9 +4241,9 @@ async fn a_credential_producer_runs_with_the_pool_exhausted() -> anyhow::Result<
     Ok(())
 }
 
-/// The producer's own uncached dep needs a `sandbox` slot too. Were the
-/// producer run inside its consumer's run, that dep would wait for the one
-/// slot the consumer holds, forever.
+/// The producer's own uncached dep needs a `sandbox` slot too. If the producer ran
+/// inside its consumer's run, that dep would wait forever for the one slot, which
+/// the consumer holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_credential_producer_with_an_uncached_dep_runs_with_one_sandbox_slot()
 -> anyhow::Result<()> {
@@ -4281,13 +4273,13 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:fetch"],
 }
 
 /// A plain run of the producer beside a consumer of its credential, with one
-/// `sandbox` slot. The plain run holds the producer's build lock while it
-/// waits for the slot; a consumer acquiring its credential while holding that
-/// slot would wait for the producer's build lock, and neither would move.
+/// `sandbox` slot. The plain run holds the producer's build lock while it waits
+/// for the slot. If the consumer held that slot while it acquired its credential,
+/// it would wait for the producer's build lock, and neither would move.
 ///
-/// The interleaving is forced: the consumer's first credential is an `exec`
-/// source parked on a gate, the plain run starts while it is parked, and the
-/// gate opens only once the plain run is queued for admission (or done).
+/// The test forces this order: the consumer's first credential is an `exec` source
+/// that waits on a gate, and the plain run starts during that wait. The gate opens
+/// only once the plain run is queued for admission (or done).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_plain_run_of_the_producer_beside_its_consumer_runs_with_one_sandbox_slot()
 -> anyhow::Result<()> {
@@ -4316,8 +4308,8 @@ target(name = "g", driver = "auth.credential",
        credentials = ["//gate:g", "//auth:t"], run = ["printf '%s%s' \"$G\" \"$T\" > o.txt"])"#,
     );
 
-    // Each run on a task of its own, so a run that parks its task cannot
-    // stall the gate opener or the deadline.
+    // Each run is on a task of its own, so a run that blocks its task cannot
+    // stall the code that opens the gate, or the deadline.
     let ws = Arc::new(ws);
     let consumer = tokio::spawn({
         let ws = Arc::clone(&ws);
@@ -4360,7 +4352,7 @@ target(name = "g", driver = "auth.credential",
     Ok(())
 }
 
-/// A target-sourced credential at `-j 1`: the producer is admitted to the
+/// A credential whose source is a target works at `-j 1`: the producer takes the
 /// only cpu and gives it back before its consumer asks for it.
 #[tokio::test]
 async fn a_target_sourced_credential_runs_at_j1() -> anyhow::Result<()> {
@@ -4378,15 +4370,15 @@ async fn a_target_sourced_credential_runs_at_j1() -> anyhow::Result<()> {
 // Material that lapses while the run waits for admission
 // ---------------------------------------------------------------------------
 
-/// Material that lapses while its consumer is queued for the only `sandbox`
-/// slot is acquired again once the run is admitted, rather than handed on.
+/// Material that lapses while its consumer is queued for the only `sandbox` slot is
+/// acquired again once the run is admitted, not handed on.
 ///
-/// `//app:hold` takes the slot and parks on a gate. The consumer acquires its
-/// credential (the first acquisition, which lapses three seconds later) and
-/// queues behind it. The gate opens only once the wall clock is past that
-/// expiry, so the consumer is admitted holding lapsed material, refreshes it
-/// in place (an exec source re-runs from its kept resolution, keeping the
-/// slot: D-W17), and runs with `v2`.
+/// `//app:hold` takes the slot and waits on a gate. The consumer acquires its
+/// credential (the first acquisition, which lapses three seconds later) and queues
+/// behind it. The gate opens only once the wall clock is past that expiry, so the
+/// consumer is admitted with lapsed material. It refreshes the material without
+/// giving back the slot, because an `exec` source runs again from its kept
+/// resolution. Then it runs with `v2`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn material_that_lapses_while_queued_is_acquired_again() -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(1)?;
@@ -4424,7 +4416,7 @@ target(name = "c", driver = "bash", out = "o.txt", cache = False,
             let ws = Arc::clone(&ws);
             async move { ws.run("//app:c").await }
         });
-        // Queued means admitted to nothing yet, with the credential held.
+        // A queued consumer holds its credential and no pool.
         while queued(&ws) == 0 {
             anyhow::ensure!(
                 !consumer.is_finished(),
@@ -4457,12 +4449,12 @@ target(name = "c", driver = "bash", out = "o.txt", cache = False,
     Ok(())
 }
 
-/// The same, one level down: the material that lapses is a credential of a
-/// producer target, which a credential source builds for its consumer. The
-/// producer queues for the only `sandbox` slot behind `//app:hold`, its
-/// material lapses there, and it is acquired again from its source (fresh
-/// each run) rather than handed the lapsed material a second time; the
-/// producer runs with `v2` and so does its consumer.
+/// The same, one level down: the material that lapses is a credential of a producer
+/// target, which a credential source builds for its consumer. The producer queues
+/// for the only `sandbox` slot behind `//app:hold`, and its material lapses there.
+/// The material is acquired again from its source, which gives fresh material each
+/// run, so the lapsed material is not handed over a second time. The producer runs
+/// with `v2`, and so does its consumer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn material_of_a_producer_that_lapses_while_it_is_queued_is_acquired_again()
 -> anyhow::Result<()> {
@@ -4513,8 +4505,9 @@ target(name = "c", driver = "bash", out = "o.txt", cache = False,
             let ws = Arc::clone(&ws);
             async move { ws.run("//app:c").await }
         });
-        // The producer queued behind the holder, its credential held: the
-        // consumer queues for nothing before its own material is in hand.
+        // The queued run is the producer, behind the holder, and it has its
+        // credential: the consumer queues for nothing before it has its own
+        // material.
         while queued(&ws) == 0 {
             anyhow::ensure!(
                 !consumer.is_finished(),
@@ -4548,10 +4541,10 @@ target(name = "c", driver = "bash", out = "o.txt", cache = False,
     Ok(())
 }
 
-/// A producer whose own credential's source hands back lapsed material fails
-/// its consumer's acquisition saying so, with each address once: the frame
-/// naming the producer is the consumer's acquisition's, and nothing under it
-/// names the producer again.
+/// When the source of a producer's own credential returns lapsed material, the
+/// consumer's acquisition fails and says so. The error names each address once:
+/// the consumer's acquisition adds the line that names the producer, and nothing
+/// under it names the producer again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_producer_handed_lapsed_material_fails_its_consumer_naming_each_address_once()
 -> anyhow::Result<()> {
@@ -4599,11 +4592,10 @@ target(name = "kube", driver = "auth.credential", sources = ["//auth:fetch"],
     Ok(())
 }
 
-/// The reported shape: a producer (a kubeconfig target) whose own credential's
-/// source (a gcloud login) hands back expired material. When that source
-/// declares a sign-in, the failure offers `heph auth login` for the lapsed
-/// credential, the command that renews its session; when it declares none,
-/// it offers no command.
+/// The source of a producer's own credential returns expired material, as when a
+/// kubeconfig target uses a gcloud login. When that source declares a sign-in, the
+/// failure offers `heph auth login` for the lapsed credential, which renews its
+/// session. When it declares none, the failure offers no command.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lapse_whose_source_signs_in_offers_heph_auth_login() -> anyhow::Result<()> {
     let command = "run `heph auth login //auth:t`";
@@ -4661,8 +4653,8 @@ target(name = "kube", driver = "auth.credential", sources = ["//auth:fetch"],
             offered,
             "login {login:?}: {hints:?}"
         );
-        // Offered, the command comes first and the advice after it says
-        // why; not offered, the lapse's whole advice.
+        // When the command is offered, it comes first, and the advice after it
+        // says why. When it is not, the hint is the whole advice of the lapse.
         let advice = hints.iter().position(|h| {
             h.contains(if offered {
                 "that renews the source's session"
@@ -4681,14 +4673,14 @@ target(name = "kube", driver = "auth.credential", sources = ["//auth:fetch"],
     Ok(())
 }
 
-/// Material its source hands back already lapsed fails the run after one
-/// acquisition, typed, naming the credential and the source (acquiring again
-/// hands back the same), and gives back every pool.
+/// When a source returns material that has already lapsed, the run fails after one
+/// acquisition, because another one would return the same. The error is typed and
+/// names the credential and the source. The run gives back every pool.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn material_lapsed_when_acquired_fails_the_run_at_once() -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(1)?;
     let counter = ws.dir.path().join("acquisitions");
-    // `"1"` is a unix timestamp in 1970: lapsed the moment it is acquired.
+    // `"1"` is a unix timestamp in 1970, so the material is always lapsed.
     ws.write_build_file(
         "auth",
         &format!(
@@ -4712,7 +4704,7 @@ target(name = "t", driver = "auth.credential",
         .await
         .with_context(|| format!("the consumer hung: {:?}", ws.engine.resource_snapshot()))?;
     let err = expect_err(res, "material that is always lapsed must fail the run");
-    // The cause's type and hint are `credential_lapse.rs`'s unit tests'.
+    // The unit tests of `credential_lapse.rs` check the cause's type and hint.
     let msg = format!("{err:#}");
     assert!(
         msg.contains(
@@ -4750,8 +4742,8 @@ target(name = "t", driver = "auth.credential",
 // What a credential's walk resolves, and what it holds while it does
 // ---------------------------------------------------------------------------
 
-/// A wrap runner whose `runner.json` the target writes itself. `cache = False`
-/// makes every new request build it again, which is what puts it in the queue.
+/// A wrap runner whose `runner.json` the target writes itself. With
+/// `cache = False` every new request builds it again, and so has to queue for it.
 fn wrap_runner(name: &str, extra: &str) -> String {
     format!(
         r#"
@@ -4763,28 +4755,29 @@ JSON""")
     )
 }
 
-/// What another request's walk of the T1 credential queues behind the holder
-/// for.
+/// What the other request's walk of the credential has to build, and so queues for
+/// behind the holder. See [`refresh_while_another_walk_waits_for_admission`].
 #[derive(Clone, Copy)]
 enum T1Blocker {
-    /// S0's probe builds the runner it probes under; S0 is then skipped.
+    /// The probe of the first source builds the runner it probes under. The
+    /// source is then skipped.
     Runner,
-    /// S0 runs from a tool that does not resolve until the other request
-    /// walks, so that walk picks S0 and its phase B builds S0's kept tool
-    /// sandbox.
+    /// The first source runs from a tool that does not resolve until the other
+    /// request walks. So that walk picks the first source, and then builds its
+    /// kept tool sandbox.
     ToolSandbox,
 }
 
 /// The CLI `//tools:cli` builds in the [`T1Blocker::ToolSandbox`] rows.
 const T1_TOOL_CLI: &str = "heph-t1-tool-cli";
 
-/// T1. A running target refreshes its credential while another request's
-/// first fetch of that credential waits for the slot the target holds: to
-/// build the runner its first source probes under, or (phase B) to build
-/// the kept sandbox of its winner's tools.
+/// A running target refreshes its credential while another request's first fetch of
+/// that credential waits for the slot the target holds. The fetch needs the slot
+/// to build either the runner its first source probes under, or the kept sandbox
+/// for the tools of the source it picked.
 ///
-/// The refresh must not wait on that first fetch: it answers fresh material,
-/// the holder then ends, and the other request's build gets the slot.
+/// The refresh must not wait on that first fetch. It returns fresh material, the
+/// holder then ends, and the other request's build gets the slot.
 async fn refresh_while_another_walk_waits_for_admission(
     ws: &htestkit::Workspace,
     blocker: T1Blocker,
@@ -4798,18 +4791,19 @@ async fn refresh_while_another_walk_waits_for_admission(
     let counter = gates.path().join("acquisitions");
     let expiry = gates.path().join("expiry");
     let s0 = match blocker {
-        // S0 probes under `//r:r` for a program that is nowhere, so it is
-        // skipped, but only once the runner is built.
+        // The first source probes under `//r:r` for a program that does not
+        // exist, so it is skipped, but only once the runner is built.
         T1Blocker::Runner => {
             ws.write_build_file("r", &wrap_runner("r", ""));
             r#"heph.auth.exec(["heph-t1-absent-program"], runner = "//r:r",
                           fields = {"token": "token"})"#
                 .to_owned()
         }
-        // S0's tool package fails to evaluate, so the holder's walk skips
-        // S0. It is fixed before the other request walks: an evaluated
-        // package is kept for the engine's life, a failed one is evaluated
-        // again by the next request.
+        // The package of the first source's tool fails to evaluate, so the
+        // holder's walk skips that source. The test fixes the package before
+        // the other request walks. That request sees the fix, because the
+        // engine keeps an evaluated package for its whole life, but evaluates
+        // a failed one again on the next request.
         T1Blocker::ToolSandbox => {
             ws.write_build_file("tools", r#"fail("the tool is not there yet")"#);
             format!(
@@ -4818,7 +4812,8 @@ async fn refresh_while_another_walk_waits_for_admission(
             )
         }
     };
-    // S1 lives four seconds the first time and ten minutes after.
+    // The second source's material lives four seconds the first time, and ten
+    // minutes after that.
     ws.write_build_file(
         "auth",
         &format!(
@@ -4851,7 +4846,8 @@ target(name = "hold", driver = "bash", out = "o.txt", cache = False,
     let cred = heph::htaddr::parse_addr("//auth:c")?;
     let hold = heph::htaddr::parse_addr("//app:hold")?;
 
-    // R1: the holder, on a request the test keeps, so the refresh is its.
+    // The holder runs on a request that the test keeps, so that the test can
+    // refresh on the same request.
     let rs1 = ws.engine.new_state();
     let holder = tokio::spawn({
         let (engine, rs1, hold) = (Arc::clone(&ws.engine), Arc::clone(&rs1), hold.clone());
@@ -4882,8 +4878,9 @@ target(name = "hold", driver = "bash", out = "o.txt", cache = False,
             );
         }
 
-        // R2: a first fetch, which has to build the runner, or its winner's
-        // tool sandbox, so it queues behind the holder.
+        // The other request makes a first fetch. It has to build the runner, or
+        // the tool sandbox of the source it picked, so it queues behind the
+        // holder.
         let walk = tokio::spawn({
             let (engine, cred) = (Arc::clone(&ws.engine), cred.clone());
             async move {
@@ -4908,8 +4905,9 @@ target(name = "hold", driver = "bash", out = "o.txt", cache = False,
         )
         .await
         .context("the refresh waited on the other request's walk")??;
-        // The other walk is still queued behind the holder: the refresh did
-        // not wait for it to end (a probe bound ending it would do that).
+        // The other walk is still queued behind the holder, so the refresh did
+        // not wait for it to end. Without this check, a refresh that waited
+        // until a probe timeout ended the walk would pass too.
         anyhow::ensure!(
             !walk.is_finished(),
             "the refresh returned only once the other request's walk had ended"
@@ -4946,7 +4944,7 @@ target(name = "hold", driver = "bash", out = "o.txt", cache = False,
     Ok(())
 }
 
-/// T1 at `-j 1`.
+/// The two requests compete for the only cpu, at `-j 1`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refresh_is_fresh_while_another_requests_walk_waits_for_admission_j1() -> anyhow::Result<()>
 {
@@ -4957,14 +4955,14 @@ async fn refresh_is_fresh_while_another_requests_walk_waits_for_admission_j1() -
     .await
 }
 
-/// T1 with one `sandbox` slot.
+/// The two requests compete for the only `sandbox` slot.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refresh_is_fresh_while_another_requests_walk_waits_for_admission_sandbox1()
 -> anyhow::Result<()> {
     refresh_while_another_walk_waits_for_admission(&sandbox_pool_ws(1)?, T1Blocker::Runner).await
 }
 
-/// T1 at `-j 1`, the other request's phase B building its tool sandbox.
+/// At `-j 1`, the other request waits to build its tool sandbox.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refresh_is_fresh_while_another_requests_walk_builds_its_tool_sandbox_j1()
 -> anyhow::Result<()> {
@@ -4975,8 +4973,7 @@ async fn refresh_is_fresh_while_another_requests_walk_builds_its_tool_sandbox_j1
     .await
 }
 
-/// T1 with one `sandbox` slot, the other request's phase B building its
-/// tool sandbox.
+/// With one `sandbox` slot, the other request waits to build its tool sandbox.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn refresh_is_fresh_while_another_requests_walk_builds_its_tool_sandbox_sandbox1()
 -> anyhow::Result<()> {
@@ -4984,9 +4981,9 @@ async fn refresh_is_fresh_while_another_requests_walk_builds_its_tool_sandbox_sa
         .await
 }
 
-/// T3. A credential's runner that depends on the credential's consumer is a
-/// dependency cycle, reported as one, rather than a runner build waiting on
-/// the consumer that waits on it.
+/// A credential's runner that depends on the credential's consumer is reported as a
+/// dependency cycle. Without this, the build of the runner would wait on the
+/// consumer that waits on it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_runner_that_depends_on_its_consumer_is_a_cycle_error() -> anyhow::Result<()> {
     use heph::engine::{OutputMatcher, ResultOptions};
@@ -5022,8 +5019,8 @@ target(name = "c", driver = "auth.credential",
     .await
     .context("the consumer hung on its credential's runner, which depends on it")?;
     let err = expect_err(res, "a runner that depends on its consumer must fail");
-    // A requested target's cycle is recorded as its own failure (D8), so the
-    // run's error is that record: neither a probe timeout nor a skip.
+    // A requested target's cycle is recorded as its own failure, so the run's
+    // error is that record, and neither a probe timeout nor a skip.
     for (what, found) in [
         (
             "ProbeTimedOut",
@@ -5043,9 +5040,10 @@ target(name = "c", driver = "auth.credential",
     };
     assert_eq!(f.culprit().to_string(), "//app:u");
 
-    // The walk itself, typed: on a request where the consumer already
-    // reached the credential (`//app:u → //auth:c`), resolving the source's
-    // runner closes the cycle and the walk fails with it rather than skip.
+    // The walk itself returns the typed error. On a request where the consumer
+    // already reached the credential (`//app:u → //auth:c`), resolving the
+    // source's runner closes the cycle. The walk fails with it and does not
+    // skip the source.
     let c = heph::htaddr::parse_addr("//auth:c")?;
     let rs = ws.engine.new_state();
     let urs = rs.with_parent(u.clone());
@@ -5064,9 +5062,8 @@ target(name = "c", driver = "auth.credential",
     Ok(())
 }
 
-/// The workspace of T4: consumer `//app:u` and producer `//auth:fetch` both
-/// declare the exclusive scratch slot `//s:s`, and `//app:u`'s credential is
-/// produced by `//auth:fetch`.
+/// Consumer `//app:u` and producer `//auth:fetch` both declare the exclusive
+/// scratch slot `//s:s`, and `//auth:fetch` produces `//app:u`'s credential.
 fn write_shared_scratch(ws: &htestkit::Workspace) {
     ws.write_build_file(
         "s",
@@ -5089,7 +5086,7 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:fetch"],
     );
 }
 
-/// T4, one request: the consumer does not hold its scratch slot while its
+/// In one request, the consumer does not hold its scratch slot while its
 /// credential's producer, which needs that slot, builds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_scratch_slot_shared_by_consumer_and_producer_finishes() -> anyhow::Result<()> {
@@ -5104,8 +5101,8 @@ async fn a_scratch_slot_shared_by_consumer_and_producer_finishes() -> anyhow::Re
     Ok(())
 }
 
-/// T4, two requests: the consumer in one, a plain run of the producer in the
-/// other.
+/// The same in two requests: the consumer in one, a plain run of the producer in
+/// the other.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_scratch_slot_shared_by_consumer_and_producer_finishes_across_requests()
 -> anyhow::Result<()> {
@@ -5129,12 +5126,11 @@ async fn a_scratch_slot_shared_by_consumer_and_producer_finishes_across_requests
     Ok(())
 }
 
-/// T29. The edges a credential's walk commits (its runner, its nested
-/// credential, its producer and the credentials the producer's closure
-/// uses) are graph edges only: the consumer's def hash
-/// and `hashin` are the same whatever the credential is sourced from and
-/// whether it was fetched, and the credential's key is the same on a first
-/// fetch and on a later hit.
+/// A credential's walk adds edges to the graph: to its runner, its nested
+/// credential, its producer and the credentials that the producer's closure uses.
+/// No key holds them. The consumer's def hash and `hashin` are the same whatever
+/// the source of the credential is, and whether it was fetched or not. The
+/// credential's key is the same on a first fetch and on a later hit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn walk_edges_do_not_reach_the_consumers_hashin() -> anyhow::Result<()> {
     use heph::engine::credential::Chain;
@@ -5188,7 +5184,7 @@ target(name = "c", driver = "auth.credential", sources = ["//auth:fetch"], {pres
         ),
         (
             // A producer whose closure uses credentials: its own, and its
-            // dep's. They key the credential, never the consumer.
+            // dep's. They reach the credential's key, never the consumer's.
             "closure",
             format!(
                 r#"target(name = "n", driver = "auth.credential",
@@ -5219,8 +5215,8 @@ target(name = "c", driver = "auth.credential", sources = ["//auth:fetch"], {pres
             hashin(&engine, "//app:u").await?,
         );
 
-        // A first fetch, which walks and commits the edges; then a run of
-        // the consumer, and a hit on a new request.
+        // A first fetch, which walks and adds the edges. Then a run of the
+        // consumer, and a hit on a new request.
         let first = tokio::time::timeout(
             NESTED_DEADLINE,
             engine.acquire_credential(&engine.new_state(), &cred, &Chain::root()),
@@ -5262,11 +5258,11 @@ target(name = "c", driver = "auth.credential", sources = ["//auth:fetch"], {pres
 }
 
 // ---------------------------------------------------------------------------
-// Part B's flights (design §7): single flight, cancellation, I-W1.
+// Flights: the walks and runs that concurrent fetches of a credential share
 // ---------------------------------------------------------------------------
 
-/// Files a scenario synchronizes on: a counter each run appends to, and a
-/// gate the test opens.
+/// The files that a test uses to order its runs: a counter that each run appends
+/// to, and a gate that the test opens.
 struct Gates {
     dir: tempfile::TempDir,
 }
@@ -5306,7 +5302,7 @@ struct OpenOnDrop(std::path::PathBuf);
 
 impl Drop for OpenOnDrop {
     fn drop(&mut self) {
-        // The gate's directory may already be gone; nothing waits on it then.
+        // The gate's directory may already be gone. Nothing waits on it then.
         drop(std::fs::write(&self.0, ""));
     }
 }
@@ -5337,8 +5333,8 @@ fn consumer(name: &str, creds: &str, extra: &str) -> String {
     )
 }
 
-/// A producer credential `//auth:c` from `//auth:p`, whose run is `script`
-/// then writes the material; `p_extra` goes into P's target.
+/// A producer credential `//auth:c` from `//auth:p`, which runs `script` and then
+/// writes the material. `p_extra` goes into the declaration of `//auth:p`.
 fn producer_cred(ws: &htestkit::Workspace, script: &str, p_extra: &str) {
     ws.write_build_file(
         "auth",
@@ -5394,7 +5390,7 @@ fn spawn_acquire(
     })
 }
 
-/// Poll `cond` until it holds; the scenario's deadline bounds the wait.
+/// Poll `cond` until it holds. [`deadline`] limits the wait.
 async fn until(mut cond: impl FnMut() -> bool) {
     while !cond() {
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -5414,22 +5410,24 @@ fn is_cancelled(e: &anyhow::Error) -> bool {
     hcore::hmemoizer::find::<hplugin::error::CancelledError>(e).is_some()
 }
 
-/// T5. One request: U declares C, C's source is P, and P depends on U. The
-/// walk of C resolves P on C's own edges, so the loop is a `CycleError`,
-/// not a wait. Guard (green at 439a9761f).
+/// In one request, `//app:u` declares `//auth:c`, whose source is `//auth:p`, which
+/// depends on `//app:u`. The walk of `//auth:c` resolves `//auth:p` on the edges of
+/// `//auth:c`, so the loop is a `CycleError`, not a wait.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cycle_through_the_producer_is_a_cycle_error() -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(8)?;
     producer_cred(&ws, "true", r#"deps = ["//app:u"],"#);
     ws.write_build_file("app", &consumer("u", r#""//auth:c""#, ""));
     deadline(&ws, async {
-        // The run fails, recorded as U's own failure: a `TargetFailure`,
-        // whose chain is the compacted diagnostic by design (D7b).
+        // The run fails, and the failure is recorded as `//app:u`'s own: a
+        // `TargetFailure`. It holds a compacted diagnostic, not the typed
+        // `CycleError`.
         spawn_result(&ws, &ws.engine.new_state(), "//app:u")
             .await?
             .expect_err("a cycle through the producer fails");
-        // The acquisition itself, typed: on a request where U already
-        // reached C (`//app:u → //auth:c`), resolving P closes the cycle.
+        // The acquisition itself returns the typed error: on a request where
+        // `//app:u` already reached `//auth:c`, resolving `//auth:p` closes the
+        // cycle.
         let u = addr("//app:u");
         let urs = ws.engine.new_state().with_parent(u.clone());
         let err = ws
@@ -5454,11 +5452,9 @@ async fn a_cycle_through_the_producer_is_a_cycle_error() -> anyhow::Result<()> {
     .await
 }
 
-/// T7. One request, two consumers of C, whose command fails once both are
-/// attached: one walk, one run, and both consumers get its error.
-///
-/// Red-before at 439a9761f (two probes, two runs), not shown here: the walk
-/// counter and the waiter hook are part B's.
+/// One request has two consumers of a credential whose command fails once both
+/// wait on it. There is one walk and one run, and both consumers get its error.
+/// Without this, the second consumer probes and runs the command again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failing_walk_is_not_repeated_for_a_second_consumer() -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(8)?;
@@ -5490,12 +5486,10 @@ async fn a_failing_walk_is_not_repeated_for_a_second_consumer() -> anyhow::Resul
     .await
 }
 
-/// T9. R1's producer run is parked on a gate. R2, a second request, runs
-/// its own walk (its graph holds `C → P`) and joins R1's producer flight:
-/// P runs once.
-///
-/// Red-before at 439a9761f ("R2's graph holds `U → P`, not `C → P`") needs
-/// the edge hook backported; not shown here.
+/// While the producer run of one request waits on a gate, a second request runs its
+/// own walk and joins that run, so `//auth:p` runs once. The graph of the second
+/// request must hold the edge `//auth:c → //auth:p`, and not an edge from the
+/// consumer to `//auth:p`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_second_request_runs_its_own_walk_and_joins_the_producer_run() -> anyhow::Result<()> {
     use heph::engine::credential_flight::Phase;
@@ -5517,7 +5511,7 @@ async fn a_second_request_runs_its_own_walk_and_joins_the_producer_run() -> anyh
         until(|| ws.engine.credential_waiters_for_test(&c) == 2).await;
         anyhow::ensure!(
             rs2.has_edge_for_test(&c, &p),
-            "R2's own walk put C → P on its graph"
+            "the second request's own walk put C → P on its graph"
         );
         g.open()?;
         r1.await??;
@@ -5528,8 +5522,8 @@ async fn a_second_request_runs_its_own_walk_and_joins_the_producer_run() -> anyh
     .await
 }
 
-/// T24. A target with no credentials, and a consumer whose credential the
-/// cell already holds (a warm hit in A), touch no walk and no flight.
+/// A target with no credentials starts no walk and no flight. Neither does a
+/// consumer whose credential the process already holds.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn no_credential_target_touches_no_walk_state() -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(8)?;
@@ -5566,9 +5560,8 @@ async fn no_credential_target_touches_no_walk_state() -> anyhow::Result<()> {
     .await
 }
 
-/// C1. The creator of a command flight is cancelled while another request
-/// waits on it: the command keeps running, once, and the waiter gets the
-/// material.
+/// The creator of a command flight is cancelled while another request waits on it.
+/// The command keeps running, it runs once, and the waiter gets the material.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_the_creator_of_a_command_flight_with_a_waiter() -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(8)?;
@@ -5594,16 +5587,16 @@ async fn cancel_the_creator_of_a_command_flight_with_a_waiter() -> anyhow::Resul
     .await
 }
 
-/// C2. The sole waiter of a command flight is cancelled: the command's
-/// process is killed, nothing is stored or remembered, and the next fetch
-/// runs the command again (it would wait forever on a flock left behind).
+/// The only waiter of a command flight is cancelled. The command's process is
+/// killed, nothing is stored or remembered, and the next fetch runs the command
+/// again. If the flight left its file lock held, that fetch would wait forever.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_the_sole_waiter_kills_the_command() -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(8)?;
     let g = Gates::new()?;
     let _open = g.open_on_drop();
     let pid = g.path("pid");
-    // The first run parks forever and records its pid; the second answers.
+    // The first run records its pid and never ends. The second answers.
     ws.write_build_file(
         "auth",
         &exec_cred(
@@ -5639,9 +5632,9 @@ async fn cancel_the_sole_waiter_kills_the_command() -> anyhow::Result<()> {
     .await
 }
 
-/// C3. R1 is cancelled while its walk (phase B) waits on the runner its
-/// first source probes under. R2's own walk is untouched: it builds the
-/// runner and gets the material.
+/// One request is cancelled while its walk waits on the runner that the first
+/// source probes under. This does not affect the walk of a second request, which
+/// builds the runner and gets the material.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn cancel_during_b() -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(8)?;
@@ -5683,7 +5676,7 @@ JSON""")
             "no flight yet"
         );
         rs1.ctoken().cancel();
-        let e = r1.await?.expect_err("R1 was cancelled");
+        let e = r1.await?.expect_err("the request was cancelled");
         anyhow::ensure!(is_cancelled(&e), "{e:#}");
         g.open()?;
         r2.await??;
@@ -5692,16 +5685,16 @@ JSON""")
     .await
 }
 
-/// C5 (cancelled) and T36 (dropped): the owner of a producer flight leaves
-/// while a joiner waits. The flight ends `Cancelled`, the joiner starts again
-/// from phase A as the new owner, and P runs again: nothing of the first run
-/// is remembered (I-W5), and the first run's process is gone, not left
-/// running on the owner's state.
+/// The owner of a producer flight leaves while a joiner waits: it is dropped when
+/// `abort` is true, and cancelled otherwise. The flight ends `Cancelled`. The
+/// joiner starts again from the beginning as the new owner, and `//auth:p` runs
+/// again. Nothing of the first run is remembered, and its process is gone, not
+/// left running on the owner's state.
 ///
-/// P's run holds its worker thread while its process lives (exec's output
-/// park on macOS is a `block_in_place`). Before the fix the dropped owner's
-/// abort never landed, nothing stopped P's process, and the test hung; the
-/// cancelled owner's run handed its own cancellation to the joiner.
+/// The run of `//auth:p` holds its worker thread while its process lives, because
+/// on macOS `exec` waits for output in a `block_in_place`. So the abort of a
+/// dropped owner alone does not stop the process, and the joiner would hang. The
+/// run of a cancelled owner must not pass its own cancellation to the joiner.
 async fn a_producer_flights_owner_leaves(abort: bool) -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(8)?;
     let g = Gates::new()?;
@@ -5728,8 +5721,8 @@ async fn a_producer_flights_owner_leaves(abort: bool) -> anyhow::Result<()> {
             anyhow::ensure!(is_cancelled(&e), "{e:#}");
         }
         until(|| g.runs() == 2).await;
-        // No execute(P) is left on the owner's state: its process is gone
-        // before the gate the new owner's run waits on opens.
+        // Nothing of the first run is left on the owner's state: its process is
+        // gone before the test opens the gate that the new owner's run waits on.
         let first = std::fs::read_to_string(&pids)?
             .lines()
             .next()
@@ -5768,12 +5761,15 @@ async fn a_producer_flights_dropped_owner_hands_over() -> anyhow::Result<()> {
     a_producer_flights_owner_leaves(true).await
 }
 
-/// T10, debug builds only (`InProducerFlight` is a debug assertion; CI runs
-/// the dev profile, where it is on). A producer flight that reaches a
-/// foreign engine edge (`result_addr` of another target, after
-/// `lock_target(P)`) trips I-W1 inside the flight: the owner's task and the
-/// joiner's, spawned on its own, both get `FlightPanicked` carrying the
-/// assertion, whichever of them polled the flight when it fired.
+/// A producer flight may reach the engine only through the execution of its own
+/// producer. If it waited on another target, every joiner would wait on it too. A
+/// debug assertion checks this, so the test exists only in debug builds. CI runs
+/// the dev profile, where the assertion is on.
+///
+/// Here the flight calls `result_addr` of another target after it took the
+/// producer's lock, and the assertion fires inside the flight. The owner's task
+/// and the joiner's both get a `FlightPanicked` with the assertion's message,
+/// whichever of them polled the flight when it fired.
 #[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_producer_flight_trips_on_a_foreign_engine_edge() -> anyhow::Result<()> {
@@ -5811,7 +5807,11 @@ async fn a_producer_flight_trips_on_a_foreign_engine_edge() -> anyhow::Result<()
             let e = r.await?.expect_err("the flight panicked");
             let p = hcore::hmemoizer::find::<heph::engine::credential_flight::FlightPanicked>(&e)
                 .with_context(|| format!("a FlightPanicked, got: {e:#}"))?;
-            anyhow::ensure!(p.message.starts_with("I-W1:"), "{}", p.message);
+            anyhow::ensure!(
+                p.message.starts_with("the producer flight for "),
+                "{}",
+                p.message
+            );
         }
         anyhow::ensure!(ws.engine.credential_flights_for_test() == 0);
         Ok(())
@@ -5819,9 +5819,9 @@ async fn a_producer_flight_trips_on_a_foreign_engine_edge() -> anyhow::Result<()
     .await
 }
 
-/// T11, debug builds only: the producer flight's own `execute(P)`, with
-/// P's deps resolved in B and P declaring a credential of its own (joined in
-/// DAG order inside `execute(P)`), passes I-W1's assertion.
+/// The execution of the flight's own producer passes that assertion. The walk
+/// resolved the producer's deps before the flight. The producer also declares a
+/// credential of its own, which its execution acquires inside the flight.
 #[cfg(debug_assertions)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_producer_flights_own_execute_passes_the_assertion() -> anyhow::Result<()> {
@@ -5849,18 +5849,18 @@ async fn a_producer_flights_own_execute_passes_the_assertion() -> anyhow::Result
 }
 
 // ---------------------------------------------------------------------------
-// Refresh mode: a lapsed credential re-runs from what produced it
+// Refresh: a lapsed credential is acquired again from the source that gave it
 // ---------------------------------------------------------------------------
 
 /// A credential `name` whose exec source counts its runs in `counter`,
 /// yields `token`, lives `ttl`, needs `creds` (quoted addresses) and is
 /// presented as `var`.
 ///
-/// A credential these tests let lapse lives 6s, no less. The engine rounds
-/// its expiry down to the whole second and holds back half the lifetime as
-/// margin, so 6s is usable for 2.5–3s after it is acquired: room for a slow
-/// runner to start the command that presents it. At 2s that was 0.5–1s, and
-/// a darwin runner saw a session lapse before the role's command read it.
+/// A credential that these tests let lapse must live at least 6s. The engine rounds
+/// its expiry down to the whole second and keeps half of the lifetime as a margin,
+/// so with 6s it is usable for 2.5–3s after it is acquired. A slow CI runner needs
+/// that time to start the command that presents it. With 2s, which leaves 0.5–1s,
+/// a session can lapse before the role's command reads it.
 fn counted_exec(
     name: &str,
     counter: &std::path::Path,
@@ -5880,9 +5880,9 @@ fn counted_exec(
     )
 }
 
-/// Wait until `a`'s material is no longer usable, then a second more: what
-/// was acquired before it with the same lifetime has lapsed too, whichever
-/// way the whole-second expiry rounded.
+/// Wait until `a`'s material is not usable any more, then one second longer. Then
+/// material that was acquired before it with the same lifetime has lapsed too,
+/// however the expiry was rounded to a whole second.
 async fn until_lapsed(a: &heph::engine::credential::Acquired) {
     while a
         .material
@@ -5893,10 +5893,10 @@ async fn until_lapsed(a: &heph::engine::credential::Acquired) {
     tokio::time::sleep(std::time::Duration::from_secs(1)).await;
 }
 
-/// T16. An SSO-style role on a session, both lapsed: the role's refresh
-/// starts the session's own refresh from its kept resolution, then runs the
-/// role's command. One session command, one role command, fresh material,
-/// and no walk.
+/// A role is acquired with a session, as with SSO, and both have lapsed. The role's
+/// refresh first refreshes the session from its kept resolution, then runs the
+/// role's command. Each command runs once, the material is fresh, and there is no
+/// walk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_nested_refresh_starts_the_inner_refresh_when_both_lapsed() -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(8)?;
@@ -5939,10 +5939,10 @@ async fn a_nested_refresh_starts_the_inner_refresh_when_both_lapsed() -> anyhow:
     .await
 }
 
-/// T17, and T35 row (b). The role's session is sourced by a producer, and
-/// both lapsed: the role's refresh is `RefreshCannot` for the session (a
-/// target source), at once. The producer does not run again, nothing
-/// queues for the single `sandbox` slot, and nothing walks.
+/// The source of the role's session is a producer target, and both have lapsed. The
+/// role's refresh returns `RefreshCannot` for the session at once, because a
+/// refresh cannot run a target source. The producer does not run again, nothing
+/// queues for the single `sandbox` slot, and there is no walk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_nested_refresh_never_walks() -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(1)?;
@@ -5996,10 +5996,10 @@ target(name = "n", driver = "auth.credential", sources = ["//auth:p"],
     .await
 }
 
-/// T8, a positive control: one credential needed by two sources, each after
-/// a different credential, is acquired under two chain keys (the key before
-/// it), so it is walked and run once under each. The same chain again walks
-/// nothing.
+/// Two sources need the same credential, each after a different other credential.
+/// The key of the credential before it is part of the chain, so it is acquired
+/// under two chain keys, with one walk and one run under each. A second fetch
+/// under the same chain walks nothing.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn distinct_chain_keys_walk_twice() -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(8)?;
@@ -6056,21 +6056,24 @@ async fn distinct_chain_keys_walk_twice() -> anyhow::Result<()> {
 }
 
 // ---------------------------------------------------------------------------
-// Part C4: the racing plain run, a refresh whose input lapses, and in place
-// against handed back
+// A plain run of a producer beside its consumer, a refresh whose input lapses,
+// and lapsed material refreshed in place or after giving back the pools
 // ---------------------------------------------------------------------------
 
-/// T6. U1 and U2 declare C, whose source is P; U2 also declares G, whose
-/// command is gated, and P depends on U2. R2, a plain run of P, reaches U2,
-/// whose build is refused before it takes its lock, so G never runs and no
-/// lock of U2's is there for R1 to wait on. R1, U1's acquisition of C, walks
-/// `meta(P)` and reaches U2's credential edge `U2 → C`: a `CycleError` whose
-/// path is `C → U2 → C`. A walk of C on R2, where P already reaches U2, is a
-/// `CycleError` too. Red-before at 439a9761f: a hang.
+/// `//app:u1` and `//app:u2` declare `//auth:c`, whose source is `//auth:p`, which
+/// depends on `//app:u2`. `//app:u2` also declares `//a:g`, whose command waits on
+/// a gate. Two requests run at once, and both must fail, not hang:
 ///
-/// R2's run reports the failure as P's `TargetFailure` (D8), which holds no
-/// chain (D7b); its typed `CycleError` is taken from the walk on R2's state,
-/// parented by U2, as T5 does.
+/// - A plain run of `//auth:p` reaches `//app:u2`. The build of `//app:u2` is
+///   refused before it takes its lock. So `//a:g` never runs, and the other request
+///   has no lock of `//app:u2` to wait on.
+/// - The acquisition of `//auth:c` for `//app:u1` walks the metadata of `//auth:p`
+///   and reaches the edge `//app:u2 → //auth:c`. It fails with a `CycleError` whose
+///   path is `//auth:c → //app:u2 → //auth:c`.
+///
+/// The plain run reports a `TargetFailure` of `//auth:p`, which does not hold the
+/// typed `CycleError`. The test gets that one from a walk of `//auth:c` on the same
+/// request, with `//app:u2` as the parent.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_plain_run_of_the_producer_racing_a_consumer_is_two_cycle_errors() -> anyhow::Result<()> {
     use heph::engine::credential::Chain;
@@ -6078,7 +6081,7 @@ async fn a_plain_run_of_the_producer_racing_a_consumer_is_two_cycle_errors() -> 
     let g = Gates::new()?;
     let _open = g.open_on_drop();
     producer_cred(&ws, "true", r#"deps = ["//app:u2"],"#);
-    // `//a:g` sorts before `//auth:c`, so U2 acquires G first.
+    // `//a:g` sorts before `//auth:c`, so `//app:u2` acquires `//a:g` first.
     let g_done = g.path("done");
     ws.write_build_file(
         "a",
@@ -6098,8 +6101,8 @@ async fn a_plain_run_of_the_producer_racing_a_consumer_is_two_cycle_errors() -> 
         addr("//app:u1"),
         addr("//app:u2"),
     );
-    // The walk closes the loop on U2's credential edge: the path names C and
-    // U2 (`C → U2 → C`), the hops a wait would not have reached.
+    // The walk closes the loop on the credential edge of `//app:u2`, so the path
+    // names both `//auth:c` and `//app:u2`. A wait would not reach these hops.
     let through =
         |cycle: &hplugin::error::CycleError| [&c, &u2].iter().all(|hop| cycle.path.contains(hop));
     let scenario = deadline(&ws, async {
@@ -6124,28 +6127,28 @@ async fn a_plain_run_of_the_producer_racing_a_consumer_is_two_cycle_errors() -> 
         until(|| r1.is_finished()).await;
         anyhow::ensure!(
             rs1.has_edge_for_test(&c, &p),
-            "R1's walk put C → P on its graph"
+            "the acquisition's walk put C → P on its graph"
         );
-        let err = expect_err(r1.await?, "R1's walk closes the cycle");
+        let err = expect_err(r1.await?, "the acquisition's walk closes the cycle");
         let cycle = hcore::hmemoizer::find::<hplugin::error::CycleError>(&err)
-            .with_context(|| format!("R1: a CycleError, got: {err:#}"))?;
+            .with_context(|| format!("the acquisition: a CycleError, got: {err:#}"))?;
         anyhow::ensure!(
             through(cycle),
-            "R1's cycle runs through U2: {:?}",
+            "the acquisition's cycle runs through //app:u2: {:?}",
             cycle.path
         );
 
-        let err = expect_err(r2.await?, "R2's U2 closes the cycle");
+        let err = expect_err(r2.await?, "the plain run reaches a cycle");
         anyhow::ensure!(
             g.runs() == 0,
-            "U2 is refused before its build fetches anything"
+            "//app:u2 is refused before its build fetches anything"
         );
         anyhow::ensure!(
             hcore::hmemoizer::find::<hplugin::error::CycleError>(&err).is_none(),
             "a TargetFailure holds no chain"
         );
-        // A cycle that reaches the requested target is recorded as its own
-        // failure (D8): P's, not U2's.
+        // A cycle that reaches the requested target is recorded as that
+        // target's own failure: `//auth:p`'s, not `//app:u2`'s.
         let failures = rs2.take_failures();
         anyhow::ensure!(
             failures.iter().map(|f| &f.addr).eq([&p]),
@@ -6157,21 +6160,22 @@ async fn a_plain_run_of_the_producer_racing_a_consumer_is_two_cycle_errors() -> 
                 .acquire_credential(&rs2.with_parent(u2.clone()), &c, &Chain::for_consumer(&u2))
                 .await
                 .map(drop),
-            "R2's walk closes the cycle",
+            "a walk on the plain run's request closes the cycle",
         );
         let cycle = hcore::hmemoizer::find::<hplugin::error::CycleError>(&err)
-            .with_context(|| format!("R2: a CycleError, got: {err:#}"))?;
+            .with_context(|| format!("the plain run: a CycleError, got: {err:#}"))?;
         anyhow::ensure!(
             through(cycle),
-            "R2's cycle runs through U2: {:?}",
+            "the plain run's cycle runs through //app:u2: {:?}",
             cycle.path
         );
         Ok(())
     })
     .await;
-    // On a failure too, and until G's command is past its gate: the gate is
-    // in a tempdir removed when the test returns, and a command still
-    // waiting for it would hold the runtime's shutdown forever.
+    // Open the gate on a failure too, and wait until the command of `//a:g` is
+    // past it. The gate is in a tempdir that is removed when the test returns,
+    // and a command that still waits for it would block the runtime's shutdown
+    // forever.
     g.open()?;
     let stuck = g.runs() > 0
         && tokio::time::timeout(
@@ -6185,12 +6189,15 @@ async fn a_plain_run_of_the_producer_racing_a_consumer_is_two_cycle_errors() -> 
     Ok(())
 }
 
-/// T35 row (a). A role C (6s) on a session N (16s). C lapses first. Its
-/// refresh's flight waits for C's cross-process lock, which a second lock on
-/// the same directory holds until N has lapsed too. Under the lock the
-/// flight finds N lapsed and ends `InputsLapsed`; the refresh goes round,
-/// refreshes N from its kept resolution, and runs C's command in a flight of
-/// its own. One more run of each, and nothing walks.
+/// A role that lives 6s is acquired with a session that lives 16s, and the role
+/// lapses first. The flight of its refresh waits for the role's cross-process lock,
+/// which a second lock on the same directory holds until the session has lapsed
+/// too.
+///
+/// Once it has the lock, the flight finds the session lapsed and ends
+/// `InputsLapsed`. The refresh then starts again: it refreshes the session from its
+/// kept resolution, and runs the role's command in a new flight. Each command runs
+/// once more, and there is no walk.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_refresh_whose_nested_input_lapses_never_walks() -> anyhow::Result<()> {
     use heph::engine::credential::{Chain, CredentialLock};
@@ -6209,7 +6216,8 @@ async fn a_refresh_whose_nested_input_lapses_never_walks() -> anyhow::Result<()>
             .engine
             .acquire_credential(&ws.engine.new_state(), &c, &root)
             .await?;
-        // N under the root chain is the N that C's source holds: no new run.
+        // The session under the root chain is the one that the role's source
+        // holds, so this runs nothing.
         let inner = ws
             .engine
             .acquire_credential(&ws.engine.new_state(), &n, &root)
@@ -6281,10 +6289,9 @@ target(name = "t", driver = "auth.credential", sources = ["//auth:p"],
 
 /// `//app:c` holds `//auth:t` (written by `auth`, from a counter and an
 /// expiry file) and queues for the one-slot `gate` pool behind
-/// `//app:hold`; `//app:x` queues behind it. The gate opens once `//auth:t`
-/// has lapsed, so `//app:c` is admitted holding lapsed material. Returns the
-/// order `//app:c` and `//app:x` ran in, and how often `//auth:t`'s source
-/// ran.
+/// `//app:hold`. `//app:x` queues behind it. The gate opens once `//auth:t` has
+/// lapsed, so `//app:c` is admitted with lapsed material. Returns the order in
+/// which `//app:c` and `//app:x` ran, and how often `//auth:t`'s source ran.
 async fn lapsed_once_admitted(
     auth: fn(&std::path::Path, &std::path::Path) -> String,
 ) -> anyhow::Result<(Vec<String>, usize)> {
@@ -6293,10 +6300,10 @@ async fn lapsed_once_admitted(
     Ok((order, runs))
 }
 
-/// [`lapsed_once_admitted`], returning `//app:c`'s outcome rather than
-/// failing on it. With `scratch`, `//app:c` and `//app:x` both declare the
-/// scratch slot `//s:s` (as may `auth`'s source): `//app:x` then waits on
-/// that slot, not on the `gate` pool, while `//app:c` holds it.
+/// [`lapsed_once_admitted`], but it returns `//app:c`'s outcome and does not fail
+/// on it. With `scratch`, `//app:c` and `//app:x` both declare the scratch slot
+/// `//s:s`, and `auth`'s source may declare it too. `//app:x` then waits on that
+/// slot, not on the `gate` pool, while `//app:c` holds it.
 async fn lapsed_once_admitted_with(
     auth: fn(&std::path::Path, &std::path::Path) -> String,
     scratch: bool,
@@ -6390,9 +6397,9 @@ fn lapsing_once_producer_on_scratch(counter: &std::path::Path, expiry: &std::pat
     )
 }
 
-/// An in-place refresh whose command fails (not `RefreshCannot`) fails the
-/// run: the command is not run a third time, and `//app:c`'s own command
-/// never runs. `//app:x`, behind it, still does.
+/// When the command of an in-place refresh fails (which is not `RefreshCannot`),
+/// the run fails. The command is not run a third time, and `//app:c`'s own command
+/// never runs. `//app:x`, behind it, still runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failing_in_place_refresh_fails_the_run_without_a_third_command() -> anyhow::Result<()> {
     let (order, runs, c) =
@@ -6408,14 +6415,13 @@ async fn a_failing_in_place_refresh_fails_the_run_without_a_third_command() -> a
     Ok(())
 }
 
-/// T37 row (a). `//app:c` declares scratch `//s:s` and a command-sourced
-/// credential that lapses once it is admitted: the refresh runs in place,
-/// keeping the scratch slot, so `//app:x`, which waits on that slot, runs
-/// after it.
+/// `//app:c` declares scratch `//s:s` and a credential from a command, which has
+/// lapsed once it is admitted. The refresh runs in place and keeps the scratch
+/// slot, so `//app:x`, which waits on that slot, runs after it.
 ///
-/// The engine exposes no scratch grant count; what it would show (one grant
-/// across the refresh) is read here as the order. A release of the slot
-/// during the refresh hands it, and then the `gate` pool, to `//app:x`.
+/// The engine does not count the grants of a scratch slot, so the test checks the
+/// order. If the refresh released the slot, `//app:x` would get it, and then the
+/// `gate` pool, and would run first.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lapse_after_scratch_is_held_refreshes_keeping_the_slot() -> anyhow::Result<()> {
     let (order, runs, c) = lapsed_once_admitted_with(lapsing_once_credential, true).await?;
@@ -6425,10 +6431,10 @@ async fn a_lapse_after_scratch_is_held_refreshes_keeping_the_slot() -> anyhow::R
     Ok(())
 }
 
-/// T37 row (b). As row (a), but the credential's producer declares the same
-/// scratch slot: the refresh is `RefreshCannot`, `//app:c` hands the slot
-/// back with its admission, the producer builds on it, and the run finishes
-/// rather than waiting on its own slot.
+/// The same, but the source of the credential is a producer that declares the same
+/// scratch slot. The refresh is `RefreshCannot`, so `//app:c` gives back the slot
+/// and its admission, and the producer builds with the slot. Otherwise the run
+/// would wait on its own slot and never finish.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lapse_after_scratch_is_held_hands_the_slot_to_the_producer() -> anyhow::Result<()> {
     let (order, runs, c) =
@@ -6439,8 +6445,8 @@ async fn a_lapse_after_scratch_is_held_hands_the_slot_to_the_producer() -> anyho
     Ok(())
 }
 
-/// An exec source re-runs in place once admitted (D-W17): `//app:c` keeps
-/// its admission while its command runs again, so `//app:x`, queued behind
+/// Once the run is admitted, an `exec` source runs again in place. `//app:c` keeps
+/// its admission while the source's command runs again, so `//app:x`, queued behind
 /// it, still runs after it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lapse_found_once_admitted_refreshes_in_place_and_keeps_its_place() -> anyhow::Result<()>
@@ -6451,9 +6457,9 @@ async fn a_lapse_found_once_admitted_refreshes_in_place_and_keeps_its_place() ->
     Ok(())
 }
 
-/// A producer source cannot re-run in place (`RefreshCannot`): `//app:c`
-/// hands its admission back, which `//app:x` takes, and acquires its
-/// credential again behind it.
+/// A producer source cannot run again in place (`RefreshCannot`). `//app:c` gives
+/// back its admission, `//app:x` takes it, and `//app:c` acquires its credential
+/// again behind it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_lapse_that_cannot_refresh_in_place_hands_the_admission_back() -> anyhow::Result<()> {
     let (order, runs) = lapsed_once_admitted(lapsing_once_producer).await?;
@@ -6465,8 +6471,8 @@ async fn a_lapse_that_cannot_refresh_in_place_hands_the_admission_back() -> anyh
     Ok(())
 }
 
-/// N, a command credential living `ttl`, whose token is `s<run>`, and C,
-/// whose command presents N and answers the N it was given as its token.
+/// Two credentials from commands: `n`, which lives `ttl` and whose token is
+/// `s<run>`, and `c`, whose command is given `n` and returns `n`'s token as its own.
 fn nested_counting(n_runs: &std::path::Path, c_runs: &std::path::Path, ttl: &str) -> String {
     format!(
         r#"
@@ -6486,15 +6492,15 @@ target(name = "c", driver = "auth.credential",
     )
 }
 
-/// T22. C's first fetch holds N, which lapses while C's flight waits for
-/// C's cross-process lock (held here by a second lock on the same
-/// directory until N has lapsed). Under the lock the flight finds N
-/// lapsed and ends `InputsLapsed`; the fetch goes round, fetches N again,
-/// and C's command runs once, with the fresh N.
+/// The first fetch of credential `c` holds credential `n`, which lapses while `c`'s
+/// flight waits for `c`'s cross-process lock. Here a second lock on the same
+/// directory holds it until `n` has lapsed. Once it has the lock, the flight finds
+/// `n` lapsed and ends `InputsLapsed`. The fetch then starts again and fetches `n`
+/// again, and `c`'s command runs once, with the fresh `n`.
 ///
-/// N lapses on the engine's wall clock, which credential code reads: the
-/// test moves it past N's ttl while the flight waits, so no real time
-/// passes and the fresh N cannot lapse again before C's command reads it.
+/// Credential code reads the engine's wall clock. The test moves that clock past
+/// `n`'s ttl while the flight waits. So no real time passes, and the fresh `n`
+/// cannot lapse before `c`'s command reads it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_nested_credential_that_lapses_while_the_flight_waits_is_fetched_again()
 -> anyhow::Result<()> {
@@ -6505,7 +6511,7 @@ async fn a_nested_credential_that_lapses_while_the_flight_waits_is_fetched_again
     ws.write_build_file("auth", &nested_counting(&n_runs, &c_runs, "10m"));
     let (c, n) = (addr("//auth:c"), addr("//auth:n"));
     deadline(&ws, async {
-        // N under the root chain is the N C's source holds.
+        // `n` under the root chain is the one that `c`'s source holds.
         let inner = ws
             .engine
             .acquire_credential(&ws.engine.new_state(), &n, &Chain::root())
@@ -6582,8 +6588,9 @@ fn spawn_acquired(
     })
 }
 
-/// T28. C's command presents N, and N's command presents C: the loop is
-/// refused before any flight, naming `C → N → C`, and neither command runs.
+/// The command of one credential needs a second credential, whose command needs the
+/// first. The loop is refused before any flight, the error names the whole loop,
+/// and neither command runs.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_loop_through_a_presented_credential_fails_before_any_flight() -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(8)?;
@@ -6597,8 +6604,8 @@ async fn a_loop_through_a_presented_credential_fails_before_any_flight() -> anyh
     let (c, n) = (addr("//auth:c"), addr("//auth:n"));
     deadline(&ws, async {
         expect_err(ws.run("//app:u").await, "a consumer of a loop must fail");
-        // The registry renders the consumer's failure; the acquisition's own
-        // error carries the loop typed.
+        // The consumer's failure holds only the rendered loop. The error of the
+        // acquisition itself holds it typed.
         let err = expect_err(
             spawn_acquire(&ws, &ws.engine.new_state(), "//auth:c").await?,
             "a loop must fail",
@@ -6620,9 +6627,9 @@ async fn a_loop_through_a_presented_credential_fails_before_any_flight() -> anyh
     .await
 }
 
-/// T34, and T25's second half. A component's probe names runner R
-/// (`resolves("sh", Some(R))`): the walk prepares R on C's own edges, and
-/// the command then runs under R.
+/// The probe of a source that a plugin provides can name a runner
+/// (`resolves("sh", Some(runner))`). The walk prepares the runner on the
+/// credential's own edges, and the command then runs under it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_runner_named_by_a_components_probe_is_prepared_in_b() -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(8)?;
@@ -6651,9 +6658,9 @@ async fn a_runner_named_by_a_components_probe_is_prepared_in_b() -> anyhow::Resu
     .await
 }
 
-/// T21. Two engines on one home fetch C at once: the second waits on the
-/// first's cross-process lock, finds the stored entry under it, and C's
-/// command runs once.
+/// Two engines on one home fetch the same credential at once. The second waits on
+/// the first's cross-process lock and then finds the stored entry, so the command
+/// runs once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn two_engines_one_home_run_the_command_once() -> anyhow::Result<()> {
     use heph::engine::credential_flight::Phase;
@@ -6691,10 +6698,11 @@ async fn two_engines_one_home_run_the_command_once() -> anyhow::Result<()> {
     .await
 }
 
-/// T31, D33: a first fetch waits for another process's credential lock with
-/// no bound. The second engine's `W` is 500ms; the first engine's command
-/// holds the lock for `2 × W`, and the second engine's fetch, in
-/// `AwaitingOtherProcess` all along, ends with the material, not busy.
+/// A first fetch waits for another process's credential lock with no time limit. The
+/// limit that the second engine has for this lock when material has lapsed, `W`, is
+/// 500ms, and the first engine's command holds the lock for `2 × W`. The second
+/// engine's fetch stays in `AwaitingOtherProcess` for that time, and ends with the
+/// material, not with a busy error.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_first_fetch_waits_for_another_processs_login_with_no_bound() -> anyhow::Result<()> {
     use heph::engine::credential_flight::Phase;
@@ -6723,7 +6731,7 @@ async fn a_first_fetch_waits_for_another_processs_login_with_no_bound() -> anyho
         until(|| g.runs() == 1).await;
         let first_fetch = acquire(&other);
         until(|| other.credential_phase_for_test(&c) == Some(Phase::AwaitingOtherProcess)).await;
-        // Deliberately past the bound: a bounded wait would have ended.
+        // Longer than the limit, so a wait with a limit would have ended.
         tokio::time::sleep(2 * W).await;
         anyhow::ensure!(
             other.credential_phase_for_test(&c) == Some(Phase::AwaitingOtherProcess),
@@ -6739,9 +6747,9 @@ async fn a_first_fetch_waits_for_another_processs_login_with_no_bound() -> anyho
     .await
 }
 
-/// A producer credential `//auth:c` from `//auth:p`, whose run is `script`
-/// then writes a token long enough to be scrubbed; and two consumers that
-/// echo it into their log and fail, so the log is kept.
+/// A producer credential `//auth:c` from `//auth:p`, which runs `script` and then
+/// writes a token long enough to be scrubbed. Two consumers print the token into
+/// their log and fail, so the log is kept.
 fn cross_request_producer(ws: &htestkit::Workspace, script: &str) {
     ws.write_build_file(
         "auth",
@@ -6774,8 +6782,9 @@ fn failure_logs_with(ws: &htestkit::Workspace, marker: &str) -> Vec<String> {
         .collect()
 }
 
-/// T23. R2's consumer joins R1's producer flight. R2 scrubs its own run:
-/// the token u2 echoes is redacted in u2's log.
+/// The consumer of a second request joins the producer flight of the first. The
+/// second request scrubs its own run: the token that `u2` prints is redacted in
+/// `u2`'s log.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cross_request_joiner_scrubs_its_own_run() -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(8)?;
@@ -6797,16 +6806,16 @@ async fn a_cross_request_joiner_scrubs_its_own_run() -> anyhow::Result<()> {
         anyhow::ensure!(logs.len() == 1, "u2's failure log: {logs:?}");
         anyhow::ensure!(
             !logs[0].contains("cross-request-secret") && logs[0].contains("[redacted]"),
-            "R2 scrubbed its own run: {logs:?}"
+            "the second request scrubbed its own run: {logs:?}"
         );
         Ok(())
     })
     .await
 }
 
-/// T23, second half. The producer fails while a second request waits on
-/// its flight: both requests get the failure, and a third request runs P
-/// again rather than reusing it.
+/// The producer fails while a second request waits on its flight. Both requests get
+/// the failure. A third request runs the producer again and does not reuse the
+/// failure.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_producer_failure_reaches_both_requests_and_is_not_kept() -> anyhow::Result<()> {
     let ws = sandbox_pool_ws(8)?;
@@ -6823,7 +6832,7 @@ async fn a_producer_failure_reaches_both_requests_and_is_not_kept() -> anyhow::R
         for r in [r1, r2] {
             let err = expect_err(r.await?, "the producer's failure reaches the consumer");
             anyhow::ensure!(!is_cancelled(&err), "a failure, not a cancellation");
-            // T19's producer row: no D37 marker on it (I-W6).
+            // The failure of a producer is never marked to be remembered.
             anyhow::ensure!(
                 hcore::hmemoizer::find::<heph::engine::credential::AcquireFailed>(&err)
                     .is_none_or(|f| !f.remember),
@@ -6851,10 +6860,10 @@ async fn a_producer_failure_reaches_both_requests_and_is_not_kept() -> anyhow::R
 }
 
 // ---------------------------------------------------------------------------
-// A cache credential in CI (I11)
+// A cache credential in CI
 // ---------------------------------------------------------------------------
 
-/// What one CI-shaped run of [`ci_cache_run`] did.
+/// What one run of [`ci_cache_run`] did.
 struct CiRun {
     /// Builds of the `exec` source's tool.
     built: usize,
@@ -6901,9 +6910,9 @@ fn empty_cache_server() -> anyhow::Result<(u16, SeenAuth)> {
     Ok((port, seen))
 }
 
-/// One cacheable target missing locally, on an engine whose `ci` cache names
-/// `//auth:cache`. The credential's chain is `first`, then an `exec` source
-/// whose CLI `//tools:cli` builds: a developer's sign-in on a laptop.
+/// Run one cacheable target that is not in the local cache, on an engine whose `ci`
+/// cache names `//auth:cache`. The credential's chain is `first`, then an `exec`
+/// source whose CLI `//tools:cli` builds, as for a developer's sign-in on a laptop.
 async fn ci_cache_run(first: &str) -> anyhow::Result<CiRun> {
     let (port, seen) = empty_cache_server()?;
     let ws = Workspace::with_remote_caches(vec![heph::engine::RemoteCacheDef {
@@ -6979,15 +6988,15 @@ async fn ci_cache_run(first: &str) -> anyhow::Result<CiRun> {
     })
 }
 
-/// I11: in CI a cache credential's winning source is `oidc` or `env`, both
-/// builtin, so its first fetch builds no tool and runs no CLI, though the
-/// chain's `exec` source (the laptop's sign-in) names a tool that would have
-/// to be built.
+/// In CI the source that wins for a cache credential is `oidc` or `env`, which are
+/// both builtin. So its first fetch builds no tool and runs no CLI, although the
+/// chain's `exec` source (the sign-in on a laptop) names a tool that would have to
+/// be built.
 ///
-/// The `oidc` half: an `id_token` is not a bearer an `http` cache takes, so
-/// the cache turns off for the kind (I14), after a fetch that spawned
-/// nothing. The `env` half is the cache CI reads: `env(["TOKEN"])` yields the
-/// field `token`, the cache's bearer.
+/// - With `oidc`, the fetch spawns nothing, and then the cache turns off, because
+///   an `id_token` is not a bearer that an `http` cache accepts.
+/// - With `env`, the cache works: `env(["TOKEN"])` yields the field `token`, the
+///   cache's bearer.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ci_bootstrap_with_oidc_builds_no_tool() -> anyhow::Result<()> {
     use heph::engine::cache_credential::CacheCredentialState;
@@ -7044,11 +7053,11 @@ fn field_of(acquired: &heph::engine::credential::Acquired, name: &str) -> String
         .unwrap_or_default()
 }
 
-/// D22 through a delegation (board r5 hermeticity 1): material a credential
-/// delegates to, read from the job's environment, keys the delegating
-/// credential under the delegate's digest-folded key and is never written to
-/// disk. The next job on a reused machine (a shared runner home) is handed
-/// its own identity, not the last job's.
+/// A credential delegates to one whose material comes from the job's environment.
+/// The key of the delegate holds a digest of that material, and the key of the
+/// delegating credential holds the delegate's key. The material is never written
+/// to disk. So the next job on a reused machine (a shared runner home) gets its own
+/// identity, not the last job's.
 #[tokio::test]
 async fn a_delegation_to_environment_material_follows_the_next_jobs_identity() -> anyhow::Result<()>
 {
@@ -7093,12 +7102,12 @@ target(name = "alias", driver = "auth.credential", sources = ["//auth:job"],
     Ok(())
 }
 
-/// D22 through a producer: `mint` (cache = False) names a credential read
-/// from the job's environment and mints its material from it. Its key folds
-/// that credential's digest-folded key (`producer-credential:<addr>:<key>:…`),
-/// and its material is env-derived with it, so never written: the next job
-/// on a reused machine runs the producer again with its own identity, and is
-/// not handed what the last job's minted.
+/// The same through a producer: `mint` (`cache = False`) names a credential read
+/// from the job's environment and mints its material from it. Its key holds that
+/// credential's key (`producer-credential:<addr>:<key>:…`), which holds a digest of
+/// the material. What `mint` makes is derived from the environment too, so it is
+/// never written. The next job on a reused machine runs the producer again with its
+/// own identity, and does not get what the last job minted.
 #[tokio::test]
 async fn a_producer_of_environment_material_follows_the_next_jobs_identity() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -7145,9 +7154,9 @@ target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
     Ok(())
 }
 
-/// The same through the producer's dependency closure: `mint` names no
-/// credential, but embeds what its uncached dep `tok` wrote with one read
-/// from the job's environment. That credential keys `mint`'s material too.
+/// The same through the producer's dependency closure: `mint` names no credential,
+/// but embeds what its uncached dep `tok` wrote with a credential read from the
+/// job's environment. The key of `mint`'s material holds that credential too.
 #[tokio::test]
 async fn a_producer_whose_dep_used_environment_material_follows_the_next_jobs_identity()
 -> anyhow::Result<()> {
@@ -7185,13 +7194,13 @@ target(name = "kc", driver = "auth.credential", sources = ["//auth:mint"],
 }
 
 // ---------------------------------------------------------------------------
-// Backend environment namespaces (stage 5, D23)
+// The environment variables of a cache backend
 // ---------------------------------------------------------------------------
 
-/// An engine over `root` with one read-only cache, `uri` at `endpoint`, and
-/// the `aws` plugin's backends when `aws`. Its caches are finished, as a
-/// command does when it starts. Read-only: a plugin cache that writes needs a
-/// credential, and this one names none.
+/// An engine over `root` with one cache, `uri` at `endpoint`, and with the `aws`
+/// plugin's backends when `aws` is true. It finishes the setup of its caches, as a
+/// command does when it starts. The cache is read-only because it names no
+/// credential, and a plugin cache that writes needs one.
 fn engine_with_cache(
     root: &std::path::Path,
     uri: String,
@@ -7227,14 +7236,15 @@ fn engine_with_cache(
     Ok(Arc::new(engine))
 }
 
-/// D23: `HEPH_S3_*` is the `aws` plugin's namespace, read by its backend from
-/// the environment the host hands it, and by nothing in core. With the plugin
-/// configured, an `s3://` cache that names no credential is refused from its
-/// first use when the namespace holds a key (only `credential:` signs), and
-/// otherwise reads the namespace's location settings and sends unsigned
-/// requests. Without the plugin the cache is refused at start (core does not
-/// serve `s3://` from those variables); and a core `http://` cache never signs
-/// with them.
+/// The `HEPH_S3_*` variables belong to the `aws` plugin. Its backend reads them from
+/// the environment that the host gives it, and nothing in core reads them.
+///
+/// - With the plugin, an `s3://` cache that names no credential is refused on its
+///   first use when the variables hold a key, because only `credential:` signs.
+/// - With the plugin and no key, the cache reads the location settings from the
+///   variables and sends unsigned requests.
+/// - Without the plugin, an `s3://` cache is refused at start.
+/// - The `http://` cache of core never signs with these variables.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn env_namespaces_are_read_by_the_plugin_not_core() -> anyhow::Result<()> {
     let _region = EnvVar::set("HEPH_S3_REGION", "us-east-1");
@@ -7246,8 +7256,8 @@ async fn env_namespaces_are_read_by_the_plugin_not_core() -> anyhow::Result<()> 
     )?;
     let local_cache = heph::engine::HomeDir::for_tests(root.path()).join("cache");
 
-    // The plugin reads the namespace: a key there, on a cache with no
-    // credential, is refused before any request is sent.
+    // The plugin reads the variables: with a key in them, a cache with no
+    // credential is refused before any request is sent.
     {
         let _key = EnvVar::set("HEPH_S3_ACCESS_KEY_ID", "AKIDHEPHNAMESPACE");
         let _secret = EnvVar::set("HEPH_S3_SECRET_ACCESS_KEY", "namespaced-secret");
@@ -7267,8 +7277,8 @@ async fn env_namespaces_are_read_by_the_plugin_not_core() -> anyhow::Result<()> 
         );
     }
 
-    // Without the key, the plugin still reads the namespace's location
-    // settings, and its requests are unsigned.
+    // Without the key, the plugin still reads the location settings, and its
+    // requests are unsigned.
     std::fs::remove_dir_all(&local_cache)?;
     let (port, seen) = empty_cache_server()?;
     let engine = engine_with_cache(
@@ -7286,7 +7296,7 @@ async fn env_namespaces_are_read_by_the_plugin_not_core() -> anyhow::Result<()> 
         "a cache with no credential signed: {seen:?}"
     );
 
-    // Core reads none of it: without the plugin, `s3://` is refused.
+    // Core reads none of them: without the plugin, `s3://` is refused.
     let _key = EnvVar::set("HEPH_S3_ACCESS_KEY_ID", "AKIDHEPHNAMESPACE");
     let _secret = EnvVar::set("HEPH_S3_SECRET_ACCESS_KEY", "namespaced-secret");
     let err = engine_with_cache(root.path(), "s3://bucket/heph".to_owned(), None, false)
@@ -7298,7 +7308,7 @@ async fn env_namespaces_are_read_by_the_plugin_not_core() -> anyhow::Result<()> 
         .context("typed MissingCacheBackend")?;
     assert_eq!(missing.scheme, "s3");
 
-    // Nor does core's own backend sign with it.
+    // Core's own backend does not sign with them either.
     std::fs::remove_dir_all(&local_cache)?;
     let (port, seen) = empty_cache_server()?;
     let engine = engine_with_cache(
@@ -7323,9 +7333,9 @@ async fn env_namespaces_are_read_by_the_plugin_not_core() -> anyhow::Result<()> 
 
 /// A credential `name` whose exec source counts its runs in `counter` and
 /// yields the value of the host variable `var` as its command sees it
-/// (`unset` when it does not), presented as `CRED_OUT`. `extra` is spliced into
-/// the `heph.auth.exec` call (`pass_env = [...]`, `env = {...}`). The `ttl`
-/// makes the store file what it acquires.
+/// (`unset` when it does not), presented as `CRED_OUT`. `extra` holds more arguments
+/// of the `heph.auth.exec` call (`pass_env = [...]`, `env = {...}`). Without the
+/// `ttl`, the store would not file what it acquires.
 fn echoing_credential(name: &str, counter: &std::path::Path, var: &str, extra: &str) -> String {
     format!(
         r#"target(name = "{name}", driver = "auth.credential",
@@ -7348,8 +7358,8 @@ fn out_consumer(name: &str, cred: &str) -> String {
     )
 }
 
-/// `addr`'s output, run on a new engine over `ws`'s home: the next `heph`
-/// invocation, whose process tier starts empty, so a credential it does not
+/// `addr`'s output, run on a new engine over `ws`'s home, as the next `heph`
+/// invocation does. Its process tier starts empty, so a credential that it does not
 /// acquire came from the store on disk.
 async fn run_fresh(ws: &Workspace, addr: &str) -> anyhow::Result<String> {
     let engine = ws.reopen()?;
@@ -7372,9 +7382,9 @@ fn runs_in(counter: &std::path::Path) -> usize {
         .count()
 }
 
-/// The command sees a variable `pass_env` names, as set where heph runs; the
-/// same command without `pass_env` does not, since the acquire allowlist does
-/// not carry it.
+/// The command sees a variable that `pass_env` names, as set where heph runs. The
+/// same command without `pass_env` does not, because the variable is not among those
+/// that heph passes to every acquire command.
 #[tokio::test]
 async fn pass_env_hands_the_command_the_named_host_variable() -> anyhow::Result<()> {
     let _var = EnvVar::set("HEPH_E2E_PASS_SEES", "profile-a");
@@ -7413,8 +7423,8 @@ async fn pass_env_hands_the_command_the_named_host_variable() -> anyhow::Result<
     Ok(())
 }
 
-/// The source's own `env` wins a name `pass_env` also passes: what the author
-/// wrote is what the command gets.
+/// When the source's own `env` and `pass_env` name the same variable, `env` wins:
+/// the command gets the value that the author wrote.
 #[tokio::test]
 async fn explicit_env_beats_pass_env_on_one_name() -> anyhow::Result<()> {
     let _var = EnvVar::set("HEPH_E2E_PASS_WINS", "from-the-host");
@@ -7437,9 +7447,9 @@ async fn explicit_env_beats_pass_env_on_one_name() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The values `pass_env` passes select the store entry: material acquired
-/// under one value is never served under another, switching back to a value
-/// reuses its entry, and unset is a value of its own.
+/// The values that `pass_env` passes select the store entry. Material acquired under
+/// one value is never served under another. A return to an earlier value reuses its
+/// entry, and unset is a value of its own.
 #[tokio::test]
 async fn pass_env_values_select_the_stored_entry() -> anyhow::Result<()> {
     const VAR: &str = "HEPH_E2E_PASS_KEY";
@@ -7487,9 +7497,9 @@ async fn pass_env_values_select_the_stored_entry() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `stored_key` (what `heph auth status` and `explain` read the store with)
-/// folds in what `pass_env` passes from this environment, as acquisition
-/// does: it predicts the key a's entry is filed under, finds it, and moves
+/// `heph auth status` and `explain` read the store with `stored_key`. Like the
+/// acquisition, it includes what `pass_env` passes from this environment. So it
+/// predicts the key under which `a`'s entry is filed, finds the entry, and changes
 /// with the value.
 #[tokio::test]
 async fn stored_key_predicts_the_entry_a_pass_env_value_filed() -> anyhow::Result<()> {
@@ -7547,11 +7557,11 @@ async fn stored_key_predicts_the_entry_a_pass_env_value_filed() -> anyhow::Resul
     Ok(())
 }
 
-/// A credential derived from one whose source has `pass_env` is predicted
-/// as acquiring it keys it: the parent's key, folded into the child's,
-/// carries what the parent passes from this environment. So `status` and
-/// `explain` find the child's entry under the value it was filed under, and
-/// under another value never report it as the one a run would be handed.
+/// The predicted key is also right for a credential derived from one whose source
+/// has `pass_env`. The child's key holds the parent's key, which holds what the
+/// parent passes from this environment. So `status` and `explain` find the child's
+/// entry under the value it was filed under. Under another value they never report
+/// it as the one a run would get.
 #[tokio::test]
 async fn stored_hit_follows_a_parent_pass_env_value() -> anyhow::Result<()> {
     const VAR: &str = "HEPH_E2E_PASS_PARENT";
@@ -7615,8 +7625,8 @@ target(name = "c", driver = "auth.credential",
     Ok(())
 }
 
-/// What `pass_env` passes reaches the credential store's key and no target's:
-/// a consumer's def hash and input hash stay put when the value changes.
+/// What `pass_env` passes reaches the key of the credential store and no key of a
+/// target: when the value changes, a consumer's def hash and input hash do not.
 #[tokio::test]
 async fn a_pass_env_value_moves_no_consumer_key() -> anyhow::Result<()> {
     const VAR: &str = "HEPH_E2E_PASS_HASH";
@@ -7642,9 +7652,9 @@ async fn a_pass_env_value_moves_no_consumer_key() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `heph.auth.env(fields = ...)` reads each material field from the variable
-/// it maps it to, for variables not named after the field, and fills the
-/// declared kind's fields.
+/// `heph.auth.env(fields = ...)` maps each material field to the variable that heph
+/// reads it from, for variables that are not named after the field. It fills the
+/// fields of the declared kind.
 #[tokio::test]
 async fn env_fields_land_each_variable_in_its_mapped_field() -> anyhow::Result<()> {
     let _login = EnvVar::set("HEPH_E2E_FIELDS_LOGIN", "user-1");
@@ -7670,9 +7680,9 @@ async fn env_fields_land_each_variable_in_its_mapped_field() -> anyhow::Result<(
     Ok(())
 }
 
-/// A credential presented to the command setting a variable `pass_env` also
-/// passes is refused, naming `pass_env` as the other side, not the source's
-/// `env`, which does not mention it.
+/// If a credential presented to the command sets a variable that `pass_env` also
+/// passes, the source is refused. The error names `pass_env` as the other side, and
+/// not the source's `env`, which does not mention the variable.
 #[tokio::test]
 async fn a_presented_variable_colliding_with_pass_env_names_pass_env() -> anyhow::Result<()> {
     let _var = EnvVar::set("HEPH_E2E_PASS_CLASH", "from-the-host");
@@ -7709,13 +7719,14 @@ target(name = "t", driver = "auth.credential",
     Ok(())
 }
 
-/// The private key's variable, which [`GhApp::start`] holds the lock of.
+/// The variable that holds the private key. [`GhApp::start`] takes its lock,
+/// [`GH_APP`].
 const APP_KEY: &str = "HEPH_E2E_GH_APP_KEY";
 static GH_APP: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A fake GitHub API, and a workspace whose `//auth:app` is
-/// `heph.gh.app_token` over it, presented as `present`. The key's variable is
-/// set for as long as this lives.
+/// `heph.gh.app_token` over it, presented as `present`. The variable of the private
+/// key is set for as long as this value lives.
 struct GhApp {
     gh: hplugin_gh::app_token::fake::FakeGitHub,
     ws: Workspace,
@@ -7778,10 +7789,10 @@ impl GhApp {
     }
 }
 
-/// A private release asset through an app: every request of the
-/// `release_asset` chain is authenticated by one minted token, over netrc.
-/// Nothing of it is on disk, and the asset's key does not hold it: another
-/// process, with no key at all, is served the cached asset.
+/// An app fetches a private release asset. One minted token, presented as a netrc,
+/// authenticates every request of the `release_asset` chain. Nothing of the token is
+/// on disk, and the asset's cache key does not hold it: another process with no
+/// private key gets the cached asset.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gh_app_token_fetches_a_private_release_asset() -> anyhow::Result<()> {
     use sha2::Digest as _;
@@ -7819,9 +7830,9 @@ async fn gh_app_token_fetches_a_private_release_asset() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A token is held until GitHub's `expires_at` nears, then minted again: by
-/// the next acquire and by a helper's refresh (what git's helper calls) alike.
-/// Another process mints its own, since none is stored.
+/// heph keeps a token until GitHub's `expires_at` is near. Then the next acquire, or
+/// the refresh that git's helper calls, mints a new one. Another process mints its
+/// own, because no token is stored.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gh_app_token_is_minted_again_once_it_expires() -> anyhow::Result<()> {
     let app = GhApp::start("heph.gh.present()").await;
@@ -7836,7 +7847,7 @@ async fn gh_app_token_is_minted_again_once_it_expires() -> anyhow::Result<()> {
     );
     assert_eq!(app.gh.tokens().len(), 1);
 
-    // The API stamps by the real clock, the engine reads this one.
+    // The fake API uses the real clock, and the engine reads this one.
     app.gh.set(|s| s.lifetime = 2 * 3600);
     engine.advance_wall_clock(std::time::Duration::from_secs(61 * 60));
     let second = app.acquire(engine).await?;
@@ -7862,8 +7873,8 @@ async fn gh_app_token_is_minted_again_once_it_expires() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What a run tells whoever listens to it, a terminal, a session or a report,
-/// holds no secret: not of a run that worked, and not of one that failed.
+/// The events of a run, which a terminal, a session or a report reads, hold no
+/// secret, whether the run worked or failed.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gh_app_token_is_in_no_build_event() -> anyhow::Result<()> {
     let app = GhApp::start("heph.gh.present()").await;
@@ -7888,13 +7899,13 @@ async fn gh_app_token_is_in_no_build_event() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// What a consumer's author reads when the app cannot be used: the source's
-/// own sentence, across the plugin seam, and never a secret.
+/// When the app cannot be used, the error that the consumer's author reads holds the
+/// source's own message, which crosses the plugin interface, and never a secret.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn gh_app_token_failures_reach_the_consumer() -> anyhow::Result<()> {
     let app = GhApp::start("heph.gh.present()").await;
     let refused = async |what: &str, wants: &[&str]| -> anyhow::Result<()> {
-        // A new engine: a failed acquire is not asked again within one.
+        // A new engine, because one engine does not retry a failed acquire.
         let engine = app.ws.reopen()?;
         let err = expect_err(app.acquire(&engine).await, what);
         let msg = format!("{err:#}");

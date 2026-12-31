@@ -3,11 +3,10 @@
 //! glob as its output, next to a `codegen = "copy"` generator writing a `.go`
 //! file into the same package.
 //!
-//! Go's `format` stopped listing its sources itself and declaring one
-//! `FilePath` output per file; it reads them through `glob("<pkg>/*.go")` and
-//! declares `Glob("<pkg>/*.go")`. These pin the engine's side of that: the
-//! glob output is not read as colliding with the generator's `copy` output,
-//! and the in-place guard pairs the glob input with the glob output.
+//! Go's `format` reads its sources through `glob("<pkg>/*.go")` and declares
+//! `Glob("<pkg>/*.go")`. These tests cover the engine's side of that: the glob
+//! output does not collide with the generator's `copy` output, and the in-place
+//! guard pairs the glob input with the glob output.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -50,11 +49,10 @@ target(
     )
 }
 
-/// The `format` gate before merge: the formatter's `p/*.go` glob output and
-/// the generator's `p/gen.go` copy output live in one package, and neither the
-/// overlap check `heph validate` runs nor the run itself treats them as two
-/// writers of one file. The generated file is not the formatter's input, so it
-/// is neither collected nor written back.
+/// The formatter's `p/*.go` glob output and the generator's `p/gen.go` copy
+/// output are in one package. Neither the overlap check of `heph validate` nor
+/// the run treats them as two writers of one file. The generated file is not
+/// the formatter's input, so it is neither collected nor written back.
 #[tokio::test]
 async fn format_glob_output_does_not_overlap_copy_outputs() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -103,10 +101,10 @@ async fn format_glob_output_does_not_overlap_copy_outputs() -> anyhow::Result<()
 }
 
 /// The in-place guard pairs the `p/*.go` glob input with the `p/*.go` glob
-/// output, with a generator's file sitting in the package: a settled tree
-/// writes back and re-runs clean (no false positive from the generated file),
-/// and a source edited while `fmt` runs is caught and kept — which only
-/// happens if the guard found the glob input to re-read.
+/// output when a generator's file is in the package. A settled tree writes back
+/// and re-runs clean, so the generated file causes no false positive. A source
+/// edited while `fmt` runs is caught and kept, which only happens if the guard
+/// found the glob input to read again.
 #[tokio::test]
 async fn in_place_inputs_unchanged_with_glob_output() -> anyhow::Result<()> {
     let settled = Workspace::new();
@@ -126,8 +124,8 @@ async fn in_place_inputs_unchanged_with_glob_output() -> anyhow::Result<()> {
 
     let racing = Workspace::new();
     let src = racing.dir.path().join("p/src.go");
-    // Absolute path: this write deliberately escapes the sandbox to model an
-    // external edit landing mid-run, which is what the guard watches for.
+    // The path is absolute so that the write leaves the sandbox. It stands for
+    // an external edit during the run, which is what the guard detects.
     racing.write_build_file(
         "p",
         &build_file(&format!(

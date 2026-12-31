@@ -4,14 +4,16 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-//! Endpoints at `get_def` (EP2, EP9): only an entrypoint declares them,
-//! every reference names a declared one and every declared one is
-//! referenced, `${endpoint:…}` reaches no field that shapes the graph, and
-//! `program` is a single-output dep. At run (EP1, EP5, EP8): what
-//! `--endpoint` binds reaches the target and nothing else, and the run says
-//! what it bound as it starts. Prepare (ED14, ED17): builds the closure,
-//! takes no lock and creates no sandbox, and predicts the paths the run with
-//! the same ID uses, live run or not.
+//! The rules of endpoints, at each step:
+//!
+//! - At `get_def`, only an entrypoint declares them. Every reference names a
+//!   declared one, and every declared one is referenced. `${endpoint:…}`
+//!   reaches no field that shapes the graph, and `program` is a single-output
+//!   dep.
+//! - At run, what `--endpoint` binds reaches the target and nothing else, and
+//!   the run says what it bound as it starts.
+//! - Prepare builds the closure, takes no lock and creates no sandbox. It
+//!   predicts the paths the run with the same ID uses, live run or not.
 
 use crate::common::Workspace;
 use anyhow::Context as _;
@@ -53,8 +55,8 @@ fn assert_has(what: &str, err: &str, needles: &[&str]) {
 const DEBUG: &str = r#"endpoints = {"debug": heph.core.endpoint(protocol = "delve", port = 2345)}"#;
 
 /// A non-entrypoint declaring endpoints is refused at `get_def`, naming it,
-/// whether or not a field references one; and a non-entrypoint's literal
-/// `${endpoint:…}` is refused with no endpoint declared (EP2, ED19).
+/// whether or not a field references one. A non-entrypoint's literal
+/// `${endpoint:…}` is refused with no endpoint declared.
 #[tokio::test]
 async fn endpoint_only_on_entrypoint() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -92,8 +94,8 @@ target(name = "ok", driver = "bash", entrypoint = True, run = "echo ${{endpoint:
 }
 
 /// `${endpoint:nope}` names no declared endpoint and is refused, listing the
-/// declared ones; a declared endpoint no field references is refused (EP2,
-/// ED9). A reference in `env` counts as a use.
+/// declared ones. A declared endpoint no field references is refused. A
+/// reference in `env` counts as a use.
 #[tokio::test]
 async fn endpoint_ref_must_be_declared_and_used() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -148,7 +150,7 @@ target(name = "in_env", driver = "bash", entrypoint = True, run = "echo $L", env
 /// `${endpoint:debug}` in a field that shapes the graph or identity, in what
 /// a dependent inherits, in a credential declaration, or in a non-entrypoint
 /// template's vars is refused, on an entrypoint that otherwise declares and
-/// uses it (EP1, EP2, ED19).
+/// uses it.
 #[tokio::test]
 async fn endpoint_ref_refused_outside_run_fields() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -168,7 +170,7 @@ async fn endpoint_ref_refused_outside_run_fields() -> anyhow::Result<()> {
         "p",
         &[
             ep("deps", r#"deps = ["${endpoint:debug}"]"#),
-            // An entrypoint takes no runner at all (O8): a build target's.
+            // On a build target, because an entrypoint takes no runner at all.
             r#"target(name = "runner", driver = "bash", run = "echo x > $OUT", out = "r", runner = "${endpoint:debug}")"#.to_owned(),
             ep("cred", r#"credentials = ["//auth:c"]"#),
             ep("inherits", r#"deps = [":tr"]"#),
@@ -182,8 +184,8 @@ async fn endpoint_ref_refused_outside_run_fields() -> anyhow::Result<()> {
         ]
         .join("\n"),
     );
-    // Its own package: a label is checked as the file evaluates, which
-    // takes the whole package down.
+    // In its own package: a label is checked as the file evaluates, so a bad
+    // one fails the whole package.
     ws.write_build_file("l", &ep("labels", r#"labels = ["${endpoint:debug}"]"#));
     let e = &ws.engine;
     // Each needle is the refusal's reason, not the reference text: a field
@@ -229,8 +231,8 @@ async fn endpoint_ref_refused_outside_run_fields() -> anyhow::Result<()> {
 }
 
 /// A param's value or default can never carry `${endpoint:debug}` into a
-/// field (I4): the address refuses the value, and the declaration refuses
-/// the default.
+/// field: the address refuses the value, and the declaration refuses the
+/// default.
 #[tokio::test]
 async fn endpoint_param_cannot_inject() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -281,7 +283,7 @@ target(name = "d", driver = "bash", entrypoint = True, run = "echo ${{param:x}} 
 
 /// `program` is one of the target's deps whose single output is a file: not
 /// a non-dep, not a dep with several outputs or a directory, not the target
-/// itself, not a family (EP9).
+/// itself, not a family.
 #[tokio::test]
 async fn program_must_be_single_output_dep() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -457,7 +459,7 @@ target(name = "ep", driver = "bash", entrypoint = True, deps = [":dep_marker"],
 
 /// A field holding both `${endpoint:debug}` and `${src://…}` is finished by
 /// the managed layer once the artifact is staged, with the address from the
-/// run's own binding (ED15).
+/// run's own binding.
 #[tokio::test]
 async fn endpoint_mixed_with_src_completes() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -572,10 +574,10 @@ async fn def_hash(e: &Arc<Engine>, addr: &str) -> anyhow::Result<Vec<u8>> {
         .clone())
 }
 
-/// Nothing about an endpoint reaches a hash (EP1, EP5): the def hash is the
-/// same across ports, invocation IDs and an edited default port or
-/// protocol; nothing of the entrypoint is cached; and the dep built for the
-/// invocation gets a run request with no binding.
+/// Nothing about an endpoint reaches a hash. The def hash is the same across
+/// ports, invocation IDs and an edited default port or protocol. Nothing of
+/// the entrypoint is cached, and the dep built for the invocation gets a run
+/// request with no binding.
 #[tokio::test]
 async fn endpoint_never_hashed() -> anyhow::Result<()> {
     const BUILD: &str = r#"
@@ -661,10 +663,10 @@ target(name = "entry_unique_name", driver = "bash", entrypoint = True,
     Ok(())
 }
 
-/// As the tool starts, the run says what it bound (EP8): one
-/// `InvocationStart` event and the caller's start hook, carrying every
-/// endpoint in name order with its protocol and address, the invocation ID
-/// and its sandbox; without an ID, the random sandbox and no ID.
+/// As the tool starts, the run says what it bound, in one `InvocationStart`
+/// event and in the caller's start hook. Both carry every endpoint in name
+/// order with its protocol and address, the invocation ID and its sandbox.
+/// Without an ID, they carry the random sandbox and no ID.
 #[tokio::test]
 async fn endpoint_start_line() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -800,10 +802,11 @@ fn debug_program(prepared: &PreparedInvocation) -> PathBuf {
     debug.program.clone().expect("debug's program")
 }
 
-/// `prepare_json`'s engine half: prepare builds the closure and invokes
-/// nothing (no `id-<ID>`, no `.id-<ID>.lock`, the tool never ran); the run
-/// with the same ID then finds `:bin` cached, starts in the sandbox prepare
-/// named, and the program is at the path prepare printed while it runs.
+/// Prepare builds the closure and invokes nothing: no `id-<ID>`, no
+/// `.id-<ID>.lock`, and the tool never ran. The run with the same ID then
+/// finds `:bin` cached and starts in the sandbox prepare named. While it runs,
+/// the program is at the path prepare returned. `prepare_json` in
+/// `tests/root/prepare_cli.rs` covers the command.
 #[tokio::test]
 async fn prepare_then_invoke() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -914,11 +917,10 @@ fn entries(dir: &Path) -> anyhow::Result<usize> {
     }
 }
 
-/// `prepare_json`'s "leaves no scratch guard or credential acquisition
-/// behind": preparing an entrypoint that declares a credential and a scratch
-/// runs neither the credential's source (which leaves a marker) nor makes
-/// the scratch's directory; the run with the same ID then acquires both,
-/// which proves the two observations can see an acquisition.
+/// Preparing an entrypoint that declares a credential and a scratch does not
+/// run the credential's source, which leaves a marker, and does not make the
+/// scratch's directory. The run with the same ID then acquires both, which
+/// proves the two observations can see an acquisition.
 #[tokio::test]
 async fn prepare_acquires_no_credential_or_scratch() -> anyhow::Result<()> {
     let ws = Workspace::new();

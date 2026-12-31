@@ -12,10 +12,10 @@ use heph::htpkg::PkgBuf;
 use heph::htvalue::Value as TargetSpecValue;
 // ── Discovery ────────────────────────────────────────────────────────────────
 
-// Regression: a matcher-phase BUILD eval error surfaces from `engine.result` as
-// a raw `Err` that is NOT recorded in the per-request failure registry. The run
-// command must propagate it — a previous version trusted the registry alone and
-// swallowed the error, exiting 0.
+// A BUILD evaluation error in the matcher phase comes out of `engine.result` as
+// a raw `Err`. It is NOT recorded in the failure registry of the request. The
+// run command must propagate it: a command that reads the registry alone loses
+// the error and exits 0.
 #[tokio::test]
 async fn test_result_matcher_eval_error_not_in_registry() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -33,14 +33,14 @@ async fn test_result_matcher_eval_error_not_in_registry() -> anyhow::Result<()> 
         )
         .await;
 
-    // The eval error surfaces as a returned `Err`...
+    // The evaluation error is a returned `Err`.
     let err = res.err().expect("expected matcher eval error");
     assert!(
         format!("{err:#}").contains("broken"),
         "error should mention the broken package: {err:#}"
     );
-    // ...and crucially is NOT in the failure registry, so a command that only
-    // drains the registry (and drops the returned `Err`) would swallow it.
+    // It is NOT in the failure registry, so a command that only drains the
+    // registry (and drops the returned `Err`) loses it.
     assert!(
         rs.take_failures().is_empty(),
         "matcher-phase eval error must not be recorded as a TargetFailure"
@@ -48,10 +48,10 @@ async fn test_result_matcher_eval_error_not_in_registry() -> anyhow::Result<()> 
     Ok(())
 }
 
-// Regression (#703): a long-lived engine (the BUILD-file LSP, a watch loop)
-// kept a package's failed evaluation for its whole life, so the next request
-// after the BUILD file was fixed still failed with the old error. A failure is
-// kept for the request that saw it; the next request evaluates again.
+// A package's failed evaluation is kept only for the request that saw it, and
+// the next request evaluates again. Without this, a long-lived engine (the
+// BUILD-file LSP, a watch loop) still fails with the old error after the BUILD
+// file is fixed: https://github.com/hephbuild/heph/issues/703
 #[tokio::test]
 async fn test_fixed_build_file_is_seen_by_the_next_request() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -75,10 +75,10 @@ async fn test_fixed_build_file_is_seen_by_the_next_request() -> anyhow::Result<(
     Ok(())
 }
 
-// The same, for a package that fails *after* its file parsed: a target
-// declared twice is refused when the package's files are merged, by which time
-// the file's parse was cached. A retry that merged that cached parse again
-// kept the old error after the fix.
+// The same, for a package that fails *after* its file is parsed. A target
+// declared twice is refused when the package's files are merged, and by then
+// the file's parse is cached. A retry that merges the cached parse again keeps
+// the old error after the fix.
 #[tokio::test]
 async fn test_fixed_duplicate_target_is_seen_by_the_next_request() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -107,9 +107,9 @@ target(name = "t", driver = "exec", run = "true")
     Ok(())
 }
 
-// The same, when the bug is in a `load()`ed helper: the helper evaluated fine
-// and only its macro fails, when the package calls it. A retry that read the
-// cached helper kept the old `fail` after the helper was fixed.
+// The same, when the bug is in a `load()`ed helper. The helper itself evaluates,
+// and only its macro fails, when the package calls it. A retry that reads the
+// cached helper keeps the old `fail` after the helper is fixed.
 #[tokio::test]
 async fn test_fixed_load_helper_is_seen_by_the_next_request() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -160,10 +160,10 @@ async fn test_missing_build_file_not_found() -> anyhow::Result<()> {
 
 // ── glob() ───────────────────────────────────────────────────────────────────
 
-// A package-relative `exclude` must exclude. The fs driver matches pattern and
-// excludes against the same workspace-root-relative paths, so a raw
-// `vendor/**` written in `//pkg` used to be tested against `pkg/vendor/x.txt`,
-// match nothing, and silently source the very files it named.
+// A package-relative `exclude` must exclude. The fs driver matches the pattern
+// and the excludes against paths relative to the workspace root. So `vendor/**`
+// in `//pkg` needs the package prefix: without it, it is tested against
+// `pkg/vendor/x.txt`, matches nothing, and the files it names become sources.
 #[tokio::test]
 async fn test_glob_exclude_is_package_relative() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -196,8 +196,8 @@ target(
     Ok(())
 }
 
-// `abs = True` opts both sides out of the package prefix, so a
-// workspace-rooted exclude stays expressible.
+// With `abs = True`, neither the pattern nor the excludes get the package
+// prefix, so an exclude can be relative to the workspace root.
 #[tokio::test]
 async fn test_glob_exclude_abs_is_root_relative() -> anyhow::Result<()> {
     let ws = Workspace::new();
@@ -316,8 +316,8 @@ async fn test_spec_labels() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A label outside `[A-Za-z0-9_-]+` is rejected where it is declared, not left
-/// as a tag no `label(...)` query can name.
+/// A label outside `[A-Za-z0-9_-]+` is rejected where it is declared, because no
+/// `label(...)` query could name it.
 #[tokio::test]
 async fn test_spec_label_outside_the_grammar_is_rejected() -> anyhow::Result<()> {
     for bad in [r#"["//team:foo"]"#, r#"["needs review"]"#, r#"[""]"#] {

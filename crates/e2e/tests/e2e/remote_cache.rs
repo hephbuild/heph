@@ -1,16 +1,16 @@
-//! End-to-end remote cache test over a `file://` backend, exercising the full
-//! cold → warm → hot lifecycle with *separate engines over the same root*:
+//! End-to-end remote cache tests over a `file://` backend. The first one runs a
+//! cold, a warm and a hot build, with separate engines over the same root:
 //!
-//! - **cold**: empty everything. The target executes; its artifacts are written
-//!   to the local cache and pushed to the remote (background task).
+//! - **cold**: every cache is empty. The target executes. Its artifacts are
+//!   written to the local cache, and a background task pushes them to the remote.
 //! - **warm**: a fresh engine (empty in-memory cache) with the on-disk local
-//!   cache deleted — a genuine local miss. The revision is pulled from the
-//!   remote into the local cache instead of re-executing.
-//! - **hot**: the same warm engine again — now a fully local cache hit.
+//!   cache deleted, so the local cache misses. The revision is pulled from the
+//!   remote into the local cache, and the target does not execute.
+//! - **hot**: the warm engine again. The local cache alone gives the hit.
 //!
-//! The target's output is a random value, so a re-execution would produce a
-//! *different* output. An output that stays identical across runs therefore
-//! proves the result came from a cache, not a fresh execution.
+//! The target's output is a random value, so a second execution would produce a
+//! different output. An output that is the same across runs therefore proves
+//! that the result came from a cache.
 
 use crate::common::{artifact_string, build_engine, build_engine_with_remote, run_drain};
 use heph::engine::HomeDir;
@@ -42,8 +42,7 @@ async fn remote_cache_cold_warm_hot() {
     let remote = tempfile::tempdir().expect("remote tempdir");
     let remote_uri = format!("file://{}", remote.path().display());
 
-    // The output is a random value, so re-executing the target yields a
-    // *different* output. An unchanged output across runs ⇒ it came from a cache.
+    // The output is a random value, so an unchanged output came from a cache.
     std::fs::create_dir_all(root.path().join("pkg")).expect("mkdir pkg");
     std::fs::write(
         root.path().join("pkg").join("BUILD"),
@@ -51,7 +50,7 @@ async fn remote_cache_cold_warm_hot() {
     )
     .expect("write BUILD");
 
-    // ---- COLD: empty everything → execute, write local + remote. ----
+    // ---- COLD: every cache is empty: execute, write local and remote. ----
     let cold = build_engine(root.path(), &remote_uri);
     let out_cold = run_drain(&cold, "//pkg:t").await;
     assert!(!out_cold.trim().is_empty(), "cold run produced no output");
@@ -65,9 +64,7 @@ async fn remote_cache_cold_warm_hot() {
     // Delete the on-disk local cache so the warm run cannot hit it locally.
     std::fs::remove_dir_all(HomeDir::for_tests(root.path()).join("cache")).expect("rm local cache");
 
-    // ---- WARM: fresh engine (empty mem) + no local cache → pull from remote. ----
-    // A re-execution would produce a new random value, so equality with the cold
-    // output proves the artifacts were served from the remote cache.
+    // ---- WARM: a fresh engine and no local cache: pull from the remote. ----
     let warm = build_engine(root.path(), &remote_uri);
     let out_warm = run_drain(&warm, "//pkg:t").await;
     assert_eq!(
@@ -75,7 +72,7 @@ async fn remote_cache_cold_warm_hot() {
         "warm run must serve the remote-cached output, not re-execute"
     );
 
-    // ---- HOT: same engine again → fully local cache hit. ----
+    // ---- HOT: the same engine again: a local cache hit. ----
     let out_hot = run_drain(&warm, "//pkg:t").await;
     assert_eq!(
         out_hot, out_cold,
@@ -83,18 +80,18 @@ async fn remote_cache_cold_warm_hot() {
     );
 }
 
-/// A dependent's key folds its deps' hashouts, and every source of a dep's
-/// result must hand the same ones: the fresh run that built it, the local
-/// manifest a later invocation reads, and the remote manifest an empty local
-/// cache pulls. If one of them reported a hashout the others did not (a
-/// support file dropped, a log let through), the dependent would key
-/// differently per source and miss on every machine but the one that built it.
+/// A dependent's key holds the hashouts of its deps, so every source of a dep's
+/// result must report the same hashouts. The sources are the fresh run that built
+/// it, the local manifest that a later invocation reads, and the remote manifest
+/// that an empty local cache pulls. If one of them drops a support file or adds a
+/// log, the dependent gets another key per source. It then misses on every
+/// machine except the one that built it.
 ///
-/// `dep` has two named output groups and a support file; `top` picks one of
-/// the groups, `top_y` the other and `top_all` none. Each key holds only the
-/// entries its selection picks (k2), so a source that lost an entry's group
-/// would key them differently too. Each dependent prints a random value, so
-/// an unchanged output proves a cache hit.
+/// `dep` has two named output groups and a support file. `top` picks one of the
+/// groups, `top_y` the other and `top_all` none. Each key holds only the entries
+/// that its selection picks, so a source that loses the group of an entry also
+/// changes the keys. Each dependent prints a random value, so an unchanged output
+/// proves a cache hit.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_dependents_key_is_the_same_from_a_fresh_run_a_local_hit_and_a_remote_hit() {
     let root = tempfile::tempdir().expect("root tempdir");
@@ -137,8 +134,8 @@ target(
     .expect("write BUILD");
     const TOPS: [&str; 3] = ["//pkg:top", "//pkg:top_y", "//pkg:top_all"];
 
-    // Cold: `dep` and every dependent execute on one request; each key folds
-    // `dep`'s fresh metas.
+    // Cold: `dep` and every dependent execute on one request. Each key comes from
+    // the metas of `dep`'s fresh run.
     let cold = build_engine(root.path(), &remote_uri);
     let built_cold = outs_and_keys(&cold, &TOPS).await;
     assert!(
@@ -178,9 +175,9 @@ target(
     }
 }
 
-/// Build `addrs` concurrently on one request, after which each one's artifact
-/// string and the `hashin` that request keyed it on; background uploads
-/// drained.
+/// Builds `addrs` concurrently on one request and drains the background uploads.
+/// Returns each target's artifact string and the `hashin` that the request keyed
+/// it on.
 async fn outs_and_keys(
     engine: &Arc<heph::engine::Engine>,
     addrs: &[&str],
@@ -231,25 +228,24 @@ fn dir_bytes(dir: &Path) -> u64 {
     bytes
 }
 
-/// A remote hit must not drag down output blobs nobody reads.
+/// A remote hit must not download output blobs that nobody reads.
 ///
-/// `top` depends on `dep`, and `dep`'s output is several MiB. On a run where
-/// `top` is itself a cache hit, `dep` is resolved only to feed `top`'s `hashin`
-/// — its `hashout` comes from the manifest — so none of its output bytes are
-/// needed. The local cache must therefore stay tiny: only manifests (and the
-/// blob `top` itself hands back) come down.
+/// `top` depends on `dep`, and `dep`'s output is several MiB. When `top` is a
+/// cache hit, `dep` is resolved only for `top`'s `hashin`. The `hashout` of `dep`
+/// comes from its manifest, so none of its output bytes are needed. The local
+/// cache must therefore stay small: only the manifests and the blob that `top`
+/// returns are downloaded.
 ///
-/// Then asking for `dep`'s output directly pulls that blob, on demand, and it
-/// comes back byte-identical — proving the deferral is a deferral, not a loss.
+/// A request for `dep`'s own output then pulls that blob, with the same bytes.
+/// This proves that the download is only deferred and nothing is lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_pull_is_lazy_per_output() {
     let root = tempfile::tempdir().expect("root tempdir");
     let remote = tempfile::tempdir().expect("remote tempdir");
     let remote_uri = format!("file://{}", remote.path().display());
 
-    // `dep`'s output is large AND random: large so downloading it is impossible to
-    // miss in the local-cache byte count, random so serving it later proves it came
-    // from the cache rather than a re-execution.
+    // `dep`'s output is large, so that its download shows in the byte count of the
+    // local cache. It is random, so that the same output later proves a cache hit.
     std::fs::create_dir_all(root.path().join("pkg")).expect("mkdir pkg");
     std::fs::write(
         root.path().join("pkg").join("BUILD"),
@@ -348,10 +344,9 @@ target(
     );
 }
 
-/// Companion check: with **no** remote configured, deleting the local cache and
-/// re-running *does* re-execute (different output). This guards against the
-/// cold→warh→hot test passing for the wrong reason (e.g. a stray reproducible
-/// output that would match even without a cache).
+/// Without a remote, a run after the local cache is deleted executes the target
+/// again and gives a different output. If the output were reproducible, the test
+/// of the cold, warm and hot builds would pass without a cache.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn output_is_nondeterministic_without_cache() {
     let root = tempfile::tempdir().expect("root tempdir");
@@ -362,7 +357,7 @@ async fn output_is_nondeterministic_without_cache() {
     )
     .expect("write BUILD");
 
-    // No `caches:` → no remote.
+    // Without `caches:` there is no remote.
     let build_plain = |root: &Path| build_engine_with_remote(root, None);
 
     let e1 = build_plain(root.path());
@@ -407,10 +402,11 @@ fn is_digest_name(name: &str) -> bool {
         && (entry.ends_with(".zst") || entry.ends_with(".raw"))
 }
 
-/// The local cache moved to v3 manifests and v3 blob names; the remote did
-/// not (Decision 11). A v3 entry uploads a `manifest-v2.borsh` naming its
-/// blobs by the digest of their bytes, nothing `v3.` anywhere, which an older
-/// heph reads as opaque names, and a cold local cache pulls it and hits.
+/// The local cache has v3 manifests and v3 blob names, but the remote keeps the v2
+/// format so that an older heph can read it. The upload of a v3 entry writes a
+/// `manifest-v2.borsh` that names each blob by the digest of its bytes. An older
+/// heph reads those names as opaque. No name on the remote contains `v3.`. A cold
+/// local cache pulls the entry and hits.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn an_upload_names_its_blobs_by_digest_under_a_v2_manifest() {
     let root = tempfile::tempdir().expect("root tempdir");
@@ -463,8 +459,8 @@ async fn an_upload_names_its_blobs_by_digest_under_a_v2_manifest() {
         "no v3 manifest on the remote"
     );
 
-    // A cold local cache pulls it, mirrors it as v3, and hits rather than
-    // re-running the (random) target.
+    // A cold local cache pulls the entry, mirrors it as v3, and hits. A second run
+    // of the target would give another random value.
     std::fs::remove_dir_all(HomeDir::for_tests(root.path()).join("cache")).expect("rm local cache");
     let warm = build_engine(root.path(), &remote_uri);
     assert_eq!(
@@ -479,10 +475,10 @@ async fn an_upload_names_its_blobs_by_digest_under_a_v2_manifest() {
     );
 }
 
-/// A machine that mirrored a remote entry without fetching its output finds,
-/// when it needs it, that another machine's build of the same inputs replaced
-/// the entry. The output it was promised is gone, so it rebuilds; it is never
-/// handed the other build's bytes under the hashout it already keyed on.
+/// A machine mirrors a remote entry without fetching its output. Another machine
+/// then builds the same inputs and replaces the entry. When the first machine
+/// needs the output, it is gone, so that machine rebuilds. It must never get the
+/// other build's bytes under the hashout that it already keyed on.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[expect(
     clippy::panic_in_result_fn,
@@ -491,7 +487,8 @@ async fn an_upload_names_its_blobs_by_digest_under_a_v2_manifest() {
 async fn a_replaced_remote_entry_never_serves_a_mirrored_one() -> anyhow::Result<()> {
     let remote = tempfile::tempdir()?;
     let uri = format!("file://{}", remote.path().display());
-    // `dep` writes what its machine's file says: three builds of one key.
+    // `dep` writes what a file outside its inputs says, so three builds of one key
+    // give three outputs.
     let says = tempfile::tempdir()?;
     let machine = |name: &str| -> anyhow::Result<tempfile::TempDir> {
         let root = tempfile::tempdir()?;
@@ -541,8 +538,9 @@ target(name = "top", driver = "bash", deps = [":dep"], run = "echo top > $OUT", 
             &heph::engine::ResultOptions::default(),
         )
         .await;
-    // Rebuilt here, to something else than was promised: refused, since a
-    // dependent may already have keyed on the promise. Not a hit on `two`.
+    // The rebuild gives another hashout than the mirrored manifest. It is refused,
+    // because a dependent may already have keyed on that manifest. It is not a hit
+    // on `two`.
     let err = match res {
         Ok(r) => anyhow::bail!("served {:?}", artifact_string(&r)),
         Err(e) => format!("{e:#}"),
@@ -551,7 +549,7 @@ target(name = "top", driver = "bash", deps = [":dep"], run = "echo top > $OUT", 
     assert!(err.contains("differs from cached revision"), "{err}");
     drop(engine);
 
-    // The rebuild is what this machine has cached now.
+    // This machine's cache holds the rebuild.
     let engine = build_engine(reader.path(), &uri);
     assert_eq!(run_drain(&engine, "//pkg:dep").await, "three");
     Ok(())
@@ -632,8 +630,8 @@ target(
 )
 "#;
 
-/// A machine of its own (its own root, home and local cache) sharing
-/// `remote`, its producers' runs recorded in `runs`.
+/// A machine with its own root, home and local cache. It shares `remote`, and
+/// records the runs of its producers in `runs`.
 fn unhashed_worker(
     remote: &htestkit::RemoteCache,
     runs: &Runs,
@@ -652,21 +650,20 @@ fn unhashed_worker(
     Ok(ws)
 }
 
-/// D25's engine property (go-toolchain-tool spec): a consumer that hits
-/// neither runs nor pulls a producer it reads through an unhashed
-/// `${runtime_read:}` edge. The edge is resolved only on the execute path,
-/// never for the key.
+/// A consumer that hits neither runs nor pulls a producer that it reads through
+/// an unhashed `${runtime_read:}` edge. The engine resolves the edge only when it
+/// executes the consumer, never for the key.
 ///
-/// (a) Locally: a second request hits, and runs neither producer — `u` is
+/// (a) Locally: a second request hits and runs neither producer. `u` is
 /// uncached, so resolving it at all would run it.
-/// (b) A cold worker (empty local cache, same remote): the consumer is a
-/// remote hit, runs no producer, and pulls none: once the remote is
-/// emptied, `v` has to run there, so nothing of it reached the local cache.
+/// (b) On a cold worker (empty local cache, same remote): the consumer is a
+/// remote hit, and no producer is run or pulled. Once the remote is emptied, `v`
+/// has to run there, so nothing of it reached the local cache.
 ///
-/// `u` is what tells "not resolved" from "resolved, and hit": turning its
-/// edge into a hashed `${read:}` makes this test fail on `u`'s run count. A
-/// hashed `v` alone still passes, since a dep resolved for its key pulls
-/// only its manifest's hashout, lazily and not into the local cache
+/// `u` separates "not resolved" from "resolved, and hit". With a hashed
+/// `${read:}` edge to `u`, this test fails on the run count of `u`. With a hashed
+/// edge to `v` alone it still passes: a dep resolved for its key pulls only the
+/// hashout of its manifest, lazily and not into the local cache
 /// (`remote_pull_is_lazy_per_output`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[expect(
@@ -676,7 +673,7 @@ fn unhashed_worker(
 async fn unhashed_runtime_dep_not_run_or_pulled_on_hit() -> anyhow::Result<()> {
     let remote = htestkit::RemoteCache::new()?;
 
-    // ---- warm: the miss reads both producers, and uploads `v` and `a`. ----
+    // ---- The first build misses, reads both producers, uploads `v` and `a`. ----
     let warm_runs = Runs::default();
     let warm = unhashed_worker(&remote, &warm_runs)?;
     let built = artifact_string(&*warm.run_drained("//app:a").await?);

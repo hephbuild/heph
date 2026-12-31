@@ -142,8 +142,8 @@ fn walk(root: &Path) -> Vec<PathBuf> {
     found
 }
 
-/// Refused through the command's own entry point, before it has so much as
-/// looked for a workspace: nothing can have built.
+/// Refused through the command's own entry point, before it looks for a
+/// workspace, so nothing can have built.
 #[test]
 fn raw_refused_with_shell() {
     let args = RunArgs {
@@ -180,8 +180,8 @@ fn raw_refused_with_shell() {
     );
 }
 
-/// Only the action's output, each stream on its own fd, redacted as in `log.txt`;
-/// and a cache hit runs no action, so it prints nothing.
+/// Only the action's output, each stream on its own fd, redacted as in `log.txt`.
+/// A cache hit runs no action, so it prints nothing.
 #[tokio::test]
 async fn raw_on_a_build_target_prints_plainly() -> anyhow::Result<()> {
     const VAR: &str = "HEPH_E2E_RAW_PRINTS_TOKEN";
@@ -227,8 +227,8 @@ target(name = "cached", driver = "bash", out = "o.txt",
     Ok(())
 }
 
-/// The other side of [`build_target_shell_no_log_no_redaction`]: nothing about
-/// the terminal changed what a plain build keeps.
+/// Unlike a `--shell` run ([`build_target_shell_no_log_no_redaction`]), a plain
+/// build writes a `log.txt` and redacts it.
 #[tokio::test]
 async fn plain_build_still_redacts_and_logs() -> anyhow::Result<()> {
     const VAR: &str = "HEPH_E2E_PLAIN_BUILD_TOKEN";
@@ -263,8 +263,9 @@ async fn plain_build_still_redacts_and_logs() -> anyhow::Result<()> {
 }
 
 /// A shell is the user's own session: it shows what they ask it to show, and
-/// nothing of it is written down. Failing under `--keep-failed-sandboxes`, so
-/// that the sandbox survives and the absence of a `log.txt` means something.
+/// nothing of it is recorded. The run fails under `--keep-failed-sandboxes`, so
+/// the sandbox survives. In a removed sandbox, a missing `log.txt` would prove
+/// nothing.
 #[tokio::test]
 async fn build_target_shell_no_log_no_redaction() -> anyhow::Result<()> {
     const VAR: &str = "HEPH_E2E_SHELL_TOKEN";

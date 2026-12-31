@@ -1,8 +1,10 @@
-//! Listed facts: what a provider's `list` says about each target — labels,
-//! driver, `has_codegen` — decides a query without `get` where it can. A listed
-//! No is final on every path (selection and the query-target walk); a listed
-//! Yes is a candidate whose existence is confirmed as before. `heph validate`
-//! holds the facts to the targets they describe.
+//! Listed facts are what a provider's `list` says about each target: labels,
+//! driver, `has_codegen`. They decide a query without `get` where they can.
+//!
+//! A fact answers a matcher with Yes, No or unknown. A listed No is final on
+//! every path (selection and the query-target walk). A listed Yes is only a
+//! candidate: `get` confirms that the target exists. `heph validate` checks the
+//! facts against the targets they describe.
 #![expect(
     clippy::panic_in_result_fn,
     reason = "restriction/style lints scoped to production code; tests are exempt"
@@ -65,8 +67,8 @@ fn everything() -> Matcher {
     Matcher::PackagePrefix(PkgBuf::from(""))
 }
 
-/// The C1 package: `lib` (no labels), `test` (`test`, `go-test`) and `format`
-/// (`format`, `fix`), every one a `bash` target.
+/// The package of most tests here: `lib` (no labels), `test` (`test`,
+/// `go-test`) and `format` (`format`, `fix`), every one a `bash` target.
 fn c1_targets() -> Vec<Target> {
     vec![
         bash("//p:lib", &[]),
@@ -197,7 +199,7 @@ async fn mismatches(ws: &htestkit::Workspace) -> anyhow::Result<Vec<String>> {
     Ok(found)
 }
 
-/// C1, C2: listed labels decide, and nothing is resolved.
+/// Listed labels decide, and nothing is resolved.
 #[tokio::test]
 async fn listed_labels_decide_without_get() -> anyhow::Result<()> {
     let (ws, gets) = workspace(c1_targets(), Faults::default())?;
@@ -214,7 +216,7 @@ async fn listed_labels_decide_without_get() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C3: only the entry whose labels are unknown is resolved.
+/// Only the entry whose labels are unknown is resolved.
 #[tokio::test]
 async fn unknown_field_resolves_spec() -> anyhow::Result<()> {
     let (ws, gets) = workspace(
@@ -234,9 +236,8 @@ async fn unknown_field_resolves_spec() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C4: a provider that lists no facts — `addr_only`, or a plugin older than
-/// ABI 0.13 — gets exactly the results and `get`s of a walk that ignores
-/// facts.
+/// For a provider that lists no facts (`addr_only`), the walk gives exactly the
+/// results and the `get`s of a walk that ignores facts.
 #[tokio::test]
 async fn addr_only_listing_behaves_as_today() -> anyhow::Result<()> {
     let faults = || Faults {
@@ -255,8 +256,8 @@ async fn addr_only_listing_behaves_as_today() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C5, C27: the buildfile provider lists every target's driver — the one its
-/// `get` returns, `defaultDriver` included — so `driver("auth.credential")` resolves
+/// The buildfile provider lists every target's driver, the same one its `get`
+/// returns, `defaultDriver` included. So `driver("auth.credential")` resolves
 /// no BUILD spec.
 #[tokio::test]
 async fn buildfile_listing_carries_driver() -> anyhow::Result<()> {
@@ -313,7 +314,7 @@ target(name = "c", run = "echo c")
             r#"b Some("exec") Some([]) None"#,
             r#"c Some("bash") Some([]) None"#,
         ],
-        "every target's driver is listed; has_codegen stays unknown (R4)"
+        "every target's driver is listed; has_codegen stays unknown"
     );
     for r in &listed {
         assert_eq!(
@@ -324,7 +325,7 @@ target(name = "c", run = "echo c")
     Ok(())
 }
 
-/// C7: only the entry whose driver is unknown is resolved.
+/// Only the entry whose driver is unknown is resolved.
 #[tokio::test]
 async fn unknown_driver_entry_resolves_spec() -> anyhow::Result<()> {
     let (ws, gets) = workspace(
@@ -345,8 +346,8 @@ async fn unknown_driver_entry_resolves_spec() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C16, C17: an explicit addr is decided by the addr, and a target that is
-/// gettable but never listed still resolves and builds.
+/// The addr alone decides an explicit addr. A target that `get` returns but
+/// `list` never lists still resolves and builds.
 #[tokio::test]
 async fn explicit_and_unlisted_addrs_resolve_as_today() -> anyhow::Result<()> {
     let mut targets = c1_targets();
@@ -355,7 +356,7 @@ async fn explicit_and_unlisted_addrs_resolve_as_today() -> anyhow::Result<()> {
         targets,
         Faults {
             unlisted: vec![parse_addr("//p:hidden")?],
-            // Lies everywhere: an addr matcher must not read them.
+            // Every fact is wrong: an addr matcher must not read them.
             listed_facts: facts_fn(|_| Some(ListedFacts::default().with_labels(["lie"]))),
             ..Default::default()
         },
@@ -376,13 +377,13 @@ async fn explicit_and_unlisted_addrs_resolve_as_today() -> anyhow::Result<()> {
     .await;
     res?;
     assert_eq!(built(&events), vec!["//p:test"]);
-    // Named outright, a target no listing mentions still resolves and builds.
+    // Asked for by its addr, a target that no listing has still builds.
     drop(ws.run("//p:hidden").await?);
     Ok(())
 }
 
-/// C18: a matcher with no fact-reading arm reads no fact — a lie everywhere
-/// changes nothing, and nothing is resolved.
+/// A matcher with no part that needs a fact reads none: wrong facts on every
+/// target change nothing, and nothing is resolved.
 #[tokio::test]
 async fn fact_free_matcher_reads_no_facts() -> anyhow::Result<()> {
     let (ws, gets) = workspace(
@@ -409,11 +410,11 @@ async fn fact_free_matcher_reads_no_facts() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C19, C20: two listers that disagree on a field, or one that does not know
-/// it, leave it unknown — the spec decides.
+/// A field is unknown when two providers list it differently, or when one of
+/// them does not know it. Then the spec decides.
 #[tokio::test]
 async fn merge_unknown_on_disagreement() -> anyhow::Result<()> {
-    // C19: A lists `x` with `go_compile`, B (which resolves it) with `bash`.
+    // A lists `x` with `go_compile`, B (which resolves it) with `bash`.
     let a = FaultProvider::new(
         vec![],
         Faults {
@@ -439,7 +440,7 @@ async fn merge_unknown_on_disagreement() -> anyhow::Result<()> {
     );
     assert_eq!(got(&b_gets), vec!["//p:x"], "the spec decided");
 
-    // C20: A knows `test`'s labels, B lists it with every fact unknown.
+    // A knows `test`'s labels, B lists it with every fact unknown.
     let a = FaultProvider::new(
         vec![],
         Faults {
@@ -468,9 +469,9 @@ async fn merge_unknown_on_disagreement() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C21, C30: under KeepGoing, a co-lister's failed `list` of the package — or
-/// failed `list_packages` covering it — leaves every fact there unknown: the
-/// spec decides, and the gap is recorded.
+/// Two providers list one package under KeepGoing. When the `list` of one fails,
+/// or its `list_packages` that covers the package, every fact there is unknown:
+/// the spec decides, and the gap is recorded.
 #[tokio::test]
 async fn failed_colister_makes_package_facts_unknown() -> anyhow::Result<()> {
     for (what, b_faults) in [
@@ -523,8 +524,8 @@ async fn failed_colister_makes_package_facts_unknown() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C22: a BUILD `query()` drops a listed No without `get`, and confirms a
-/// listed Yes with one `get_spec`; the dep set is the resolved-truth one.
+/// A BUILD `query()` drops a listed No without `get`, and confirms a listed Yes
+/// with one `get_spec`. The deps are the ones that resolving every target gives.
 #[tokio::test]
 async fn executor_query_uses_listed_facts() -> anyhow::Result<()> {
     let (ws, gets) = workspace(c1_targets(), Faults::default())?;
@@ -538,13 +539,13 @@ async fn executor_query_uses_listed_facts() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C22, Invariant 1 (R3): with honest facts, trusting them changes no byte of
-/// the dep list, the def hash or `hashin` — the candidate sequence,
-/// duplicates and order included, is the one `Ignore` builds.
+/// When the facts are correct, trusting them changes no byte of the dep list,
+/// the def hash or `hashin`. The candidates are the ones `Ignore` gives, in the
+/// same order and with the same duplicates.
 #[tokio::test]
 async fn executor_query_trusted_equals_untrusted() -> anyhow::Result<()> {
     // Two listers of `test` (the second a duplicate listing), spread over two
-    // packages, so order and duplicates are in play.
+    // packages, so that order and duplicates matter.
     let a = FaultProvider::new(
         vec![
             bash("//p:test", &["test"]),
@@ -579,8 +580,8 @@ async fn executor_query_trusted_equals_untrusted() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C23: `Ignore` — what the CLI sets from `HEPH_NO_LISTED_FACTS=1` — makes the
-/// walk resolve every candidate a fact would have decided, as before.
+/// `Ignore`, which the CLI sets from `HEPH_NO_LISTED_FACTS=1`, makes the walk
+/// resolve every candidate that a fact would decide.
 #[tokio::test]
 async fn kill_switch_ignores_listed_facts() -> anyhow::Result<()> {
     assert_eq!(ListedFactsTrust::from_kill_switch(true), IGNORE);
@@ -600,8 +601,8 @@ async fn kill_switch_ignores_listed_facts() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C24: facts are per entry under the chain `list` received: a state under
-/// `//foo` changes only the entries listed there.
+/// The facts of an entry follow the provider states that its `list` received: a
+/// state under `//foo` changes only the entries listed there.
 #[tokio::test]
 async fn state_changes_listed_labels_per_target() -> anyhow::Result<()> {
     let (ws, gets) = workspace(
@@ -634,8 +635,8 @@ async fn state_changes_listed_labels_per_target() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C26: a listed Yes `get` declines is dropped by `heph r` and by the
-/// query-target walk.
+/// `heph r` and the query-target walk both drop a listed Yes that `get`
+/// declines.
 #[tokio::test]
 async fn listed_yes_not_found_dropped_by_run() -> anyhow::Result<()> {
     let faults = || -> anyhow::Result<Faults> {
@@ -689,8 +690,8 @@ fn phantom_workspace() -> anyhow::Result<(htestkit::Workspace, Arc<GetLog>)> {
     )
 }
 
-/// C26: `heph q` confirms every match, so a listed Yes that does not resolve
-/// is not printed — whether its listing or its addr selected it.
+/// `heph q` confirms every match, so a listed Yes that does not resolve is not
+/// printed, whether its listing or its addr selected it.
 #[tokio::test]
 async fn heph_query_is_exact_by_default() -> anyhow::Result<()> {
     let (ws, gets) = phantom_workspace()?;
@@ -708,8 +709,8 @@ async fn heph_query_is_exact_by_default() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C26: `heph q --candidates` prints the listing as is, phantom included, and
-/// resolves nothing.
+/// `heph q --candidates` prints the listing as it is and resolves nothing. It
+/// also prints a phantom: a target that is listed but does not resolve.
 #[tokio::test]
 async fn heph_query_candidates_flag_prints_listing() -> anyhow::Result<()> {
     let (ws, gets) = phantom_workspace()?;
@@ -721,8 +722,8 @@ async fn heph_query_candidates_flag_prints_listing() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A listed No is never resolved by `heph q`, in either mode: only the Yes is
-/// confirmed by default, and nothing with `--candidates`.
+/// `heph q` never resolves a listed No. By default it confirms only the Yes,
+/// and with `--candidates` it resolves nothing.
 #[tokio::test]
 async fn heph_query_listed_no_skips_get() -> anyhow::Result<()> {
     let (ws, gets) = workspace(c1_targets(), Faults::default())?;
@@ -735,12 +736,14 @@ async fn heph_query_listed_no_skips_get() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C29, regression: go lists `test@v=1` (driver `exec`), and a BUILD target
-/// named `test` (driver `bash`), whose provider resolves the name whatever its
-/// args, answers it. Keyed on the full addr, go's facts alone decided and
-/// `driver(exec)` selected the BUILD target. By name, the drivers disagree, the
-/// spec decides, and nothing is selected. In either registration order, and
-/// `driver(bash)` still selects the BUILD target.
+/// Facts merge by target name, not by full addr. Here go lists `test@v=1`
+/// (driver `exec`), but a BUILD target named `test` (driver `bash`) answers it:
+/// its provider resolves the name whatever the args.
+///
+/// Merged by full addr, go's facts alone would decide, and `driver(exec)` would
+/// select the BUILD target. Merged by name, the drivers disagree, so the spec
+/// decides and `driver(exec)` selects nothing. `driver(bash)` still selects the
+/// BUILD target. Both hold in either registration order.
 #[tokio::test]
 async fn colliding_name_across_providers_merges_by_name() -> anyhow::Result<()> {
     let variant = parse_addr("//p:test@v=1")?;
@@ -797,8 +800,8 @@ async fn colliding_name_across_providers_merges_by_name() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// C29, regression: a listing with a known fact for an addr another provider
-/// resolves is reported, not skipped.
+/// `heph validate` reports a provider that lists a known fact for an addr that
+/// another provider resolves. It does not skip that listing.
 #[tokio::test]
 async fn validate_reports_lister_not_resolver() -> anyhow::Result<()> {
     let go = FaultProvider::new(
@@ -829,8 +832,8 @@ async fn validate_reports_lister_not_resolver() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C32: `--force` is decided from the resolved spec, never from listed facts:
-/// a dependency whose listing lies No is still forced.
+/// The resolved spec decides `--force`, never the listed facts: a dependency
+/// whose listing wrongly says No is still forced.
 #[tokio::test]
 async fn force_selection_ignores_listed_facts() -> anyhow::Result<()> {
     let state = tempfile::tempdir()?;
@@ -873,9 +876,9 @@ async fn force_selection_ignores_listed_facts() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C33: a provider whose `list` fails under KeepGoing — what a malformed
-/// `ListedFacts` on the wire comes to — is a recorded gap, and the package's
-/// facts are unknown.
+/// A provider whose `list` fails under KeepGoing is a recorded gap, and the
+/// facts of the package are unknown. A malformed `ListedFacts` from a loaded
+/// plugin fails `list` this way.
 #[tokio::test]
 async fn malformed_listed_facts_fails_list() -> anyhow::Result<()> {
     let (ws, gets) = workspace(
@@ -902,9 +905,9 @@ async fn malformed_listed_facts_fails_list() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C35: a listed No that lies drops a real dep from a BUILD `query()`; the
-/// consumer's def hash moves with it, so the wrong build never shares a key
-/// with the right one; and `heph validate` reports the lie.
+/// A wrong listed No drops a real dep from a BUILD `query()`. The consumer's def
+/// hash moves with it, so the wrong build never shares a key with the right one.
+/// `heph validate` reports the wrong fact.
 #[tokio::test]
 async fn executor_query_lying_no_drops_dep_and_validate_reports() -> anyhow::Result<()> {
     let (ws, _) = workspace(
@@ -934,8 +937,8 @@ async fn executor_query_lying_no_drops_dep_and_validate_reports() -> anyhow::Res
     Ok(())
 }
 
-/// `heph validate` reports a listed fact that lies as a `listed_facts`
-/// problem about the target, drawn as a box headed by it.
+/// `heph validate` reports a wrong listed fact as a `listed_facts` problem of
+/// the target, drawn as a box with the target in its heading.
 #[tokio::test]
 async fn validate_boxes_a_listed_fact_lie() -> anyhow::Result<()> {
     use heph::commands::validate::{Check, validate_engine_at};
@@ -969,7 +972,7 @@ async fn validate_boxes_a_listed_fact_lie() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C35: the dropped dep changes the consumer's key.
+/// The dropped dep changes the consumer's key.
 #[tokio::test]
 async fn lying_no_changes_consumer_key() -> anyhow::Result<()> {
     let (ws, _) = workspace(
@@ -990,9 +993,10 @@ async fn lying_no_changes_consumer_key() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C36: a listed Yes that lies on a target that exists is not a dep — on the
+/// A wrong listed Yes on a target that exists does not make it a dep. On the
 /// query-target walk a listed Yes is only a candidate, and the resolved spec
-/// decides it as for a shrug — and `heph validate` reports the lie.
+/// decides it, as it does for an unknown fact. `heph validate` reports the wrong
+/// fact.
 #[tokio::test]
 async fn executor_query_lying_yes_is_reported_by_validate() -> anyhow::Result<()> {
     let (ws, gets) = workspace(
@@ -1039,10 +1043,10 @@ fn skipped_resolver(s_labels: &[&str], l_labels: &[&str]) -> anyhow::Result<htes
     builder(vec![s, l])
 }
 
-/// Regression (R2, R3): a walk that skips the resolver (`exclude_provider=s`)
-/// still resolves the addr through it. Another lister's Yes must not make the
-/// addr a dep the resolved spec does not match: the dep set is the same under
-/// either trust.
+/// A walk that excludes the provider `s` (`exclude_provider=s`) still resolves
+/// the addr through `s`. A Yes listed by another provider must not make the addr
+/// a dep when the resolved spec does not match: the deps are the same whether
+/// facts are trusted or ignored.
 #[tokio::test]
 async fn executor_query_listed_yes_with_a_skipped_resolver() -> anyhow::Result<()> {
     let ws = skipped_resolver(&[], &["ci"])?;
@@ -1054,10 +1058,10 @@ async fn executor_query_listed_yes_with_a_skipped_resolver() -> anyhow::Result<(
     Ok(())
 }
 
-/// Accepted exemption (user, 2026-10-06): `s` resolves `//p:x` with `ci`, and
-/// the walk, which excludes `s`, sees only `l`'s listed No. The No is trusted
-/// and drops the dep; `heph validate` reports `l` as a lister that is not the
-/// resolver, which is what gates it.
+/// A deliberate limitation: a query can miss a dep here. `s` resolves `//p:x`
+/// with `ci`, but the walk excludes `s` and sees only `l`'s listed No. It trusts
+/// the No and drops the dep. `heph validate` catches this: it reports that `l`
+/// lists facts for a target that `s` resolves.
 #[tokio::test]
 async fn executor_query_listed_no_with_a_skipped_resolver_is_reported_by_validate()
 -> anyhow::Result<()> {
@@ -1079,8 +1083,8 @@ async fn executor_query_listed_no_with_a_skipped_resolver_is_reported_by_validat
     Ok(())
 }
 
-/// C38: under `Ignore` the query-target walk reads only the addr, and makes
-/// the `get_spec`s it always made.
+/// Under `Ignore` the query-target walk reads only the addr of a listed entry,
+/// and calls `get_spec` for every candidate.
 #[tokio::test]
 async fn kill_switch_disables_executor_trust() -> anyhow::Result<()> {
     let (ws, gets) = workspace(
@@ -1099,9 +1103,9 @@ async fn kill_switch_disables_executor_trust() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// C39 (R1): a target labelled `x` whose deps are `query("label(x)")` with no
-/// provider exclusion. Its own entry is a listed Yes; `get_spec` sees the cycle
-/// and the caller is excluded from its own deps, as before.
+/// A target labelled `x` has the deps `query("label(x)")`, with no provider
+/// excluded. Its own entry is a listed Yes, but `get_spec` sees the cycle, so
+/// the caller is not one of its own deps.
 #[tokio::test]
 async fn self_referencing_query_excludes_caller_under_trust() -> anyhow::Result<()> {
     let q = format!("{},exclude_provider=__none__", query_addr("label(x)"));
@@ -1143,8 +1147,8 @@ async fn self_referencing_query_excludes_caller_under_trust() -> anyhow::Result<
     Ok(())
 }
 
-/// Invariant 1: `heph r 'driver(…)'` admits its selection from listed facts:
-/// a provider whose every entry lists another driver is never asked to `get`.
+/// `heph r 'driver(…)'` selects from listed facts: a provider whose every entry
+/// lists another driver is never asked to `get`.
 #[tokio::test]
 async fn install_selection_honors_listed_facts() -> anyhow::Result<()> {
     let go = FaultProvider::new(
@@ -1183,10 +1187,10 @@ async fn install_selection_honors_listed_facts() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Invariant 1: `Engine::states` never reads listed facts — lying facts give
-/// the same states as honest ones, under either trust. `states_under` is
-/// covered by the engine's `states_under_ignores_listed_facts`: its executor
-/// cannot be built from outside the engine.
+/// `Engine::states` never reads listed facts: wrong facts give the same states
+/// as correct ones, whether facts are trusted or ignored. The engine's own test
+/// `states_under_ignores_listed_facts` covers `states_under`, because its
+/// executor cannot be built from outside the engine.
 #[tokio::test]
 async fn states_under_ignores_facts() -> anyhow::Result<()> {
     let faults = |lie: bool| Faults {
@@ -1232,7 +1236,7 @@ async fn states_under_ignores_facts() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Invariant 2, per field: the run trusts a lie that says Yes or No, and
+/// For each field, the run trusts a wrong Yes and a wrong No, and
 /// `heph validate` reports both.
 #[tokio::test]
 async fn listed_fact_lie_is_trusted_by_the_run_and_reported_by_validate() -> anyhow::Result<()> {
@@ -1295,8 +1299,8 @@ async fn listed_fact_lie_is_trusted_by_the_run_and_reported_by_validate() -> any
     Ok(())
 }
 
-/// Invariant 2: honest listings of every field, and a phantom with facts,
-/// report nothing.
+/// Correct listings of every field report nothing. Neither does a phantom that
+/// is listed with facts.
 #[tokio::test]
 async fn honest_listings_report_no_mismatch() -> anyhow::Result<()> {
     let (ws, _) = workspace(
@@ -1329,7 +1333,7 @@ async fn honest_listings_report_no_mismatch() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A provider listing one addr twice with the same lying facts makes one
+/// A provider that lists one addr twice with the same wrong facts makes one
 /// claim, so `heph validate` reports it once.
 #[tokio::test]
 async fn duplicate_listing_reports_one_mismatch() -> anyhow::Result<()> {
@@ -1353,9 +1357,9 @@ async fn duplicate_listing_reports_one_mismatch() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Invariant 2: a listed driver match whose `get` fails keeps the walk's rules
-/// (a recorded skip under keep-going, a failed run without), and a listed
-/// `has_codegen=false` never reaches the failing `get` at all.
+/// A listed driver match whose `get` fails keeps the walk's rules: it is a
+/// recorded skip under keep-going, and fails the run without it. A listed
+/// `has_codegen=false` never reaches the failing `get`.
 #[tokio::test]
 async fn listed_match_failures_follow_the_walk_rules() -> anyhow::Result<()> {
     let faults = || -> anyhow::Result<Faults> {
@@ -1406,8 +1410,8 @@ async fn listed_match_failures_follow_the_walk_rules() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A cancellation while a package is being listed, on a walk that merges
-/// listings, ends the walk with every package task joined: nothing still holds
+/// A walk that merges listings joins every package task before it ends, also
+/// when it is cancelled while a package is being listed. So nothing still holds
 /// the request.
 #[tokio::test]
 async fn cancel_during_listing_joins_tasks() -> anyhow::Result<()> {
@@ -1444,8 +1448,8 @@ async fn cancel_during_listing_joins_tasks() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// With every field unknown, the walk makes exactly the `get`s it made
-/// before listed facts, on every matcher kind that reads one.
+/// With every field unknown, the walk makes exactly the `get`s it makes when it
+/// ignores facts, for every kind of matcher that reads one.
 #[tokio::test]
 async fn shrug_everywhere_adds_no_get() -> anyhow::Result<()> {
     for m in [
@@ -1478,7 +1482,7 @@ async fn shrug_everywhere_adds_no_get() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The list counter sees one `list` per package per walk — facts add none.
+/// Trusting facts adds no `list` call to a walk.
 #[tokio::test]
 async fn facts_add_no_list_call() -> anyhow::Result<()> {
     let mut counts = Vec::new();
@@ -1507,9 +1511,10 @@ fn family_meta() -> anyhow::Result<Vec<(Addr, Arc<TargetMeta>)>> {
     Ok(vec![(parse_addr("//p:test")?, Arc::new(meta))])
 }
 
-/// `attach_hint` and `family` are listed facts like the others: an honest
-/// listing (a broader hint included) is no mismatch, and `heph validate`
-/// names each one a lying provider gets wrong, both ways.
+/// `attach_hint` and `family` are listed facts like the others. A correct
+/// listing is no mismatch, even when its hint is broader than needed.
+/// `heph validate` names each fact that a provider gets wrong, in either
+/// direction.
 #[tokio::test]
 async fn listed_facts_attach_hint_family() -> anyhow::Result<()> {
     let honest = |a: &Addr| {

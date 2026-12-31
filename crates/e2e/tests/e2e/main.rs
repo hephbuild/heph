@@ -1,20 +1,21 @@
 //! The crate's integration tests, linked into one test binary.
 //!
-//! Each file was its own `tests/*.rs` binary, and each binary statically links
-//! all of `heph` — so N files meant N links of the same crate graph, which
-//! dominated build time and disk. They are modules of one harness now; select a
-//! file with a name filter: `cargo test -p e2e --test e2e clean::`.
+//! Each file is a module of one harness. As its own `tests/*.rs` binary, each
+//! would statically link all of `heph`, and those links would take most of the
+//! build time and disk. Select a file with a name filter:
+//! `cargo test -p e2e --test e2e clean::`.
 //!
 //! Not every file belongs here. `credential.rs`, `oci_credential.rs`,
 //! `deferred.rs`, `entrypoint.rs`, `run_terminal.rs` and `nix_locked.rs` stay
-//! separate binaries under `tests/` because they call
-//! `std::env::set_var`, and libtest runs a binary's tests as threads of one
-//! process: a variable one test sets would be visible to every other test in
-//! here while it is set. `failure_memory.rs` stays separate because it
-//! re-executes its own binary, one process per reading of `ru_maxrss` (a
-//! process high-water mark). The root crate's `every_test_file_is_compiled` checks
-//! that each file under this directory is declared below and that no new
-//! top-level test file appears without a decision either way.
+//! separate binaries under `tests/` because they call `std::env::set_var`.
+//! libtest runs a binary's tests as threads of one process, so every other test
+//! here would see a variable that one test sets. `failure_memory.rs` stays
+//! separate because it re-executes its own binary, one process per reading of
+//! `ru_maxrss` (the peak memory of a process).
+//!
+//! The root crate's `every_test_file_is_compiled` checks that each file under
+//! this directory is declared below. It also fails on a new top-level test file
+//! that is not on its list of separate binaries.
 
 #[path = "../common/mod.rs"]
 mod common;

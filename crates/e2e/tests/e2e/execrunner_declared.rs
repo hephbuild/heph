@@ -38,8 +38,8 @@ enum Declared {
 }
 
 /// Parses as bash, then changes the input for the target's `runner`. Its run
-/// still asks for that runner (or for [`Declared::Other`]'s), which is the
-/// whole of its own def (a `String`, so that it crosses the seam).
+/// still asks for that runner, or for [`Declared::Other`]'s. That address is its
+/// whole def, a `String` so that it can cross the plugin interface.
 struct Declares {
     bash: heph::pluginexec::Driver,
     name: String,

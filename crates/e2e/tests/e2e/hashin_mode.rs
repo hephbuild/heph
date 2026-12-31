@@ -1,11 +1,14 @@
-//! `cache.key_on = "inputs"` over the real engine and BUILD files (spec
-//! "published output hashes", H1 to H7): a target whose dependents are keyed
-//! on its `hashin`, so a machine that has their results never runs it. Most
-//! here also have `"remote": False`, as files that work on one machine need.
+//! `cache.key_on = "inputs"` over the real engine and BUILD files. The
+//! dependents of such a target are keyed on its `hashin`, so a machine that has
+//! their results never runs it. Most of these targets also have
+//! `"remote": False`, which files that work on only one machine need.
 //!
 //! `//pkg:hp` runs under the counting `hostpaths` driver of [`host_paths`],
-//! standing in for nix: it declares a host path, and each run writes a new
-//! value, so a key that read its real output would differ on every machine.
+//! which takes the place of nix: it declares a host path, and each run writes a
+//! new value. So a key made from its real output would differ on every machine.
+//!
+//! To realize an `"inputs"` target is to make sure that it has run on this
+//! machine, because something here needs its files.
 //!
 //! [`host_paths`]: super::host_paths
 
@@ -71,7 +74,7 @@ fn knobs(root: &Path) -> Arc<Knobs> {
     Knobs::new(vec![root.join("store-path")])
 }
 
-/// H1, H2: computing a dependent's key runs nothing, and the key is the same
+/// Computing a dependent's key runs nothing, and the key is the same
 /// once the target has run. Its `realize` set names the target.
 #[tokio::test(flavor = "multi_thread")]
 async fn hashin_mode_keys_are_stable() -> anyhow::Result<()> {
@@ -123,8 +126,9 @@ async fn key_records_say_what_a_dep_is_keyed_on() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// H3: on a cold machine whose remote holds the dependents, neither resolving
-/// them nor keying what is above them runs the target, direct or not.
+/// On a cold machine whose remote holds the dependents, neither resolving them
+/// nor keying what is above them runs the target. This holds for direct and
+/// indirect dependents.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cold_hit_does_not_run_a_hashin_target() -> anyhow::Result<()> {
     let remote = hcore::fsutil::tempdir()?;
@@ -396,7 +400,7 @@ async fn request(
     Ok(res)
 }
 
-/// H2: a cold hit runs nothing however the target is reached.
+/// A cold hit runs nothing, whichever kind of hashed input reaches the target.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cold_hit_runs_nothing_through_any_hashed_edge() -> anyhow::Result<()> {
     let fleet = Fleet::new()?;
@@ -410,7 +414,7 @@ async fn a_cold_hit_runs_nothing_through_any_hashed_edge() -> anyhow::Result<()>
         resolve(&cold.engine, addr).await?;
         assert_eq!(cold.runs(), 0, "{addr}");
     }
-    // The hits are real: asked for their files, they realize it.
+    // The hits are real: a request for their files realizes the target.
     for addr in addrs {
         assert_eq!(cold.files(addr, ResultOptions::default()).await?, Ok(()));
         assert_eq!(cold.runs(), 1, "{addr}");
@@ -418,7 +422,8 @@ async fn a_cold_hit_runs_nothing_through_any_hashed_edge() -> anyhow::Result<()>
     Ok(())
 }
 
-/// H3: a miss runs it first, once for two consumers; a hash-only dep too.
+/// A miss runs the `"inputs"` target first, and once for two consumers. The
+/// same holds for a dep that is only hashed.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_miss_realizes_first_and_once() -> anyhow::Result<()> {
     for addr in ["//pkg:both", "//pkg:through_hash"] {
@@ -430,8 +435,8 @@ async fn a_miss_realizes_first_and_once() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// H3, I5: a cached binary built with it, used by a missing test: it runs
-/// before the test does.
+/// A test that is a miss uses a cached binary built with the `"inputs"` target.
+/// The target runs before the test does.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cached_binary_used_by_a_missing_test_is_realized() -> anyhow::Result<()> {
     let fleet = Fleet::new()?;
@@ -444,9 +449,10 @@ async fn a_cached_binary_used_by_a_missing_test_is_realized() -> anyhow::Result<
     Ok(())
 }
 
-/// H2, H3: a runner's closure counts as its consumer's. A cold hit of a target
-/// whose runner was built with it runs nothing, and its files realize it, as
-/// does running the target under the cached runner.
+/// A runner's closure counts as its consumer's. The consumer here has a runner
+/// that was built with the `"inputs"` target. A cold hit of the consumer runs
+/// nothing. A request for the consumer's files realizes the `"inputs"` target,
+/// and so does a run of the consumer under the cached runner.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_runners_closure_is_its_consumers() -> anyhow::Result<()> {
     let addr = "//pkg:through_runner";
@@ -474,9 +480,9 @@ target(name = "c", driver = "bash", runner = ":r", out = "o.txt", run = "echo c 
 target(name = "via_group", driver = "bash", runner = ":g", out = "o.txt", run = "echo c > $OUT")
 "#;
 
-/// H7: a runner keyed on its inputs is refused, named or through a group, before
-/// anything runs: its `fingerprint` would reach no consumer's key. The
-/// refusal points at the consumer's `runner` option.
+/// A runner keyed on its inputs is refused before anything runs, whether it is
+/// named directly or through a group: its `fingerprint` would reach no
+/// consumer's key. The refusal points at the consumer's `runner` option.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hashin_runner_is_refused() -> anyhow::Result<()> {
     let why = r#"has `cache.key_on = "inputs"`: its dependents are not keyed on its output, so they would not see its `fingerprint` change; set `"key_on": "output"` in `cache` on "//pkg:r""#;
@@ -533,11 +539,11 @@ target(name = "gen", driver = "hostpaths", codegen = "copy", out = "gen.txt", ru
 target(name = "hashed", driver = "hostpaths", deps = [":keyed"], out = "o6.txt", run = "echo o > $OUT", cache = @CACHE@)
 "#;
 
-/// H7: whatever driver it is, an "inputs" target is refused beside a value its
-/// run reads and no key holds, wherever that comes from, and beside a codegen
-/// output, before anything runs. The refusal names the value, where it was
-/// declared and what to write. With "output" each of them is accepted, and a
-/// `transitive` that is all hashed is accepted in both modes.
+/// An "inputs" target is refused, before anything runs, if its run reads a value
+/// that no key holds or if it has a codegen output. The driver and the origin of
+/// the value make no difference. The refusal names the value, where it was
+/// declared and what to write. With "output" each of these targets is accepted.
+/// A `transitive` that is all hashed is accepted in both modes.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hashin_target_with_an_unhashed_value_is_refused() -> anyhow::Result<()> {
     const HOME: [&str; 2] = [
@@ -600,9 +606,10 @@ async fn a_hashin_target_with_an_unhashed_value_is_refused() -> anyhow::Result<(
     Ok(())
 }
 
-/// H3: a cached dep staged for its support files alone selects no output, so
-/// its result hands out none and realizes nothing. Its stager does. Taken as
-/// a `runtime_deps`, it is in no hashed closure the consumer realizes itself.
+/// A cached dep staged for its support files alone selects no output, so its
+/// result returns none and realizes nothing. The code that stages it realizes
+/// instead. As a `runtime_deps` entry, the dep is in no hashed closure that the
+/// consumer realizes itself.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_dep_staged_for_support_files_alone_is_realized() -> anyhow::Result<()> {
     let fleet = Fleet::new()?;
@@ -615,9 +622,9 @@ async fn a_dep_staged_for_support_files_alone_is_realized() -> anyhow::Result<()
     Ok(())
 }
 
-/// H3: a credential's producer that reads a cached target built with it: it
-/// runs before the producer does, whether the producer stages that target or
-/// only hashes it.
+/// A credential's producer reads a cached target built with the `"inputs"`
+/// target. The `"inputs"` target runs before the producer does, whether the
+/// producer stages the cached target or only hashes it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_credential_producer_realizes_before_it_runs() -> anyhow::Result<()> {
     for cred in ["//pkg:cred", "//pkg:cred_hash"] {
@@ -647,9 +654,10 @@ async fn acquires_realized(cred: &str, cached: &[&str]) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// H3: a cached target of support files alone, which a credential's tool hands
-/// down to its command as a tool or as a runtime dep. It selects no output, so
-/// its result realizes nothing; what stages it for the command does.
+/// A credential's tool passes a cached target of support files alone to its
+/// command, as a tool or as a runtime dep. The target selects no output, so its
+/// result realizes nothing. The code that stages it for the command realizes
+/// instead.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_credentials_support_only_tool_or_dep_is_realized() -> anyhow::Result<()> {
     for kind in ["tool", "dep"] {
@@ -667,8 +675,9 @@ async fn a_credentials_tool_ignores_a_groups_other_members() -> anyhow::Result<(
     acquires_realized("//pkg:cred_named", &["//pkg:cli_x"]).await
 }
 
-/// H2, H3: one output group of an "inputs" target, and one that is a tool
-/// through a group, on a cold hit, for its files, and on a miss.
+/// Covers one output group of an "inputs" target, and an "inputs" target that is
+/// a tool through a group. Each is tested on a cold hit, on a request for files,
+/// and on a miss.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_selected_group_and_a_grouped_tool_are_realized() -> anyhow::Result<()> {
     for (addr, name) in [("//pkg:by_group", "hp_ab"), ("//pkg:by_tool", "hp_tool")] {
@@ -685,8 +694,9 @@ async fn a_selected_group_and_a_grouped_tool_are_realized() -> anyhow::Result<()
     Ok(())
 }
 
-/// H1: its files never reach the remote; its dependents' do. `local` declares
-/// no host path, which would keep it off the remote whatever its mode.
+/// The target's files never reach the remote, and its dependents' files do.
+/// `local` declares no host path, because a host path would keep it off the
+/// remote whatever its mode.
 #[tokio::test(flavor = "multi_thread")]
 async fn the_remote_holds_nothing_of_a_hashin_target() -> anyhow::Result<()> {
     let fleet = Fleet::new()?;
@@ -701,8 +711,8 @@ async fn the_remote_holds_nothing_of_a_hashin_target() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I5: its host path is gone while its consumer is cached: nothing notices
-/// until the consumer's files are asked for, which runs it again.
+/// The target's host path is gone while its consumer is cached. Nothing detects
+/// this until the consumer's files are asked for, which runs the target again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stale_host_path_behind_a_cached_consumer_reruns() -> anyhow::Result<()> {
     let fleet = Fleet::new()?;
@@ -719,8 +729,8 @@ async fn a_stale_host_path_behind_a_cached_consumer_reruns() -> anyhow::Result<(
     Ok(())
 }
 
-/// Two hits of one request over it, and one of another process on the same
-/// home, all waiting for it: it runs once.
+/// Two hits of one request, and one hit of another process on the same home, all
+/// wait for the same `"inputs"` target. It runs once.
 #[tokio::test(flavor = "multi_thread")]
 async fn hits_realizing_at_once_run_it_once() -> anyhow::Result<()> {
     let fleet = Fleet::new()?;
@@ -749,9 +759,9 @@ async fn hits_realizing_at_once_run_it_once() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// H3: a target of support files alone, whose bytes the remote lost while it
-/// kept the manifest, is built again, after what its key was made over, though
-/// the caller asked for no output.
+/// The remote lost the bytes of a target of support files alone, but kept its
+/// manifest. The target is built again, although the caller asked for no output.
+/// The `"inputs"` targets that its key was made from run first.
 #[tokio::test(flavor = "multi_thread")]
 async fn lost_support_files_are_rebuilt_after_realizing() -> anyhow::Result<()> {
     let fleet = Fleet::new()?;
@@ -772,8 +782,9 @@ async fn lost_support_files_are_rebuilt_after_realizing() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// H3: an entrypoint runs in the caller's world with no key, over cached deps
-/// built with it, staged or only hashed, with outputs or support files alone.
+/// An entrypoint runs in the caller's environment and has no key. Its cached
+/// deps were built with the `"inputs"` target, which must run first. The deps
+/// are staged or only hashed, and have outputs or support files alone.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_entrypoint_realizes_before_it_runs() -> anyhow::Result<()> {
     use heph::engine::{InvokeOutcome, InvokeRequest};
@@ -810,9 +821,9 @@ target(name = "plain", driver = "hostpaths", runner = ":r", out = "o.txt", run =
        cache = {"remote": False})
 "#;
 
-/// H7: a runner that passes host variables through puts values no hash holds
-/// in the run, so an "inputs" target is refused before it starts, whether it
-/// names the runner or the driver's `runner:` option does.
+/// A runner that passes host variables through gives the run values that no hash
+/// holds. So an "inputs" target under it is refused before it starts, whether
+/// the target or the driver's `runner:` option names the runner.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_runner_passing_host_variables_is_refused() -> anyhow::Result<()> {
     let root = hcore::fsutil::tempdir()?;
@@ -864,9 +875,9 @@ async fn a_runner_passing_host_variables_is_refused() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// H7: `cache.key_on` is not in a target's key, so one built with "output"
-/// under such a runner is a local hit once it says "inputs". It is refused all
-/// the same before a dependent runs over it, and is the one blamed.
+/// `cache.key_on` is not in a target's key, so a target built with "output"
+/// under such a runner is a local hit after its `key_on` changes to "inputs". It
+/// is still refused before a dependent runs over it, and the error blames it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hit_older_than_hashin_is_refused_under_such_a_runner() -> anyhow::Result<()> {
     let root = hcore::fsutil::tempdir()?;
@@ -887,7 +898,7 @@ target(name = "dep", driver = "hostpaths", deps = {{"in": [":x"]}}, out = "d.txt
 
     write_pkg(root.path(), &build("inputs"));
     let engine = engine(root.path(), &knobs, None)?;
-    // Still the entry "output" left: nothing runs, so nothing is refused.
+    // This is the entry of the "output" build: nothing runs, so nothing is refused.
     resolve(&engine, "//pkg:x").await?;
     assert_eq!(knobs.runs("x"), 1, "want a local hit");
 
@@ -932,7 +943,8 @@ async fn realizing_says_which_target_needs_it() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I5: a hit asked for no files costs nothing; asked for them, it realizes.
+/// A hit that is asked for no files runs nothing. A hit that is asked for its
+/// files realizes the `"inputs"` target.
 #[tokio::test(flavor = "multi_thread")]
 async fn only_files_realize() -> anyhow::Result<()> {
     let fleet = Fleet::new()?;
@@ -947,8 +959,9 @@ async fn only_files_realize() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// I3: a forced consumer, named or through a transparent group, realizes
-/// before it takes its lock, with a second engine doing the same on one home.
+/// A forced consumer, named or through a transparent group, realizes before it
+/// takes its lock. If it realized under the lock, it could deadlock with a
+/// second engine that does the same on one home.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_forced_run_realizes_and_does_not_deadlock() -> anyhow::Result<()> {
     for addr in ["//pkg:test", "//pkg:forced"] {
@@ -969,9 +982,9 @@ async fn a_forced_run_realizes_and_does_not_deadlock() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// H3: what runs whatever the cache holds realizes first: a target with no
-/// cache, a forced one its remote holds, and a `--shell`. Each only hashes it,
-/// so staging inputs would not run it.
+/// Some runs start whatever the cache holds: a target with no cache, a forced
+/// target that the remote holds, and a `--shell`. Each realizes first. Each only
+/// hashes the `"inputs"` target, so staging inputs would not run it.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_no_cache_serves_realizes_first() -> anyhow::Result<()> {
     use heph::engine::{InteractiveInner, InteractiveWrapper};
@@ -1012,7 +1025,7 @@ async fn a_run_no_cache_serves_realizes_first() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// E5: a `copy` write-back does not run it.
+/// A `copy` write-back does not run the `"inputs"` target.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_write_back_does_not_realize() -> anyhow::Result<()> {
     let fleet = Fleet::new()?;
@@ -1023,8 +1036,9 @@ async fn a_copy_write_back_does_not_realize() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// E5: an `in_place` write-back runs it only when it would change a file, and
-/// a frozen run before it reports a difference, `copy` ones included.
+/// An `in_place` write-back runs the `"inputs"` target only when it would change
+/// a file. A frozen run runs the target before it reports a difference, also for
+/// a `copy` output.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_in_place_write_back_realizes_before_a_change() -> anyhow::Result<()> {
     let fleet = Fleet::new()?;
@@ -1069,9 +1083,10 @@ async fn labelled(engine: &Arc<Engine>, label: &str) -> anyhow::Result<Result<us
     })
 }
 
-/// A cached dependent in a group a pattern matched, a nested one too, is a hit
-/// that runs nothing, as it is when the pattern matches it. Naming the group
-/// asks for its files, so runs what they rest on.
+/// A pattern matches a group, nested or not, that holds a cached dependent. The
+/// dependent is a hit that runs nothing, as when the pattern matches it
+/// directly. Naming the group asks for its files, so it runs the `"inputs"`
+/// target they were built with.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cold_hit_in_a_matched_group_runs_nothing() -> anyhow::Result<()> {
     let fleet = Fleet::new()?;
@@ -1085,7 +1100,8 @@ async fn a_cold_hit_in_a_matched_group_runs_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A broken one fails only what has to run, and is the one blamed.
+/// A broken `"inputs"` target fails only what has to run, and the error blames
+/// that target.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_broken_one_fails_only_a_miss() -> anyhow::Result<()> {
     let fleet = Fleet::new()?;
@@ -1100,8 +1116,9 @@ async fn a_broken_one_fails_only_a_miss() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Dependents a pattern matched, all on the remote: each is a hit, and what
-/// they are built over runs nowhere. A second one is served from here.
+/// A pattern matches dependents that are all on the remote. Each is a hit, and
+/// the `"inputs"` target they were built with does not run. A second selection
+/// is served from the local cache.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_cold_hit_by_pattern_runs_nothing() -> anyhow::Result<()> {
     let fleet = Fleet::new()?;
@@ -1117,8 +1134,8 @@ async fn a_cold_hit_by_pattern_runs_nothing() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// H5: run again with another output, an `"inputs"` target leaves its
-/// dependents cached. With `"output"` they are built again.
+/// When an `"inputs"` target runs again and writes another output, its
+/// dependents stay cached. With `"output"` they are built again.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_changed_output_leaves_dependents_cached() -> anyhow::Result<()> {
     // Under the counting driver, whose targets may not upload their files.
@@ -1280,10 +1297,10 @@ async fn a_hit_removed_while_realizing_is_rebuilt() -> anyhow::Result<()> {
 }
 
 /// The same with several callers in one request, each for its own group: two
-/// that realize, and one that comes while the target is built again. When it
-/// writes what it wrote before, all get it. When it does not, all fail: none
-/// gets the new bytes under the hashout its consumers are keyed on, nor files
-/// the build then writes over.
+/// that realize, and one that comes while the target is built again. When the
+/// target writes the same bytes again, all callers get them. When it does not,
+/// all callers fail. None gets the new bytes under the hashout that its
+/// consumers are keyed on, nor files that the build then writes over.
 #[tokio::test(flavor = "multi_thread")]
 async fn callers_of_a_hit_removed_while_realizing_agree() -> anyhow::Result<()> {
     for rebuilt in ["old", "new"] {
@@ -1328,9 +1345,9 @@ async fn callers_of_a_hit_removed_while_realizing_agree() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// I6: a stale entry that is gone by the time its closure is realized is still
-/// why the target runs, and still keeps the remote, which holds an entry for
-/// the same key, out of it. The key is set up as in `host_paths`.
+/// A stale entry can be gone by the time its closure is realized. It is still
+/// the reason that the target runs. The remote holds an entry for the same key,
+/// and that entry is still not used. The key is set up as in `host_paths`.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stale_entry_removed_while_realizing_is_still_the_reason() -> anyhow::Result<()> {
     use crate::host_paths::{run, stale_reason};
@@ -1417,8 +1434,8 @@ async fn cancelled_while_realizing_leaves_no_lock() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The same of a hit that realizes: it hands out no file, and its entry is not
-/// left locked.
+/// The same for a hit that realizes: it returns no file, and its entry does not
+/// stay locked.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_hit_cancelled_while_realizing_leaves_no_lock() -> anyhow::Result<()> {
     let fleet = Fleet::new()?;
@@ -1736,11 +1753,11 @@ target(name = "exec", driver = "exec", deps = {"in": [":a", ":b"]}, read_only_de
        run = ["/bin/sh", "-c", "for f in $SRC_IN; do echo ${f#$WORKSPACE_ROOT/}; done > $OUT"])
 "#;
 
-/// What this mode rests on: two machines whose `a` and `b` have other bytes
-/// give `bash` and `exec` one key, so they must make the same there. Linked
-/// read-only, the first dep is listed as the directory and the second as its
-/// file, so a run sees in `$SRC` which came first. With `"output"` that goes by
-/// their content, and the key says which it was.
+/// With `"inputs"`, two machines whose `a` and `b` have different bytes give
+/// `bash` and `exec` one key, so a run must make the same output on both. When
+/// the deps are linked read-only, the first is listed as the directory and the
+/// second as its file, so a run sees in `$SRC` which came first. With
+/// `"output"` that order depends on their content, and the key holds it.
 #[tokio::test(flavor = "multi_thread")]
 async fn one_key_gives_one_src_whatever_the_content() -> anyhow::Result<()> {
     // The store of both machines: it is in the command, so in the key.
@@ -1829,17 +1846,17 @@ fn registry() -> anyhow::Result<(String, Arc<Mutex<Vec<String>>>)> {
                     "HTTP/1.1 {head}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
                 )
             };
-            // A client that went away is no concern of the next one.
+            // An error with one client must not stop the registry for the next.
             drop(answer());
         }
     });
     Ok((at, asked))
 }
 
-/// `oci.push` with `${image_hashout}` makes the tag of the image's content,
-/// which the key of a push of a `"key_on": "inputs"` image doesn't hold: it
-/// fails, and has asked the registry nothing. Otherwise it pushes, and the tag
-/// is the hash.
+/// `oci.push` with `${image_hashout}` makes the tag from the image's content.
+/// The key of a push of a `"key_on": "inputs"` image does not hold that content,
+/// so the push fails before it sends the registry a request. Otherwise it
+/// pushes, and the tag is the hash.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_push_makes_no_tag_of_what_its_key_does_not_hold() -> anyhow::Result<()> {
     let (at, asked) = registry()?;

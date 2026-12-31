@@ -1,13 +1,13 @@
 //! On macOS an ordinary target's process is started without copying heph's
-//! memory (`crates/proc/src/proc_exec/posix_macos.rs`). Nothing but the time a
-//! large build takes shows it when one is not, so this counts the `fork`s.
+//! memory (`crates/proc/src/proc_exec/posix_macos.rs`). If one is started with a
+//! copy, only the time of a large build shows it, so this counts the `fork`s.
 
 use crate::common::Workspace;
 use std::cell::Cell;
 
 thread_local! {
-    /// Of this test's thread: other tests of this binary fork too. The runtime
-    /// has one thread, so the drivers spawn on it.
+    /// Counts only the forks of this test's thread, because other tests of this
+    /// binary fork too. The runtime has one thread, so the drivers spawn on it.
     static FORKS: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -31,8 +31,8 @@ target(name = "relative", driver = "exec", run = ["./tool"], deps = ["//p:bash"]
     for (target, forks) in [
         ("//p:bash", 0),
         ("//p:exec", 0),
-        // `std` has to start this one. That it is seen shows that the others
-        // would be.
+        // `std` has to start this one, with a fork. The count of 1 proves that a
+        // fork for the others would be counted too.
         ("//p:relative", 1),
     ] {
         FORKS.set(0);

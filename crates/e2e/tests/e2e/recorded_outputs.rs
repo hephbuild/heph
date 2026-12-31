@@ -1,20 +1,20 @@
-//! What a fixed set of targets builds, recorded: what proves that a change of
-//! the plugin interface changes no build output.
+//! Compares what a fixed set of targets builds with a recording. This proves
+//! that a change of the plugin interface changes no build output.
 //!
 //! `recorded_hashes/outputs.json` holds, for each target, the
 //! [`output_facts`]: every artifact its consumers see and what is in it. The
 //! three `recorded_hashes/runner_*.json` are outputs too, recorded by
 //! [`recorded_hashes`](super::recorded_hashes).
 //!
-//! Every target is really built, from an empty cache, over each of
-//! [`SEAMS`], against one recording. None needs the network, a daemon or a tool
-//! beyond `/bin/sh`: [`NOT_BUILT`] lists the drivers left out, and why.
+//! Every target is built from an empty cache, over each of [`SEAMS`], and
+//! compared with one recording. None needs the network, a daemon or a tool
+//! beyond `/bin/sh`. [`NOT_BUILT`] lists the drivers left out, and why.
 //!
 //! See [`RULE`] for when a value may change.
 //!
-//! A value is the same on every platform: no target takes this machine's
-//! architecture, and layers and archives are compressed by code compiled in,
-//! at a fixed level. The `exec` targets run shell builtins only, since the
+//! A value is the same on every platform. No target takes the architecture of
+//! this machine, and compiled-in code compresses the layers and archives at a
+//! fixed level. The `exec` targets run shell builtins only, because the
 //! utilities on their `PATH` are links to the running binary, here the test's.
 
 #![expect(
@@ -437,7 +437,8 @@ fn cases(byte: &str, mode: u32) -> anyhow::Result<Vec<Case>> {
         cases.push(case?);
     }
     cases.extend(plugins()?);
-    // Only the fixture's results hold which driver made them otherwise.
+    // Without the driver in the name, only the fixture's results say which
+    // driver made them.
     for case in &mut cases {
         let FixedTarget { target_spec, .. } = &mut case.get;
         let TargetSpec { driver, addr, .. } = target_spec;
@@ -543,8 +544,9 @@ async fn outputs_are_as_recorded() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The recording can fail: one byte of an artifact the plugin hands over, and
-/// the mode of one file its run wrote, each show, and nothing unrelated does.
+/// The comparison can fail. A change to one byte of an artifact the plugin hands
+/// over, or to the mode of one file its run wrote, changes that target's value
+/// and no other.
 #[tokio::test]
 async fn one_byte_or_one_mode_over_the_interface_differs() -> anyhow::Result<()> {
     let recorded = recording()?;
@@ -567,8 +569,9 @@ async fn one_byte_or_one_mode_over_the_interface_differs() -> anyhow::Result<()>
 }
 
 /// A def that names its outputs and support files in another order builds the
-/// same: a driver may leave the order out of its def hash, since the key sorts
-/// them, so one key must have one hashout. Over the interface as linked in.
+/// same, over the plugin interface and linked in. The key sorts them, so a
+/// driver may leave the order out of its def hash. One key must then have one
+/// hashout.
 #[tokio::test]
 async fn the_order_of_a_defs_paths_changes_no_output() -> anyhow::Result<()> {
     let names = ["o/a", "o/c", "o/b"];
