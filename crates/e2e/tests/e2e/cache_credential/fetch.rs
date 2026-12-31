@@ -149,12 +149,14 @@ fn assert_reported_once(
     );
     assert_eq!(state(engine), Some(CacheCredentialState::NotBootstrapped));
     assert!(disabled_events(events).is_empty(), "no warning");
+    // A culprit that another target announced first still ends, as a duplicate.
     let announced = events
         .iter()
         .filter(|e| {
             e.fetch.is_none()
-                && matches!(&e.kind, BuildEventKind::ResultEnd { addr, error: Some(_), .. }
-                    if addr.format() == culprit)
+                && matches!(&e.kind,
+                    BuildEventKind::ResultEnd { addr, error: Some(_), duplicate: false, .. }
+                        if addr.format() == culprit)
         })
         .count();
     assert_eq!(announced, 1, "the culprit fails once, as the run's own");
