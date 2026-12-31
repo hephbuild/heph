@@ -26,6 +26,12 @@ pub fn sessions_dir(home: &Path) -> PathBuf {
     home.join(".heph").join("sessions")
 }
 
+/// [`sessions_dir`] for runs with `HEPH_NO_SESSION=1`. heph removes a session
+/// there when its run ends.
+pub fn private_sessions_dir(home: &Path) -> PathBuf {
+    home.join(".heph").join("private-sessions")
+}
+
 /// Every complete record of a session's `events.ndjson`, in order.
 pub fn records(dir: &Path) -> Vec<serde_json::Value> {
     let text = std::fs::read_to_string(dir.join("events.ndjson")).unwrap_or_default();

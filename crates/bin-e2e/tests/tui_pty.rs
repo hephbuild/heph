@@ -716,6 +716,48 @@ fn debug_log_numbers(rows: &[String]) -> Vec<u64> {
         .collect()
 }
 
+/// Block until heph has written `count` debug-knob lines after this call. The
+/// dashboard hides them, so they are counted in the `events.ndjson` of the one
+/// session under `sessions`.
+///
+/// A line is counted by the time in its record. heph writes the file with a
+/// delay, so a line that is new in the file can be older than this call.
+fn wait_debug_log_lines(pty: &common::pty::Pty, sessions: &std::path::Path, count: usize) {
+    let since = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("a clock past 1970")
+        .as_millis();
+    let dirs: Vec<_> = std::fs::read_dir(sessions)
+        .expect("the sessions dir")
+        .map(|e| e.expect("a session").path())
+        .collect();
+    assert_eq!(dirs.len(), 1, "one session is expected: {dirs:?}");
+    let started = Instant::now();
+    loop {
+        let written = dirs
+            .iter()
+            .flat_map(|dir| common::session::records(dir))
+            .filter(|r| {
+                r.pointer("/session/msg")
+                    .and_then(|m| m.as_str())
+                    .is_some_and(|m| m.contains("heph-debug-log "))
+                    && r.get("at_unix_ms")
+                        .and_then(|at| at.as_u64())
+                        .is_some_and(|at| u128::from(at) > since)
+            })
+            .count();
+        if written >= count {
+            return;
+        }
+        assert!(
+            started.elapsed() < DEADLINE,
+            "heph wrote {written} of {count} lines within {DEADLINE:?}\n{}",
+            pty.seen()
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 /// The log lines that heph writes while the dashboard is up are printed on
 /// return, once each and in order, and none is lost around `tab` or `esc`.
 ///
@@ -729,6 +771,8 @@ fn debug_log_numbers(rows: &[String]) -> Vec<u64> {
 /// has no option for a small cap. A unit test of `LogSink::replay` does.
 #[test]
 fn logs_while_dashboard_open_flush_in_order() {
+    /// How many lines heph writes while the dashboard is up.
+    const UNDER_DASHBOARD: usize = 10;
     let run = |name: &str, no_session: bool| {
         let logs = tempfile::tempdir().expect("tempdir");
         let on = logs.path().join("emit");
@@ -746,7 +790,7 @@ fn logs_while_dashboard_open_flush_in_order() {
         let mut g = Gated::start("", &env);
         let start = || std::fs::write(&on, b"").expect("start the lines");
         let stop = || std::fs::remove_file(&on).expect("stop the lines");
-        let shots = g.play(&[
+        let mut shots = g.play(&[
             Step::Until("the line", on_line),
             // Room for every line the run prints, so the screen holds them all.
             Step::Resize(100, 140),
@@ -757,8 +801,14 @@ fn logs_while_dashboard_open_flush_in_order() {
             Step::Snapshot("before tab"),
             Step::Keys(TAB),
             Step::Until("the dashboard", on_dashboard),
-            Step::Settle,
-            Step::Settle,
+        ]);
+        let sessions = if no_session {
+            common::session::private_sessions_dir(g.pty.home())
+        } else {
+            common::session::sessions_dir(g.pty.home())
+        };
+        wait_debug_log_lines(&g.pty, &sessions, UNDER_DASHBOARD);
+        shots.extend(g.play(&[
             Step::Keys(ESC),
             Step::Until("the line, once", on_line_once),
             Step::Settle,
@@ -766,7 +816,7 @@ fn logs_while_dashboard_open_flush_in_order() {
             Step::Settle,
             Step::Snapshot("stopped"),
             Step::OpenGate,
-        ]);
+        ]));
         let ended = g.exit();
         assert_eq!(
             ended,
@@ -787,10 +837,10 @@ fn logs_while_dashboard_open_flush_in_order() {
             "{name}: heph's lines are not each printed once, in order\n{}",
             stopped.join("\n")
         );
-        // The dashboard was up for two settles, so lines were written meanwhile.
+        // A heph that prints nothing more after `tab` passes the check above.
         assert!(
-            last >= before_tab + 10,
-            "{name}: too few lines written while the dashboard was up \
+            last >= before_tab + UNDER_DASHBOARD as u64,
+            "{name}: lines written while the dashboard was up are missing \
              ({before_tab} before tab, {last} in all)\n{screen}"
         );
         for kind in ["info", "debug", "diagnostic"] {

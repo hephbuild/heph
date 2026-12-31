@@ -258,6 +258,11 @@ impl Pty {
         }
     }
 
+    /// The child's `HOME`, unless the test's own `env` set another.
+    pub fn home(&self) -> &Path {
+        self.home.path()
+    }
+
     /// The pid of what runs directly on the PTY: heph, or the shell above it.
     pub fn pid(&self) -> i32 {
         let pid = self.child.process_id().expect("pty child pid");
