@@ -84,7 +84,9 @@ fn main() -> ExitCode {
     // `args()`.
     match parse_runner_args() {
         Some(RunnerInvocation::Client { argv }) => hexecrunner::agent::client_main(argv),
-        Some(RunnerInvocation::Agent { socket }) => hexecrunner::agent::agent_main(socket),
+        Some(RunnerInvocation::Agent { socket, has_plan }) => {
+            hexecrunner::agent::agent_main(socket, has_plan)
+        }
         None => {}
     }
 
@@ -499,9 +501,12 @@ enum RunnerInvocation {
     /// `heph __runner-exec -- <program> <args…>`: the client that heph forks for
     /// each target, in place of the target's program.
     Client { argv: Vec<std::ffi::OsString> },
-    /// `heph __runner-agent --socket <path>`: the long-lived helper that runs
-    /// inside an environment that is kept open.
-    Agent { socket: std::path::PathBuf },
+    /// `heph __runner-agent --socket <path> [--plan]`: the long-lived helper that
+    /// runs inside an environment that is kept open.
+    Agent {
+        socket: std::path::PathBuf,
+        has_plan: bool,
+    },
 }
 
 /// Detect either exec-runner subcommand.
@@ -529,6 +534,9 @@ fn parse_runner_args() -> Option<RunnerInvocation> {
         }
         return Some(RunnerInvocation::Agent {
             socket: std::path::PathBuf::from(args.next()?),
+            has_plan: args
+                .next()
+                .is_some_and(|a| a == hexecrunner::agent::PLAN_FLAG),
         });
     }
     None

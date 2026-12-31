@@ -257,6 +257,55 @@ fn describe(difference: &Difference) -> String {
 pub(crate) struct Files {
     plan: PathBuf,
     refusal: PathBuf,
+    /// Empty. The agent writes it once its environment is the one of the plan.
+    applied: PathBuf,
+}
+
+/// The extensions of the files that heph and the agent put beside a socket.
+const EXTENSIONS: [&str; 6] = [
+    "plan",
+    "refusal",
+    "refusal-partial",
+    "applied",
+    "env",
+    "cas",
+];
+
+/// Delete the files in `dir`, the folder of the sockets, that a heph left which no
+/// longer runs. They can hold values of variables.
+///
+/// The number of the process is in the name: `<digest>-<pid>-<launch>`.
+pub(crate) fn delete_files_of_the_dead(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if pid_in(Path::new(&entry.file_name())).is_some_and(is_dead) {
+            // Another heph can delete it at the same time.
+            _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// The process that made the file `name`, if a session did.
+fn pid_in(name: &Path) -> Option<i32> {
+    let extension = name.extension()?.to_str()?;
+    let mut parts = name.file_stem()?.to_str()?.split('-');
+    let (digest, pid, launch) = (parts.next()?, parts.next()?, parts.next()?);
+    let is_ours = EXTENSIONS.contains(&extension)
+        && digest.len() == 16
+        && digest.bytes().all(|b| b.is_ascii_hexdigit())
+        && launch.parse::<u64>().is_ok()
+        && parts.next().is_none();
+    pid.parse().ok().filter(|_| is_ours)
+}
+
+/// An error other than "no such process" means that the process may run.
+fn is_dead(pid: i32) -> bool {
+    use rustix::process::{Pid, test_kill_process};
+    // `kill` treats zero and a negative number as a group.
+    let pid = Some(pid).filter(|pid| *pid > 0).and_then(Pid::from_raw);
+    pid.is_some_and(|pid| test_kill_process(pid) == Err(rustix::io::Errno::SRCH))
 }
 
 impl Files {
@@ -264,6 +313,7 @@ impl Files {
         Self {
             plan: socket.with_extension("plan"),
             refusal: socket.with_extension("refusal"),
+            applied: socket.with_extension("applied"),
         }
     }
 
@@ -272,9 +322,10 @@ impl Files {
         write(&self.plan, &bytes)
     }
 
-    /// Whether the agent has read the plan.
-    pub(crate) fn was_read(&self) -> bool {
-        !self.plan.exists()
+    /// Whether the agent did what the plan says. A missing plan does not show it,
+    /// because something else can delete the file.
+    pub(crate) fn was_applied(&self) -> bool {
+        self.applied.exists()
     }
 
     /// Why the agent refused the environment, if it did.
@@ -300,6 +351,7 @@ impl Files {
         _ = std::fs::remove_file(&self.plan);
         _ = std::fs::remove_file(&self.refusal);
         _ = std::fs::remove_file(self.partial_refusal());
+        _ = std::fs::remove_file(&self.applied);
     }
 }
 
@@ -320,7 +372,8 @@ fn write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 }
 
 /// Turn the agent's environment into the one that targets get. The agent calls
-/// this before it opens `socket`. Without a plan from heph this does nothing.
+/// this before it opens `socket`, if heph said that it wrote a plan. A missing
+/// plan is an error.
 ///
 /// On an error the agent must not serve. heph finds the reason in a file,
 /// because the launch command can hide the agent's output and its exit.
@@ -331,9 +384,6 @@ fn write(path: &Path, bytes: &[u8]) -> anyhow::Result<()> {
 pub(crate) unsafe fn take_over(socket: &Path) -> anyhow::Result<()> {
     // heph deletes the files, once it has read them.
     let files = std::mem::ManuallyDrop::new(Files::beside(socket));
-    if files.was_read() {
-        return Ok(());
-    }
     let opened: Env = std::env::vars_os().collect();
     let env = read_plan(&files.plan).and_then(|plan| plan.apply(opened.clone()));
     let env = match env {
@@ -351,11 +401,16 @@ pub(crate) unsafe fn take_over(socket: &Path) -> anyhow::Result<()> {
         // SAFETY: as above.
         unsafe { std::env::set_var(name, value) };
     }
-    Ok(())
+    write(&files.applied, b"")
 }
 
 /// Read the plan and delete it, whatever it holds.
 fn read_plan(path: &Path) -> anyhow::Result<Plan> {
+    anyhow::ensure!(
+        path.exists(),
+        "the session cannot check its environment, so no target runs in it: the file {path:?}, \
+         which heph wrote for this, is gone. Run the command again"
+    );
     let bytes = std::fs::read(path).with_context(|| format!("read {path:?}"));
     std::fs::remove_file(path).with_context(|| format!("delete {path:?}"))?;
     serde_json::from_slice(&bytes?).context("decode heph's plan for the session")
@@ -583,12 +638,25 @@ mod tests {
         let mode = std::fs::metadata(&files.plan).expect("stat").permissions();
         assert_eq!(mode.mode() & 0o777, 0o600);
         assert_eq!(read_plan(&files.plan).expect("read").fill, plan.fill);
-        assert!(files.was_read());
+        assert!(!files.plan.exists());
 
         files.refuse("why").expect("refuse");
         assert_eq!(files.refusal().as_deref(), Some("why"));
         drop(files);
         assert_eq!(std::fs::read_dir(dir.path()).expect("list").count(), 0);
+    }
+
+    #[test]
+    fn an_agent_refuses_to_run_without_its_plan() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("x.sock");
+        // SAFETY: without a plan, this fails before it changes the environment.
+        let taken = unsafe { take_over(&socket) };
+        taken.expect_err("refused");
+        let files = Files::beside(&socket);
+        let why = files.refusal().expect("a reason");
+        assert!(why.contains("x.plan\", which heph wrote"), "{why}");
+        assert!(!files.was_applied());
     }
 
     #[test]

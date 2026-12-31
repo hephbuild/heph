@@ -81,6 +81,9 @@ pub const PATH_SUFFIX_ENV: &str = "HEPH_RUNNER_PATH_SUFFIX";
 
 /// The `heph __runner-agent` subcommand name.
 pub const AGENT_SUBCOMMAND: &str = "__runner-agent";
+/// Tells the agent that heph wrote a plan beside the socket, so that a missing
+/// one is an error.
+pub const PLAN_FLAG: &str = "--plan";
 /// The `heph __runner-exec` subcommand name.
 pub const CLIENT_SUBCOMMAND: &str = "__runner-exec";
 
@@ -640,15 +643,16 @@ fn finish(outcome: ExecOutcome) -> ! {
 ///
 /// Runs until its stdin closes ([`watch_parent`]) or it gets a `SIGTERM`
 /// ([`on_sigterm`]). Like the client it is dispatched before clap, so `main`
-/// parses its `--socket` flag by hand.
-pub fn agent_main(socket: PathBuf) -> ! {
+/// parses its `--socket` flag and [`PLAN_FLAG`] by hand.
+pub fn agent_main(socket: PathBuf, has_plan: bool) -> ! {
     // This comes before `serve` opens the socket, because heph reads the answer
     // as soon as it can connect.
     // SAFETY: no other thread exists. `main` starts none before it calls this,
     // and the threads below start later.
     let handoff = unsafe { crate::machine::handoff::take_over(&socket) };
     // SAFETY: as above.
-    if let Err(e) = unsafe { crate::opened::take_over(&socket) } {
+    let opened = has_plan.then(|| unsafe { crate::opened::take_over(&socket) });
+    if let Some(Err(e)) = opened {
         eprintln!("heph {AGENT_SUBCOMMAND}: {e:#}");
         std::process::exit(1);
     }
@@ -1147,6 +1151,7 @@ mod tests {
             "s.cas",
             "s.plan",
             "s.refusal",
+            "s.applied",
             "other.env",
         ] {
             std::fs::write(dir.path().join(name), "").expect("write");
