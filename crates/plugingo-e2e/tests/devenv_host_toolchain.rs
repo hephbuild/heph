@@ -8,25 +8,23 @@
               the runner's environment supplies Go, not the host"
 )]
 
-//! `gotool = "host"` **inside a devenv**, which is the combination that has to
-//! agree about which `go` a build used.
+//! `gotool = "host"` **inside a devenv**.
 //!
-//! `host` does not mean "heph's `go`" — it means "the `go` this build's
-//! environment provides". With no runner those are the same thing. With one
-//! they are not, and reading heph's `PATH` there compiles with the laptop's
-//! toolchain inside the named environment, under a cache key that claims the
-//! environment's: a silently wrong build rather than a failing one.
+//! `host` means "the `go` this build's environment provides", not "heph's
+//! `go`". Without a runner those are the same. With one they can differ. If heph
+//! read its own `PATH` there, it would compile with the machine's toolchain
+//! under a cache key that claims the environment's. That build is wrong, and
+//! nothing fails.
 //!
-//! The assertion is therefore not "it built" — a build can succeed with the
-//! wrong compiler. It is that the compiler baked into the binary is the one the
-//! runner's environment provides, computed by asking that environment rather
-//! than hardcoded, so the test cannot drift from whatever nixpkgs pins.
+//! So it is not enough that the build succeeds. The test asserts that the
+//! compiler version in the binary is the one the runner's environment provides.
+//! It asks that environment for the version, so it follows what nixpkgs pins.
 //!
-//! # Opt-in, not auto-skip
+//! # Opt-in
 //!
-//! An environment nix has never evaluated costs minutes, and this one realises
-//! a full Go toolchain. CI runners are ephemeral, so there the honest
-//! expectation is that cold cost on every push, on three platforms. Gated:
+//! An environment that nix has never evaluated costs minutes, and this one
+//! realises a full Go toolchain. CI runners start empty, so they pay that cost
+//! on every push. The test runs only when asked:
 //!
 //! ```sh
 //! HEPH_E2E_DEVENV=1 cargo test -p plugingo-e2e --test devenv_host_toolchain
@@ -37,14 +35,13 @@ mod common;
 use common::make_workspace_host_under_runner;
 use std::process::Command;
 
-/// Whatever Go this environment's nixpkgs carries — deliberately not a pinned
-/// attribute like `pkgs.go_1_23`, which the rolling nixpkgs no longer has and
-/// which therefore fails to evaluate at all.
+/// Whatever Go this environment's nixpkgs carries. Not a pinned attribute like
+/// `pkgs.go_1_23`: the rolling nixpkgs drops old versions, and the environment
+/// then fails to evaluate.
 ///
-/// It does not need to be a *specific* version, only one resolved by the
-/// environment rather than by heph. Whether it differs from the host's Go is
-/// what decides if a given run can tell a right answer from a wrong one, and
-/// the test says which case it got instead of assuming.
+/// Any version works, as long as the environment resolves it and not heph. A run
+/// can tell a right answer from a wrong one only if this version differs from
+/// the host's Go. The test prints a note when they are the same.
 const DEVENV_NIX: &str = r#"{ pkgs, ... }: {
   packages = [ pkgs.go ];
 }
@@ -81,9 +78,9 @@ const BUILD: &str = r#"target(
 )
 "#;
 
-/// `HEPH_E2E_DEVENV` opts in every devenv suite, `crates/e2e`'s included;
-/// `HEPH_E2E_DEVENV_GO_SMOKE=1` only this one, which is what CI's `Test` job
-/// sets on the legs that run it as a Go smoke test.
+/// `HEPH_E2E_DEVENV` opts in every devenv suite, `crates/e2e`'s included.
+/// `HEPH_E2E_DEVENV_GO_SMOKE=1` opts in only this one. CI's `Test` job sets it
+/// on the platforms that run this file as a Go smoke test.
 fn opted_in() -> bool {
     std::env::var_os("HEPH_E2E_DEVENV").is_some()
         || std::env::var_os("HEPH_E2E_DEVENV_GO_SMOKE").is_some_and(|v| v == "1")
@@ -113,13 +110,13 @@ fn which_on_path(name: &str) -> Option<std::path::PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// `go env GOVERSION` as answered **inside** the environment — the expected
-/// answer, asked of the same place the build is supposed to ask.
+/// `go env GOVERSION` as answered **inside** the environment: the version the
+/// build must use.
 ///
-/// `root` is the directory holding `devenv.nix`, which is the fixture's `env/`
-/// subdirectory and not its workspace root: `devenv` resolves its environment
-/// from the working directory, and pointing it at the wrong one fails in
-/// milliseconds in a way that looks just like a broken environment.
+/// `root` is the directory that holds `devenv.nix`: the fixture's `env/`
+/// subdirectory, not its workspace root. `devenv` resolves its environment from
+/// the working directory. In the wrong one it fails in milliseconds, and that
+/// looks like a broken environment.
 fn devenv_goversion(root: &std::path::Path) -> Option<String> {
     let out = Command::new("devenv")
         .args(["shell", "--", "go", "env", "GOVERSION"])
@@ -164,8 +161,8 @@ async fn host_toolchain_under_a_devenv_runner_uses_the_devenvs_go() -> anyhow::R
     let dir = hcore::fsutil::tempdir()?;
     write_fixture(dir.path())?;
 
-    // Deliberately not a skip. Past the opt-in gate, an environment that will
-    // not evaluate is a broken fixture, and skipping would report it as a pass.
+    // Not a skip: once the test is opted in, an environment that does not
+    // evaluate is a broken fixture, and a skip would report it as a pass.
     let expected = devenv_goversion(&dir.path().join("env")).unwrap_or_else(|| {
         panic!(
             "the fixture environment did not answer `go env GOVERSION`. Run \
@@ -174,9 +171,8 @@ async fn host_toolchain_under_a_devenv_runner_uses_the_devenvs_go() -> anyhow::R
         )
     });
 
-    // Not a hard failure: if the host happens to ship the same Go, the test
-    // still asserts the right thing, it just cannot distinguish the two
-    // answers. Say so rather than let it read as proof.
+    // Only a note: if the host has the same Go, the assertion below still holds
+    // but cannot tell the two toolchains apart, so the run proves nothing.
     match host_goversion() {
         Some(host) if host == expected => eprintln!(
             "note: the host Go is also {expected}, so this run cannot distinguish the \

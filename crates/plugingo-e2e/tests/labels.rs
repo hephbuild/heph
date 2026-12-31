@@ -24,14 +24,16 @@ fn race_with_pre_run() -> anyhow::Result<hcore::fsutil::TempDir> {
     Ok(dir)
 }
 
-// The go provider reports each target's labels, driver and `has_codegen` from
-// `list`, and the walks trust a listed No without resolving the spec. So every
-// known listed fact must be exactly what `get` and `parse` return — which is
-// `heph validate`'s listed-fact check, run here over fixtures that between them
-// carry lint/format (a golangci config), a binary, internal tests, external
-// (`_test` package) tests and a state chain that varies by package (`pre_run`
-// under `//racy`), so every name in the go provider's table is compared, every
-// variant included.
+// The go provider's `list` reports the labels, the driver and `has_codegen` of
+// each target. When these facts rule a target out, a walk trusts them and does
+// not resolve the spec. So every known listed fact must be exactly what `get`
+// and `parse` return.
+//
+// `heph validate` makes this check, and the test runs it over three fixtures.
+// Together they have lint/format (a golangci config), a binary, internal tests,
+// external (`_test` package) tests, and a state that varies by package (`pre_run`
+// under `//racy`). So the check compares every name in the go provider's table,
+// in every variant.
 #[tokio::test]
 async fn go_listed_facts_equal_spec_and_def() -> anyhow::Result<()> {
     require_go!();
@@ -104,9 +106,9 @@ async fn go_listed_facts_equal_spec_and_def() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The addrs `m` selects, and every `_golist` that was built on the way —
-/// the observable cost of a go `get`, which resolves through its package's
-/// `_golist`.
+/// The addrs `m` selects, and every `_golist` that was built on the way. A go
+/// `get` resolves through its package's `_golist`, so these show which packages
+/// had a `get`.
 async fn select_counting_golist(
     ws: &htestkit::Workspace,
     m: &Matcher,
@@ -133,9 +135,9 @@ async fn select_counting_golist(
     Ok((addrs, golists.into_iter().collect()))
 }
 
-// C5, C27: `heph auth status` selects `driver("auth.credential")`. Every go
-// entry lists its driver, so none is resolved — no `go list` anywhere — and the
-// credential BUILD target is still found.
+// `heph auth status` selects `driver("auth.credential")`. Every go entry lists
+// its driver, so none is resolved and no `go list` runs. The credential target
+// of the BUILD file is still found.
 #[tokio::test]
 async fn auth_status_never_gets_go() -> anyhow::Result<()> {
     require_go!();
@@ -155,9 +157,9 @@ async fn auth_status_never_gets_go() -> anyhow::Result<()> {
     Ok(())
 }
 
-// C9, C10: every go name but `format`/`lint` lists `has_codegen = false`, so
-// `tree_output()` drops them from the listing; `format`/`lint` (unknown) reach
-// the def, which decides.
+// Every go name except `format` and `lint` lists `has_codegen = false`, so
+// `tree_output()` drops it without its def. For `format` and `lint` the fact is
+// unknown, so the def decides.
 #[tokio::test]
 async fn tree_output_to_reads_has_codegen() -> anyhow::Result<()> {
     require_go!();
@@ -181,14 +183,15 @@ async fn tree_output_to_reads_has_codegen() -> anyhow::Result<()> {
     Ok(())
 }
 
-// C25: a `pre_run` state under `//racy` lists the test runners there as
-// `bash`, and `exec` under `//clean`; the specs agree (the validate test above).
+// With a `pre_run` state under `//racy`, the go provider lists the test runners
+// there as `bash`, and those under `//clean` as `exec`.
+// `go_listed_facts_equal_spec_and_def` checks that the specs agree.
 #[tokio::test]
 async fn go_test_driver_follows_pre_run_state() -> anyhow::Result<()> {
     require_go!();
     let ws = make_workspace(race_with_pre_run()?)?;
-    // Confirmed matches only: `query` alone also prints the phantom `test`
-    // entries go lists in packages with no tests.
+    // This uses only matches that resolve. `query` alone also returns the `test`
+    // entries that the go provider lists in packages without tests.
     let listed = |d: &str| {
         let ws = &ws;
         let m = Matcher::Driver(d.to_string());
@@ -210,9 +213,9 @@ async fn go_test_driver_follows_pre_run_state() -> anyhow::Result<()> {
     Ok(())
 }
 
-// C37: go lists `test` in a package with no test files, with facts. A BUILD
-// `query("label(go-test)")` sees a listed Yes, `get` declines it, and it is
-// not a dep.
+// The go provider lists `test`, with its facts, even in a package without test
+// files. The listed labels match a BUILD file's `query("label(go-test)")`, but
+// `get` declines the target, so it must not become a dep.
 #[tokio::test]
 async fn go_phantom_test_yes_confirmed_by_get() -> anyhow::Result<()> {
     require_go!();
@@ -231,9 +234,10 @@ async fn go_phantom_test_yes_confirmed_by_get() -> anyhow::Result<()> {
     Ok(())
 }
 
-// C40 (R4): the buildfile provider never lists `has_codegen` — only the exec
-// driver's `parse` knows it — so a BUILD codegen target is never a listed No
-// for go's source queries, and still reaches the build under trust.
+// The buildfile provider never lists `has_codegen`, because only the exec
+// driver's `parse` knows it. So listed facts never rule a codegen target of a
+// BUILD file out of go's source queries, and the target still reaches the build
+// when the engine trusts listed facts.
 #[tokio::test]
 async fn buildfile_codegen_target_reaches_go_src_under_trust() -> anyhow::Result<()> {
     require_go!();
@@ -246,12 +250,14 @@ async fn buildfile_codegen_target_reaches_go_src_under_trust() -> anyhow::Result
     Ok(())
 }
 
-// Go lists a bare `build` (and every `build@<variant>`) in every package and
-// declines them in a library, where a BUILD file may define its own — which the
-// buildfile provider then resolves for every one of those addrs. Registered
-// first, go's empty label set must not stand in for the BUILD target's: every
-// listing of the name is merged, they differ, and the spec decides — exactly
-// what a walk that ignores listed facts selects.
+// The go provider lists a bare `build` and every `build@<variant>` in every
+// package, and declines them in a library. A BUILD file there may define its own
+// `build`, which the buildfile provider then resolves.
+//
+// Even when the go provider is registered first, its empty label set must not
+// replace the labels of the BUILD target. The engine merges every listing of the
+// name. These differ, so the spec decides, and the selection is the same as in a
+// walk that ignores listed facts.
 #[tokio::test]
 async fn buildfile_target_shadowing_a_go_listing_is_selected_by_its_own_labels()
 -> anyhow::Result<()> {
@@ -303,10 +309,10 @@ async fn buildfile_target_shadowing_a_go_listing_is_selected_by_its_own_labels()
     assert!(batch.errors.is_empty(), "{:?}", batch.errors);
     assert!(!batch.ok.is_empty());
 
-    // Validate reports go's listings all the same: the bare name claims facts
-    // about an addr the buildfile provider resolves (D13), and each variant
-    // (`@v=…`) names an arg the BUILD target refuses, which the selections
-    // above skipped. Nothing else is reported.
+    // The check of `heph validate` still reports go's listings. The bare name
+    // claims facts about an addr that the buildfile provider resolves. Each
+    // variant (`@v=…`) names an arg that the BUILD target refuses, and the
+    // selections above skipped those. The check reports nothing else.
     let mismatches = ws
         .engine
         .clone()
@@ -350,20 +356,21 @@ async fn buildfile_target_shadowing_a_go_listing_is_selected_by_its_own_labels()
     Ok(())
 }
 
-// `heph i labels --exact` resolves the *spec* of every addr the providers
-// list, so a listed addr that no provider can `get` used to abort the whole
-// walk with `target not found`. The go provider lists a candidate set on purpose — which
-// targets a Go package really has is only known once `go list` has run — and a
-// directory holding a `go.mod`/`go.sum` and no `.go` file at all has none of
-// them. The walk must skip those and still report the labels it did find.
+// `heph i labels --exact` resolves the spec of every addr the providers list. It
+// must skip a listed addr that no provider can `get`, and still report the labels
+// it found. Otherwise one such addr ends the whole walk with `target not found`.
+//
+// The go provider lists candidates on purpose, because only `go list` can tell
+// which targets a Go package really has. A directory with a `go.mod`/`go.sum` and
+// no `.go` file has none of them.
 #[tokio::test]
 async fn test_labels_over_a_module_with_no_go_files() -> anyhow::Result<()> {
     require_go!();
     let dir = fixture("mod_no_go_files")?;
     let ws = make_workspace(dir)?;
     let rs = ws.engine.new_state();
-    // Whole-graph walk — exactly what `heph i labels --exact` with no
-    // matcher does.
+    // The same walk over the whole graph as `heph i labels --exact` without a
+    // matcher.
     let labels = ws
         .engine
         .clone()
@@ -418,10 +425,10 @@ async fn labels_counting_golist(
     Ok((labels, golists.into_iter().collect()))
 }
 
-// Plain `heph i labels` reads the labels the providers list: over the same
-// module with no `.go` file, it finds every label `--exact` does (and may
-// add a label only a listed target that does not exist carries), without
-// running a single `go list`.
+// Plain `heph i labels` reads the labels that the providers list, and runs no
+// `go list`. Over a module with no `.go` file, it finds every label that
+// `--exact` finds. It may also report a label that only a listed target that
+// does not exist has.
 #[tokio::test]
 async fn listed_labels_over_a_module_with_no_go_files_run_no_go_list() -> anyhow::Result<()> {
     require_go!();

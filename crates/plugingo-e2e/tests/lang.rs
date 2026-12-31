@@ -3,8 +3,7 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-//! `-lang` from the module's `go` line (go-early-export spec, PR 1: D1, D8,
-//! I2).
+//! `-lang` from the module's `go` line.
 //!
 //! Every `go.compile` of a package in a module passes `-lang=go<maj>.<min>`
 //! from that module's `go` line, `go1.16` when `go.mod` has none. The
@@ -136,9 +135,9 @@ async fn def_lang(ws: &Workspace, addr: &str) -> anyhow::Result<Option<String>> 
         .map(str::to_string))
 }
 
-/// The module's `go` line decides the language each compile gets: a
-/// `go 1.21` main and its lib keep one loop variable, a `go 1.22` pair gets
-/// one per iteration. The toolchain (1.27) is the same for both.
+/// The module's `go` line decides the language of each compile. A `go 1.21`
+/// main and its lib keep one loop variable, and a `go 1.22` pair gets one per
+/// iteration. The toolchain (1.27) is the same for both.
 #[tokio::test]
 async fn lang_follows_module_go_line() -> anyhow::Result<()> {
     require_go!();
@@ -191,8 +190,8 @@ async fn lang_follows_module_go_line_in_tests() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D1's default: a `go.mod` with no `go` line is go1.16 (cmd/go's
-/// `DefaultGoModVersion`), so it builds, with pre-1.22 loop variables.
+/// A `go.mod` with no `go` line is go1.16 (cmd/go's `DefaultGoModVersion`), so
+/// it builds, with the loop variables of Go before 1.22.
 #[tokio::test]
 async fn module_without_go_line_gets_go1_16() -> anyhow::Result<()> {
     require_go!();
@@ -289,11 +288,11 @@ async fn failure_logs(ws: &Workspace) -> anyhow::Result<String> {
     Ok(text)
 }
 
-/// I2: no clamp. A `go` line above the toolchain (1.27) fails the build, and
-/// the failure is not cached: a second request fails again, with nothing that
-/// failed served from the cache. With `GOTOOLCHAIN=local`, `go list` refuses
-/// such a module before any compile runs; wherever it is refused, the
-/// refusal names the version.
+/// heph does not lower a `go` line that is above the toolchain (1.27): the
+/// build fails. The failure is not cached: a second request fails again, and
+/// nothing that failed comes from the cache. With `GOTOOLCHAIN=local`,
+/// `go list` refuses such a module before any compile runs. The refusal names
+/// the version, whichever step refuses.
 #[tokio::test]
 async fn lang_above_toolchain_fails_uncached() -> anyhow::Result<()> {
     require_go!();
@@ -335,8 +334,8 @@ async fn lang_above_toolchain_fails_uncached() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D8: a failed compile's log shows the command it ran, `-lang` included, so
-/// a refused language points back at the module's `go` line.
+/// A failed compile's log shows the command it ran, `-lang` included, so a
+/// refused language points back at the module's `go` line.
 #[tokio::test]
 async fn compile_failure_log_shows_lang() -> anyhow::Result<()> {
     require_go!();
@@ -378,8 +377,8 @@ async fn compile_failure_log_shows_lang() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// R1: a third-party dependency compiles at **its** module's language, not
-/// the main module's. `klauspost/cpuid/v2@v2.2.5`'s `go.mod` says `go 1.15`,
+/// A third-party dependency compiles at **its** module's language, not the
+/// main module's. `klauspost/cpuid/v2@v2.2.5`'s `go.mod` says `go 1.15`,
 /// the main module `go 1.21`. The module download needs the network, so a
 /// network failure skips, as in `build.rs`'s asm test.
 #[tokio::test]

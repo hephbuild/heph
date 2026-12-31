@@ -5,30 +5,27 @@
 
 //! End-to-end coverage for the `test_race` targets.
 //!
-//! Everything else about race mode — which flags reach `go tool compile`, what
-//! the addresses and cache keys look like, which archives the link pulls in — is
-//! asserted in `plugin-go`'s unit tests, where it runs in milliseconds. What can
-//! only be proven here is the part no spec assertion reaches: that the binary
-//! heph builds is *actually instrumented* and reports a real data race.
+//! `plugin-go`'s unit tests cover the rest of race mode in milliseconds: the
+//! flags that reach `go tool compile`, the addresses and cache keys, and the
+//! archives of the link. Only a real build can prove that the binary is
+//! *instrumented* and reports a real data race.
 //!
-//! [`race_detects_a_real_data_race`] is the load-bearing one. A `test_race` that
-//! silently dropped `-race` somewhere in the pipeline would still build, still
-//! run, and still pass — reporting a clean run for racy code, which is worse
-//! than not having the feature. That test fails unless TSan is genuinely live.
+//! [`race_detects_a_real_data_race`] is the most important test. A `test_race`
+//! that silently dropped `-race` would still build, run and pass, and so report
+//! a clean run for racy code. That test fails unless TSan is active.
+//! [`race_passes_on_a_clean_package`] covers the opposite: a detector that
+//! reports a race in every program is broken too.
 //!
-//! These build the standard library with `-race` (a separate archive set from
-//! the ordinary one), so they are slower than the rest of the suite. Two tests
-//! rather than one because a detector that fires on everything is as broken as
-//! one that never fires — [`race_passes_on_a_clean_package`] pins the other end.
+//! These tests build the standard library with `-race` (a separate archive set
+//! from the ordinary one), so they are slower than the rest of the suite.
 
 mod common;
 
 use common::{fixture, make_workspace, require_go};
 
-/// A race build of a correctly-synchronised package passes. Proves the race
-/// pipeline — `go install -race std`, the instrumented per-package compiles, the
-/// `runtime/race` archive seeded into the link, the non-PIE buildmode on linux —
-/// produces a binary that runs and exits clean.
+/// A race build of a correctly synchronised package runs and exits clean. This
+/// covers `go install -race std`, the instrumented compile of each package, the
+/// `runtime/race` archive added to the link, and the non-PIE buildmode on linux.
 #[tokio::test]
 async fn race_passes_on_a_clean_package() -> anyhow::Result<()> {
     require_go!();
@@ -38,19 +35,18 @@ async fn race_passes_on_a_clean_package() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The one that proves the instrumentation is real: a package with an unguarded
-/// concurrent write fails under `test_race`, with the detector's own report in
-/// the output.
+/// A package with an unguarded concurrent write fails under `test_race`, with
+/// the detector's own report in the output.
 ///
-/// The fixture's assertion is deliberately loose (`want >= 1`), so the test
-/// cannot fail for any reason *except* the race detector firing.
+/// The fixture's assertion is loose on purpose (`want >= 1`), so only the race
+/// detector can make the test fail.
 #[tokio::test]
 async fn race_detects_a_real_data_race() -> anyhow::Result<()> {
     require_go!();
     let dir = fixture("race")?;
     let ws = make_workspace(dir)?;
-    // Empty when the target *succeeded* — which is itself a failure here, and
-    // the assertion below reports it.
+    // Empty when the target *succeeded*, which the assertion below reports as a
+    // failure.
     let err = ws
         .run("//racy:test_race@v=host")
         .await
@@ -70,8 +66,8 @@ async fn race_detects_a_real_data_race() -> anyhow::Result<()> {
 /// under it is race-instrumented, so a link without `-race` fails on undefined
 /// `__tsan_*` symbols.
 ///
-/// macOS only: race binaries are refused off darwin for now (a user decision;
-/// `target_bin::check_race_binary`).
+/// macOS only: `target_bin::check_race_binary` refuses a race binary for any
+/// other OS, where the link would need cgo and a C toolchain.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_race_binary_links_and_detects_a_race() -> anyhow::Result<()> {
@@ -104,18 +100,15 @@ async fn a_race_binary_links_and_detects_a_race() -> anyhow::Result<()> {
 /// Strings that only a ThreadSanitizer report produces, any one of which proves
 /// the binary was instrumented and fired.
 ///
-/// It has to be a set rather than one line, because all we get is the **last
-/// lines** of the process log (`Engine::DEFAULT_LOG_TAIL_LINES`, once 10) and which part
-/// of the report lands in that window varies with how deep the goroutine stacks
-/// in the final report happen to be — deeper stacks on a CI runner pushed
-/// `race detected during execution of test` out of it, failing this test while
-/// the feature worked perfectly.
+/// One line is not enough. The error holds only the **last lines** of the
+/// process log (`Engine::DEFAULT_LOG_TAIL_LINES`), and deep goroutine stacks in
+/// the final report can push `race detected during execution of test` out of
+/// them. The test would then fail although the detector works.
 ///
-/// `==================` is the load-bearing one: it delimits every report, so it
-/// is always within the last few lines of a race-failing binary. The other two
-/// are friendlier to read when they do survive.
+/// `==================` delimits every report, so it is always within the last
+/// few lines of a binary that fails on a race.
 const RACE_MARKERS: &[&str] = &[
-    // The report's own delimiter — always at or near the end of the output.
+    // The report's own delimiter, always at or near the end of the output.
     "==================",
     // The banner, when the report is short enough to fit.
     "DATA RACE",
@@ -125,9 +118,9 @@ const RACE_MARKERS: &[&str] = &[
 ];
 
 /// The control for [`race_detects_a_real_data_race`]: the *same* racy package
-/// passes under the ordinary `test` target. Without this, that test would also
-/// pass if the fixture were simply broken — this pins the failure on the
-/// instrumentation, and confirms race mode left the ordinary target alone.
+/// passes under the ordinary `test` target. So the failure there comes from the
+/// instrumentation and not from a broken fixture, and race mode does not change
+/// the ordinary target.
 #[tokio::test]
 async fn ordinary_test_ignores_the_race() -> anyhow::Result<()> {
     require_go!();

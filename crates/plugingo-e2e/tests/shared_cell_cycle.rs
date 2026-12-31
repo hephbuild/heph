@@ -1,17 +1,17 @@
-//! The go provider keeps what it found out about a package's imports in caches
-//! of its own, shared by every `get` that asks for the same imports. Finding it
-//! out needs the `_golist` of what is imported, so the generated sources of that
-//! package, so whatever the generator needs. A `get` that waited for another
-//! `get` to finish that work would wait without the engine knowing: a dependency
-//! cycle through it would hang instead of being reported.
+//! The go provider resolves a package's imports once, into caches of its own that
+//! every `get` for the same imports shares. That work needs the `_golist` of the
+//! imported package. The `_golist` needs that package's generated sources, and
+//! those need whatever the generator needs. If a `get` waited for another `get`
+//! to finish that work, the engine would not know of the wait. A dependency cycle
+//! through it would then hang instead of being reported.
 //!
 //! `//a` and `//b` both import `//p`. `//p` has a generated source, `//p:gen`,
 //! which needs `//tools:dep`.
 //!
-//! Each scenario runs with the plugin linked in, and as the cdylib heph ships
-//! (its own statics, so the host sees nothing of what waits inside it). CI runs
-//! the linked ones here, and one cycle through the shipped cdylib in
-//! `crates/bin-e2e/tests/plugin_dylib.rs`. The cdylib runs here need
+//! Each scenario runs with the plugin linked in, and as the cdylib heph ships.
+//! The cdylib has its own statics, so the host sees nothing of what waits inside
+//! it. CI runs the linked scenarios here, and one cycle through the shipped
+//! cdylib in `crates/bin-e2e/tests/plugin_dylib.rs`. The cdylib runs here need
 //! `HEPH_GO_CDYLIB`, the path of a built `plugin-go-cdylib`:
 //!
 //! ```text
@@ -42,8 +42,8 @@ const BOUND: Duration = Duration::from_secs(90);
 const GEN: &str = "//p:gen";
 const DEP: &str = "//tools:dep";
 
-/// Looks at `//b:build_lib` and nothing else: the one target there with the
-/// label. Go lists the label, and a listed match is still resolved.
+/// Looks at `//b:build_lib` only, the one target there with the label. The go
+/// provider's listing carries the label, and a listed match is still resolved.
 const QUERY: &str =
     r#"//@heph/query:q@exclude_provider=__none__,expr="//b/... && label(go-build)""#;
 
@@ -59,9 +59,9 @@ enum Kind {
     /// A compile: the package's direct imports. Both import exactly the same,
     /// so they share the whole result.
     Lib,
-    /// A link: everything the package reaches. For the three links `//b`
-    /// imports `//q` as well, so what `//a` and `//b` share is only what is
-    /// found out about `//p`.
+    /// A link: everything the package reaches. For the three links `//b` also
+    /// imports `//q`, so `//a` and `//b` share only what is resolved about
+    /// `//p`.
     Bin,
     /// The link of an internal test, which imports `//p`.
     Test,
@@ -334,20 +334,21 @@ async fn query_joins(plugin: Plugin) -> anyhow::Result<()> {
 }
 
 /// The query's look at `//b` is the first to resolve `//p`, and meets the
-/// cycle. `//b`, and `//a` which no query looked at, are then built in their
-/// own right.
+/// cycle. The test then builds `//b`, and `//a` which no query looked at, as
+/// ordinary targets.
 ///
 /// With [`Lane::Label`] it is the query of `//p:_golist` that meets the cycle.
-/// It must not go on without `//p:gen`, nor go keep a listing made that way:
-/// `//p` would be compiled without its generated source. `p.go` uses what that
-/// declares, so `//p`, and what imports it, only builds with it.
+/// The query must not go on without `//p:gen`, and the go provider must not keep
+/// a listing made that way: `//p` would be compiled without its generated source.
+/// `p.go` uses what that source declares, so `//p`, and what imports it, only
+/// builds with it.
 async fn query_is_first(plugin: Plugin, lane: Lane) -> anyhow::Result<()> {
     let gen_held = Arc::new(Semaphore::new(1));
     let (ws, gets) = workspace(plugin, Kind::Lib, lane, QUERY, &gen_held)?;
     let rs = ws.engine.new_state();
     start(&ws, &rs, DEP).await??;
-    // Nothing else has asked for it yet: `//tools:dep` needs `//p:gen` only
-    // through the query's look at `//b`, whose import `//p` it generates for.
+    // Nothing else has asked for `//p:gen` yet. `//tools:dep` needs it only
+    // through the query's look at `//b`, which imports `//p`.
     anyhow::ensure!(
         gets.addrs().contains(&addr(GEN)),
         "the query never got to the cycle: {:?}",
@@ -361,8 +362,8 @@ async fn query_is_first(plugin: Plugin, lane: Lane) -> anyhow::Result<()> {
     }
 }
 
-/// No query: `//p`'s generator needs `//b`, which imports `//p`. A cycle the
-/// user wrote, to be reported whichever importer of `//p` is built.
+/// No query: `//p`'s generator needs `//b`, which imports `//p`. The user wrote
+/// this cycle, so heph must report it whichever importer of `//p` is built.
 async fn real_cycle_is_reported(plugin: Plugin, kind: Kind, built: &str) -> anyhow::Result<()> {
     let gen_held = Arc::new(Semaphore::new(1));
     let (ws, _gets) = workspace(plugin, kind, Lane::Label, &kind.target("b"), &gen_held)?;
@@ -379,8 +380,8 @@ fn is_a_cycle(end: anyhow::Result<()>) {
     );
 }
 
-/// The same cycle, met from `//a` and `//b` at once: both are started before
-/// `//p:gen` gets to say what it needs.
+/// The same cycle, met from `//a` and `//b` at once: both start before the `get`
+/// of `//p:gen` returns what it needs.
 async fn real_cycle_is_reported_to_both(plugin: Plugin, kind: Kind) -> anyhow::Result<()> {
     let gen_held = Arc::new(Semaphore::new(0));
     let (ws, gets) = workspace(plugin, kind, Lane::Label, &kind.target("b"), &gen_held)?;

@@ -25,11 +25,10 @@ async fn test_simple_lib_build_lib() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// End-to-end proof of the integrated `go_compile` embed path: the driver reads
-/// `_golist`'s package.bin for the `//go:embed` patterns, resolves the embedcfg
-/// in-process, stages the embed file, and compiles with `-embedcfg`. A green
-/// build means the whole embed-in-compile pipeline works (no separate
-/// `go_embed` target).
+/// `go_compile` handles embeds itself, without a separate embed target. The
+/// driver reads the `//go:embed` patterns from `_golist`'s package.bin and
+/// resolves the embedcfg in-process. It then stages the embed file and compiles
+/// with `-embedcfg`.
 #[tokio::test]
 async fn test_embed_build_lib_compiles_with_embedcfg() -> anyhow::Result<()> {
     require_go!();
@@ -43,10 +42,11 @@ async fn test_embed_build_lib_compiles_with_embedcfg() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Embed a file living in a SUBDIRECTORY (`//go:embed resources/script.sh`).
-/// Regression: the non-go `**/*` source glob must stage subdir files into the
-/// `_golist` sandbox so `go list` resolves the pattern into `EmbedFiles`; a
-/// failure surfaces as `compute embedcfg: //go:embed pattern(s) matched no files`.
+/// Embeds a file in a subdirectory (`//go:embed resources/script.sh`). The
+/// non-go `**/*` source glob must stage the files of subdirectories into the
+/// `_golist` sandbox, so that `go list` resolves the pattern into `EmbedFiles`.
+/// Otherwise the build fails with
+/// `compute embedcfg: //go:embed pattern(s) matched no files`.
 #[tokio::test]
 async fn test_embed_subdir_build_lib_compiles_with_embedcfg() -> anyhow::Result<()> {
     require_go!();
@@ -60,8 +60,9 @@ async fn test_embed_subdir_build_lib_compiles_with_embedcfg() -> anyhow::Result<
     Ok(())
 }
 
-/// Embed a subdir file from a NON-root package (`//app:build_lib`, embed
-/// `resources/script.sh`). Exercises the `{pkg}/**/*` glob for a nested package.
+/// `//app:build_lib` embeds `resources/script.sh`, a file in a subdirectory of a
+/// package that is not the root. This covers the `{pkg}/**/*` glob of a nested
+/// package.
 #[tokio::test]
 async fn test_embed_nested_pkg_build_lib_compiles_with_embedcfg() -> anyhow::Result<()> {
     require_go!();
@@ -75,10 +76,10 @@ async fn test_embed_nested_pkg_build_lib_compiles_with_embedcfg() -> anyhow::Res
     Ok(())
 }
 
-/// Embed a subdir file from a package whose embedding .go file is behind a
-/// `//go:build linux` constraint, built for goos=linux. Mirrors infhostd:
-/// the pattern reaches EmbedPatterns but the file must still resolve into
-/// EmbedFiles for the linux build context.
+/// The .go file that embeds a subdirectory's file has a `//go:build linux`
+/// constraint, and the build is for goos=linux. The pattern reaches
+/// `EmbedPatterns`, and the file must also resolve into `EmbedFiles` for the
+/// linux build context.
 #[tokio::test]
 async fn test_embed_buildtagged_file_compiles_with_embedcfg() -> anyhow::Result<()> {
     require_go!();
@@ -92,10 +93,10 @@ async fn test_embed_buildtagged_file_compiles_with_embedcfg() -> anyhow::Result<
     Ok(())
 }
 
-/// Embed via a `go_embed_src`-labeled `group` target wrapping `glob("resources/*")`
-/// (the decoupled embed lane). golist excludes go_embed_src, so go list reports
-/// empty EmbedFiles by design and the compile must resolve the pattern from the
-/// staged go_embed_src files. Repro for the infhostd failure.
+/// Embeds the files of a `group` target that has the label `go_embed_src` and
+/// wraps `glob("resources/*")`. `_golist` excludes `go_embed_src` files on
+/// purpose, so `go list` reports empty `EmbedFiles`. The compile must resolve the
+/// pattern from the staged `go_embed_src` files.
 #[tokio::test]
 async fn test_embed_group_go_embed_src_compiles() -> anyhow::Result<()> {
     require_go!();
@@ -109,11 +110,10 @@ async fn test_embed_group_go_embed_src_compiles() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Embed a GENERATED file via the go_embed_src lane: a codegen target produces
-/// resources/gen.sh (labelled go_embed_src), embedded by //go:embed. golist
-/// excludes go_embed_src, so the file is never on disk for go list — the compile
-/// must stage+resolve it through the embed_src lane + selector. The decoupling's
-/// real path; closest to the infhostd report.
+/// Embeds a generated file: a codegen target with the label `go_embed_src`
+/// produces resources/gen.sh. `_golist` excludes `go_embed_src` files, so
+/// `go list` never sees this one on disk. The compile must stage it as an
+/// `embed_src` input and resolve the pattern itself.
 #[tokio::test]
 async fn test_embed_generated_go_embed_src_compiles() -> anyhow::Result<()> {
     require_go!();
@@ -127,9 +127,9 @@ async fn test_embed_generated_go_embed_src_compiles() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `build_test_lib` (TestEmbed variant) for a build-tagged on-disk embed,
-/// goos=linux. The test compile unions embed+test_embed patterns/files; this
-/// exercises the path the infhostd `build_test_lib` failure hit.
+/// `build_test_lib` with an embed on disk behind a build tag, for goos=linux.
+/// The test compile uses the union of the patterns and files of the package's
+/// embeds and of its test embeds.
 #[tokio::test]
 async fn test_embed_buildtagged_build_test_lib_compiles() -> anyhow::Result<()> {
     require_go!();
@@ -143,10 +143,10 @@ async fn test_embed_buildtagged_build_test_lib_compiles() -> anyhow::Result<()> 
     Ok(())
 }
 
-/// The deliberate **hermetic** toolchain build: this is the one build test that
-/// stages the pinned Go SDK and compiles std from source (its host-`go`
-/// counterpart is `test_with_dep_cmd_build_host_toolchain`). Every other build
-/// test uses the host toolchain (`make_workspace`) to keep disk/time down.
+/// Builds with the **hermetic** toolchain: it stages the pinned Go SDK and
+/// compiles std from source. `test_with_dep_cmd_build_host_toolchain` is the same
+/// build with the host's `go`. Most build tests use the host toolchain
+/// (`make_workspace`), which costs less disk and time.
 #[tokio::test]
 async fn test_with_dep_cmd_build() -> anyhow::Result<()> {
     require_go!();
@@ -321,16 +321,16 @@ async fn link_stamps_runtime_read_version_without_relinking() -> anyhow::Result<
     Ok(())
 }
 
-/// O5: a link's bytes do not depend on where the sandbox is. Two copies of one
+/// A link's bytes do not depend on where the sandbox is. Two copies of one
 /// workspace, each with its own home and so its own sandbox root, link the
 /// same binary with the hermetic SDK, whose GOROOT is a path inside the
 /// sandbox.
 ///
-/// Under `bash` it did not hold: the linker wrote that absolute GOROOT
+/// The link runs the linker with `GOROOT=`, as `go build -trimpath` does.
+/// Without that, the linker writes the absolute GOROOT
 /// (`<sandbox>/ws/@heph/go/toolchain/<v>/go`) into the binary as
-/// `runtime.defaultGOROOT`, and on macOS the Mach-O UUID and code signature
-/// followed from it. The link now runs the linker with `GOROOT=`, as
-/// `go build -trimpath` does.
+/// `runtime.defaultGOROOT`. On macOS the Mach-O UUID and the code signature
+/// then differ too.
 #[tokio::test]
 async fn link_is_byte_identical_across_sandbox_roots() -> anyhow::Result<()> {
     require_go!();
@@ -377,13 +377,13 @@ async fn a_host_toolchain_link_carries_no_host_goroot() -> anyhow::Result<()> {
 }
 
 /// The default buildmode (`exe`) must produce a Linux binary with **no**
-/// `PT_INTERP` — a static executable that runs in a `FROM scratch` image. heph
-/// used to hardcode `-buildmode=pie`, which emits an interpreter even with cgo
-/// off and internal linking, so a scratch container failed at `execve`.
+/// `PT_INTERP`: a static executable that runs in a `FROM scratch` image.
+/// `-buildmode=pie` emits an interpreter even with cgo off and internal linking,
+/// so its binary fails at `execve` in a scratch container.
 ///
-/// Cross-compiled to linux/amd64 so the assertion holds on every build host; the
-/// link itself is the other half of the test, since `exe` mode also drops
-/// `-shared` from the compile and a mismatch between the two fails the link.
+/// The build is for linux/amd64, so the assertion holds on every build host. The
+/// link itself is also part of the test: `exe` mode drops `-shared` from the
+/// compile, and a mismatch between the two fails the link.
 #[tokio::test]
 async fn test_default_buildmode_links_a_static_binary() -> anyhow::Result<()> {
     require_go!();
@@ -397,10 +397,9 @@ async fn test_default_buildmode_links_a_static_binary() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The `buildmode = "pie"` knob is the escape hatch, and it must still work: the
-/// compile side has to put `-shared` back, otherwise the PIE link fails on the
-/// asm relocations of transitive deps. The result carries `PT_INTERP` — the very
-/// thing `exe` avoids — so the two tests together pin both directions.
+/// With `buildmode = "pie"` the compile must pass `-shared`. Otherwise the PIE
+/// link fails on the asm relocations of transitive deps. The result has a
+/// `PT_INTERP`, which a binary of the default `exe` mode must not have.
 #[tokio::test]
 async fn test_pie_buildmode_links_a_position_independent_binary() -> anyhow::Result<()> {
     require_go!();
@@ -536,13 +535,11 @@ async fn test_std_resolves_beside_a_broken_build_file() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// End-to-end proof of the cross-subtree variant universe: the `release` variant
-/// is declared ONLY at `//cmd` (via its BUILD `provider_state`). Building
-/// `//cmd:build@v=release` threads `vp=cmd` onto the `//lib` dependency, whose own
-/// ancestry does not contain `release` (cmd is a sibling of lib). Resolving it
-/// therefore exercises the real engine `states_at` path — `cmd`'s own
-/// declaration — not the ancestry fast path. A green build means the whole cross-subtree
-/// resolution works through the actual engine, not just a mocked executor.
+/// Only `//cmd` declares the `release` variant, in its BUILD `provider_state`.
+/// Building `//cmd:build@v=release` puts `vp=cmd` on the `//lib` dependency.
+/// `cmd` is a sibling of `lib`, so no ancestor of `lib` declares `release`. The
+/// variant must therefore resolve from `cmd`'s own declaration, through the real
+/// engine's `states_at` and not through the ancestry fast path.
 #[tokio::test]
 async fn test_variant_declared_at_sibling_resolves_via_universe() -> anyhow::Result<()> {
     require_go!();
@@ -556,13 +553,12 @@ async fn test_variant_declared_at_sibling_resolves_via_universe() -> anyhow::Res
     Ok(())
 }
 
-/// End-to-end proof of the `go_compile` **assembly** pipeline (symabis →
-/// compile → per-`.s` asm → `pack r`). First-party packages never carry `.s`
-/// files in this provider, so asm is only reachable through a thirdparty module:
-/// `klauspost/cpuid/v2` ships per-arch assembly. Building its `build_lib` runs
-/// the whole asm path. The module download needs the network, so a download
-/// failure (offline CI) skips; any *other* failure (i.e. the asm compile itself)
-/// fails loudly so a real regression isn't hidden.
+/// `go_compile` builds a package with assembly: symabis → compile → asm of each
+/// `.s` file → `pack r`. First-party packages never carry `.s` files in this
+/// provider, so the test uses a thirdparty module with assembly for each arch,
+/// `klauspost/cpuid/v2`. The module download needs the network, so a network
+/// error skips the test. Any other failure, such as one of the asm compile,
+/// fails it.
 #[tokio::test]
 async fn test_thirdparty_asm_build_lib_compiles() -> anyhow::Result<()> {
     require_go!();
@@ -578,8 +574,8 @@ async fn test_thirdparty_asm_build_lib_compiles() -> anyhow::Result<()> {
         }
         Err(e) => {
             let msg = format!("{e:?}").to_lowercase();
-            // Not "download": the failing target's own address contains it, so
-            // that word skipped every failure of the download target itself.
+            // Not "download": the address of the download target contains it, so
+            // that word would skip every failure of that target.
             let networky = msg.contains("dial")
                 || msg.contains("lookup")
                 || msg.contains("connection")
@@ -650,10 +646,10 @@ async fn test_with_dep_cmd_build_host_toolchain() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Regression: a package mixing a go_src static `//go:embed` (resources/x.sh on
-/// disk, no target) with a go_embed_src embed (ui_dist, decoupled out of golist).
-/// `go list` resolves embeds atomically, so the unresolved go_embed_src patterns
-/// must NOT poison resolution of the co-located static embed.
+/// One package embeds both a static file that is on disk without a target
+/// (resources/x.sh) and `go_embed_src` files that `_golist` excludes (ui_dist).
+/// `go list` resolves either all embeds of a package or none. The `go_embed_src`
+/// patterns, which it cannot resolve, must not make the static embed fail.
 #[tokio::test]
 async fn test_embed_mixed_go_src_and_go_embed_src_compiles() -> anyhow::Result<()> {
     require_go!();
@@ -680,14 +676,14 @@ async fn test_embed_mixed_build_testmain_lib() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The embedded asset is produced by a codegen target that itself runs a Go tool
-/// built in-tree — so the asset's target transitively depends on that package's
-/// `_golist`, while `_golist`'s own source set is a *query* over the codegen root.
-/// A query candidate that cycles is skipped, and which side of a cycle is detected
-/// depends on scheduling — so this must not resolve differently run to run.
+/// A codegen target produces the embedded asset with a Go tool built in-tree, so
+/// the asset's target transitively depends on that package's `_golist`. The
+/// source set of `_golist` is itself a query over the codegen root. A query skips
+/// a candidate that cycles, and scheduling decides which side of a cycle is
+/// detected. The result must still be the same on every run.
 ///
-/// Run twice: the failure this guards ("//go:embed pattern(s) matched no files")
-/// is scheduling-dependent, so a single green run proves little.
+/// The test builds twice, because the failure it prevents
+/// ("//go:embed pattern(s) matched no files") depends on scheduling.
 #[tokio::test]
 async fn test_embed_generated_by_in_tree_tool_resolves_deterministically() -> anyhow::Result<()> {
     require_go!();
@@ -706,16 +702,14 @@ async fn test_embed_generated_by_in_tree_tool_resolves_deterministically() -> an
     Ok(())
 }
 
-/// The embedded asset is generated by a target in a **sub**-package of the Go
-/// package that embeds it (`app/openapi` generating into `app`'s tree) — the shape
-/// a real repo takes when an OpenAPI spec is bundled next to the code embedding it,
-/// with the codegen root declared in that sub-package.
+/// A target in a **sub**-package of the Go package generates the asset that the
+/// package embeds: `app/openapi` generates into `app`'s tree. A repository has
+/// this layout when an OpenAPI spec is bundled next to the code that embeds it.
 ///
-/// `tree_output(app)` matches it (its output lands under `app/`), but the `go_src`
-/// query's *scope* term has to reach it too. Nothing else can: the fs glob skips
-/// codegen-stamped files, so if the query misses it, the file reaches `go list`
-/// only when the on-disk copy happens to be unstamped — a coin flip, which is how
-/// this surfaced in the wild (~1 run in 3 failing with "matched no files").
+/// `tree_output(app)` matches the target, because its output is under `app/`. The
+/// scope term of the `go_src` query must reach it too. The fs glob skips files
+/// that codegen wrote, so only the query can supply this one reliably. If the
+/// query misses it, some runs fail with "matched no files".
 #[tokio::test]
 async fn test_embed_generated_in_subpackage_of_the_embedder() -> anyhow::Result<()> {
     require_go!();
@@ -728,11 +722,10 @@ async fn test_embed_generated_in_subpackage_of_the_embedder() -> anyhow::Result<
     Ok(())
 }
 
-/// D7/D15 end to end: a Go test whose package declares `test = {"resources":
-/// {"cpu": 2}, "env": {"N": "${resource:cpu}"}}`, run on a 2-cpu pool, sees
-/// `N=2`, and heph leaves `GOMAXPROCS` alone, so the binary still sizes itself
-/// from the host. The assertions live in the Go test: the target passes only
-/// if both hold, and it prints both so a failure's log tail shows what it saw.
+/// A Go test whose package declares `test = {"resources": {"cpu": 2}, "env":
+/// {"N": "${resource:cpu}"}}` sees `N=2` on a 2-cpu pool. heph does not set
+/// `GOMAXPROCS`, so the binary still sizes itself from the host. The Go test
+/// itself checks both, and prints both so that a failure's log shows them.
 #[tokio::test]
 async fn go_test_sees_resource_cpu_and_host_gomaxprocs() -> anyhow::Result<()> {
     require_go!();
@@ -774,10 +767,10 @@ func TestAllotment(t *testing.T) {
 }
 
 /// An external test package (`package lib_test`) sees what `lib`'s
-/// `export_test.go` exports, as under `go test`: the xtest compiles and links
-/// against `lib [lib.test]`, `lib` built with its in-package test files,
-/// whenever `lib` has some. The internal test binary, built from the same
-/// files, still passes.
+/// `export_test.go` exports, as under `go test`. When `lib` has in-package test
+/// files, the xtest compiles and links against `lib [lib.test]`, which is `lib`
+/// built with those files. The internal test binary, built from the same files,
+/// still passes.
 #[tokio::test]
 async fn go_xtest_sees_export_test() -> anyhow::Result<()> {
     require_go!();
@@ -822,10 +815,11 @@ async fn go_xtest_without_internal_tests() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// #731: a package selection over a Go library builds what the package has.
-/// The go provider lists `build` for every variant of `//lib` and declines the
-/// ones it will not build; the selection drops those rather than failing on
-/// `target not found`, with fail-fast on and off.
+/// A package selection over a Go library builds what the package has. The go
+/// provider lists `build` for every variant of `//lib` and declines the ones it
+/// will not build. The selection drops those instead of failing on
+/// `target not found`, with fail-fast on and off:
+/// https://github.com/hephbuild/heph/issues/731.
 #[tokio::test]
 async fn package_selection_over_a_library_drops_declined_variants() -> anyhow::Result<()> {
     use futures::TryStreamExt as _;

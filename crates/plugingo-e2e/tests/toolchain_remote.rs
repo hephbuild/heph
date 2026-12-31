@@ -1,5 +1,4 @@
-//! The Go toolchain on a cold worker over a warm remote cache (go-toolchain-tool
-//! spec, D25, D26, D36).
+//! The Go toolchain on a cold worker over a warm remote cache.
 //!
 //! Each test stands up two workers sharing one `file://` remote: a warm one
 //! that builds and uploads, then a cold one (an empty local cache, the same
@@ -15,17 +14,17 @@
 //! - **The runner** is [`CountingRunner`], registered under its own name and
 //!   named by a hand-written `runner.json`; it counts every `prepare`.
 //! - **Toolchain bytes** are made measurable: the pinned tree carries a
-//!   16 MiB incompressible support file, and the target-mode launcher a
-//!   comment of the same weight `sh` never reads. A pull shows on
+//!   16 MiB incompressible support file. The target-mode launcher carries a
+//!   comment of the same size, which `sh` never reads. A pull shows on
 //!   `local_cache_bytes`.
 //!
 //! The pinned toolchain is a fixture, not a download: a provider registered
 //! ahead of go's serves `//@heph/go/toolchain/<v>:go@arch=…,os=…` as a `bash` target
-//! building that tree, shaped as the `go.toolchain` driver's (a `go` output
-//! group, a `gofmt` one, the rest as `support_files`). The SDK URL has no
-//! override, and a real download would make the warm worker fetch ~70 MB
-//! from go.dev; what D25 is about is the consumers, which see the same shape
-//! either way.
+//! that builds that tree. Its outputs have the shape of the `go.toolchain`
+//! driver's: a `go` group, a `gofmt` group, the rest as `support_files`. The SDK
+//! URL has no override, and a real download would make the warm worker fetch
+//! ~70 MB from go.dev. These tests are about the consumers of the toolchain,
+//! which see the same shape either way.
 
 #![expect(
     clippy::panic_in_result_fn,
@@ -56,11 +55,11 @@ const RUNNER: &str = "//tools:runner";
 const TARGET_GO: &str = "//tools:go";
 /// The host toolchain target.
 const HOST_TOOLCHAIN: &str = "//@heph/go/toolchain/host:go";
-/// Weight of the pinned tree's fake support file and of the target-mode
+/// Size of the pinned tree's fake support file and of the target-mode
 /// launcher's padding. A cold worker that pulled either has at least this
 /// much more in its local cache than one that did not.
 const PAYLOAD: usize = 16 << 20;
-/// `go env` as the host toolchain and the probe ask it (D30).
+/// The arguments the host toolchain and the probe both give `go`.
 const PROBE_ARGS: &str = "env GOROOT GOVERSION";
 
 /// The [`Machine`] script each mode's toolchain ends in, by the tag it logs.
@@ -118,8 +117,8 @@ impl Machine {
         std::fs::write(m.log(), "").context("create the go log")?;
         m.set_goversion(&m.real_goversion.clone())?;
 
-        // The pinned tree's `go`: no answer of its own; GOROOT is the real one
-        // whatever the consumer set, since the tree holds no std.
+        // The pinned tree's `go` does not answer the probe itself. GOROOT is the
+        // real one whatever the consumer set, since the tree holds no std.
         write_script(
             &m.path("tree-go"),
             &format!(
@@ -130,9 +129,9 @@ impl Machine {
             ),
         )?;
 
-        // The target-mode toolchain: a launcher with no GOVERSION line (it is
-        // not checked, D36), padded past `exec` with a comment `sh` never
-        // reads.
+        // The target-mode toolchain: a launcher padded past `exec` with a
+        // comment `sh` never reads. It has no GOVERSION line, so the probe
+        // does not check its version.
         let mut launcher = format!(
             "#!/bin/sh\nexec {} \"$@\"\n",
             sh_quote(&m.path("goroot/bin/go"))
@@ -278,17 +277,19 @@ impl ExecRunner for CountingRunner {
     }
 }
 
-/// Which toolchain a worker builds with (the spec's three modes, host split
-/// by whether a runner is set).
+/// Which toolchain a worker builds with: the three kinds of `gotool`, with
+/// `host` split by whether a runner is set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Mode {
     /// `gotool: "<version>"`, under the runner.
     Pinned,
     /// `gotool: "//tools:go"`, under the runner.
     Target,
-    /// `gotool: "host"`, under the runner (D26: cached by its fingerprint).
+    /// `gotool: "host"`, under the runner: the toolchain target is cached by
+    /// the runner's fingerprint.
     HostRunner,
-    /// `gotool: "host"`, no runner (never cached, once per request).
+    /// `gotool: "host"`, no runner: the toolchain target is never cached, and
+    /// runs once per request.
     HostLocal,
 }
 
@@ -530,9 +531,10 @@ async fn warm(m: &Machine, mode: Mode, remote: &RemoteCache) -> anyhow::Result<V
     Ok(built)
 }
 
-/// D25: a cold worker over a warm remote, with no changed source, hits every
-/// Go target; pulls no toolchain bytes; runs no probe; prepares no runner; and
-/// with `host` and no runner runs exactly one `go env` (I5).
+/// A cold worker over a warm remote, with no changed source, hits every Go
+/// target. It pulls no toolchain bytes, runs no probe and prepares no runner.
+/// With `host` and no runner it runs exactly one `go env`, because that
+/// toolchain target is never cached.
 async fn cold_worker_full_remote_hit(mode: Mode) -> anyhow::Result<()> {
     let m = Machine::new()?;
     let remote = RemoteCache::new()?;
@@ -602,8 +604,7 @@ async fn cold_worker_full_remote_hit_fetches_no_toolchain_host_local() -> anyhow
     cold_worker_full_remote_hit(Mode::HostLocal).await
 }
 
-/// The source `cold_worker_changed_source_*` and D36 change on the cold
-/// worker, so its packages miss.
+/// Change a source on the cold worker, so that its packages miss.
 fn change_source(ws: &Workspace) {
     ws.write_file(
         "lib/lib.go",
@@ -611,7 +612,7 @@ fn change_source(ws: &Workspace) {
     );
 }
 
-/// D25 still builds: a changed source on the cold worker pulls the toolchain
+/// A cold worker with a changed source still builds. It pulls the toolchain
 /// (the target-mode launcher, whose padding makes the pull show) and runs its
 /// probe exactly once, however many actions run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -648,11 +649,11 @@ async fn cold_worker_changed_source_pulls_toolchain_on_demand() -> anyhow::Resul
     Ok(())
 }
 
-/// D36, X5's cross-machine case: the host launcher, cached remotely under the
-/// runner's fingerprint, was made on a machine whose Go reported one
-/// GOVERSION. On a machine whose runner has the same fingerprint but whose Go
-/// reports another, the probe fails, naming the toolchain, the runner and
-/// both versions, and caches nothing: the next request probes again.
+/// The host launcher, cached remotely under the runner's fingerprint, was made
+/// on a machine whose Go reported one GOVERSION. On a machine whose runner has
+/// the same fingerprint but whose Go reports another, the probe fails. It names
+/// the toolchain, the runner and both versions. It caches nothing, so the next
+/// request probes again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn host_launcher_from_another_go_fails_the_probe() -> anyhow::Result<()> {
     require_go!();
