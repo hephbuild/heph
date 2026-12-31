@@ -5,7 +5,7 @@ use super::*;
 use plugin_runtime::assets::{HostAssetFile, HostAssetTree, HostAssets};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tempfile::TempDir;
-use tokio::sync::Notify;
+use tokio::sync::Semaphore;
 
 /// The SHA-256 of `a`.
 const A: &str = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48bb";
@@ -13,7 +13,8 @@ const A: &str = "ca978112ca1bbdcafac231b39a23dc4da786eff8147c4e72b9807785afee48b
 /// heph's reader, over a directory with a file and a tree.
 struct Shelf {
     dir: TempDir,
-    asked: Notify,
+    /// A permit for each call. A `Notify` has one for all that come before somebody waits.
+    asked: Semaphore,
     /// How many calls it is at work on.
     open: Arc<AtomicUsize>,
 }
@@ -30,7 +31,7 @@ impl HostAssets for Shelf {
     fn asset(&self, name: &str) -> BoxFuture<'static, anyhow::Result<HostAssetTree>> {
         self.open.fetch_add(1, Ordering::SeqCst);
         let open = Open(self.open.clone());
-        self.asked.notify_one();
+        self.asked.add_permits(1);
         let file = |relpath: &str, sha256: &str, executable| HostAssetFile {
             relpath: relpath.to_owned(),
             sha256: sha256.to_owned(),
@@ -78,9 +79,15 @@ impl Shelf {
         std::fs::set_permissions(&tool, mode).expect("its mode");
         Arc::new(Self {
             dir,
-            asked: Notify::new(),
+            asked: Semaphore::new(0),
             open: Arc::default(),
         })
+    }
+
+    /// Waits until it has been asked `times` more.
+    async fn asked(&self, times: u32) {
+        let asked = self.asked.acquire_many(times).await;
+        asked.expect("nobody closes it").forget();
     }
 
     fn open(&self) -> usize {
@@ -157,7 +164,7 @@ async fn a_cancelled_read_has_ended_when_the_plugin_answers() {
     let token = StdCancellationToken::new();
     let read = provider.get(request("//a:asset@of=never"), &token);
     let cancel = async {
-        shelf.asked.notified().await;
+        shelf.asked(1).await;
         assert_eq!(shelf.open(), 1);
         token.cancel();
     };
@@ -179,11 +186,12 @@ async fn a_dropped_read_ends_and_no_other() {
     let token = StdCancellationToken::new();
     let mut stays = provider.get(request("//a:asset@of=never"), &token);
     let mut goes = provider.get(request("//a:asset_let_go@of=never"), &token);
-    for call in [&mut stays, &mut goes] {
-        tokio::select! {
-            _ = call => panic!("nobody answers it"),
-            () = shelf.asked.notified() => {}
-        }
+    // A call begins before its first poll, so heph may have both reads by now. Both are polled first.
+    tokio::select! {
+        biased;
+        _ = &mut stays => panic!("nobody answers it"),
+        _ = &mut goes => panic!("nobody answers it"),
+        () = shelf.asked(2) => {}
     }
     assert_eq!(shelf.open(), 2);
     drop(goes);
