@@ -22,8 +22,8 @@
 
 use std::io;
 use std::process::ExitStatus;
-use std::sync::OnceLock;
 use std::sync::mpsc;
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 mod kqueue_macos;
 use kqueue_macos as backend;
@@ -35,53 +35,66 @@ pub(crate) struct Registration {
 
 type WakeFn = Box<dyn Fn() + Send + Sync + 'static>;
 
-struct Watcher {
+/// The watcher thread, which runs.
+pub(crate) struct Watcher {
     tx: mpsc::Sender<Registration>,
     wake: WakeFn,
 }
 
-static WATCHER: OnceLock<Watcher> = OnceLock::new();
+/// The watcher of this process. Call this before you start a program: nobody
+/// can collect the program if the thread does not start. A failed start is
+/// tried again by the next call.
+pub(crate) fn start() -> io::Result<&'static Watcher> {
+    static WATCHER: OnceLock<Watcher> = OnceLock::new();
+    start_by(&WATCHER, backend::start)
+}
 
-fn get_or_init() -> &'static Watcher {
-    WATCHER.get_or_init(|| {
+/// [`start`], where `thread` starts the thread and `watcher` keeps the result.
+fn start_by(
+    watcher: &OnceLock<Watcher>,
+    thread: impl FnOnce(mpsc::Receiver<Registration>) -> io::Result<WakeFn>,
+) -> io::Result<&Watcher> {
+    static STARTING: Mutex<()> = Mutex::new(());
+    if let Some(running) = watcher.get() {
+        return Ok(running);
+    }
+    let _one_at_a_time = STARTING.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(running) = watcher.get() {
+        return Ok(running);
+    }
+    let (tx, rx) = mpsc::channel();
+    let wake = thread(rx).map_err(|e| {
+        let what = format!("starting the thread that waits for programs to end: {e}");
+        io::Error::new(e.kind(), what)
+    })?;
+    Ok(watcher.get_or_init(|| Watcher { tx, wake }))
+}
+
+impl Watcher {
+    /// Register `pid` for exit notification. The returned receiver resolves
+    /// when the kernel reports the child has exited. Must be called before
+    /// anyone else attempts `waitpid` on `pid`.
+    ///
+    /// The returned channel is a `std::sync::mpsc`: `recv` blocks on a kernel
+    /// condvar and does not use tokio's cross-thread waker.
+    pub(crate) fn register(&self, pid: i32) -> mpsc::Receiver<io::Result<ExitStatus>> {
+        let rx = self.register_no_wake(pid);
+        (self.wake)();
+        rx
+    }
+
+    /// Like [`Self::register`], but does not call `wake()`. A test uses it to
+    /// simulate the macOS bug that drops the kqueue `EVFILT_USER` trigger. The
+    /// watcher must still pick up the registration, through the drain it does
+    /// in every iteration (within the 1s kevent timeout).
+    fn register_no_wake(&self, pid: i32) -> mpsc::Receiver<io::Result<ExitStatus>> {
         let (tx, rx) = mpsc::channel();
-        let wake = backend::start(rx).expect("start child watcher thread");
-        Watcher { tx, wake }
-    })
-}
-
-/// Register `pid` for exit notification. The returned receiver resolves
-/// when the kernel reports the child has exited. Must be called before
-/// anyone else attempts `waitpid` on `pid`.
-///
-/// The returned channel is a `std::sync::mpsc`: `recv` blocks on a kernel
-/// condvar and does not use tokio's cross-thread waker.
-pub fn register(pid: i32) -> mpsc::Receiver<io::Result<ExitStatus>> {
-    let w = get_or_init();
-    let (tx, rx) = mpsc::channel();
-    if w.tx.send(Registration { pid, sender: tx }).is_err() {
-        let (tx2, rx2) = mpsc::channel();
-        drop(tx2.send(Err(io::Error::other("process watcher thread died"))));
-        return rx2;
+        if let Err(mpsc::SendError(refused)) = self.tx.send(Registration { pid, sender: tx }) {
+            let died = io::Error::other("process watcher thread died");
+            drop(refused.sender.send(Err(died)));
+        }
+        rx
     }
-    (w.wake)();
-    rx
-}
-
-/// Like [`register`], but does not call `wake()`. It simulates the macOS bug
-/// that drops the kqueue `EVFILT_USER` trigger. The watcher must still pick up
-/// the registration, through the drain it does in every iteration (within the
-/// 1s kevent timeout).
-#[cfg(test)]
-pub(crate) fn register_no_wake(pid: i32) -> mpsc::Receiver<io::Result<ExitStatus>> {
-    let w = get_or_init();
-    let (tx, rx) = mpsc::channel();
-    if w.tx.send(Registration { pid, sender: tx }).is_err() {
-        let (tx2, rx2) = mpsc::channel();
-        drop(tx2.send(Err(io::Error::other("process watcher thread died"))));
-        return rx2;
-    }
-    rx
 }
 
 #[cfg(test)]
@@ -89,6 +102,32 @@ mod tests {
     use super::*;
     use std::process::Command;
     use std::time::{Duration, Instant};
+
+    /// At the limit of threads the watcher cannot start. That must be an error
+    /// and not a panic, and it must not fail every later program too.
+    #[test]
+    fn a_watcher_that_did_not_start_is_started_by_the_next_call() {
+        let watcher = OnceLock::new();
+        let refused = start_by(&watcher, |_| {
+            Err(io::Error::from_raw_os_error(libc::EAGAIN))
+        });
+        let error = refused.err().expect("no thread");
+        assert_eq!(error.kind(), io::ErrorKind::WouldBlock);
+        let error = error.to_string();
+        assert!(
+            error.contains("thread that waits for programs to end")
+                && error.contains("Resource temporarily unavailable"),
+            "{error}"
+        );
+
+        let running = start_by(&watcher, backend::start).expect("start");
+        let mut child = Command::new("true").spawn().expect("spawn");
+        let status = running.register(child.id() as i32).recv();
+        assert!(status.expect("told").expect("its status").success());
+        drop(child.try_wait());
+
+        start_by(&watcher, |_| panic!("it runs already")).expect("the same one");
+    }
 
     /// A dropped EVFILT_USER wake must not lose a registration, or the caller
     /// waits forever. The drain before each `kevent` call in
@@ -106,7 +145,7 @@ mod tests {
             .expect("spawn sleep child");
         let pid = child.id() as i32;
 
-        let rx = register_no_wake(pid);
+        let rx = start().expect("start").register_no_wake(pid);
 
         // The deadline must exceed the kevent timeout (1s) plus the child's
         // own sleep (300ms), with room for scheduling delays.

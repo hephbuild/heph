@@ -15,6 +15,7 @@
 
 use std::collections::HashMap;
 use std::io;
+use std::os::fd::{AsRawFd as _, FromRawFd as _, IntoRawFd as _, OwnedFd};
 use std::os::unix::process::ExitStatusExt as _;
 use std::process::ExitStatus;
 use std::sync::mpsc;
@@ -48,6 +49,9 @@ pub(super) fn start(rx: mpsc::Receiver<Registration>) -> io::Result<super::WakeF
     if kq < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: a new fd that nothing else owns.
+    let owned = unsafe { OwnedFd::from_raw_fd(kq) };
+    let kq = owned.as_raw_fd();
 
     let user_ev = make_kevent(
         WAKE_IDENT,
@@ -60,8 +64,9 @@ pub(super) fn start(rx: mpsc::Receiver<Registration>) -> io::Result<super::WakeF
 
     std::thread::Builder::new()
         .name("heph-child-watcher".into())
-        .spawn(move || run_loop(kq, rx))
-        .map_err(|e| io::Error::other(format!("spawn watcher thread: {e}")))?;
+        .spawn(move || run_loop(kq, rx))?;
+    // From here on the thread and the wake-up use it, until the process ends.
+    let kq = owned.into_raw_fd();
 
     let wake: super::WakeFn = Box::new(move || {
         let trigger = make_kevent(WAKE_IDENT, libc::EVFILT_USER, 0, libc::NOTE_TRIGGER, 0);
