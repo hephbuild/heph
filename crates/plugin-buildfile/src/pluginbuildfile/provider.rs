@@ -2237,6 +2237,18 @@ provider_state(provider = "go", root = "src", strict = True)
                 "{}",
                 entry.addr.name
             );
+            let copy = def
+                .outputs
+                .iter()
+                .flat_map(|o| &o.paths)
+                .any(|p| p.codegen_tree == CodegenMode::Copy);
+            // Left out where `has_codegen` says it already.
+            assert_eq!(
+                entry.facts.has_copy(),
+                codegen.then_some(copy),
+                "{}",
+                entry.addr.name
+            );
         }
     }
 

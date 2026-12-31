@@ -486,7 +486,8 @@ async fn test_gen_listed_facts() {
         .with_attach_hint(std::iter::empty::<&str>())
         .with_family(false)
         .with_driver(spec.driver.as_str())
-        .with_has_codegen(true);
+        .with_has_codegen(true)
+        .with_has_copy(false);
     assert_eq!(entry.facts, want);
 }
 

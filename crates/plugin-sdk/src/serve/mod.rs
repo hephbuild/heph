@@ -269,6 +269,8 @@ pub mod heph {
     pub const RUN_ATTACHED: Need = Need(&features::RUN_ATTACHED);
     /// The id of the run that wrote the log of a failed target.
     pub const FAILURE_LOG_ID: Need = Need(&features::FAILURE_LOG_ID);
+    /// Whether a listed target writes copies into the source tree.
+    pub const LISTED_HAS_COPY: Need = Need(&features::LISTED_HAS_COPY);
 }
 
 /// [`export!`](crate::export) implements this for the plugin of a library.

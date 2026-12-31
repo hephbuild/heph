@@ -755,9 +755,11 @@ pub trait Provider: Send + Sync {
     /// other entry. Two obligations follow:
     ///
     /// - **Exact means exact.** A known field equals what `get` (labels,
-    ///   driver) or the def's `parse` (`has_codegen`) gives that addr under
-    ///   `req.states`, if the addr resolves. Leave a field unknown rather than
-    ///   guess; `heph validate` reports every difference.
+    ///   driver) or the def's `parse` (`has_codegen`, `has_copy`) gives that
+    ///   addr under `req.states`, if the addr resolves. Leave a field unknown
+    ///   rather than guess; `heph validate` reports every difference. A target
+    ///   that may rewrite tracked files but never writes a copy leaves
+    ///   `has_codegen` unknown and lists `has_copy` as false.
     /// - **The provider that resolves an addr also lists its name, and agrees
     ///   with itself.** Every provider that lists an addr's name in the package
     ///   describes that addr: by its listing of that exact addr if it has one,

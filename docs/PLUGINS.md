@@ -88,7 +88,7 @@ This is a native plugin, also as `pack` publishes it. It has three assets:
   "manifest": 1,
   "name": "go",
   "version": "0.42.0",
-  "host": { "name": "core.native", "requires": { "protocol": [1, 2] } },
+  "host": { "name": "core.native", "requires": { "protocol": [1, 3] } },
   "entries": { "providers": "lib", "drivers": "lib", "functions": "lib" },
   "assets": {
     "lib": [
@@ -164,7 +164,7 @@ a form.
 
 | Host | Owner | `requires` | Kinds it runs |
 | --- | --- | --- | --- |
-| `core.native` | The engine | An object, `{"protocol": [1, 2], "needs": ["runtime_read"]}`: see [below](#what-a-library-requires) | Every kind |
+| `core.native` | The engine | An object, `{"protocol": [1, 3], "needs": ["runtime_read"]}`: see [below](#what-a-library-requires) | Every kind |
 | `buildfile.starlark` | The builtin `buildfile` plugin | An integer API level, today `1`. A level-N host runs every plugin of level N or lower unchanged | `functions` |
 | `<plugin>.<local>` | Another plugin in `plugins:` | Its own format: see its docs. `heph tool plugin check <plugin>` gives a summary | The kinds it declares. `check` lists them |
 
@@ -257,7 +257,7 @@ Starlark functions that declare targets on it:
   "manifest": 1,
   "name": "proto",
   "version": "1.2.0",
-  "host": { "name": "core.native", "requires": { "protocol": [1, 2] } },
+  "host": { "name": "core.native", "requires": { "protocol": [1, 3] } },
   "entries": {
     "drivers": "lib",
     "functions": { "host": { "name": "buildfile.starlark", "requires": 1 }, "path": "star/functions.star" }
@@ -728,7 +728,7 @@ have:
   "manifest": 1,
   "name": "hello",
   "version": "0.1.0",
-  "host": { "name": "core.native", "requires": { "protocol": [1, 2] } },
+  "host": { "name": "core.native", "requires": { "protocol": [1, 3] } },
   "entries": { "providers": "lib", "drivers": "lib", "functions": "lib" },
   "assets": {
     "lib": [
@@ -742,7 +742,7 @@ have:
 
 `requires` and the keys of `entries` must match what the library reports about
 itself. `heph tool probe-native target/debug/libhello.dylib` prints both:
-`{"requires":{"protocol":[1,2]},"kinds":["providers","drivers","functions"]}`.
+`{"requires":{"protocol":[1,3]},"kinds":["providers","drivers","functions"]}`.
 The command loads the library. If the plugin cannot be created without some
 option, add `--options '{"name": "value"}'`. The command refuses a library that is
 older than the protocol, and `HEPH_PROTOCOL_*` does not change what it prints.
@@ -751,8 +751,8 @@ older than the protocol, and `HEPH_PROTOCOL_*` does not change what it prints.
 $ heph tool plugin check .
 plugin hello 0.1.0 (/home/me/hello/plugin.json)
   code  target/debug/libhello.dylib  darwin/arm64 (this machine)  local (live)  also linux/amd64, linux/arm64
-  runs on  core.native  requires {"protocol":[1,2]}
-  status  ok, protocol 2
+  runs on  core.native  requires {"protocol":[1,3]}
+  status  ok, protocol 3
 loads
 ```
 
@@ -947,7 +947,7 @@ it. A later SDK can add the name without breaking a plugin.
 
 A plugin's hook gets the events that have a form in
 `proto/protocol/event.proto`, and no others. Three kinds that a builtin hook sees
-have no form in protocol numbers 1 and 2. This is what a plugin's hook sees in
+have no form in protocol numbers 1 to 3. This is what a plugin's hook sees in
 their place:
 
 | Not sent | What the hook sees |
@@ -1053,7 +1053,7 @@ Its manifest is that of any native plugin, with `hosts` in `entries`:
   "manifest": 1,
   "name": "text",
   "version": "1.0.0",
-  "host": { "name": "core.native", "requires": { "protocol": [1, 2] } },
+  "host": { "name": "core.native", "requires": { "protocol": [1, 3] } },
   "entries": { "hosts": "lib" },
   "assets": { "lib": [{ "local": "target/debug/libtext.dylib" }] }
 }

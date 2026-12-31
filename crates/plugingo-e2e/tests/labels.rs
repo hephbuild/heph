@@ -9,7 +9,7 @@ use common::{artifact_paths, fixture, make_workspace, require_go};
 use futures::TryStreamExt;
 use heph::engine::listed::ListedFactMismatch;
 use heph::htaddr::Addr;
-use heph::htmatcher::Matcher;
+use heph::htmatcher::{CodegenKind, Matcher};
 use heph::htpkg::PkgBuf;
 use std::collections::BTreeSet;
 
@@ -198,6 +198,38 @@ async fn tree_output_to_reads_has_codegen() -> anyhow::Result<()> {
     );
     assert!(names.contains("format"), "{names:?}");
     assert!(names.contains("test_gen"), "{names:?}");
+    Ok(())
+}
+
+// `format`, `lint` and `test_gen` list `has_copy = false`, and every other go
+// name here `has_codegen = false`: `codegen(copy)` finds a BUILD target that
+// writes one without a single `go list`. Whether `format` writes in place is
+// known only after `go list`, so `codegen(in_place)` runs it and finds the target.
+#[tokio::test]
+async fn codegen_copy_never_gets_go() -> anyhow::Result<()> {
+    require_go!();
+    let dir = with_test_gen()?;
+    let build = dir.path().join("lib").join("BUILD");
+    let state = std::fs::read_to_string(&build)?;
+    std::fs::write(
+        &build,
+        format!(
+            "{state}\ntarget(name = \"gen\", driver = \"bash\", run = \"echo g > $OUT\", out = \"gen.txt\", codegen = \"copy\")\n"
+        ),
+    )?;
+    let ws = make_workspace(dir)?;
+    let (addrs, golists) =
+        select_counting_golist(&ws, &Matcher::Codegen(CodegenKind::Copy)).await?;
+    assert_eq!(addrs, vec!["//lib:gen"]);
+    assert!(golists.is_empty(), "go resolved through {golists:?}");
+
+    let (addrs, golists) =
+        select_counting_golist(&ws, &Matcher::Codegen(CodegenKind::InPlace)).await?;
+    for name in ["format", "test_gen"] {
+        assert!(addrs.contains(&format!("//lib:{name}")), "{addrs:?}");
+    }
+    assert!(!addrs.contains(&"//lib:gen".to_owned()), "{addrs:?}");
+    assert!(!golists.is_empty(), "{addrs:?}");
     Ok(())
 }
 

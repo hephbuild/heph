@@ -1,0 +1,2 @@
+feature listed.has_copy side=heph scope=connection fallback=drop
+field ListedFacts.6 name=has_copy type=bool label=optional gate=feature:listed.has_copy

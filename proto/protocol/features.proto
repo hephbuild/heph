@@ -175,4 +175,13 @@ option (heph.declare) = {
   }
   effect: "a hook cannot tell whether a failed target's log is a newer run's"
 };
+option (heph.declare) = {
+  name: "listed.has_copy"
+  since: 3
+  side: HEPH
+  absent: {
+    drop: {old_meaning: "heph resolves the target to find out, as it does where a fact is absent"}
+  }
+  effect: "a query for targets that write copies resolves those that the plugin knows write none"
+};
 option (heph.unused_op) = 43;

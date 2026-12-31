@@ -1,0 +1,10 @@
+{
+  "got": [
+    -1,
+    {"of":"facts","ok":[{"addr":"//p:every","facts":{"attach_hint":["*.x"],"driver":"d","family":true,"has_codegen":true,"has_copy":true,"labels":["l"]}},{"addr":"//p:empty@a=1","facts":{"attach_hint":[],"driver":null,"family":false,"has_codegen":false,"has_copy":false,"labels":[]}},{"addr":"//p:unknown","facts":{"attach_hint":null,"driver":null,"family":null,"has_codegen":null,"labels":null}}]},
+    18
+  ],
+  "sent": [
+    23
+  ]
+}

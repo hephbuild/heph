@@ -212,7 +212,7 @@ async fn a_relay_changes_no_hello() {
 }
 
 /// Host and guest each agree with heph on their own protocol number, and a guest hears what its own number
-/// has. A host of number 1 withholds nothing of number 2 from the guest, and a host of number 2 adds
+/// has. A host of number 1 withholds nothing of number 2 from the guest, and a host of the newest number adds
 /// nothing. `true` means that the guest gets the id of a failed run's log, which is of number 2.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_guests_number_is_not_its_hosts() {
@@ -221,16 +221,17 @@ async fn a_guests_number_is_not_its_hosts() {
         Switches::parse(max.map(AsRef::as_ref), None, &own).expect("switches")
     };
     let (relays, adapts, now) = ("passes", "hosts", None);
+    let newest = heph_hello("heph").expect("its hello").max;
     for (host, of_host, of_guest, of_heph, numbers, id) in [
-        (relays, "", "", now, (2, 2), true),
-        (relays, "older", "", now, (1, 2), true),
-        (relays, "", "older", now, (2, 1), false),
+        (relays, "", "", now, (newest, newest), true),
+        (relays, "older", "", now, (1, newest), true),
+        (relays, "", "older", now, (newest, 1), false),
         (relays, "older", "older", now, (1, 1), false),
         (relays, "", "", Some("1"), (1, 1), false),
         // The adapter itself is the guest's side, so this test cannot make a guest of number 1.
         // `tests/guests.rs` makes one by hand.
-        (adapts, "", "", now, (2, 2), true),
-        (adapts, "older", "", now, (1, 2), true),
+        (adapts, "", "", now, (newest, newest), true),
+        (adapts, "older", "", now, (1, newest), true),
         (adapts, "", "", Some("1"), (1, 1), false),
     ] {
         let at = format!("{host} {of_host:?}, guest {of_guest:?}, heph {of_heph:?}");

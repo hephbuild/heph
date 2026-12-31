@@ -81,13 +81,18 @@ impl CheckKind {
     /// What `list` reports for this kind without building its spec. Every
     /// field is known, and a test checks each against the spec and the def.
     pub(crate) fn facts(self) -> ListedFacts {
-        ListedFacts::default()
+        let facts = ListedFacts::default()
             .with_labels(self.labels().iter().copied())
             .with_driver(self.driver())
             .with_has_codegen(self.has_codegen())
             // A check's `get` never answers meta.
             .with_attach_hint(std::iter::empty::<String>())
-            .with_family(false)
+            .with_family(false);
+        match self.has_codegen() {
+            // `codegen(in_place)` finds it without its spec.
+            true => facts.with_has_copy(false),
+            false => facts,
+        }
     }
 }
 

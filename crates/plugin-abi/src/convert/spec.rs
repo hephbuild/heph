@@ -560,6 +560,7 @@ pub fn listed_facts_to_pb(f: &ListedFacts) -> Option<pb::ListedFacts> {
         has_codegen: f.has_codegen(),
         attach_hint: f.attach_hint().map(set).into(),
         family: f.family(),
+        has_copy: f.has_copy(),
         __buffa_unknown_fields: Default::default(),
     })
 }
@@ -581,6 +582,7 @@ pub fn listed_facts_from_pb(
         has_codegen,
         attach_hint,
         family,
+        has_copy,
         __buffa_unknown_fields: _,
     } = f;
     let set = |set: pb::StringSet| {
@@ -607,6 +609,9 @@ pub fn listed_facts_from_pb(
     }
     if let Some(family) = family {
         known = known.with_family(family);
+    }
+    if let Some(has_copy) = has_copy {
+        known = known.with_has_copy(has_copy);
     }
     Ok(known)
 }
@@ -1196,10 +1201,13 @@ mod tests {
             unknown().with_attach_hint(["*_test.go", "a_test.go"]),
             unknown().with_family(false),
             unknown().with_family(true),
+            unknown().with_has_copy(false),
+            unknown().with_has_copy(true),
             unknown()
                 .with_labels(["b", "a"])
                 .with_driver("exec")
-                .with_has_codegen(false)
+                .with_has_codegen(true)
+                .with_has_copy(false)
                 .with_attach_hint(["b", "a"])
                 .with_family(true),
         ]

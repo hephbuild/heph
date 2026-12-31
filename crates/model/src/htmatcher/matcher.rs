@@ -271,8 +271,10 @@ impl Matcher {
     /// `list` reported for the target, merged across every lister of its name.
     ///
     /// A known field decides its arm instead of shrugging: `Label` and `Driver`
-    /// decide Yes or No, `TreeOutputTo` and `Codegen` decide No from
-    /// `has_codegen == false`.
+    /// decide Yes or No. `TreeOutputTo` and `Codegen` decide No from
+    /// `has_codegen == false`. `has_copy` alone decides `codegen(copy)`.
+    /// `codegen(in_place)` is a Yes when the target has codegen and none of it is
+    /// a copy.
     /// With every field unknown it is exactly `matches_addr`. The facts are
     /// conditional on the target existing, so a Yes is a candidate and a No is
     /// final. `Not` needs no special case, since both are exact for this one
@@ -314,10 +316,18 @@ impl Matcher {
                     MatchResult::MatchNo
                 }
             }
-            // The listing says that there is codegen, not of which kind.
-            Matcher::Codegen(_) => match facts.has_codegen() {
-                Some(false) => MatchResult::MatchNo,
-                Some(true) | None => MatchResult::MatchShrug,
+            Matcher::Codegen(kind) => match (kind, facts.has_codegen(), facts.has_copy()) {
+                (CodegenKind::Copy, Some(false), None) | (CodegenKind::Copy, _, Some(false)) => {
+                    MatchResult::MatchNo
+                }
+                (CodegenKind::Copy, _, Some(true)) => MatchResult::MatchYes,
+                (CodegenKind::InPlace, Some(false), _) => MatchResult::MatchNo,
+                (CodegenKind::InPlace, Some(true), Some(false)) => MatchResult::MatchYes,
+                // It is not known whether there is codegen of this kind. A target
+                // with a copy can have `in_place` outputs too.
+                (CodegenKind::Copy, Some(true) | None, None) | (CodegenKind::InPlace, _, _) => {
+                    MatchResult::MatchShrug
+                }
             },
             Matcher::Package(pkg) => {
                 if &addr.package == pkg {
@@ -650,6 +660,36 @@ mod tests {
         // The addr check still says No on its own.
         let far = Matcher::TreeOutputTo(PkgBuf::from("other"));
         assert_eq!(far.matches_listed(&a, &facts(None, None, Some(true))), No);
+    }
+
+    /// Every row of (kind, `has_codegen`, `has_copy`), and its `Not`.
+    #[test]
+    fn codegen_reads_has_codegen_and_has_copy() {
+        use MatchResult::{MatchNo as No, MatchShrug as Shrug, MatchYes as Yes};
+        let a = addr("pkg", "lib");
+        for (has_codegen, has_copy, copy, in_place) in [
+            (None, None, Shrug, Shrug),
+            (None, Some(false), No, Shrug),
+            (None, Some(true), Yes, Shrug),
+            (Some(false), None, No, No),
+            (Some(false), Some(false), No, No),
+            // A listing that contradicts itself: `heph validate` reports it.
+            (Some(false), Some(true), Yes, No),
+            (Some(true), None, Shrug, Shrug),
+            (Some(true), Some(false), No, Yes),
+            // There may be `in_place` paths beside the copies.
+            (Some(true), Some(true), Yes, Shrug),
+        ] {
+            let mut f = facts(None, None, has_codegen);
+            if let Some(has_copy) = has_copy {
+                f = f.with_has_copy(has_copy);
+            }
+            for (kind, want) in [(CodegenKind::Copy, copy), (CodegenKind::InPlace, in_place)] {
+                let m = Matcher::Codegen(kind);
+                assert_eq!(m.matches_listed(&a, &f), want, "{m:?} {f:?}");
+                assert_eq!(not(m).matches_listed(&a, &f), want.negate(), "{f:?}");
+            }
+        }
     }
 
     /// `And`, `Or` and `Not` combine the tri-state answers for each entry,
