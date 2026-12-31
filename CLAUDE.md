@@ -452,6 +452,15 @@ param's *value* is substituted into the config) — and **only
 `Engine::file_targets` scans files**: `heph inspect file` and the LSP are its
 only callers, so the CLI and the editor cannot disagree.
 
+### Go `test_gen`
+
+`test = {"gen": {...}}` in a go `provider_state` adds a `test_gen` target that
+runs the package's tests and writes the declared files into the tree
+(`crates/plugin-go/src/plugingo/test_gen.rs`). Read `docs/GO_TEST_GEN.md` before
+touching it. The one thing to know going in: its definition comes from
+`provider_state` alone, **never from which files exist**, and `gen` never moves
+the key of `test`.
+
 ### Sessions
 
 Every heph process running under `tui::run_app` records itself to
