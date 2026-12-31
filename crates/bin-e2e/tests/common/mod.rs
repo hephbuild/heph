@@ -163,6 +163,7 @@ impl Workspace {
             .env("HEPH_NO_SELF_UPDATE", "1")
             .env("HEPH_DISABLE_TELEMETRY", "1")
             .env("RUST_BACKTRACE", "1");
+        clear_network_env(&mut cmd);
         cmd
     }
 
@@ -506,6 +507,30 @@ pub fn clear_actions_env(cmd: &mut Command) {
             cmd.env_remove(&key);
         }
     }
+}
+
+/// `off` keeps the CAs added to this machine away from targets.
+const ADDED_CAS_ENV: &str = "HEPH_ADDED_CAS";
+
+/// Run `cmd` as on a machine whose network needs nothing: without the variables that name a CA file
+/// or a proxy, whatever tool they are for, and with [`ADDED_CAS_ENV`] off. [`with_cas`] turns it
+/// on.
+pub fn clear_network_env(cmd: &mut Command) {
+    for (key, _) in std::env::vars_os() {
+        let network = key.to_str().map(str::to_ascii_uppercase).is_some_and(|k| {
+            let cas = ["CERT_FILE", "CA_BUNDLE", "CA_CERTS", "CAINFO", "_PROXY"];
+            cas.iter().any(|part| k.contains(part))
+        });
+        if network {
+            cmd.env_remove(&key);
+        }
+    }
+    cmd.env(ADDED_CAS_ENV, "off");
+}
+
+/// Give targets the CAs of this machine, and those in the files that `vars` name for heph.
+pub fn with_cas<'a>(cmd: &'a mut Command, vars: &[(&str, &Path)]) -> &'a mut Command {
+    cmd.env_remove(ADDED_CAS_ENV).envs(vars.iter().copied())
 }
 
 /// The host's `go`, as an absolute path into its GOROOT, or `None` without one.
