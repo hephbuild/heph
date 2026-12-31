@@ -356,6 +356,24 @@ async fn a_credential_and_a_declared_value_come_before_the_machines_cas() -> any
                 // `*` would not work here, because `runtime_pass_env` replaces `env`.
                 r#"runtime_pass_env = ["AWS_CA_BUNDLE", "HEPH_E2E_NOTES"], env = {"SSL_CERT_FILE": "/mine.pem", "HEPH_E2E_TOOL_CERT_FILE": "/mine.pem"}"#,
             ),
+            show(
+                "same",
+                &format!(
+                    r#"pass_env = ["HEPH_E2E_NOTES"], env = {{"AWS_CA_BUNDLE": "{host}"}}, runtime_env = {{"HEPH_E2E_TOOL_CERT_FILE": "{host}"}}"#
+                ),
+            ),
+            show(
+                "replaced",
+                &format!(
+                    r#"runtime_pass_env = {names}, env = {{"AWS_CA_BUNDLE": "{host}"}}"#
+                ),
+            ),
+            show(
+                "over_all",
+                &format!(
+                    r#"runtime_pass_env = ["*"], env = {{"AWS_CA_BUNDLE": "{host}"}}, runtime_env = {{"HEPH_E2E_TOOL_CERT_FILE": "{host}"}}"#
+                ),
+            ),
             format!(
                 "target(name = \"client\", driver = \"bash\", out = \"client.txt\", cache = False, pass_env = {names}, run = '''SSL_CERT_FILE=\"$HEPH_E2E_TOOL_CERT_FILE\" '{client}' {addr} example.com > $OUT''')\n"
             ),
@@ -363,7 +381,9 @@ async fn a_credential_and_a_declared_value_come_before_the_machines_cas() -> any
         .concat(),
     );
     let mut got = std::collections::BTreeMap::new();
-    for name in ["all", "named", "cred", "declared"] {
+    for name in [
+        "all", "named", "cred", "declared", "same", "replaced", "over_all",
+    ] {
         let line = common::artifact_string(&*ws.run(&format!("//p:{name}")).await?);
         let values = line.trim_end().split('|').map(|v| {
             let is_bundle = v.contains("/machine/") && v.ends_with(".pem");
@@ -376,6 +396,11 @@ async fn a_credential_and_a_declared_value_come_before_the_machines_cas() -> any
     assert_eq!(got["named"], [bundle, bundle, bundle, &notes]);
     assert_eq!(got["cred"], [bundle, &host, bundle, &notes]);
     assert_eq!(got["declared"], ["/mine.pem", bundle, "/mine.pem", &notes]);
+    // The target sets the host's value itself, so heph must not replace it.
+    assert_eq!(got["same"], [bundle, &host, &host, &notes]);
+    // `runtime_pass_env` replaces `env`, and `runtime_env` replaces both.
+    assert_eq!(got["replaced"], [bundle, bundle, bundle, &notes]);
+    assert_eq!(got["over_all"], [bundle, bundle, &host, &notes]);
     assert_eq!(
         common::artifact_string(&*ws.run("//p:client").await?),
         "trusted: intercepted\n"

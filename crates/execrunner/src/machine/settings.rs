@@ -220,22 +220,22 @@ impl Machine {
         &self,
         env: &mut Vec<(OsString, OsString)>,
         runner: &RunnerCas,
-        presented: &BTreeSet<String>,
+        stays: &BTreeSet<String>,
     ) -> Result<Applied, Nothing> {
-        let declared = env.len();
+        let of_the_target = env.len();
         for (name, value) in &runner.copied {
             if !env.iter().any(|(k, _)| k == name) {
                 env.push((name.clone(), value.clone()));
             }
         }
-        let applied = self.apply(env, &runner.cas, presented).await;
+        let applied = self.apply(env, &runner.cas, stays).await;
         // Take out the copied variables that do not name the bundle now. The
         // runner sets those itself.
         let bundle = applied.as_ref().ok().map(|a| a.bundle.as_os_str());
         let mut at = 0;
         env.retain(|(_, value)| {
             at += 1;
-            at <= declared || Some(value.as_os_str()) == bundle
+            at <= of_the_target || Some(value.as_os_str()) == bundle
         });
         applied
     }
@@ -290,12 +290,13 @@ impl Machine {
     ///
     /// `env` is the target's environment before its runner adds anything, so the
     /// bundle replaces the runner's own values. `runner` has the CAs that only
-    /// this runner trusts. `presented` names the variables that credentials set.
+    /// this runner trusts. `stays` names the variables that the target or a
+    /// credential sets.
     ///
-    /// - A value that a credential presents stays.
-    /// - A variable of any name with the same value as in heph's environment is a
-    ///   copy of it. If it names a list of CAs, it gets the bundle, and the bundle
-    ///   gets those CAs.
+    /// - The value of a variable in `stays` stays, also if heph has the same one.
+    /// - Any other variable with the same value as in heph's environment is a copy
+    ///   of it. If it names a list of CAs, it gets the bundle, and the bundle gets
+    ///   those CAs.
     /// - Any other value is the target's own and stays. A target that declares
     ///   the [`CaVarKind::Main`] variable has chosen its list. It gets no variable
     ///   that replaces a tool's list.
@@ -303,10 +304,10 @@ impl Machine {
         &self,
         env: &mut Vec<(OsString, OsString)>,
         runner: &CertSet,
-        presented: &BTreeSet<String>,
+        stays: &BTreeSet<String>,
     ) -> Result<Applied, Nothing> {
         let machine = self.cas().await?;
-        let copied = self.copied(env, presented).await;
+        let copied = self.copied(env, stays).await;
         let bundle = self.bundle(&machine, runner, &copied).await?;
 
         let declared: Vec<_> = CA_VARS
@@ -350,14 +351,14 @@ impl Machine {
         }
     }
 
-    /// The variables of `env` that name a list of CAs and have the same value as
-    /// in heph's environment.
-    async fn copied(&self, env: &[(OsString, OsString)], presented: &BTreeSet<String>) -> Copied {
+    /// The variables of `env` that name a list of CAs, have the same value as in
+    /// heph's environment, and are not in `stays`.
+    async fn copied(&self, env: &[(OsString, OsString)], stays: &BTreeSet<String>) -> Copied {
         let same: Vec<(&str, &OsString)> = env
             .iter()
             .filter(|(k, v)| self.cfg.env.get(k) == Some(v) && Path::new(v).is_absolute())
             .filter_map(|(k, v)| Some((k.to_str()?, v)))
-            .filter(|(k, _)| bundle::is_plain_name(k) && !presented.contains(*k))
+            .filter(|(k, _)| bundle::is_plain_name(k) && !stays.contains(*k))
             .collect();
         let new: BTreeSet<OsString> = {
             let files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
@@ -596,10 +597,10 @@ mod tests {
     }
 
     impl World {
-        async fn run(&self, env: &[(&str, &str)], runner: &[u8], presented: &[&str]) -> Got {
+        async fn run(&self, env: &[(&str, &str)], runner: &[u8], stays: &[&str]) -> Got {
             let mut env = env.iter().map(|(k, v)| (k.into(), v.into())).collect();
-            let presented = presented.iter().map(|p| p.to_string()).collect();
-            let applied = self.machine.apply(&mut env, &set(runner), &presented).await;
+            let stays = stays.iter().map(|p| p.to_string()).collect();
+            let applied = self.machine.apply(&mut env, &set(runner), &stays).await;
             let applied = applied.expect("applied");
             let count = env.len();
             let env: BTreeMap<_, _> = env
@@ -790,7 +791,7 @@ mod tests {
         let got = world.run(&[("MINE", &public)], &[], &[]).await;
         assert_eq!(got.env["MINE"], public);
 
-        // A value that a credential presents stays too.
+        // A value that the target or a credential sets stays too.
         let env = [("AWS_CA_BUNDLE", public.as_str())];
         let got = world.run(&env, &[], &["AWS_CA_BUNDLE"]).await;
         assert_eq!(got.env["AWS_CA_BUNDLE"], public);

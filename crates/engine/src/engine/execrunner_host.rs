@@ -729,6 +729,7 @@ impl RunnerHost for EngineRunnerHost {
         &self,
         run_id: &str,
         mut command: SpecRewrite,
+        mut declared: BTreeSet<String>,
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<SpecRewrite> {
         let (engine, run) = self.live_run(run_id)?;
@@ -748,9 +749,10 @@ impl RunnerHost for EngineRunnerHost {
             }
             None => Arc::default(),
         };
+        declared.extend(run.presented.iter().cloned());
         let applied = engine
             .machine
-            .apply_under(&mut command.env, &cas, &run.presented);
+            .apply_under(&mut command.env, &cas, &declared);
         // On an error the command is unchanged, and `machine` has already warned.
         if let Ok(applied) = applied.await {
             tracing::debug!(target_addr = %run.target.addr, ?applied, "added this machine's CAs");

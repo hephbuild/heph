@@ -377,12 +377,13 @@ public ones, so it finds nothing to add.
 
 #### Which value wins
 
-- A value that the target declares in `env`, or that a credential presents, stays.
+- A value that the target declares in `env` or `runtime_env`, or that a credential
+  presents, stays. It stays also if heph's own environment has the same value.
 - A target that declares `SSL_CERT_FILE` has chosen its CA list. heph then sets
   none of the other variables that replace a list, only `NODE_EXTRA_CA_CERTS`.
-- A variable that a target copies from the host is not a declaration. This is a
-  variable of any name with the same value as in heph's own environment. If it
-  names a file with CAs, heph points it at the bundle and adds those CAs to it.
+- A variable that a target copies from the host is not a declaration. This is any
+  other variable with the same value as in heph's own environment. If it names a
+  file with CAs, heph points it at the bundle and adds those CAs to it.
 - The bundle replaces what the runner's environment sets.
 
 `runtime_pass_env` replaces `env` in the `exec` and `bash` drivers (rows 4 and 7

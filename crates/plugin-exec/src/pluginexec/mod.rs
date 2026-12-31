@@ -2576,20 +2576,31 @@ impl Driver {
             None
         };
 
-        env.extend(def.pass_env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        // The variables whose value is the target's own, not the host's. The two
+        // values can be equal, so the value alone does not say whose it is.
+        let mut declared: std::collections::BTreeSet<String> = def.env.keys().cloned().collect();
+
+        for (k, v) in &def.pass_env {
+            declared.remove(k);
+            env.insert(k.clone(), v.clone());
+        }
 
         // `"*"` passes through every host env var at run time (not hashed); a
         // name listed beside it is passed as named, as for `pass_env`.
         if def.runtime_pass_env.iter().any(|n| n == "*") {
-            env.extend(host_env_for_wildcard());
+            env.extend(host_env_for_wildcard().inspect(|(k, _)| {
+                declared.remove(k);
+            }));
         }
         for name in def.runtime_pass_env.iter().filter(|n| *n != "*") {
             if let Ok(value) = std::env::var(name) {
+                declared.remove(name);
                 env.insert(name.clone(), value);
             }
         }
 
         for (k, v) in &def.runtime_env {
+            declared.insert(k.clone());
             env.insert(k.clone(), rreq.resolve(v)?.to_string());
         }
 
@@ -2840,7 +2851,7 @@ impl Driver {
             args: args_os,
             env: env_pairs,
             cwd,
-        } = hexecrunner::prepare_local(rreq.run_id, command, ctoken).await?;
+        } = hexecrunner::prepare_local(rreq.run_id, command, declared, ctoken).await?;
         let spawn_size = SpawnSize::of(&program, &args_os, &env_pairs);
 
         // The runner was resolved at parse and is already a hashed input, so
