@@ -1,30 +1,31 @@
 //! Removing ended sessions.
 //!
-//! Runs only at session start, on the recorder thread (design amendment A7):
-//! the owner of a new session is the only writer of the sessions directory, and
-//! a viewer stays strictly read-only.
+//! Runs only at session start, on the recorder thread. The owner of a new
+//! session is the only writer of the sessions directory. A viewer only reads it.
 //!
-//! The decision reads the lock and modification times, **never** `meta.json`:
-//! a newer heph may have changed `meta.json`, but the `lock` file name and its
-//! `flock` meaning are frozen for every format, so a session of a format this
-//! heph cannot read is still cleaned correctly — and one whose lock is held is
-//! a live session of unknown format, never removed.
+//! The decision reads the lock and modification times, **never** `meta.json`.
+//! A newer heph may write a different `meta.json`, but the name of the `lock`
+//! file and the meaning of its `flock` are frozen for every format. So this heph
+//! also cleans sessions of a format it cannot read. A session whose lock is held
+//! is live, whatever its format, and is never removed.
 //!
-//! An ended session (lock free) is kept while it was last written less than
-//! [`Retention::max_age`] ago and is among the [`Retention::max_ended`] most
-//! recent ended sessions. Then the byte budget (design amendment A10): the
-//! sessions kept so far — every ended one, the newest included; never a live
-//! one — must total at most [`Retention::max_bytes`], and the oldest go until
-//! they do. A directory with no `lock` file written less than `max_age` ago is
-//! a session being created (`mkdir`, `meta.json`, then the lock): neither
-//! counted nor removed.
+//! An ended session (its lock is free) is kept while both of these hold: its last
+//! write is less than [`Retention::max_age`] ago, and it is among the
+//! [`Retention::max_ended`] most recent ended sessions. The byte budget then
+//! applies to the ended sessions still kept, the newest included, and never to a
+//! live one. The oldest are removed until the rest total at most
+//! [`Retention::max_bytes`].
 //!
-//! The lock state is read with a shared probe, released at once; a directory
-//! removed is then locked exclusively by this process, so two cleanups racing
-//! each other never both remove one session, and a session cannot start
-//! inside a directory being removed (ids are never reused). A stale tomb
-//! (see [`TOMB_PREFIX`]) is deleted with no lock, so two cleanups can both
-//! delete one; that is harmless, one of them finds it gone.
+//! A directory with no `lock` file, written less than `max_age` ago, is a session
+//! being created (`mkdir`, `meta.json`, then the lock). It is neither counted nor
+//! removed.
+//!
+//! A shared probe reads the lock state and is released at once. This process then
+//! locks a directory exclusively before it removes it, so two cleanups at the same
+//! time never both remove one session. A session cannot start inside a directory
+//! being removed, because ids are never reused. A stale tomb (see
+//! [`TOMB_PREFIX`]) is deleted with no lock, so two cleanups can both delete one.
+//! That is harmless: one of them finds it gone.
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -63,16 +64,16 @@ pub struct CleanupReport {
 }
 
 /// The name prefix of a session directory being removed (`.removing-<id>-<pid>`):
-/// [`remove`] renames it there first, then deletes it. A tomb outlives that only
-/// when the delete failed or the process died in it, and nothing else ever
-/// reads one, so a tomb last written longer than [`Retention::max_age`] ago is
-/// removed outright. One a cleanup is removing right now may be removed by
-/// two at once, which costs a `debug!` and nothing else.
+/// [`remove`] renames it there first, then deletes it. A tomb remains only when
+/// the delete failed or the process died during it. Nothing else reads a tomb, so
+/// one last written longer than [`Retention::max_age`] ago is removed without a
+/// lock. Two cleanups may then remove the same tomb at once, which costs only a
+/// `debug!`.
 const TOMB_PREFIX: &str = ".removing-";
 
 /// Remove the ended sessions `retention` does not keep, under `root`, as of
-/// `now`. Per-directory failures are skipped (a vanished directory is another
-/// cleanup's work); only an unreadable `root` is an error.
+/// `now`. A directory that fails is skipped: if it is gone, another cleanup removed
+/// it. Only an unreadable `root` is an error.
 pub fn cleanup(
     root: &Path,
     now: SystemTime,
@@ -129,8 +130,8 @@ pub fn cleanup(
         }
         let (last_write, bytes) = last_write_and_size(&dir);
         let age = now.duration_since(last_write).unwrap_or(Duration::ZERO);
-        // No lock file yet and freshly written: a session being created right
-        // now. Older than that, it was killed before taking its lock: ended.
+        // With no lock file, a recent directory is a session being created. An
+        // older one was killed before it took its lock, so it is ended.
         if !has_lock && age < retention.max_age {
             continue;
         }
@@ -182,8 +183,9 @@ fn remove(root: &Path, e: &Ended) -> bool {
     let lock_path = e.dir.join(files::LOCK);
     let held = match lock_exclusive(&lock_path) {
         Ok(Some(held)) => Some(held),
-        // No lock file: killed between `mkdir` and taking the lock (or another
-        // cleanup already renamed it away, which the rename below finds).
+        // No lock file: the session was killed between `mkdir` and taking the lock.
+        // Or another cleanup already renamed the directory, and then the rename
+        // below fails.
         Ok(None) if !lock_path.exists() => None,
         // Taken since the probe: another cleanup is removing it.
         Ok(None) => return false,
@@ -192,10 +194,10 @@ fn remove(root: &Path, e: &Ended) -> bool {
             return false;
         }
     };
-    // Rename first: exactly one cleanup's rename succeeds, so a directory is
-    // removed once even when another cleanup reached it after its lock file
-    // was already unlinked by the first. The name is not an id, so no cleanup
-    // or viewer reads it as a session.
+    // Rename first. Only one cleanup's rename succeeds, so a directory is removed
+    // once, even when a second cleanup reaches it after the first unlinked its
+    // lock file. The new name is not an id, so no cleanup or viewer reads it as a
+    // session.
     let tomb = root.join(format!("{TOMB_PREFIX}{}-{}", e.id, std::process::id()));
     let removed = match std::fs::rename(&e.dir, &tomb) {
         Ok(()) => {
@@ -215,8 +217,9 @@ fn remove(root: &Path, e: &Ended) -> bool {
     removed
 }
 
-/// Take `path`'s lock exclusively, riding out another cleanup's (or a
-/// viewer's) momentary shared probe. `Ok(None)`: held, or no such file.
+/// Take `path`'s lock exclusively. Tries again a few times, because another
+/// cleanup or a viewer may hold a short shared probe. `Ok(None)`: held, or no such
+/// file.
 fn lock_exclusive(path: &Path) -> std::io::Result<Option<std::fs::File>> {
     const ATTEMPTS: u32 = 5;
     for attempt in 1..=ATTEMPTS {
@@ -230,7 +233,7 @@ fn lock_exclusive(path: &Path) -> std::io::Result<Option<std::fs::File>> {
 }
 
 /// The latest modification time of `dir` and its files, and their total size.
-/// Reads metadata only — never a file's contents.
+/// Reads only metadata, never a file's contents.
 fn last_write_and_size(dir: &Path) -> (SystemTime, u64) {
     let mut latest = std::fs::metadata(dir)
         .and_then(|m| m.modified())
@@ -285,7 +288,7 @@ mod tests {
         v
     }
 
-    /// I3: a session whose lock is held is never removed, however old.
+    /// A session whose lock is held is never removed, however old.
     #[test]
     fn cleanup_skips_live_sessions() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -294,7 +297,7 @@ mod tests {
         let old = ended(root.path(), now, Duration::ZERO, 2, 10);
         let lock = lockfile::acquire_owner_lock(&root.path().join(live.encode()).join(files::LOCK))
             .expect("hold");
-        // An hour later, both are past their age; only the free one goes.
+        // An hour later, both are too old. Only the one with a free lock is removed.
         let report = cleanup(root.path(), now + 60 * MIN, Retention::default()).expect("cleanup");
         assert_eq!(report.removed, vec![old]);
         assert_eq!(report.live, 1);
@@ -302,8 +305,7 @@ mod tests {
         drop(lock);
     }
 
-    /// Retention: ended sessions are kept 10 minutes, at most 20, and within the
-    /// byte budget counted from the newest.
+    /// Ended sessions are kept for 10 minutes, and at most 20 of them.
     #[test]
     fn cleanup_keeps_recent_ended() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -311,24 +313,23 @@ mod tests {
         let ids: Vec<SessionId> = (0..25u8)
             .map(|i| ended(root.path(), now, Duration::ZERO, i, 1))
             .collect();
-        // One minute on: none is old, but only the 20 newest stay. The probe
-        // skip must not keep the 5 oldest — they are outside the newest 20.
+        // One minute later, none is too old, but only the 20 newest stay.
         let report = cleanup(root.path(), now + MIN, Retention::default()).expect("cleanup");
         let mut removed = report.removed.clone();
         removed.sort();
         assert_eq!(removed, ids.get(..5).expect("five").to_vec());
         assert_eq!(remaining(root.path()).len(), 20);
 
-        // Eleven minutes on: every one is past the age.
+        // Eleven minutes later, every one is too old.
         let report = cleanup(root.path(), now + 11 * MIN, Retention::default()).expect("cleanup");
         assert_eq!(report.removed.len(), 20);
         assert!(remaining(root.path()).is_empty());
     }
 
-    /// A10: the byte budget counts every ended session — the newest, which age
-    /// and count keep, included — and never a live one; the oldest go until the
-    /// rest fit. All of these are recent and well inside the newest 20, so
-    /// only the budget removes anything.
+    /// The byte budget counts every ended session that age and count keep, the
+    /// newest included, and never a live one. The oldest are removed until the rest
+    /// fit. All sessions here are recent and among the newest 20, so only the
+    /// budget removes any.
     #[test]
     fn cleanup_total_byte_budget() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -337,7 +338,8 @@ mod tests {
         let old = ended(root.path(), now, 2 * MIN, 2, 600);
         let mid = ended(root.path(), now, MIN, 3, 300);
         let new = ended(root.path(), now, Duration::ZERO, 4, 300);
-        // Live and far over the budget on its own: neither counted nor removed.
+        // This live session alone is far over the budget. It is neither counted nor
+        // removed.
         let live = ended(root.path(), now, Duration::ZERO, 5, 5_000);
         let lock = lockfile::acquire_owner_lock(&root.path().join(live.encode()).join(files::LOCK))
             .expect("hold");
@@ -362,9 +364,9 @@ mod tests {
         drop(lock);
     }
 
-    /// A7: cleanup decides on the lock and mtimes alone. A `meta.json` that is
-    /// garbage (or from a format this heph cannot read) changes nothing, and a
-    /// held lock with garbage meta is a live session.
+    /// Cleanup decides on the lock and mtimes alone. A `meta.json` that is garbage,
+    /// or of a format this heph cannot read, changes nothing. A session with a held
+    /// lock and a garbage `meta.json` is live.
     #[test]
     fn cleanup_never_parses_meta() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -386,8 +388,8 @@ mod tests {
         drop(lock);
     }
 
-    /// A7: a directory killed before its lock existed is an ended session, and
-    /// names that are not ids are not ours to touch.
+    /// A session killed before its lock existed is an ended session. Cleanup leaves
+    /// alone a name that is not an id.
     #[test]
     fn cleanup_removes_lockless_and_ignores_foreign_names() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -403,9 +405,9 @@ mod tests {
         assert_eq!(remaining(root.path()), vec!["not-a-session".to_owned()]);
     }
 
-    /// A tomb left by a removal that failed or died is removed once it is
-    /// older than retention, and kept before that (a cleanup may be removing
-    /// it right now).
+    /// A tomb left by a removal that failed or died is removed once it is older
+    /// than the retention age. It is kept before that, because a cleanup may be
+    /// removing it at that moment.
     #[test]
     fn cleanup_removes_stale_tombs() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -425,8 +427,8 @@ mod tests {
         assert!(remaining(root.path()).is_empty(), "the stale tomb is gone");
     }
 
-    /// Two sessions starting at once both clean: neither errors, each dead
-    /// directory is removed exactly once, and the live one survives.
+    /// Several cleanups run at the same time. None fails, each ended session is
+    /// removed exactly once, and the live one stays.
     #[test]
     fn concurrent_cleanups() {
         let root = tempfile::tempdir().expect("tempdir");

@@ -15,8 +15,8 @@ pub async fn run<A: App + 'static>(
     // event stream and hands each event to the view.
     let mut view = app.ci_view();
     let session = slot.and_then(|s| s.open(view.session_header(), false));
-    // One line, stderr only (never stdout, which may be a command's
-    // document), naming the full id so it can be pasted (A12).
+    // One line with the full id, so a user can paste it. It goes to stderr,
+    // because stdout may be a command's document.
     // Not for a private session (`HEPH_NO_SESSION`): nothing can attach to it.
     if let Some(s) = &session
         && s.fresh
@@ -33,20 +33,20 @@ pub async fn run<A: App + 'static>(
     view.set_sink(sink.clone());
     view.begin();
 
-    // We own the build-event channel: sender to the app via AppContext, we keep
-    // the receiver, tapped into the session on its receive side.
+    // The backend owns the build-event channel. The app gets the sender through
+    // `AppContext`. The receiver stays here and also records into the session.
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let mut events: Option<TappedReceiver> = Some(TappedReceiver::new(
         event_rx,
         session.map(|s| s.tap),
         holders,
     ));
-    // Shared with the app's request state so we can wait for fire-and-forget
-    // sandbox cleanups to drain before returning (and tearing down the runtime /
-    // exiting the process out from under the cleaner thread).
+    // Shared with the app's request state, so that `run` can wait for background
+    // work before it returns. After that, the runtime and the process end, and
+    // would stop the sandbox cleaner thread in the middle of its work.
     let bg_pending = hcore::pending::Pending::new_counter();
-    // Which failures the view printed live, asked by the app at its end; an
-    // arm of the loop below answers.
+    // At its end, the app asks which failures the view printed live. An arm of
+    // the loop below answers.
     let (printed_tx, mut printed_rx) = mpsc::unbounded_channel::<PrintedQuery>();
     let ctx = AppContext::direct(
         sink,
@@ -54,47 +54,41 @@ pub async fn run<A: App + 'static>(
         std::sync::Arc::clone(&bg_pending),
         printed_tx,
     );
-    // App runs on its own task, as on the interactive backend. Sharing one task
-    // with the loop below means every synchronous stretch inside the app — a
-    // filesystem walk, Starlark eval, a cache-warm `result_addr` descent — stalls
-    // event folding and the blocking `stderr` writes the view does, until the app
-    // happens to yield. Spawning lets the fold loop be re-polled on another worker.
+    // The app runs on its own task, as on the interactive backend. If it shared a
+    // task with the loop below, each synchronous part of the app would stop event
+    // folding and the view's `stderr` writes until the app yields. Examples are a
+    // filesystem walk, a Starlark evaluation and a cache-warm `result_addr` descent.
     //
-    // This also moves the app off the 8 MiB main-thread stack `bootstrap::block_on`
-    // runs on and onto a 2 MiB tokio worker stack. That is safe: with
-    // task-backed request memoizers, every level of the result spine is its
-    // own spawned task, so per-poll stack depth is O(1) in graph depth (the
-    // engine's `deep_warm_chain_completes_on_a_2mib_stack` test pins exactly
-    // this). The one remaining inline recursion — the transparent-group
-    // re-inline — polls under `GrowStack` and has its own pinned deep test.
+    // The app therefore has the 2 MiB stack of a tokio worker, not the 8 MiB stack
+    // of the main thread that `bootstrap::block_on` runs on. That is enough: the
+    // request memoizers spawn a task for each level of the graph, so the stack
+    // depth of one poll does not grow with the graph. The engine's
+    // `deep_warm_chain_completes_on_a_2mib_stack` test holds this. The one inline
+    // recursion, for transparent groups, polls under `GrowStack` and has its own
+    // deep test.
     //
-    // `Engine::drop` (FUSE unmount, SQLite flush, sandbox rmdir) now runs on the
-    // worker that polled the app to completion rather than on the main thread; it
-    // blocks on plain OS threads, never on the runtime, so it parks a worker during
-    // teardown but cannot deadlock. Same as the interactive backend already does.
+    // `Engine::drop` (SQLite flush, sandbox rmdir) runs on the worker that polled
+    // the app to completion. It blocks on plain OS threads, never on the runtime,
+    // so it blocks that worker but cannot deadlock.
     let mut app_handle = tokio::spawn(app.run(ctx));
 
-    // Whether a stop had reached the run when the app ended, read then: a
-    // signal during the background drain below does not relabel a build that
-    // finished.
+    // Whether a stop had reached the run when the app ended. It is read at that
+    // moment, so a signal during the background drain below does not mark a
+    // finished build as stopped.
     let (stopped_before_finish, result) = loop {
         tokio::select! {
-            // Events keep being folded until the app task resolves; whatever the
-            // app queued before finishing is picked up by the drain below.
+            // The loop folds events until the app task resolves. The drain after
+            // the loop folds what the app queued before it finished.
             //
-            // Events emitted *after* that — a `bg_pending`-tracked remote-cache
-            // upload keeps a sender clone and emits from its own task
-            // (`remote_cache.rs`) — are not folded and do not reach the summary.
-            // Pre-existing and deliberate here: `view.finish()` prints once, before
-            // the background drain. The interactive backend keeps its event arm live
-            // across that window and does fold them, so the two backends differ.
-            // Changing it means changing what a CI run prints, which is a separate
-            // call from this one.
+            // Later events do not reach the summary. They come from background
+            // work that `bg_pending` counts: a remote-cache upload keeps a clone of
+            // the sender and emits from its own task (`remote_cache.rs`). This is
+            // deliberate: `view.finish()` prints once, before the background drain.
+            // The interactive backend differs: it folds events during that drain.
             out = &mut app_handle => break (shutdown.fired(), match out {
                 Ok(inner) => inner,
-                // Preserve the pre-spawn behaviour: an app panic unwound straight
-                // out of `run`. Re-raise it here rather than turning it into an
-                // ordinary error, so the panic hook and exit code are unchanged.
+                // An app panic must unwind out of `run`, not become an ordinary
+                // error: the panic hook and the exit code depend on the unwind.
                 Err(join_err) if join_err.is_panic() => {
                     std::panic::resume_unwind(join_err.into_panic())
                 }
@@ -110,13 +104,14 @@ pub async fn run<A: App + 'static>(
             } => {
                 // Folded and recorded inside `recv`.
                 if maybe_evt.is_none() {
-                    // Sender dropped — stop polling, keep awaiting the app.
+                    // Every sender is dropped: stop polling, but still wait for
+                    // the app.
                     events = None;
                 }
             }
             // Fold everything queued first: an event sent before the query
-            // is in the channel by now, and the answer has to cover it.
-            // `None` (the app's context gone) disables the arm.
+            // is already in the channel, and the answer has to cover it.
+            // `None` (the app's context is gone) disables the arm.
             Some(reply) = printed_rx.recv() => {
                 if let Some(r) = events.as_mut() {
                     r.drain(|ev| view.apply(ev));
@@ -127,8 +122,8 @@ pub async fn run<A: App + 'static>(
         }
     };
 
-    // Drain any events buffered before the sender dropped so the final
-    // summary is accurate even if the app future completed first.
+    // The app can finish before the loop has folded all its events. Fold the rest
+    // here, so that the summary is accurate.
     if let Some(r) = events.as_mut() {
         r.drain(|ev| view.apply(ev));
     }
@@ -140,30 +135,24 @@ pub async fn run<A: App + 'static>(
     }
     view.finish();
 
-    // Block return until background work has drained: sandbox cleanups (the
-    // process must not exit out from under the cleaner thread mid-rmdir) and
-    // remote-cache uploads (a cold run's whole point is to populate the cache, so
-    // we never abandon a push that is still making progress — each one carries its
-    // own deadline).
-    //
+    // Do not return before the background work is done. A process exit would stop
+    // the sandbox cleaner thread in the middle of a removal. It would also abandon
+    // remote-cache uploads, which a cold run exists to make. Each upload has its
+    // own deadline, so this wait ends.
     drain_background(&bg_pending, events.as_mut()).await;
 
     result
 }
 
-/// Wait for `pending` to reach zero, waking on the last decrement rather than
-/// polling — the poll put up to one interval on the exit of every run that had
-/// any background work.
+/// Wait for `pending` to reach zero. The last decrement wakes the wait. A poll
+/// would add up to one interval to the exit of every run with background work.
 ///
-/// Report while waiting. There is no TUI here, so a silent wait makes a long
-/// drain indistinguishable from a hang: the run prints its summary and then the
-/// process just sits there. Saying what is outstanding, and that the count is
-/// going down, is the difference between "uploading 400 revisions" and "heph is
-/// wedged".
+/// Report the outstanding count while waiting. There is no TUI here, so after the
+/// summary a silent wait looks the same as a hang.
 ///
-/// Events the background work still emits (a remote-cache upload) are not
-/// folded — the summary is printed — but they are recorded (A1), so a session
-/// viewer sees the uploads finish.
+/// Background work, such as a remote-cache upload, can still emit events. They
+/// are not folded, because the summary is already printed. They are recorded, so
+/// that a session viewer sees the uploads finish.
 async fn drain_background(
     pending: &hcore::pending::Pending,
     mut events: Option<&mut TappedReceiver>,
@@ -202,9 +191,9 @@ async fn drain_background(
     }
 }
 
-/// How often the drain reports what it is still waiting on. Long enough that a
-/// normal run says nothing at all, short enough that a slow drain never looks like
-/// a hang.
+/// How often the drain reports what it still waits for. It is long enough that a
+/// normal run reports nothing, and short enough that a slow drain does not look
+/// like a hang.
 const DRAIN_REPORT_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
 
 #[cfg(test)]
@@ -219,18 +208,17 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    /// How long `Behavior::BlockUntilFolded` spins before giving up. Only paid on
-    /// a regression — the fold lands in microseconds when the app has its own task.
+    /// How long `Behavior::BlockUntilFolded` waits for the fold. Only a regression
+    /// takes this long: when the app has its own task, the fold takes microseconds.
     const FOLD_DEADLINE: Duration = Duration::from_secs(5);
 
-    /// How long `Behavior::LeavesBackgroundWork` keeps its ticket outstanding.
-    /// Long enough that "did `run` wait?" is not a scheduler coin flip.
+    /// How long the background work of `Behavior::LeavesBackgroundWork` takes. It is
+    /// long enough that a `run` that does not wait always returns first.
     const BG_WORK_DELAY: Duration = Duration::from_millis(150);
 
-    /// The exit drain wakes on the decrement, not on a poll timer: under paused
-    /// time, a `run` whose background work finishes without any timer firing
-    /// returns with the virtual clock unmoved. The 10 ms poll this replaced
-    /// always advanced it by at least one interval.
+    /// The background work here finishes without a timer. Time is paused, so the
+    /// clock does not move if the decrement wakes the drain. A poll would advance
+    /// it by at least one interval.
     #[tokio::test(start_paused = true)]
     async fn drain_wakes_on_the_last_decrement_not_a_poll() {
         let pending = hcore::pending::Pending::new_counter();
@@ -248,8 +236,8 @@ mod tests {
         job.await.expect("job");
     }
 
-    /// The progress report still fires on its period while the drain waits, and
-    /// the drain still holds until the count reaches zero.
+    /// A progress report does not end the drain: it waits until the count reaches
+    /// zero.
     #[tokio::test(start_paused = true)]
     async fn drain_keeps_waiting_and_reporting_while_work_is_outstanding() {
         let pending = hcore::pending::Pending::new_counter();
@@ -329,12 +317,8 @@ mod tests {
         }
     }
 
-    /// Flips its flag when dropped. Used to prove the app's owned state — in the
-    /// real thing the last `Arc<Engine>`, whose `Drop` unmounts FUSE and flushes
-    /// SQLite — is released before `run` returns. `bootstrap::block_on` documents
-    /// that as a precondition; before this change it was structural (the future
-    /// lived in `run`'s frame), now it rests on tokio dropping a task's future
-    /// before waking its `JoinHandle`.
+    /// Counts its drops. It stands for the state that the app owns, see
+    /// `app_state_is_dropped_before_run_returns`.
     struct DropProbe(Arc<AtomicUsize>);
 
     impl Drop for DropProbe {
@@ -351,9 +335,9 @@ mod tests {
         /// Emit one event, then hold the thread synchronously until the backend
         /// has folded it. Resolves to whether the fold was observed.
         BlockUntilFolded,
-        /// Register one unit of background work and hand it to a detached task
-        /// that clears it after a delay — a sandbox cleanup or a cache upload
-        /// outliving the app.
+        /// Register one unit of background work, which a detached task clears after
+        /// a delay. It stands for a sandbox cleanup or a cache upload that
+        /// outlives the app.
         LeavesBackgroundWork,
         /// Unwind out of the app task.
         Panic,
@@ -410,10 +394,9 @@ mod tests {
                 Behavior::BlockUntilFolded => {
                     tx.send(result_start("//p:probe"))
                         .expect("backend must still hold the receiver");
-                    // Synchronous on purpose: this is what a filesystem walk,
-                    // Starlark eval, or a cache-warm `result_addr` descent looks
-                    // like from the backend's side — a stretch of the app's poll
-                    // with no await point in it.
+                    // Synchronous on purpose: a filesystem walk, a Starlark
+                    // evaluation or a cache-warm `result_addr` descent also has no
+                    // await point.
                     let deadline = Instant::now() + FOLD_DEADLINE;
                     while Instant::now() < deadline {
                         if self.view.folded.load(Ordering::SeqCst) > 0 {
@@ -444,10 +427,10 @@ mod tests {
         }
     }
 
-    /// The app must not share a task with the fold loop. While it holds its
-    /// thread without yielding, the backend has to keep draining the event
-    /// channel; sharing one `select!` task means nothing is folded until the app
-    /// gives the task back, and this deadlocks against the app's own deadline.
+    /// The app must not share a task with the fold loop. The backend has to fold
+    /// events while the app holds its thread without yielding. On one shared task,
+    /// nothing is folded until the app yields, and the app here waits for the fold
+    /// until its deadline.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn folds_events_while_the_app_holds_its_thread() {
         let view = RecordingView::default();
@@ -475,9 +458,9 @@ mod tests {
         );
     }
 
-    /// Racing the app against the fold loop must not drop or reorder events: what
-    /// the loop misses before the app task resolves is picked up by the post-loop
-    /// drain, and `begin`/`finish` still bracket the run exactly once.
+    /// The app and the fold loop run at the same time, and no event may be lost or
+    /// reordered. The drain after the loop folds what the loop did not reach before
+    /// the app task resolved. `begin` and `finish` each run exactly once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn events_are_folded_in_order_and_none_are_lost() {
         const N: usize = 500;
@@ -502,10 +485,9 @@ mod tests {
         assert_eq!(view.finished.load(Ordering::SeqCst), 1, "finish runs once");
     }
 
-    /// A panicking app used to unwind straight out of `run`. Now that it runs on
-    /// its own task the panic arrives as a `JoinError`, and the backend must
-    /// re-raise it rather than turn it into an ordinary `Err` — the panic hook and
-    /// the process exit code both hang off the unwind.
+    /// The app runs on its own task, so its panic arrives as a `JoinError`. The
+    /// backend must raise it again, not return an ordinary `Err`: the panic hook
+    /// and the exit code of the process depend on the unwind.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn app_panic_unwinds_out_of_the_backend() {
         let (shutdown, _shutdown_rx) = ShutdownTrigger::new();
@@ -521,8 +503,8 @@ mod tests {
         let payload = outcome
             .err()
             .expect("an app panic must unwind out of the backend, not become an error");
-        // The *original* payload has to survive: it is what the panic hook renders.
-        // Re-panicking with a message of our own would satisfy `is_err` and lose it.
+        // The original payload has to survive, because the panic hook renders it.
+        // A new panic with another message would pass an `is_err` check and lose it.
         let message = payload
             .downcast_ref::<&str>()
             .map(|s| (*s).to_string())
@@ -534,9 +516,8 @@ mod tests {
         );
     }
 
-    /// The failing-build path — by far the most common outcome in CI mode. The
-    /// error has to propagate out of `run`, but only *after* the events emitted
-    /// before the failure are folded and the summary is printed.
+    /// When a build fails, `run` returns the error, but only after it has folded
+    /// the events emitted before the failure and printed the summary.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn app_failure_still_folds_events_and_prints_the_summary() {
         let view = RecordingView::default();
@@ -588,9 +569,9 @@ mod tests {
         assert_eq!(view.finished.load(Ordering::SeqCst), 1);
     }
 
-    /// `run` must not return while background work is outstanding: the process
-    /// exiting here tears the sandbox-cleanup thread out mid-rmdir and abandons
-    /// in-flight cache uploads.
+    /// `run` must not return while background work is outstanding. The process
+    /// exits after it, which would stop the sandbox cleaner thread in the middle of
+    /// a removal and abandon cache uploads.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn run_waits_for_background_work_to_drain() {
         let (shutdown, _shutdown_rx) = ShutdownTrigger::new();
@@ -611,11 +592,10 @@ mod tests {
         );
     }
 
-    /// `bootstrap::block_on` relies on the app's state — in the real thing the last
-    /// `Arc<Engine>`, whose `Drop` unmounts FUSE and flushes SQLite — being gone by
-    /// the time `run` returns. Spawning made that a property of tokio (it drops a
-    /// task's future before waking the `JoinHandle`) rather than of this function's
-    /// frame, so freeze it.
+    /// `bootstrap::block_on` relies on the app's state being dropped before `run`
+    /// returns. In a real run that state is the last `Arc<Engine>`, whose `Drop`
+    /// flushes SQLite and starts the FUSE unmount. The order comes from tokio,
+    /// which drops the future of a task before it wakes the `JoinHandle`.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn app_state_is_dropped_before_run_returns() {
         let drops = Arc::new(AtomicUsize::new(0));

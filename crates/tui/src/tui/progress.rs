@@ -2,9 +2,10 @@
 //!
 //! [`BuildState`] folds [`BuildEvent`]s into running/completed/errored counts,
 //! cache hit/miss statistics, and a list of targets that are currently executing.
-//! It uses only the server-stamped `at_unix_ms` off each event — never a local
-//! receipt clock — so elapsed times stay correct across a future client/server
-//! process split. Rendering callers pass their own `now_ms` wall clock.
+//! It reads time only from the `at_unix_ms` that the engine stamps on each event,
+//! never from a local clock at receipt. Elapsed times are then correct when
+//! another process folds the events. Rendering callers pass their own `now_ms`
+//! wall clock.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -27,17 +28,17 @@ pub(crate) mod test_events;
 
 pub use spotlight::{HOLD_MS, Spot};
 
-/// The dashboard's key hints once the build has ended and the dashboard
-/// holds it on screen: nothing is left to stop, and `q` leaves.
 /// The most list rows `heph session show` prints.
 pub const SNAPSHOT_ROWS: u16 = 15;
 
+/// The dashboard's key hints once the build has ended and the dashboard
+/// stays on screen: nothing is left to stop, and `q` leaves.
 const FINISHED_DASHBOARD_HINTS: &str =
     "↑/↓ select · enter details · l log · tab/⇧tab list · / filter · m matched · q or esc leave";
 
-/// The dashboard's key hints after an attached view's ended notice: the view
-/// holds the session's end on every screen, so `esc` goes back to the line
-/// and only `q` (or Ctrl-C) leaves.
+/// The dashboard's key hints after an attached view's ended notice. The view
+/// shows the end of the session on every screen, so `esc` goes back to the
+/// line and only `q` (or Ctrl-C) leaves.
 const ENDED_DASHBOARD_HINTS: &str =
     "q quit · ↑/↓ select · enter details · l log · tab/⇧tab list · / filter · m matched";
 
@@ -46,22 +47,21 @@ const ENDED_DASHBOARD_HINTS: &str =
 const ATTACHED_DASHBOARD_HINTS: &str =
     "↑/↓ select · enter details · l log · tab/⇧tab list · / filter · m matched";
 
-/// After an attached view's ended notice on the line.
+/// The key hints after an attached view's ended notice on the line.
 const ENDED_LINE_KEYS: &str = "q to quit · tab dashboard";
 
 /// A target is considered "taking long" once its execute span exceeds this.
 pub const LONG_RUNNING_THRESHOLD_MS: u64 = 5_000;
 
-/// Display width the elapsed clock pads to once it leaves the seconds band.
-/// The seconds band renders natural (2–3 chars) so a fresh run starts compact;
-/// from a minute on it pads to this so the field only ever grows, never shrinks
-/// (e.g. `59m59s` → `1h00m` would otherwise lose a column and jitter the counts).
+/// The width the elapsed clock is padded to from one minute on. Without the
+/// padding, `59m59s` → `1h00m` loses a column and the counts beside it move.
+/// Below a minute the clock has its natural width (2–3 chars), so a new run
+/// starts compact.
 const ELAPSED_MIN_WIDTH: usize = 6;
 
-/// Compact, human-friendly elapsed time. Precision is indicative only — the
-/// coarsest two units are shown: `12s`, `1m05s`, `1h05m`, `2d03h`. The seconds
-/// band is natural width (compact start); everything past a minute is padded to
-/// [`ELAPSED_MIN_WIDTH`] so the field grows monotonically and never flickers.
+/// Compact elapsed time. It shows only the two coarsest units: `12s`, `1m05s`,
+/// `1h05m`, `2d03h`. From one minute on it is padded to [`ELAPSED_MIN_WIDTH`],
+/// so the field never gets narrower.
 fn human_elapsed(ms: u64) -> String {
     let s = hcore::units::human_duration(std::time::Duration::from_millis(ms));
     if ms / 1000 < 60 {
@@ -70,9 +70,9 @@ fn human_elapsed(ms: u64) -> String {
     format!("{s:>ELAPSED_MIN_WIDTH$}")
 }
 
-/// Like [`human_elapsed`] but the sub-minute band keeps millisecond precision
-/// (`12.345s`). Used by the final report where the live flicker concern that
-/// drives [`human_elapsed`]'s coarse seconds band does not apply.
+/// Like [`human_elapsed`], but below a minute it shows milliseconds
+/// (`12.345s`). The final report uses it: that text is printed once, so it
+/// cannot flicker.
 fn human_elapsed_ms(ms: u64) -> String {
     if ms / 1000 < 60 {
         return format!("{}.{:03}s", ms / 1000, ms % 1000);
@@ -93,16 +93,15 @@ pub enum CountScope {
     All,
 }
 
-/// A target-scoped operation, as the client groups it for display. This is a
-/// purely client-side (rendering) concept: the engine emits individually typed
-/// events (`ExecuteStart/End`, `LocalCacheWriteStart/End`, …) and
-/// [`event_op_boundary`] collapses those into this timeline. Add a variant here
-/// (plus a mapping arm) when a new typed span event should appear in the
-/// breakdown — e.g. remote read/write once their events land.
+/// An operation of one target, as the client groups it for display. The engine
+/// does not know it: the engine emits typed events (`ExecuteStart/End`,
+/// `LocalCacheWriteStart/End`, …), and [`event_op_boundary`] maps them to this
+/// timeline. To show a new span event in the breakdown, add a variant here and
+/// an arm there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum Op {
     RemoteCacheRead,
-    /// Warming a scratch directory — seeding a lineage from a fallback scope, or
+    /// Warming a scratch directory: seeding a lineage from a fallback scope, or
     /// pulling a snapshot from the remote.
     ScratchPrepare,
     Execute,
@@ -111,9 +110,10 @@ pub(crate) enum Op {
 }
 
 impl Op {
-    /// Single glyph shown before the op's elapsed time. Must stay **BMP
-    /// single-width** (plain-text rows; a double-width glyph would clip). Remote
-    /// ops use `↓`/`↑` (U+2193/2191), never the emoji `⬇`/`⬆`.
+    /// The glyph shown before the op's elapsed time. It must be a **BMP,
+    /// single-width** character, because a double-width glyph is clipped in a
+    /// plain-text row. Remote ops use `↓`/`↑` (U+2193/2191), never the emoji
+    /// `⬇`/`⬆`.
     pub(crate) fn icon(self) -> char {
         match self {
             Op::RemoteCacheRead => '↓',
@@ -136,10 +136,9 @@ impl Op {
         }
     }
 
-    /// Pipeline ordinal for stable left-to-right ordering of the breakdown:
-    /// remote download → scratch warm → execute → local-cache write → remote
-    /// upload. This is the order the engine runs them in, so a row reads
-    /// left-to-right as the target's own history.
+    /// The op's place in the breakdown, from left to right: remote download →
+    /// scratch warm → execute → local-cache write → remote upload. The engine
+    /// runs them in this order, so a row reads as the target's own history.
     pub(crate) fn order(self) -> u8 {
         match self {
             Op::RemoteCacheRead => 0,
@@ -178,9 +177,8 @@ pub(crate) enum Boundary {
     End,
 }
 
-/// Map an individually-typed engine event to the op-timeline boundary it
-/// represents, if any. This is where the well-defined engine events are collapsed
-/// into the shared per-target timeline; a new op needs one arm here.
+/// The edge of an op's span that an engine event represents, if any. A new op
+/// needs an arm here.
 pub(crate) fn event_op_boundary(kind: &BuildEventKind) -> Option<(&str, Op, Boundary)> {
     match kind {
         BuildEventKind::ExecuteStart { addr, .. } => Some((addr, Op::Execute, Boundary::Start)),
@@ -216,15 +214,15 @@ pub(crate) fn event_op_boundary(kind: &BuildEventKind) -> Option<(&str, Op, Boun
 /// Folds the engine's build-progress event stream into renderable state.
 #[derive(Debug, Default)]
 ///
-/// Per target it keeps nothing of its own: every target's state, op times,
-/// matched and cached bits live in [`Self::dash`]'s fixed-size records,
-/// named by an interned id. What is keyed by address here is bounded by
-/// what is waiting or running right now (the wait maps, the clamps, the
-/// spotlight's orderings), or by the caches a build declares.
+/// The state of each target, its op times and its matched and cached bits are
+/// in the fixed-size records of [`Self::dash`], named by an interned id. What
+/// this struct keys by address is bounded by what is waiting or running right
+/// now (the wait maps, the spotlight's orderings), or by the
+/// caches a build declares.
 pub struct BuildState {
-    /// `ResultEnd`s of targets that had started, by outcome: no error,
-    /// an error, a stop. Counted once each, as the model's in-flight bit
-    /// says.
+    /// Targets that had started and whose `ResultEnd` has no error. `errored`
+    /// and `cancelled` count the other two outcomes. The model's in-flight bit
+    /// makes each target count once.
     completed: usize,
     errored: usize,
     /// Targets a stop ended (`ResultEnd.cancelled`): not `errored`, not
@@ -234,14 +232,14 @@ pub struct BuildState {
     /// Distinct from `completed`, which includes cache hits that never executed.
     executed: usize,
     /// Per-target cache accounting, folded from `CacheOutcome` and
-    /// `CacheHitRebuilt` — the same fold the GHA report and telemetry use, so
+    /// `CacheHitRebuilt`. The GHA report and telemetry use the same fold, so
     /// the summary line agrees with them. The tier events are not counted.
     cache: CacheCounts,
     /// Targets whose local entry was stale and rebuilt, in arrival order:
     /// the `CacheOutcome` reason, and whether the rebuild changed the output
-    /// (`StaleOutputChanged`). What the run summary names (see
+    /// (`StaleOutputChanged`). The run summary names them (see
     /// [`Self::stale_lines`]). Only the first [`STALE_LINES_MAX`] are kept:
-    /// a run that collected a whole store would otherwise hold one per target.
+    /// a garbage collection of the Nix store can make every target stale.
     stale: Vec<StaleEntry>,
     /// The stale entries past [`STALE_LINES_MAX`], counted, and what the
     /// summary says of the first of them.
@@ -249,20 +247,19 @@ pub struct BuildState {
     /// Families the selection skipped, unbuilt (`FamiliesSkipped`): the
     /// summary's `N families skipped`, absent at 0.
     families_skipped: usize,
-    /// Each remote cache that names a credential and was turned off or sat
-    /// out lookups (`RemoteCacheDisabled`, `RemoteCacheSkips`), by cache
-    /// name: what [`Self::cache_credential_lines`] names (D28).
+    /// Each remote cache that names a credential and was turned off or skipped
+    /// lookups (`RemoteCacheDisabled`, `RemoteCacheSkips`), by cache name.
+    /// [`Self::cache_credential_lines`] names them.
     cache_credentials: BTreeMap<String, CacheCredentialNote>,
-    /// Server timestamp of the first event seen — the run's start anchor for the
-    /// header's elapsed clock. `None` until any event lands.
+    /// The earliest event timestamp seen. The header's elapsed clock starts
+    /// there. `None` until an event arrives.
     started_at_ms: Option<u64>,
-    /// Server timestamp of the latest event seen — how long the run has been
-    /// quiet, for a session viewer. `None` until any event lands.
+    /// The latest event timestamp seen. It tells a session viewer how long the
+    /// run has been quiet. `None` until an event arrives.
     last_event_ms: Option<u64>,
     /// Addrs blocked on the result lock past the notice threshold, mapped to
     /// what is known of the holder and when the wait was announced. Added on
-    /// `ResultLockWaitStart`, removed on `ResultLockWaitEnd`, so it reflects
-    /// only currently-blocked waits.
+    /// `ResultLockWaitStart`, removed on `ResultLockWaitEnd`.
     lock_waits: HashMap<String, (LockHolder, u64)>,
     /// Addrs waiting for a remote cache's credential before their lookup,
     /// mapped to the credential and when the wait started. Added on
@@ -273,44 +270,44 @@ pub struct BuildState {
     /// default: a test, the recorder's own fold), it names none.
     holders: HolderNames,
     /// Consumers blocked on a scratch slot, keyed by the *consumer* addr so a
-    /// wait can be removed when its own `ScratchLockWaitEnd` lands.
+    /// wait can be removed when its own `ScratchLockWaitEnd` arrives.
     ///
-    /// Rendered collapsed by scratch declaration — see [`scratch_wait_lines`].
-    /// One `exclusive` cache shared by hundreds of targets produces that many
-    /// simultaneous waiters, and that many identical rows is a flooded terminal,
-    /// not a diagnostic.
+    /// [`scratch_wait_lines`] draws one row per scratch declaration, not one
+    /// per consumer. Hundreds of targets can wait for one `exclusive` cache,
+    /// and as many identical rows would flood the terminal.
     ///
     /// [`scratch_wait_lines`]: BuildState::scratch_wait_lines
     scratch_waits: HashMap<String, ScratchWait>,
     /// Finished scratch waits, aggregated per cache as `(waiters, total ms)`.
     ///
-    /// Kept after the wait ends because the *total* is the number worth
-    /// reporting: one target blocked for two seconds is noise, but 47 targets
-    /// blocked for three minutes between them is the whole reason the build was
-    /// slow, and by the time anyone reads the summary every wait has ended.
+    /// The summary reports the total, and every wait has ended by then. One
+    /// target blocked for two seconds does not matter, but 47 targets blocked
+    /// for three minutes in total explain a slow build.
     scratch_wait_totals: HashMap<String, (u64, u64)>,
-    /// Every pool's unit as `RequestConfig` announced it, for the words of a
-    /// clamp and an admission wait. What a pool holds is its own report
-    /// (`PoolUsage`, in [`Self::dash`]), never a sum of reservations.
+    /// Every pool's unit as `RequestConfig` announced it, for the text of a
+    /// clamp and of an admission wait. What a pool holds comes from its own
+    /// report (`PoolUsage`, in [`Self::dash`]), never from a sum of
+    /// reservations.
     units: BTreeMap<String, Unit>,
     /// Targets whose admission has waited past the notice threshold, by
     /// addr. Added on `AdmissionWaitStart`, removed on `AdmissionWaitEnd`.
     admission_waits: HashMap<String, AdmissionWait>,
     /// The line's spotlight: the waits and runs ordered by start, the root
-    /// failure on show, and the hold. See [`spotlight`].
+    /// failure it shows, and how long it holds that. See [`spotlight`].
     spot: spotlight::SpotIndex,
-    /// Failures with no `upstream_of`: the roots. `errored` less this is
-    /// what they took down, as the finished line splits it.
+    /// The root failures: those with no `upstream_of`. The rest of `errored`
+    /// failed because of a dependency, and the finished line counts them
+    /// apart.
     root_failed: usize,
     /// Targets whose row a non-announcing `ResultEnd` closed before the
-    /// announcing one arrived: that one counts the root. Bounded by the
-    /// roots, and only filled when a scope loses a culprit's claim.
+    /// announcing one arrived. The announcing one counts the root. Bounded by
+    /// the roots, and only filled when a scope loses a culprit's claim.
     root_pending: HashSet<hcore::events::Addr>,
-    /// heph's home, redacted from every error text this state keeps (I9).
+    /// Removes the path of heph's home from every error text this state keeps.
     redact: crate::tui::text::Redact,
     /// The dashboard's fold: one record per target in per-state buckets,
-    /// and each bounded pool's latest `PoolUsage`. The one source of the
-    /// line's and the box's counts and gauges.
+    /// and each bounded pool's latest `PoolUsage`. All counts and gauges of
+    /// the line and of the box come from it.
     dash: crate::tui::dashboard::Model,
 }
 
@@ -322,8 +319,6 @@ struct StaleEntry {
     output_changed: bool,
 }
 
-/// The stale entries past [`STALE_LINES_MAX`]: how many, and the first one,
-/// as the summary's tail line names it.
 /// What the run reported about one credentialed remote cache.
 #[derive(Debug, Clone, Default)]
 struct CacheCredentialNote {
@@ -334,6 +329,8 @@ struct CacheCredentialNote {
     skips: BTreeMap<String, u64>,
 }
 
+/// The stale entries past [`STALE_LINES_MAX`]: how many, and the first one,
+/// as the summary's last line names it.
 #[derive(Debug, Clone, Default)]
 struct StaleOmitted {
     count: usize,
@@ -365,7 +362,7 @@ enum Outcome {
     /// A user stop, whatever finished before it.
     Stopped,
     /// An attached session whose process went away without recording its
-    /// end: nothing says how it went, so never a success.
+    /// end. Nothing says how it went, so it is never shown as a success.
     Lost,
 }
 
@@ -399,7 +396,7 @@ struct AdmissionWait {
     free: u64,
     ahead: u64,
     removals_pending: Option<u64>,
-    /// The oldest waiter's need this one is held back for, when it is.
+    /// The need of the oldest waiter, when this one is held back for it.
     yielding_to: Option<hcore::events::YieldingToData>,
     since_ms: u64,
 }
@@ -407,8 +404,8 @@ struct AdmissionWait {
 /// One consumer's blocked wait on a scratch slot.
 #[derive(Debug, Clone)]
 struct ScratchWait {
-    /// The scratch declaration's addr — the subject of the rendered row, since
-    /// the cache is what the user would change, not the target that wanted it.
+    /// The scratch declaration's addr. The rendered row names it, not the
+    /// waiting target, because the cache is what the user would change.
     scratch: String,
     /// A process holding the slot, when one could be named.
     holder_pid: Option<u32>,
@@ -418,24 +415,23 @@ struct ScratchWait {
 
 /// The header's count fields for one frame, as rendered strings.
 ///
-/// Every consumer — the split header, the plain-text summary — goes through
-/// [`BuildState::counts`]. The done count is kept split from its denominator
-/// because the header binds each half to a different view tab, while the
-/// plain-text summary wants them joined; carrying both shapes in one value is
-/// what lets the two renderings share a single computation and stay in step.
+/// The header and the plain-text summary both get them from
+/// [`BuildState::counts`], so the two agree. The done count is apart from its
+/// denominator because the header binds each to a different view tab;
+/// [`Counts::done_segment`] joins them for the summary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Counts {
     /// The finished count, bound to the [`ViewMode::Done`] tab.
     pub done: String,
-    /// The denominator, bound to the [`ViewMode::Matched`] tab and `~`-prefixed
-    /// while the matcher is still streaming. `None` before any `Matched` event,
-    /// where the segment reads `{done} done` with no denominator (and `done` is
-    /// the executed count, not a matched count).
+    /// The denominator, bound to the [`ViewMode::Matched`] tab. It starts with
+    /// `~` while the matcher is still streaming. `None` before any `Matched`
+    /// event: the segment then reads `{done} done`, and `done` is the executed
+    /// count, not a matched count.
     pub total: Option<String>,
     /// Cache hits in scope, e.g. `"3 cached"`.
     pub cached: String,
-    /// Targets held at admission right now, e.g. `"2 waiting"`. Live-only: a
-    /// finished run has nothing waiting, so the final summary leaves it out.
+    /// Targets held at admission right now, e.g. `"2 waiting"`. The final
+    /// summary leaves it out, because a finished run has nothing waiting.
     pub waiting: String,
     /// Failures, e.g. `"0 failed"`.
     pub failed: String,
@@ -456,8 +452,8 @@ struct TitleParts {
 }
 
 impl TitleParts {
-    /// The title, borrowing every part, the verdict included, so it is never
-    /// copied and a second call says the same.
+    /// The title. It borrows every part, the verdict included, so nothing is
+    /// copied and a second call gives the same title.
     fn title(&self) -> crate::tui::dashboard::Title<'_> {
         crate::tui::dashboard::Title {
             command: &self.command,
@@ -514,22 +510,20 @@ impl BuildState {
     }
 
     /// A lock holder as a notice names it: `session <id> (pid N)`, or `pid N`
-    /// when no live session is recorded for it. Reads what the backend's
-    /// receiver resolved before the fold; never does IO, so it is safe on
-    /// every frame.
+    /// when no live session is recorded for it. It reads what the backend's
+    /// receiver resolved before the fold and does no IO, so every frame can
+    /// call it.
     fn holder(&self, pid: u32) -> String {
         holder_text(pid, self.holders.get(pid))
     }
 
     /// Fold a single event. Reads `ev.at_unix_ms` + `ev.kind`; no local clock.
     ///
-    /// Idempotent against the rare same-addr/different-`OutputMatcher`
-    /// double-fire: `ResultStart` inserts only if absent, and a second
-    /// `ResultEnd` for an already-removed addr is a no-op, except a
-    /// culprit's: a failing, non-duplicate end on a row that ended ok
-    /// reopens it as failed.
+    /// One addr can fire twice, with different `OutputMatcher`s, and counts
+    /// once: `ResultStart` inserts only if absent, and a second `ResultEnd`
+    /// does nothing. The exception is a culprit's: a failing, non-duplicate end
+    /// on a row that ended ok reopens it as failed.
     pub fn apply(&mut self, ev: &BuildEvent) {
-        // Anchor the elapsed clock to the earliest event observed.
         self.started_at_ms = Some(match self.started_at_ms {
             Some(t) => t.min(ev.at_unix_ms),
             None => ev.at_unix_ms,
@@ -538,11 +532,11 @@ impl BuildState {
             self.last_event_ms
                 .map_or(ev.at_unix_ms, |t| t.max(ev.at_unix_ms)),
         );
-        // The op timeline is the model's (one record per target); what this
-        // state keeps of it is the spotlight's run order, which follows the
-        // record's open op across the fold. A `ResultEnd` closes it too.
-        // A failure's end carries its address typed; the rows are keyed by
-        // the string its `ResultStart` carried, the same canonical form.
+        // The model holds the op timeline. This state keeps only the
+        // spotlight's run order, which follows the record's open op across the
+        // fold. A `ResultEnd` closes the op too.
+        // A failure's end carries a typed address. The rows are keyed by the
+        // string its `ResultStart` carried, which is the same canonical form.
         let end_key = match &ev.kind {
             BuildEventKind::ResultEnd { addr, .. } => Some(addr.format()),
             BuildEventKind::FileFailed { entry, .. } => Some(entry.format()),
@@ -558,9 +552,9 @@ impl BuildState {
             (BuildEventKind::ResultEnd { .. }, Some(key)) => self.dash.in_flight(key),
             _ => false,
         };
-        // A culprit blamed after its own scope ended ok: the model reopens
-        // the row as failed, and the counts move it from done to errored.
-        // `Some(true)` when the ok end was counted done.
+        // A culprit can be blamed after its own scope ended ok. The model then
+        // reopens the row as failed, and the counts move it from done to
+        // errored. `Some(true)` when the ok end was counted done.
         let reopened = match (&ev.kind, &end_key) {
             (
                 BuildEventKind::ResultEnd {
@@ -608,10 +602,11 @@ impl BuildState {
                 ..
             } => {
                 let key = end_key.as_deref().unwrap_or_default();
-                // A root failure — one no dependency caused — takes the
-                // spotlight until a newer one does. Collateral ones never do,
-                // nor a stop: Ctrl-C is not a failure to explain, nor an end
-                // that lost the culprit's claim: another announced it.
+                // A root failure, one that no dependency caused, takes the
+                // spotlight until a newer one does. Three ends never take it:
+                // a failure that a dependency caused, a stop (Ctrl-C is not a
+                // failure to explain), and an end that lost the culprit's
+                // claim, because another end announces that failure.
                 if let Some(err) = error
                     && upstream_of.is_none()
                     && !cancelled
@@ -635,9 +630,10 @@ impl BuildState {
                 }
                 if was_in_flight {
                     if error.is_some() && *cancelled {
-                        // Stopped, not failed: in neither count, and not
-                        // a row of the Failed tab. One that is a duplicate
-                        // too stopped nothing: the run may have ended well.
+                        // Stopped, not failed: it is not in `completed` or
+                        // `errored`, and not a row of the Failed tab. A
+                        // duplicate stopped nothing: the run may have ended
+                        // well.
                         if !duplicate {
                             self.cancelled += 1;
                         }
@@ -645,10 +641,11 @@ impl BuildState {
                         self.errored += 1;
                         if upstream_of.is_none() {
                             if *duplicate {
-                                // The row closed on a losing end; the
-                                // announcing one, still to come, is the root.
-                                // A target in a broken file has none: the
-                                // file's `FileFailed` counted the root.
+                                // This end lost the culprit's claim but closed
+                                // the row. The announcing end, still to come,
+                                // counts the root. A target in a broken file
+                                // has no announcing end: the file's
+                                // `FileFailed` counted the root.
                                 if upstream_file.is_none() {
                                     self.root_pending.insert(addr.clone());
                                 }
@@ -695,13 +692,13 @@ impl BuildState {
                     });
                 }
             }
-            // The op timeline (folded above) tracks Execute's duration; here we
-            // keep only the `executed` counter side effect on a successful end.
-            // A hit that rebuilds is retracted by its `CacheHitRebuilt`.
+            // The op timeline (folded above) tracks the duration of the execute.
+            // These arms only count `executed`, on a successful end. The
+            // `CacheHitRebuilt` of a hit that rebuilds retracts the hit.
             BuildEventKind::ExecuteStart { addr, .. } => {
-                // A target that runs is no longer waiting. The engine sends
-                // `AdmissionWaitEnd` first; this keeps a lost End from leaving
-                // the row in the Waiting tab for the rest of the run.
+                // A target that runs is not waiting. The engine sends
+                // `AdmissionWaitEnd` first. If that event is lost, this line
+                // removes the row from the Waiting tab.
                 self.end_admission_wait(addr);
             }
             BuildEventKind::ExecuteEnd { error, .. } => {
@@ -736,8 +733,8 @@ impl BuildState {
             BuildEventKind::AdmissionWaitEnd { addr } => {
                 self.end_admission_wait(addr);
             }
-            // Tier events: per tier, not per target, so never a count here (a
-            // remote hit is a local miss first). See `hcore::events`.
+            // Tier events are per tier, not per target, so they are not counted
+            // here: a remote hit is a local miss first. See `hcore::events`.
             BuildEventKind::LocalCacheHit { .. }
             | BuildEventKind::LocalCacheMiss { .. }
             | BuildEventKind::RemoteCacheHit { .. }
@@ -778,8 +775,8 @@ impl BuildState {
                         let omitted = &mut self.stale_omitted;
                         omitted.count += 1;
                         if omitted.first.is_none() {
-                            // The path when the host sent it; a host that
-                            // predates the field still names the target.
+                            // An older host does not send the path. The line
+                            // then names only the target.
                             omitted.first = Some(match stale_host_path {
                                 Some(path) => {
                                     format!("{addr}, host path {}", self.redact.apply(path))
@@ -791,8 +788,8 @@ impl BuildState {
                 }
             }
             BuildEventKind::CacheHitRebuilt { .. } => {
-                // A rebuild whose `was` this build does not know moves nothing
-                // in the fold.
+                // This build may not know the `was` of a rebuild that a newer
+                // heph recorded. Such a rebuild changes no count.
                 if CacheCounts::delta(&ev.kind).is_some() {
                     self.cache.apply(&ev.kind);
                 }
@@ -846,10 +843,10 @@ impl BuildState {
                     .or_default()
                     .insert((ev.at_unix_ms, addr.clone()));
             }
-            // The prepare span is folded into the op timeline above, and its
-            // outcome is reported by the CI view rather than counted here — a
-            // seeded or pulled cache is not a cache *hit*, and putting it on the
-            // hit counters would overstate reuse.
+            // The prepare span is folded into the op timeline above, and the CI
+            // view reports its outcome. It is not counted here: a seeded or
+            // pulled scratch cache is not a cache *hit*, and counting it as one
+            // would overstate reuse.
             BuildEventKind::ScratchPrepareStart { .. }
             | BuildEventKind::ScratchPrepareEnd { .. } => {}
             BuildEventKind::ScratchLockWaitEnd { addr, .. } => {
@@ -860,7 +857,7 @@ impl BuildState {
                     e.1 += ev.at_unix_ms.saturating_sub(w.since_ms);
                 }
             }
-            // Folded by `dash`, in its `downloads`; `download_note` has the
+            // Folded by `dash`, in its `downloads`. `download_note` writes the
             // CI view's lines.
             BuildEventKind::PluginAssetDownloadStart { .. }
             | BuildEventKind::PluginAssetDownloadProgress { .. }
@@ -868,18 +865,17 @@ impl BuildState {
             | BuildEventKind::PluginAssetDownloadEnd { .. }
             | BuildEventKind::PluginAssetWaitStart { .. }
             | BuildEventKind::PluginAssetWaitEnd { .. } => {}
-            // Read/Write markers are not aggregated into counters. The local
-            // cache-write span is folded into the op timeline above, so the
-            // counter match ignores it here.
+            // Cache reads and writes are not counted. The op timeline above
+            // folds their spans.
             BuildEventKind::RemoteCacheReadStart { .. }
             | BuildEventKind::RemoteCacheReadEnd { .. }
             | BuildEventKind::RemoteCacheWriteStart { .. }
             | BuildEventKind::RemoteCacheWriteEnd { .. }
             | BuildEventKind::LocalCacheWriteStart { .. }
             | BuildEventKind::LocalCacheWriteEnd { .. } => {}
-            // GC progress is tracked by GcHeader, not the build counters. The
-            // elapsed-clock anchor at the top of `apply` still runs, so the
-            // clock works during a gc sweep.
+            // `GcHeader` tracks GC progress, not the build counters. The top of
+            // `apply` still sets the start time, so the clock works during a gc
+            // sweep.
             BuildEventKind::GcTargetSwept { .. }
             | BuildEventKind::GcFailureLogsSwept { .. }
             | BuildEventKind::GcReplacedBlobsSwept { .. }
@@ -893,10 +889,10 @@ impl BuildState {
             }
             // Codegen index diagnostics are log lines, not build counters.
             BuildEventKind::CodegenExcluded { .. } | BuildEventKind::CodegenImported { .. } => {}
-            // The command prints what the invocation bound once the TUI is
-            // down; it is not a build counter.
+            // The command prints what the invocation bound once the TUI has
+            // closed; it is not a build counter.
             BuildEventKind::InvocationStart { .. } => {}
-            // Named by the end-of-run summary (D28).
+            // The end-of-run summary names these caches.
             BuildEventKind::RemoteCacheDisabled {
                 cache,
                 credential,
@@ -917,15 +913,15 @@ impl BuildState {
                 note.credential.clone_from(credential);
                 note.skips.clone_from(skips);
             }
-            // A refresh-ahead step: its failures reach the user as `warn!`
-            // lines and in the target's failure report (R-I8).
+            // A step of a credential refresh before expiry. Its failures reach
+            // the user as `warn!` lines and in the target's failure report.
             BuildEventKind::CredentialRefresh(_) => {}
             // Folded by `dash`: the gauges are the pool's own report.
             BuildEventKind::PoolUsage { .. } => {}
-            // The Outputs tab's groups; nothing draws the tab yet.
+            // The groups of an Outputs tab, which nothing draws.
             BuildEventKind::ResultOutputs { .. } => {}
-            // An event kind newer than this build knows about. Skipped rather
-            // than fatal — see `BuildEventKind::Unknown`.
+            // An event kind that a newer heph sent. It is skipped, not fatal:
+            // see `BuildEventKind::Unknown`.
             BuildEventKind::Unknown => {}
         }
         self.fold_spotlight(ev.at_unix_ms);
@@ -960,11 +956,11 @@ impl BuildState {
         Some((tabs.ended(), tabs.all(), self.dash.matched_complete()))
     }
 
-    /// The count fields for one frame — see [`Counts`]. `O(1)`: every field
-    /// is a bucket length in the dashboard's fold, the one source of the
-    /// line's, the box's and the tabs' counts.
+    /// The count fields for one frame, see [`Counts`]. `O(1)`: every field
+    /// is a bucket length in the dashboard's fold, which also gives the counts
+    /// of the line, the box and the tabs.
     ///
-    /// Done is Done + Cached (a failure is not done); the total is every
+    /// Done is Done + Cached (a failure is not done). The total is every
     /// target in scope, `~`-prefixed while the matcher streams. Before any
     /// `Matched` event the matched scope has no total: `{done} done`.
     pub fn counts(&self, scope: CountScope) -> Counts {
@@ -981,11 +977,11 @@ impl BuildState {
         }
     }
 
-    /// The total in `scope` from the tabs' counts, and whether it is
-    /// provisional (`~`, the matcher still streams): every target in scope.
-    /// All is every observed target, which grows as deps stream rather than
-    /// resolving to a fixed set, so it is never provisional. Before any
-    /// `Matched` event the matched scope has no total.
+    /// The number of targets in `scope`, from the tabs' counts, and whether it
+    /// is provisional (`~`, the matcher still streams). The total of
+    /// [`CountScope::All`] is never provisional: it counts the targets
+    /// observed so far and has no final set to wait for. Before any `Matched`
+    /// event the matched scope has no total.
     pub fn total_of(
         &self,
         tabs: &crate::tui::dashboard::TabCounts,
@@ -1000,20 +996,18 @@ impl BuildState {
         }
     }
 
-    /// The three freestanding count fields — `(done, cached, failed)` — each
-    /// without separators. The plain-text rendering of [`BuildState::counts`],
-    /// used by [`BuildState::counts_segment`] for the final summary; the live
-    /// header takes [`Counts`] directly so it can split the done segment into
-    /// per-view tabs.
+    /// The count fields `(done, cached, failed)` as plain text, without
+    /// separators, for the final summary. The live header takes [`Counts`]
+    /// instead, so it can split the done segment into per-view tabs.
     pub fn count_fields(&self, scope: CountScope) -> (String, String, String) {
         let counts = self.counts(scope);
         (counts.done_segment(), counts.cached, counts.failed)
     }
 
     /// The final summary's count segment: `D / ~N done · C cached · F
-    /// failed`, the failures split into roots and what they took down
-    /// (`3 failed (1 root, 2 because of it)`). No elapsed clock, no worker
-    /// braille — callers prepend the elapsed field themselves.
+    /// failed`. The failures are split into the roots and those that failed
+    /// because of one (`3 failed (1 root, 2 because of it)`). The caller puts
+    /// the elapsed time before it.
     pub fn counts_segment(&self, scope: CountScope) -> String {
         let (done, cached, failed) = self.count_fields(scope);
         // Split in the same scope as the count it splits.
@@ -1041,8 +1035,8 @@ impl BuildState {
     }
 
     /// Drop `addr`'s wait for a cache credential, if any, and take it out of
-    /// the spotlight's order, with its credential's group once the last waiter
-    /// leaves it.
+    /// the spotlight's order. The last waiter of a credential also removes the
+    /// credential's group.
     fn end_credential_wait(&mut self, addr: &str) {
         let Some((credential, since)) = self.credential_waits.remove(addr) else {
             return;
@@ -1058,7 +1052,7 @@ impl BuildState {
     }
 
     /// Take a scratch wait that ended or was replaced out of the spotlight's
-    /// order, dropping its cache's group once the last waiter leaves it.
+    /// order. The last waiter of a cache also removes the cache's group.
     fn unindex_scratch_wait(&mut self, addr: &str, w: &ScratchWait) {
         let key = (w.since_ms, addr.to_owned());
         self.spot.scratch.remove(&key);
@@ -1091,8 +1085,8 @@ impl BuildState {
             .unwrap_or(0)
     }
 
-    /// Whether any build activity was observed. Used to suppress an all-zero
-    /// final summary for commands that emit no build events (inspect/query).
+    /// Whether any build activity was observed. Without this check, a command
+    /// that emits no build events (inspect/query) prints an all-zero summary.
     pub fn has_activity(&self) -> bool {
         self.dash.matched_seen()
             || self.completed > 0
@@ -1100,7 +1094,7 @@ impl BuildState {
             || self.cancelled > 0
             || self.dash.in_flight_count() > 0
             || self.cache.consulted() > 0
-            // A selection of nothing but families still says so.
+            // A selection of only families still reports the skip.
             || self.families_skipped > 0
     }
 
@@ -1134,10 +1128,10 @@ impl BuildState {
     }
 
     /// The run summary's lines for stale entries: one per target whose local
-    /// entry was rebuilt because it was stale, with the reason the engine
-    /// gave, and whether the rebuild changed its output (its dependents then
-    /// rebuilt too). At most [`STALE_LINES_MAX`], then a count of the rest.
-    /// Empty on a run with none, which is nearly every run.
+    /// entry was rebuilt because it was stale. A line gives the engine's
+    /// reason, and says whether the rebuild changed the output (the dependents
+    /// then rebuilt too). At most [`STALE_LINES_MAX`], then a count of the
+    /// rest. Empty for nearly every run.
     pub fn stale_lines(&self) -> Vec<String> {
         let mut lines: Vec<String> = self
             .stale
@@ -1161,7 +1155,7 @@ impl BuildState {
     }
 
     /// One line per remote cache that names a credential and was turned off
-    /// or sat out lookups this run, by cache name (D28): `remote cache
+    /// or skipped lookups this run, by cache name: `remote cache
     /// "shared" off: credential //auth:cache could not be acquired (…) ·
     /// sign in: heph auth login //auth:cache · 12 lookups skipped (closure 3,
     /// disabled 9)`. Empty when every such cache served.
@@ -1201,9 +1195,9 @@ impl BuildState {
             .collect()
     }
 
-    /// Every cache that serialized somebody this run, as
-    /// `(scratch, waiters, total wait ms)`, ordered by total wait descending so
-    /// the worst offender is first. Empty when nothing ever blocked.
+    /// Every scratch cache that a target waited for this run, as
+    /// `(scratch, waiters, total wait ms)`, longest total wait first. Empty
+    /// when nothing blocked.
     pub fn scratch_wait_totals(&self) -> Vec<(&str, u64, u64)> {
         let mut v: Vec<(&str, u64, u64)> = self
             .scratch_wait_totals
@@ -1214,9 +1208,9 @@ impl BuildState {
         v
     }
 
-    /// What this state says a session is doing, as `show --json` carries it:
-    /// every list in full, each sorted so two folds of the same events produce
-    /// the same bytes. `end` and `truncated` are the caller's to set.
+    /// What this state says a session is doing, as `show --json` carries it.
+    /// Every list is full, and sorted so that two folds of the same events
+    /// produce the same bytes. The caller sets `end` and `truncated`.
     pub fn snapshot(&self) -> crate::tui::session::SessionSnapshot {
         self.snapshot_capped(usize::MAX)
     }
@@ -1225,9 +1219,9 @@ impl BuildState {
     /// `status.json` carries it ([`crate::tui::session::STATUS_LIST_CAP`]);
     /// `totals` and the counts are over the full lists.
     ///
-    /// Walks the in-flight sets (open ops, waits) and the failure list, never
-    /// every target, and clones only the entries it keeps; called at most once
-    /// a second by the recorder, on its own thread.
+    /// It walks the in-flight sets (open ops, waits) and the failure list, never
+    /// every target, and clones only the entries it keeps. The recorder calls it
+    /// at most once a second, on its own thread.
     pub fn snapshot_capped(&self, cap: usize) -> crate::tui::session::SessionSnapshot {
         use crate::tui::session::format::{
             AdmissionWaitEntry, CredentialWaitEntry, DownloadWaitEntry, ListTotal, ListTotals,
@@ -1366,12 +1360,13 @@ impl BuildState {
     }
 }
 
-/// What a `ResultLockWaitStart` could say about who is in the way.
+/// What a `ResultLockWaitStart` says about who holds the lock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum LockHolder {
-    /// A stamped, live holder of the target's gateway.
+    /// A live holder of the target's gateway, by the pid it left in the lock.
     Pid(u32),
-    /// Readers of the revision — unstamped, so detectable but not nameable.
+    /// Readers of the revision. They leave no pid in the lock, so they can be
+    /// detected but not named.
     Readers,
     Unknown,
 }
@@ -1394,9 +1389,8 @@ impl LockHolder {
     }
 }
 
-/// Shared aggregation backing both paved-road views: a label plus the folded
-/// [`BuildState`] and the list of errored targets. Both `TuiProgressView` and
-/// `CiProgressView` wrap one of these so the fold logic lives in one place.
+/// What `TuiProgressView` and `CiProgressView` share: a label and the folded
+/// [`BuildState`].
 struct ProgressCore {
     label: String,
     state: BuildState,
@@ -1410,9 +1404,9 @@ impl ProgressCore {
         }
     }
 
-    /// Fold one event into the aggregate counters. Per-target failures are not
-    /// collected here — they're rendered richly from the request's failure
-    /// registry (see `commands::errors::render_failures`).
+    /// Fold one event into the counters. The full text of each failure comes
+    /// from the request's failure registry instead (see
+    /// `commands::errors::render_failures`).
     fn fold(&mut self, ev: &BuildEvent) {
         self.state.apply(ev);
     }
@@ -1421,17 +1415,17 @@ impl ProgressCore {
 pub use hcore::units::human_bytes;
 
 /// Per-command header content for [`TuiProgressView`]. The view owns the
-/// line, the elapsed clock and the dashboard; the header supplies the label
-/// and the final summary, and a command with no dashboard its line's status
-/// segment. `run`/`query`/`inspect` use [`BuildHeader`]; `gc` uses
-/// [`GcHeader`].
+/// line, the elapsed clock and the dashboard. The header supplies the label
+/// and the final summary. For a command with no dashboard it also supplies the
+/// status segment of the line. `run`/`query`/`inspect` use [`BuildHeader`];
+/// `gc` uses [`GcHeader`].
 pub trait ProgressHeader: Send {
     /// Fold an event into header-private state. The build header reads the
     /// view's shared [`BuildState`] instead, so its impl is a no-op.
     fn apply(&mut self, _ev: &BuildEvent) {}
-    /// The line's status segment, after the clock, for a header with no
-    /// dashboard ([`has_dashboard`](Self::has_dashboard) `false`). A header
-    /// with one never has it read: the line draws the build counts itself.
+    /// The line's status segment, after the clock. Only read when
+    /// [`has_dashboard`](Self::has_dashboard) is `false`: with a dashboard, the
+    /// line draws the build counts itself.
     fn segment(&self) -> String {
         String::new()
     }
@@ -1439,7 +1433,7 @@ pub trait ProgressHeader: Send {
     fn label(&self) -> String;
     /// Final summary segment printed after the run (after the elapsed clock).
     /// Empty ⇒ nothing is printed. Like the line, it counts the matched
-    /// targets only, whatever the dashboard was left showing.
+    /// targets only, whatever scope the dashboard showed last.
     fn last_render(&self, core: &BuildState) -> String;
     /// Which header a session viewer should rebuild for this run. Defaults to
     /// the build counts.
@@ -1454,8 +1448,8 @@ pub trait ProgressHeader: Send {
     }
 }
 
-/// Build/query/inspect header: the elapsed-clock counts segment plus worker
-/// braille, all read from the shared [`BuildState`].
+/// The header of `run`, `query` and `inspect`: the label, and a final summary
+/// of the counts in the shared [`BuildState`].
 pub struct BuildHeader {
     label: String,
 }
@@ -1494,7 +1488,7 @@ pub struct GcHeader {
     replaced: Option<String>,
     /// Failure logs removed and their bytes, once a
     /// [`BuildEventKind::GcFailureLogsSwept`] arrives. `None` for a sweep that
-    /// has none (`heph tool clean`), whose summary keeps its old shape.
+    /// has none (`heph tool clean`): its summary then does not mention them.
     failure_logs: Option<(usize, u64)>,
     /// The `cache.db` pass, rendered, once a [`BuildEventKind::GcCacheDb`]
     /// arrives. `None` for a sweep that has none (`heph tool clean`).
@@ -1515,8 +1509,8 @@ impl GcHeader {
     }
 }
 
-/// One `GcReplacedBlobsSwept` event as a header segment, which says why some
-/// were left, e.g. `3 replaced outputs, 2.0 GiB freed (more left in 1 cache
+/// One `GcReplacedBlobsSwept` event as a header segment. It says why some
+/// outputs were left, e.g. `3 replaced outputs, 2.0 GiB freed (more left in 1 cache
 /// entry: in use, or replaced under a day ago while another heph runs)`.
 fn replaced_segment(removed: usize, bytes_removed: u64, revisions_left: usize) -> String {
     let outputs = if removed == 1 { "output" } else { "outputs" };
@@ -1684,17 +1678,16 @@ impl ProgressHeader for GcHeader {
     }
 }
 
-/// The paved-road [`TUIAppView`]: an elapsed-clock header (its status segment
-/// supplied by a [`ProgressHeader`]) over a shared [`BuildState`] that drives the
-/// long-running/lock-wait body, plus a persistent final summary.
+/// The [`TUIAppView`] that commands use: one status line, a dashboard over it
+/// and a final summary, all drawn from one [`BuildState`]. A
+/// [`ProgressHeader`] supplies what differs per command.
 pub struct TuiProgressView {
-    /// Shared build state: elapsed-clock anchor + body rows. Folds every event.
+    /// The build state. It folds every event.
     state: BuildState,
-    /// Per-command header content (build counts vs gc sweep stats).
+    /// Per-command header content (build counts or gc sweep stats).
     model: Box<dyn ProgressHeader>,
-    /// Server-wall timestamp captured when the run finished and the viewport was
-    /// held open (the dashboard was up). `Some` freezes the elapsed clock at
-    /// this instant.
+    /// When the run finished, if the view stayed on screen after it (the
+    /// dashboard was up). `Some` stops the elapsed clock at this instant.
     finished_at_ms: Option<u64>,
     /// The user stopped the run ([`TUIAppView::set_stopped`]): the final line
     /// reads `✗ stopped · …`.
@@ -1712,8 +1705,8 @@ pub struct TuiProgressView {
     /// for a live view ([`Self::with_log_reader`]). `None`: the column shows
     /// wait and failure text only (an attached view, until it has a reader).
     tails: Option<crate::tui::dashboard::TailReader>,
-    /// The reader [`Self::tails`] starts on, held until the first dashboard
-    /// frame: a run nobody presses Tab on starts no thread.
+    /// The reader [`Self::tails`] starts on, kept until the first dashboard
+    /// frame. A run whose dashboard never opens then starts no thread.
     tail_source: Option<std::sync::Arc<dyn crate::tui::dashboard::LogReader>>,
     /// The target screen open over the dashboard (Enter / `l` on a row);
     /// Esc closes it back to the list, its selection kept.
@@ -1721,12 +1714,13 @@ pub struct TuiProgressView {
     /// Where a target screen reads its log and outputs
     /// ([`Self::with_target_reader`]). `None`: Overview only.
     target_reader: Option<std::sync::Arc<dyn crate::tui::dashboard::TargetReader>>,
-    /// Whose view this is: the run's own, or a session viewer's. The one seam
-    /// between the two; everything not behind it renders identically.
+    /// Whose view this is: the run's own, or a session viewer's. Everything
+    /// that does not depend on it renders the same in both.
     role: Role,
     /// The first of two ctrl-c on a full screen.
     stop_arm: crate::tui::stop_arm::StopArm,
-    /// `--dashboard`: the finished run holds until `q` on any screen.
+    /// `--dashboard`: the finished run stays on screen until `q`, whichever
+    /// screen is open.
     pinned: bool,
     /// The approval view, over whichever screen opened it (the line, the
     /// dashboard or a target screen); closing it returns there.
@@ -1734,8 +1728,8 @@ pub struct TuiProgressView {
     /// Where the approval view reads notices: the run's store
     /// ([`Self::with_notices`]).
     notices: Option<crate::tui::dashboard::approval::NoticeStore>,
-    /// Whether the approval glyph flashes (`✦`/`❖`). Off under reduced
-    /// motion, which is `NO_COLOR` alone: there is no config key for it.
+    /// Whether the approval glyph flashes (`✦`/`❖`). Only `NO_COLOR` turns it
+    /// off: there is no config key for it.
     motion: bool,
     /// The newest approval request the bell has rung for
     /// ([`TUIAppView::take_approval_bell`]); 0 before the first.
@@ -1744,11 +1738,11 @@ pub struct TuiProgressView {
 
 /// Whose terminal a [`TuiProgressView`] draws on.
 ///
-/// `heph session attach` draws the run's own view, so the only things that
-/// differ are here: what acts on the run (cancel, the approval view's
-/// decisions) exists only in [`Role::Live`], and an attached view reads what the run's
-/// terminal showed besides build events (its label changes, the approval
-/// prompt, the instant its summary was measured) from the recorded
+/// `heph session attach` draws the run's own view, and this enum holds all the
+/// differences. What acts on the run (cancel, the approval view's decisions)
+/// exists only in [`Role::Live`]. The run's terminal also shows things that are
+/// not build events: its label changes, the approval prompt, and the instant
+/// its summary was measured. An attached view reads those from the recorded
 /// [`SessionFeed`].
 ///
 /// [`SessionFeed`]: crate::tui::session::SessionFeed
@@ -1765,16 +1759,17 @@ enum Role {
     Attached {
         id: SessionId,
         feed: crate::tui::session::SessionFeed,
-        /// `q` on the main view while the run goes on: end this viewer. Never
-        /// a cancel: the view has no way to reach the run it shows.
+        /// `q` on the main view while the run goes on: end this viewer. It
+        /// never cancels the run, which the view has no way to reach.
         detach: Box<dyn Fn() + Send>,
     },
 }
 
 /// The prompt row above the line while a request is pending:
 /// `✦ approval required: //x · 2 pending · enter to review`. Both roles draw
-/// through this; a viewer (`live` false) says where the decision is made
-/// instead of offering a key (I11). Never a notice's path.
+/// it. Only the terminal that runs the build can decide, so a viewer (`live`
+/// false) is told that instead of being offered a key. The row never shows the
+/// path of a notice.
 fn approval_prompt_row(glyph: &'static str, addr: &str, pending: u64, live: bool) -> Line<'static> {
     let queued = if pending > 1 {
         format!(" · {pending} pending")
@@ -1786,7 +1781,7 @@ fn approval_prompt_row(glyph: &'static str, addr: &str, pending: u64, live: bool
     } else {
         APPROVAL_ELSEWHERE
     };
-    // As the spec's mockup: the request yellow bold, the rest yellow.
+    // The request is yellow bold, the rest yellow.
     let yellow = Style::default().fg(Color::Yellow);
     let style = yellow.add_modifier(Modifier::BOLD);
     Line::from(vec![
@@ -1802,8 +1797,8 @@ fn approval_prompt_row(glyph: &'static str, addr: &str, pending: u64, live: bool
     ])
 }
 
-/// The pending requests a session recorded, as an attached viewer's queue,
-/// their waits measured at `now_unix_ms`.
+/// The pending requests a session recorded, as an attached viewer's queue.
+/// Their waits are measured at `now_unix_ms`.
 fn recorded_queue(
     prompt: crate::tui::session::ApprovalPrompt,
     now_unix_ms: u64,
@@ -1838,11 +1833,11 @@ const APPROVAL_REVIEW: &str = " · enter to review";
 /// The dashboard's hint for the approval view while a request is pending.
 const APPROVAL_OPEN_HINT: &str = "v review approval";
 
-/// What an attached viewer's prompt row says in place of the key (I11).
+/// What an attached viewer's prompt row says in place of the key.
 const APPROVAL_ELSEWHERE: &str = " · decide in the terminal that runs it";
 
 impl TuiProgressView {
-    /// Build-counts header (run/query/inspect). The label rides the bottom border.
+    /// A view with the build-counts header (run/query/inspect).
     pub fn new(label: impl Into<String>) -> Self {
         Self::with_header(Box::new(BuildHeader::new(label)))
     }
@@ -1891,9 +1886,9 @@ impl TuiProgressView {
         crate::tui::dashboard::model::approval_glyph(now_ms, self.motion)
     }
 
-    /// The pending requests, oldest first: a live view's queue; a viewer's
-    /// as the run last recorded it, by number and notice sources (it reads, and
-    /// decides nothing).
+    /// The pending requests, oldest first. A live view reads its queue. A
+    /// viewer, which decides nothing, reads the queue as the run last recorded
+    /// it, by number and notice sources.
     fn approval_queue(&self) -> Vec<crate::tui::approval::QueuedApproval> {
         match &self.role {
             Role::Live { approval } => approval
@@ -1907,9 +1902,9 @@ impl TuiProgressView {
         }
     }
 
-    /// Hand the list this frame's (or key's) pending requests, so its
-    /// Approvals tab and ✦ rows match the queue. Before every use of the
-    /// list. `glyph`: this frame's, or `None` to keep the last frame's.
+    /// Give the list the pending requests of this frame (or key), so its
+    /// Approvals tab and ✦ rows match the queue. Call it before every use of
+    /// the list. `glyph` is this frame's, or `None` to keep the last frame's.
     fn sync_approvals(&mut self, glyph: Option<&'static str>) {
         let queue = self.approval_queue();
         self.sync_approvals_with(&queue, glyph);
@@ -1959,7 +1954,8 @@ impl TuiProgressView {
             self.notices.clone(),
             &self.state.redact,
         );
-        // A viewer reads the notices; the terminal that runs it decides (I11).
+        // A viewer can only read the notices. The terminal that runs the build
+        // decides.
         self.approval = Some(match self.role {
             Role::Live { .. } => screen,
             Role::Attached { .. } => screen.read_only(),
@@ -2016,8 +2012,8 @@ impl TuiProgressView {
     /// is a success: `✓ session <id> succeeded · ended 12s ago`, `✗ session
     /// <id> failed · 3 failed · exit 1 · ended …`, `✗ session <id>
     /// cancelled · exit 130 · ended …`, or `✗ session <id> lost: …`. `None`
-    /// while it runs and in a live view. Measured against `now_ms`, so the
-    /// age counts on while the view holds.
+    /// while it runs and in a live view. The age is measured against `now_ms`,
+    /// so it keeps counting while the view is on screen.
     fn ended_notice(&self, now_ms: u64) -> Option<(String, bool)> {
         use crate::tui::session::EndKind;
         let Role::Attached { id, feed, .. } = &self.role else {
@@ -2062,7 +2058,7 @@ impl TuiProgressView {
         })
     }
 
-    /// The row above the line while an attached view holds its ended
+    /// The row above the line while an attached view still shows its ended
     /// session: [`Self::ended_notice`] and how to leave, green or red bold.
     fn ended_row(&self, now_ms: u64, width: u16) -> Option<Line<'static>> {
         let (notice, ok) = self.ended_notice(now_ms)?;
@@ -2101,13 +2097,13 @@ impl TuiProgressView {
 
     /// One frame as plain lines, for printing once (`heph session show`): the
     /// line, then the dashboard's All list, at most [`SNAPSHOT_ROWS`] rows,
-    /// with its column titles and position. No key hints. `ratatui`'s `Line`
-    /// prints its text with `Display`, styles dropped.
+    /// with its column titles and position. No key hints. The `Display` of
+    /// `ratatui`'s `Line` prints the text without styles.
     ///
-    /// `now_ms` is the clock the elapsed time and wait ages are measured
-    /// against: the viewer's now for a live session, the `End` record's time
-    /// for an ended one ([`TUIAppView::set_finished`] it first, so the line
-    /// reads as finished).
+    /// The elapsed time and the wait ages are measured against `now_ms`: the
+    /// viewer's current time for a live session, the time of the `End` record
+    /// for an ended one. For an ended one, call [`TUIAppView::set_finished`]
+    /// first, so the line reads as finished.
     pub fn snapshot_lines(&self, now_ms: u64, width: u16) -> Vec<Line<'static>> {
         use crate::tui::dashboard::{LastLines, ListInputs, ListState, list::list_lines};
         let mut lines = vec![self.line("▶", now_ms, width, false)];
@@ -2120,8 +2116,8 @@ impl TuiProgressView {
                 lines: &LastLines::default(),
                 now_ms,
             };
-            // The titles, the rows and the position; not the rows the list
-            // pads its window with, which a print has no window for.
+            // Keep the titles, the rows and the position. Drop the empty rows
+            // that fill the list's window, because a print has no window.
             lines.extend(
                 list_lines(&inputs, &mut list, width, SNAPSHOT_ROWS + 3)
                     .into_iter()
@@ -2132,25 +2128,25 @@ impl TuiProgressView {
     }
 
     /// The final summary segment: the matched targets' counts, as the line
-    /// shows them. Split out from [`TUIAppView::last_render`], which writes it
-    /// straight to stderr and so cannot be asserted on.
+    /// shows them. It is apart from [`TUIAppView::last_render`], which writes to
+    /// stderr, so that a test can assert on it.
     fn final_summary_segment(&self) -> String {
         self.model.last_render(&self.state)
     }
 
     /// The final summary line [`TUIAppView::last_render`] prints, `None` when
-    /// there was nothing to report. The clock is the finish instant
-    /// ([`TUIAppView::set_finished`]), matching the frozen header, so a viewer
-    /// prints the line the run printed.
+    /// there was nothing to report. Its clock stops at the finish instant
+    /// ([`TUIAppView::set_finished`]), like the header's, so a viewer prints the
+    /// same line as the run.
     pub fn final_line(&self) -> Option<String> {
         self.final_line_in(false)
     }
 
-    /// [`final_line`](Self::final_line), painted as the spec's mockup when
-    /// `color`: the ✓ green bold or the ✗ (and `stopped`) red bold, the clock
-    /// bold, a non-zero failed count red bold and its split dim. Without
-    /// colour it is `final_line`, byte for byte; only the terminal gets the
-    /// paint, never a session viewer.
+    /// [`final_line`](Self::final_line), with colours when `color`: the ✓ green
+    /// bold or the ✗ (and `stopped`) red bold, the clock bold, a non-zero
+    /// failed count red bold and its split dim. Without `color` it is
+    /// `final_line`, byte for byte. Only the run's terminal gets the colours,
+    /// never a session viewer.
     fn final_line_in(&self, color: bool) -> Option<String> {
         use crossterm::style::Stylize;
         let paint = |s: &str, f: fn(String) -> crossterm::style::StyledContent<String>| {
@@ -2179,7 +2175,7 @@ impl TuiProgressView {
                 _ => segment,
             }
         };
-        // A stop always says so, even before anything matched.
+        // A stopped run always prints the line, even before anything matched.
         if segment.is_empty() && !self.stopped {
             return None;
         }
@@ -2189,9 +2185,9 @@ impl TuiProgressView {
         let elapsed = human_elapsed_ms(self.state.elapsed_ms(clock));
         let elapsed = paint(elapsed.trim_start(), |s| s.bold());
         let mark = match self.outcome() {
-            // A user stop is never a success, whatever finished before it;
-            // the word says why the counts stop short. Nor is a lost
-            // session's end, which nothing recorded.
+            // A user stop is never a success, whatever finished before it. The
+            // word says why the counts are not complete. The end of a lost
+            // session is no success either, because nothing recorded it.
             outcome @ (Outcome::Stopped | Outcome::Lost) => {
                 let word = if outcome == Outcome::Lost {
                     "✗ lost"
@@ -2248,7 +2244,7 @@ impl TuiProgressView {
         Some(crate::tui::dashboard::Verdict { text, ok })
     }
 
-    /// Open the dashboard, as `Tab` from the line does; already up (an
+    /// Open the dashboard, as `Tab` from the line does. If it is already up (an
     /// attached view's always is), it stays on the list's tab.
     #[cfg(test)]
     pub(crate) fn open_dashboard(&mut self) {
@@ -2258,15 +2254,15 @@ impl TuiProgressView {
     }
 
     /// The instant the run's times are measured to: `now_ms` while it runs,
-    /// the finish once it has ended, so every clock on screen stops there
-    /// (a target still open when the run ended included).
+    /// the finish once it has ended. Every clock on screen stops there, also
+    /// that of a target still open when the run ended.
     fn clock_at(&self, now_ms: u64) -> u64 {
         self.finished_at_ms.unwrap_or(now_ms)
     }
 
     /// The dashboard's title row, as every full screen draws it: the
-    /// command, the clock and how far along the run is, in the line's own
-    /// figures ([`BuildState::total_of`]).
+    /// command, the clock and the progress of the run, with the same numbers as
+    /// the line ([`BuildState::total_of`]).
     fn title_parts(&self, now_ms: u64) -> TitleParts {
         let clock_at = self.clock_at(now_ms);
         let clock = hcore::units::human_duration(std::time::Duration::from_millis(
@@ -2289,9 +2285,9 @@ impl TuiProgressView {
         }
     }
 
-    /// One dashboard frame, `cols` × `rows`:
-    /// [`crate::tui::dashboard::dashboard_frame`], its pending requests
-    /// leading All and on the Approvals tab.
+    /// One dashboard frame, `cols` × `rows`
+    /// ([`crate::tui::dashboard::dashboard_frame`]). The pending requests are
+    /// first in All, and on the Approvals tab.
     fn dashboard_lines(&mut self, now_ms: u64, cols: u16, rows: u16) -> Vec<Line<'static>> {
         use crate::tui::dashboard::{DASHBOARD_HINTS, ListInputs, dashboard_frame};
         self.sync_approvals(Some(self.glyph(now_ms)));
@@ -2304,8 +2300,8 @@ impl TuiProgressView {
         } else if !filter.is_empty() {
             format!("filter: {filter} · / edit · esc clear").into()
         } else if let Some((notice, _)) = self.ended_notice(now_ms) {
-            // The session is over and the view holds it: say so first, so a
-            // narrow row cuts the keys, never the notice.
+            // The session is over and the view still shows it. The notice
+            // comes first, so a narrow row cuts the keys, never the notice.
             format!("{notice} · {ENDED_DASHBOARD_HINTS}").into()
         } else {
             let keys = if self.finished_at_ms.is_some() {
@@ -2320,7 +2316,8 @@ impl TuiProgressView {
                     if self.list.approvals().is_empty() {
                         format!("{keys} · q detach").into()
                     } else {
-                        // Read-only there: its own hint says so.
+                        // The approval view is read-only here, and its own
+                        // hint says so.
                         format!("{APPROVAL_OPEN_HINT} · {keys} · q detach").into()
                     }
                 }
@@ -2359,9 +2356,8 @@ impl TuiProgressView {
         out
     }
 
-    /// The spotlight's rule 1: the pending approval on show, with how many
-    /// are pending. The run's from its queue, a viewer's from the feed. Its
-    /// ✦ flashes with the frame's glyph at `now_ms`.
+    /// The spotlight's first choice: the oldest pending approval, with how many
+    /// are pending. Its ✦ flashes with the frame's glyph at `now_ms`.
     fn approval_spot(&self, now_ms: u64) -> Option<Spot> {
         let (addr, pending) = self.approval_pending()?;
         let mut spot = Spot::approval(&addr, pending);
@@ -2369,8 +2365,8 @@ impl TuiProgressView {
         Some(spot)
     }
 
-    /// The request the prompt row names (the oldest pending) and how many
-    /// are pending: the run's from its queue, a viewer's from the feed.
+    /// The request the prompt row names (the oldest pending) and how many are
+    /// pending. The run reads them from its queue, a viewer from the feed.
     fn approval_pending(&self) -> Option<(String, u64)> {
         match &self.role {
             Role::Live { approval } => {
@@ -2388,7 +2384,8 @@ impl TuiProgressView {
 
     /// What the cpu pool holds, of its capacity, as its latest `PoolUsage`
     /// reported it: `cpu 11/12`. `None` before the first report, and before
-    /// anything ran: a pool not in play has no gauge here either.
+    /// anything ran: like the dashboard, the line shows no gauge for a pool
+    /// that nothing uses.
     fn cpu_segment(&self) -> Option<String> {
         let dash = &self.state.dash;
         let g = dash
@@ -2401,10 +2398,10 @@ impl TuiProgressView {
         ))
     }
 
-    /// The line at `now_ms`, `width` columns wide.
-    /// The line. `live`: drawn on a terminal heph reads keys from, so it
-    /// carries their hints (`tab ⇥`, and `q to quit` while `--dashboard`
-    /// holds the finished run); a printed one (`heph session show`) has none.
+    /// The line at `now_ms`, `width` columns wide. `live` means that heph reads
+    /// keys from the terminal. The line then has their hints: `tab ⇥`, and `q
+    /// to quit` while `--dashboard` keeps the finished run on screen. A printed
+    /// line (`heph session show`) has none.
     fn line(&self, spinner: &str, now_ms: u64, width: u16, live: bool) -> Line<'static> {
         use std::borrow::Cow;
         let clock_at = self.clock_at(now_ms);
@@ -2420,7 +2417,7 @@ impl TuiProgressView {
         };
         let dashboard = self.model.has_dashboard();
         // The line counts what the selector matched, whatever the dashboard
-        // shows: the scope toggle is the dashboard's alone.
+        // shows: the scope toggle acts on the dashboard only.
         let scope = CountScope::Matched;
         let body = if dashboard {
             // The same `TabCounts` the dashboard's tabs read, so the line
@@ -2453,8 +2450,8 @@ impl TuiProgressView {
     }
 
     /// Attach the shared approval queue so this view renders pending prompts and
-    /// resolves them from key events. Used by commands that gate execution. A
-    /// live view's only: [`Self::attached`] drops it.
+    /// resolves them from key events. Commands that gate execution use it. Only
+    /// a live view keeps the queue: [`Self::attached`] drops it.
     pub fn with_approval(mut self, center: crate::tui::approval::ApprovalCenter) -> Self {
         if let Role::Live { approval } = &mut self.role {
             *approval = Some(center);
@@ -2462,10 +2459,10 @@ impl TuiProgressView {
         self
     }
 
-    /// Fill the dashboard's LAST LINE column from `reader`, on a thread of
-    /// its own started by the first dashboard frame: a frame only hands it
-    /// the visible rows and takes what it found (I4, I7). The seam an
-    /// attached view's reader plugs into too.
+    /// Fill the dashboard's LAST LINE column from `reader`. The first dashboard
+    /// frame starts a thread for it. A frame never reads a log itself, because
+    /// that would block the view: it sends the visible rows to the thread and
+    /// takes what the thread found. An attached view sets its reader here too.
     pub fn with_log_reader(
         mut self,
         reader: std::sync::Arc<dyn crate::tui::dashboard::LogReader>,
@@ -2476,7 +2473,7 @@ impl TuiProgressView {
     }
 
     /// Serve the target screens' Log and Outputs tabs from `reader`, on a
-    /// thread per open screen (I4, I7).
+    /// thread per open screen, so that no frame does IO.
     pub fn with_target_reader(
         mut self,
         reader: std::sync::Arc<dyn crate::tui::dashboard::TargetReader>,
@@ -2503,7 +2500,7 @@ impl TuiProgressView {
     }
 
     /// Redact `redact`'s paths (heph's home) from the error text this view
-    /// draws (I9).
+    /// draws.
     pub fn with_redact(mut self, redact: crate::tui::text::Redact) -> Self {
         self.state.set_redact(redact);
         self
@@ -2644,7 +2641,8 @@ impl TUIAppView for TuiProgressView {
     fn screen_key(&mut self, key: crate::tui::app::ScreenKey) {
         use crate::tui::app::ScreenKey;
         if let Some(a) = self.approval.as_mut() {
-            // The notice's own movement; `n`/`N` decide here, upstream.
+            // Only movement within the notice. `n`/`N` never get here: in this
+            // view they decide the request, and the caller handles them.
             match key {
                 ScreenKey::PageUp => a.scroll(-a.page()),
                 ScreenKey::PageDown => a.scroll(a.page()),
@@ -2688,8 +2686,8 @@ impl TUIAppView for TuiProgressView {
         use crate::tui::app::MouseInput;
         use crate::tui::dashboard::approval::ApprovalClick;
         use crate::tui::dashboard::{ListHit, TargetClick, WHEEL_ROWS};
-        // The approval view: its breadcrumb and notice tabs. No click
-        // decides.
+        // In the approval view, a click acts on the breadcrumb and the notice
+        // tabs only. No click decides a request.
         if let Some(a) = self.approval.as_mut() {
             match input {
                 MouseInput::Click { col, row } => {
@@ -2718,7 +2716,7 @@ impl TUIAppView for TuiProgressView {
                 match self.list.hit(col, row) {
                     Some(ListHit::Tab(tab)) => self.list.set_tab(tab),
                     // A second click on the selected row opens it, like
-                    // enter: no double-click timing.
+                    // enter, however long after the first.
                     Some(ListHit::Row(id)) if self.list.selected() == Some(id) => {
                         self.open_selected(false);
                     }
@@ -2787,9 +2785,9 @@ impl TUIAppView for TuiProgressView {
     }
 
     fn back_to_main(&mut self) {
-        // From the approval view, back to the screen that opened it (the
-        // request stays pending); from a target screen, the list; from the
-        // list, the line.
+        // From the approval view, go back to the screen that opened it; the
+        // request stays pending. From a target screen, go to the list. From
+        // the list, go to the line.
         if self.approval.take().is_some() {
             return;
         }
@@ -2835,7 +2833,7 @@ impl TUIAppView for TuiProgressView {
         self.approval.is_some()
     }
 
-    // Only the run's own queue rings: a viewer, live or over, has none
+    // Only the run's own queue rings. A viewer has no queue
     // (`approval_center`), and the terminal that runs the build already rang.
     fn take_approval_bell(&mut self) -> Option<crate::tui::approval::ApprovalAlert> {
         let (seq, alert) = self.approval_center()?.newest_since(self.bell_through)?;
@@ -2855,7 +2853,8 @@ impl TUIAppView for TuiProgressView {
         }) else {
             return;
         };
-        // Locked out: dropped, never queued for when it arms.
+        // A decision acts only after the request has been on screen for a short
+        // time. A key pressed before that is dropped, not kept for later.
         if !screen.armed(now_ms) {
             return;
         }
@@ -2967,12 +2966,12 @@ impl TUIAppView for TuiProgressView {
     }
 
     fn hold_after_finish(&self) -> bool {
-        // Auto-exit only from the line; while the dashboard is up, keep it
-        // until the user leaves (I: closing it under their cursor loses
-        // their place). `--dashboard` holds on every screen. A viewer holds
-        // its session's end on every screen, saying how it ended, until `q`
-        // or Ctrl-C; one that detached (`q` while the session ran) or never
-        // saw the end leaves at once.
+        // A finished run exits by itself only from the line. An open dashboard
+        // stays until the user leaves, because closing it would lose their
+        // place. With `--dashboard` every screen stays. A viewer stays on
+        // every screen after its session ended, and says how it ended, until
+        // `q` or Ctrl-C. A viewer that detached (`q` while the session ran) or
+        // never saw the end leaves at once.
         match &self.role {
             Role::Attached { feed, .. } => feed.ended().is_some(),
             Role::Live { .. } => self.full_screen() || self.pinned,
@@ -2988,11 +2987,11 @@ impl TUIAppView for TuiProgressView {
     }
 
     fn set_finished(&mut self, at_ms: u64) {
-        // Freeze the elapsed clock at the finish instant; the viewport keeps
-        // rendering while held but the time must stop counting. A viewer
-        // freezes it where the run's own summary did, once it was recorded,
-        // and says "stopped" if the run's did; a lost session at the last
-        // thing it recorded, not when the viewer found it gone.
+        // Stop the elapsed clock at the finish instant, because the view can
+        // keep rendering after it. A viewer uses the instant the run's own
+        // summary recorded, and says "stopped" if that summary did. For a lost
+        // session it uses the last thing the session recorded, not the moment
+        // the viewer found it gone.
         let at = match &self.role {
             Role::Attached { feed, .. } => {
                 self.stopped |= feed.stopped();
@@ -3003,16 +3002,15 @@ impl TUIAppView for TuiProgressView {
             Role::Live { .. } => at_ms,
         };
         self.finished_at_ms = Some(at);
-        // Nothing is left to stop: an armed prompt would ask for nothing.
+        // Nothing is left to stop, so drop a pending stop prompt.
         self.stop_arm.disarm();
     }
 
-    /// Final report — the elapsed clock plus the header model's summary segment,
-    /// printed straight to stderr (not the log sink) so it survives the torn-down
-    /// inline viewport. Per-target failures are rendered separately (rich
-    /// diagnostics from the failure registry). The model returns an empty segment
-    /// when there was nothing to report (e.g. inspect/query, or a no-op gc), in
-    /// which case nothing is printed.
+    /// The final report: the elapsed clock and the header's summary segment. It
+    /// goes to stderr, not to the log sink, so it stays on screen after the
+    /// inline viewport closes. The failure registry renders the failures of
+    /// single targets. Nothing is printed when the header's segment is empty
+    /// (inspect/query, or a gc that did nothing), unless the run was stopped.
     fn last_render(&self) {
         if let Some(line) = self.final_line_in(crate::tui::color::stderr_color_enabled()) {
             use std::io::Write;
@@ -3031,9 +3029,9 @@ impl TUIAppView for TuiProgressView {
 
 /// One line the CI view would log, and whether it is a warning.
 ///
-/// Built as a value rather than logged inline so the "stay quiet" contract — no
-/// line at all for a warm cache — is testable without capturing a subscriber. A
-/// regression there is not cosmetic: it puts one line per target into a CI log.
+/// It is a value, not logged in place, so a test can check without a subscriber
+/// that a warm cache gives no line. Such a line would appear once per target in
+/// a CI log.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Note {
     pub(crate) text: String,
@@ -3050,10 +3048,9 @@ impl Note {
     }
 }
 
-/// The line for a snapshot restored somewhere other than where it was produced.
-///
-/// Names the command that explains it, because an operator — or an agent — must
-/// be able to act on this without first working out what to run.
+/// The line for a snapshot restored at another path than where it was produced.
+/// It names the command that explains it, so a person or an agent can act on it
+/// at once.
 pub(crate) fn path_mismatch_note(scratch: &str) -> String {
     format!(
         "scratch {scratch}: restored at a different path than it was produced at \
@@ -3062,8 +3059,8 @@ pub(crate) fn path_mismatch_note(scratch: &str) -> String {
     )
 }
 
-/// The line for one finished prepare, or `None` when there is nothing worth
-/// saying — which is the overwhelmingly common case.
+/// The line for one finished prepare, or `None` when there is nothing to
+/// report, which is the usual case.
 pub(crate) fn prepare_note(
     scratch: &str,
     outcome: &str,
@@ -3075,8 +3072,8 @@ pub(crate) fn prepare_note(
             format!("scratch {scratch}: could not prepare ({err})"),
             true,
         ),
-        // The common case, and the whole point of staying quiet. A cold cache
-        // is the normal first run, nothing to act on: also silent.
+        // A warm cache is the usual case, and a cold one is a normal first run.
+        // Neither needs an action, so neither has a line.
         (None, "" | "warm" | "cold") => return None,
         (None, "pulled") => (
             format!(
@@ -3097,19 +3094,19 @@ pub(crate) fn prepare_note(
             format!("scratch {scratch}: --no-scratch, running against an empty cache"),
             false,
         ),
-        // An outcome from a host newer than this build. Printing it verbatim
-        // beats dropping it: the word is meant to be readable, and this is
-        // exactly why `outcome` is a string and not an enum.
+        // An outcome from a host newer than this build is printed as it is.
+        // `outcome` is a string, not an enum, so that a person can read a word
+        // this build does not know.
         (None, other) => (format!("scratch {scratch}: {other}"), false),
     };
     Some(Note { text, warn })
 }
 
-/// The line for a plugin asset's download that goes wrong, read against the
-/// `downloads` folded before it. A failure has a line only when no target
-/// waited for the download: a waiting target's own failure says it otherwise.
-/// Its start and its progress never have one, nor a download whose start was
-/// not seen.
+/// The line for a plugin asset's download that goes wrong. `downloads` is the
+/// fold of the events before this one. A failure has a line only when no target
+/// waited for the download, because a waiting target's own failure reports it.
+/// The start and the progress of a download have no line, and neither does a
+/// download whose start was not seen.
 fn download_note(
     downloads: &crate::tui::dashboard::downloads::Downloads,
     kind: &BuildEventKind,
@@ -3153,17 +3150,21 @@ fn download_note(
 ///   log: heph log //web:lint
 /// ```
 ///
-/// The header names the exit status or the timeout as the report's block
-/// header does; a failure with neither shows its error as a body row, as the
-/// report's body does. Then what [`tail_rows`] shows of the tail the event
-/// carries (never a file read on the event path), held to `log_lines`: the
-/// pointer of a tail that streamed to a terminal, or the
-/// tail's last lines after an earlier-lines row, each line through
-/// [`escape_log_tail`] and redacted. Its SGRs are escaped too: the block is
-/// logged through `tracing`, whose formatter escapes every ESC anyway. Then
-/// the CI box's last rows ([`left_behind_rows_in`]) from what the event says
-/// the run left behind: the block stands in for the box, which the end of the
-/// run leaves out for it. No trailing newline: the log line adds one.
+/// The block has these parts, in this order:
+///
+/// - The header names the exit status or the timeout, as the report's block
+///   header does. A failure with neither shows its error as a body row.
+/// - What [`tail_rows`] shows of the log tail, at most `log_lines` lines: a
+///   pointer when the tail streamed to a terminal, else its last lines after a
+///   row that counts the earlier ones. The tail comes from the event, so no
+///   file is read here. Each line goes through [`escape_log_tail`] and is
+///   redacted. SGR codes are escaped too, because the block is logged through
+///   `tracing`, whose formatter escapes every ESC.
+/// - The last rows of the CI box ([`left_behind_rows_in`]), from what the event
+///   says the run left behind. The block replaces the box, which the end of the
+///   run then does not print.
+///
+/// There is no trailing newline: the log line adds one.
 ///
 /// [`left_behind_rows_in`]: crate::tui::failure_rows::left_behind_rows_in
 /// [`tail_rows`]: crate::tui::failure_rows::tail_rows
@@ -3198,7 +3199,7 @@ fn live_failure_block(
     } else {
         body.extend(sanitize_log(error.as_bytes()).lines().map(row));
     }
-    // How the request reached the culprit (U3), as the report's body says it.
+    // How the request reached the culprit, as the report's body says it.
     body.extend(reached_by_rows(path, file));
     if log_lines > 0
         && let Some(tail) = tail
@@ -3226,12 +3227,12 @@ fn live_failure_block(
     out
 }
 
-/// The tail of the slot log an end with no record names, read once when its
-/// block prints ([`hcore::failure_log::read_tail`]): at most `lines` lines,
-/// none when the end names no log, the slot holds none now, or a newer run
-/// filled it since: the slot is read with the end's fill id (U26), so a
-/// newer run's log is never shown as this one's. An older host's end names
-/// no fill, and its slot reads as whatever it holds.
+/// The tail of the slot log that an end with no record names, at most `lines`
+/// lines. It is read once, when the block prints
+/// ([`hcore::failure_log::read_tail`]). It is empty when the end names no log
+/// or the slot holds none. The slot is read with the fill id of the end, so
+/// the log of a newer run is never shown as this one's. The end from an older
+/// host has no fill id, and any log in its slot is shown.
 fn slot_tail(
     left_behind: Option<&hcore::events::LeftBehindData>,
     lines: usize,
@@ -3254,10 +3255,10 @@ fn slot_tail(
     })
 }
 
-/// `block` followed by the box's last rows, so the end of the run need not
-/// print the box. The paths are not redacted: they are paths to open and
-/// commands to run, which the box prints whole too. What failed after the
-/// exit is error text, worded as the box words it (`ctx`).
+/// `block` followed by the last rows of the CI box, so the end of the run does
+/// not have to print the box. The paths are not redacted, because the user
+/// opens them and runs the commands; the box prints them whole too. `ctx` gives
+/// what failed after the exit the same words as the box.
 fn with_left_behind(
     mut block: String,
     addr: &str,
@@ -3280,17 +3281,16 @@ fn with_left_behind(
     block
 }
 
-/// The paved-road [`CIAppView`]: no header line, a concise per-execute line,
-/// and a final one-line summary plus per-error lines — all through the log
-/// sink. Used by every command's `ci_view`.
+/// The [`CIAppView`] that commands use as their `ci_view`. It has no header
+/// line and no line per execute. It prints notices the reader must act on, a
+/// block for each root failure as it fails, and a last line for the run.
 pub struct CiProgressView {
     core: ProgressCore,
-    /// Caches whose contention has already been announced.
+    /// Scratch caches whose first wait was already logged.
     ///
-    /// One `exclusive` cache shared by hundreds of targets produces that many
-    /// waits; without this, a GitHub log gets that many identical lines. The
-    /// first names the problem, and [`finish`](CIAppView::finish) reports the
-    /// total it cost.
+    /// Hundreds of targets can wait for one `exclusive` cache. Without this
+    /// set, a GitHub log gets as many identical lines. The first line names the
+    /// problem, and [`finish`](CIAppView::finish) reports the total wait.
     scratch_wait_announced: HashSet<String>,
     /// The user stopped the run ([`CIAppView::set_stopped`]): the summary
     /// line starts `stopped · `, as the TUI's final line does.
@@ -3298,22 +3298,22 @@ pub struct CiProgressView {
     /// How many of a root failure's last log lines it prints the moment it
     /// fails (`--log-lines`).
     log_lines: usize,
-    /// Root failures already printed: a same-addr `ResultEnd` double-fire
-    /// prints one block, not two. Keyed by the typed address the end (or a
-    /// `FileFailed`'s `entry`) carries, never by its text.
+    /// Root failures already printed. Two `ResultEnd`s can carry the same
+    /// address, and then only the first prints a block. Keyed by the typed
+    /// address the end (or a `FileFailed`'s `entry`) carries, never by its text.
     failures_printed: HashSet<hcore::events::Addr>,
     /// Where a failure's box is written, as one write
-    /// ([`CIAppView::set_sink`]). `None` (a view no backend drove, as
-    /// `session attach` and unit tests build): through `tracing`.
+    /// ([`CIAppView::set_sink`]). `None` writes it through `tracing`: no
+    /// backend drives the view, as in `session attach` and in unit tests.
     sink: Option<crate::tui::log_sink::LogSink>,
     /// The workspace a box names paths relative to and reads its excerpts
     /// from ([`Self::with_workspace`]).
     workspace: Option<(std::path::PathBuf, crate::tui::text::WorkspaceRel)>,
-    /// The culprits whose box went out, in print order (an address, or the
-    /// file that did not evaluate): the totals line names them.
+    /// The culprits whose box was printed, in print order (an address, or the
+    /// file that did not evaluate). The totals line names them.
     culprits: Vec<String>,
-    /// Matched targets whose `skipped:` line went out: one each, keyed by
-    /// the typed address the end carries.
+    /// Matched targets whose `skipped:` line was printed, so each has one.
+    /// Keyed by the typed address the end carries.
     skipped_printed: HashSet<hcore::events::Addr>,
 }
 
@@ -3338,17 +3338,16 @@ impl CiProgressView {
     }
 
     /// Whether the end of the run logs the `matched N targets` and progress
-    /// summary lines. The summary prints before the error report, or not at
-    /// all after one (D7): a failure's box went out as it failed, so a
-    /// summary at the end would come after it. A pure read (`inspect`,
-    /// `query`) has no build activity, and its all-zero summary is noise
-    /// printed before its error.
+    /// summary lines. The summary never follows an error report. A failure
+    /// prints its box as it fails, so a run with a failure has no summary. A
+    /// pure read (`inspect`, `query`) has no build activity, and its all-zero
+    /// summary would say nothing.
     fn prints_summary(&self) -> bool {
         self.core.state.has_activity() && self.core.state.errored == 0 && self.culprits.is_empty()
     }
 
-    /// A line of the view's own (a `skipped:` or totals line), through the
-    /// sink when it has one, as the boxes go.
+    /// Print a line of the view's own (a `skipped:` or totals line). It goes
+    /// through the sink when there is one, as the boxes do.
     fn print_line(&self, text: &str) {
         match &self.sink {
             Some(sink) => sink.write_diagnostic(&format!("{text}\n")),
@@ -3356,8 +3355,9 @@ impl CiProgressView {
         }
     }
 
-    /// Draw failures' boxes against the workspace at `root`: paths under it
-    /// relative, excerpts read from it. Reads the filesystem once, here.
+    /// Draw failures' boxes against the workspace at `root`: paths under it are
+    /// relative, and excerpts are read from it. This call reads the filesystem
+    /// once.
     #[must_use]
     pub fn with_workspace(mut self, root: &std::path::Path) -> Self {
         self.workspace = Some((
@@ -3385,8 +3385,9 @@ impl CiProgressView {
         }
     }
 
-    /// `text`, a failure's whole box, as one write to the sink: the sink's
-    /// lock is held for it, so no line another thread logs lands inside it.
+    /// Write `text`, a failure's whole box, as one write to the sink. The
+    /// sink's lock is held for all of it, so no line that another thread logs
+    /// ends up inside the box.
     fn print_box(&self, text: &str) {
         let text = text.trim_end_matches('\n');
         if text.is_empty() {
@@ -3443,19 +3444,17 @@ impl CIAppView for CiProgressView {
         self.sink = Some(sink);
     }
 
-    // No `begin`: the run opens with no "Running …" header line. The command
-    // that names it is the line above in any log; the label lives on as the
-    // session's.
+    // There is no `begin`, so the run prints no "Running …" header line. In a
+    // log, the line above already shows the command. The session has the label.
 
-    /// "Not chatty" policy: an execute starting logs nothing — a line per
-    /// target is noise on a busy build, and the summary counts them. Only
-    /// what the reader must act on or explain (lock waits, scratch notices)
-    /// gets a line.
+    /// The start of an execute logs nothing: a busy build would print too many
+    /// lines, and the summary counts the targets. Only what the reader must act
+    /// on or understand (lock waits, scratch notices, failures) has a line.
     fn apply(&mut self, ev: &BuildEvent) {
         match &ev.kind {
-            // Admission waits stay off the CI log: a line per wait is noise
-            // on a busy build, and the live views (the TUI's waiting tab, the
-            // GHA live report) show them as they happen.
+            // Admission waits have no line here, because a busy build has too
+            // many. The live views (the TUI's Pending tab, the GHA live report)
+            // show them as they happen.
             BuildEventKind::ResultLockWaitStart {
                 addr,
                 holder_pid,
@@ -3468,7 +3467,7 @@ impl CIAppView for CiProgressView {
                 };
                 tracing::info!("waiting on result lock for {addr} ({holder})");
             }
-            // First waiter per cache only — see `scratch_wait_announced`.
+            // Only the first waiter of each cache: see `scratch_wait_announced`.
             BuildEventKind::ScratchLockWaitStart {
                 scratch,
                 access,
@@ -3484,8 +3483,8 @@ impl CIAppView for CiProgressView {
                      targets sharing it run one at a time"
                 ),
             },
-            // The cold-runner case this view exists for: no tty, and a pull that
-            // can run for minutes. Silent for `warm`, which is every other run.
+            // On a new CI runner a pull can take minutes, and there is no tty to
+            // show it. A `warm` outcome has no line.
             BuildEventKind::ScratchPrepareEnd {
                 scratch,
                 outcome,
@@ -3507,10 +3506,10 @@ impl CIAppView for CiProgressView {
                     note.log();
                 }
             }
-            // A root failure's block, the moment it fails: a CI log otherwise
-            // says why only once the whole build is over. A collateral
-            // failure and a stop print nothing — the root's block explains
-            // them, and Ctrl-C is not a failure.
+            // A root failure prints its block as it fails. Otherwise a CI log
+            // says why only after the whole build. A failure that a dependency
+            // caused prints nothing, because the root's block explains it. A
+            // stop prints nothing, because Ctrl-C is not a failure.
             BuildEventKind::ResultEnd {
                 addr,
                 error: Some(error),
@@ -3525,25 +3524,23 @@ impl CIAppView for CiProgressView {
                 log_tail,
                 timed_out,
                 cancelled: false,
-                // An end that lost the culprit's claim prints nothing: the
-                // announcing one carries the block (one box per culprit).
+                // An end that lost the culprit's claim prints nothing. The
+                // announcing one has the block, so each culprit has one box.
                 duplicate: false,
                 left_behind,
                 failure,
             } if !self.failures_printed.contains(addr) => {
                 self.failures_printed.insert(addr.clone());
-                // The record's box, the one the end of the run would have
-                // drawn. An end with no record (an older host's, or one this
-                // host sends without, a cycle's): the block built from the
-                // end's own fields, headed by the address as a person reads
-                // it, its tail the one an older host sent, else read from the
-                // slot the end names (P13).
+                // With a record, this is the box that the end of the run would
+                // draw. Some ends have no record: those of an older host, and
+                // that of a cycle. Their block is built from the end's own
+                // fields, with the address as its header. Its tail is the one
+                // an older host sent, else the slot log that the end names.
                 let block = match failure {
-                    // A process that failed while its output streamed: the
-                    // CLI's wrapper printed its one line right after that
-                    // output (D6.1c), so only what failed after its exit is
-                    // printed, no box (U43). It is still a culprit for the
-                    // totals.
+                    // When a process fails while its output streams, the CLI's
+                    // wrapper prints one line right after that output. No box
+                    // is printed then, only what failed after the exit. The
+                    // target is still a culprit for the totals.
                     Some(rec) => {
                         crate::tui::failure_report::render_failure(rec, &self.render_ctx())
                     }
@@ -3597,10 +3594,10 @@ impl CIAppView for CiProgressView {
                 self.print_box(&block);
                 self.culprits.push(file.clone());
             }
-            // A target the user asked for that did not run because a culprit
-            // it depends on failed: one line naming that culprit (D6.1c), as
-            // it ends. A dependency taken down prints nothing; the culprit's
-            // box and the totals line explain it.
+            // A target the user asked for did not run, because a culprit it
+            // depends on failed. As it ends, it prints one line that names the
+            // culprit. A dependency that did not run for the same reason prints
+            // nothing: the culprit's box and the totals line explain it.
             BuildEventKind::ResultEnd {
                 addr,
                 error: Some(_),
@@ -3631,8 +3628,8 @@ impl CIAppView for CiProgressView {
         if summary && let Some(n) = self.core.state.matched_total() {
             tracing::info!("matched {n} targets");
         }
-        // The one number that tells someone their `exclusive` default is what
-        // made the build slow. Reported per cache, worst first.
+        // This number shows that the `exclusive` default made the build slow.
+        // One line per cache, longest total wait first.
         for (scratch, waiters, total_ms) in self.core.state.scratch_wait_totals() {
             let total = human_elapsed(total_ms);
             tracing::info!("scratch {scratch} serialized {waiters} targets, {total} of total wait");
@@ -3646,11 +3643,10 @@ impl CIAppView for CiProgressView {
         if summary {
             tracing::info!("{}", self.summary_line());
         }
-        // The run's last line (D6.1c): which culprits failed and how many
-        // requested targets they kept from running, the `skipped:` lines
-        // above it. None when nothing failed. It stands in for the summary,
-        // so it carries the families the selection skipped, which the
-        // summary would have.
+        // The run's last line, below the `skipped:` lines: which culprits
+        // failed, and how many requested targets did not run because of them.
+        // None when nothing failed. A run with this line has no summary, so
+        // the line also says how many families the selection skipped.
         let mut totals =
             crate::tui::failure_report::totals_line(&self.culprits, self.skipped_printed.len());
         if !summary && let Some(families) = self.core.state.families_skipped_text() {
@@ -3669,10 +3665,10 @@ impl CIAppView for CiProgressView {
     }
 }
 
-/// CI (non-TUI) view for a cache sweep (`heph tool gc`, `heph tool clean`): folds it
-/// into a [`GcHeader`] and logs a single summary line at the end, prefixed with
-/// the header's label so two commands sharing this view stay distinguishable in
-/// a log. Per-target progress is silent.
+/// CI (non-TUI) view for a cache sweep (`heph tool gc`, `heph tool clean`). It
+/// folds the sweep into a [`GcHeader`] and logs one summary line at the end. The
+/// line starts with the header's label, so a log shows which command it is
+/// from. Single targets have no line.
 pub struct GcCiView {
     header: GcHeader,
 }
@@ -3813,8 +3809,8 @@ mod tests {
         holder.finish(Some(0), false);
     }
 
-    /// No session for the pid, an ended one, or only this process's own: the
-    /// notice is the pid alone, exactly as without sessions.
+    /// The notice names only the pid when the pid has no session, an ended
+    /// one, or only this process's own.
     #[test]
     fn lock_waits_name_only_the_pid_without_a_live_other_session() {
         let pid = std::process::id();
@@ -3885,9 +3881,9 @@ mod tests {
         );
     }
 
-    /// The wait the old message could not explain: a rebuild or delete parked
-    /// behind another command's riding reads. Readers are unstamped, so there
-    /// is no pid — but "holder unknown" sent people looking for a stuck lock.
+    /// A rebuild or a delete can wait for the read locks of another command.
+    /// Readers leave no pid, so the notice says that readers use the entry.
+    /// "holder unknown" would make people look for a stuck lock.
     #[test]
     fn lock_wait_on_readers_says_another_command_is_using_it() {
         let mut s = BuildState::new();
@@ -3966,10 +3962,10 @@ mod tests {
         }
     }
 
-    /// Every gauge — the line's `cpu`, the box's cells and pool segments,
-    /// the dashboard's header — is the pool's own latest `PoolUsage`:
-    /// sandbox draws like any pool, a pool with waiters turns yellow and
-    /// shows `⧗N`, and an `ExecuteStart.reserved` moves nothing.
+    /// Every gauge (the line's `cpu`, the box's cells and pool segments, the
+    /// dashboard's header) shows the pool's own latest `PoolUsage`. Sandbox
+    /// draws like any pool, a pool with waiters turns yellow and shows `⧗N`,
+    /// and an `ExecuteStart.reserved` moves nothing.
     #[test]
     fn gauges_follow_pool_usage() {
         let mut s = BuildState::new();
@@ -4001,8 +3997,8 @@ mod tests {
         s.apply(&ev(1, pool_usage("cpu", 0, 12 * CPU, 0)));
         s.apply(&ev(1, pool_usage("gpu", 0, 4, 0)));
         assert!(s.dashboard().gauges().is_empty());
-        // A run puts what it reserved in play; a reservation moves no
-        // gauge, and a pool that has not reported has none.
+        // A run puts the pools it reserved in play. A reservation moves no
+        // gauge, and a pool that has not reported has no gauge.
         s.apply(&ev(
             1,
             execute_start_reserving("//a:x", &[("cpu", 3 * CPU), ("docker", 1)]),
@@ -4064,21 +4060,22 @@ mod tests {
             .expect("docker's waiters");
         assert_eq!(docker.style.fg, Some(Color::Yellow), "{docker:?}");
 
-        // The next report replaces the last; a run's end moves nothing.
+        // Only a report moves a gauge. The end of a run does not.
         s.apply(&ev(3, execute_end("//a:x")));
         assert_eq!(cpu_held(&s), 11 * CPU + CPU / 2);
         s.apply(&ev(4, pool_usage("cpu", 0, 12 * CPU, 0)));
         s.apply(&ev(4, pool_usage("docker", 1, 2, 0)));
         assert_eq!(cpu_held(&s), 0);
 
-        // A pool in play stays, idle or not; one never touched stays out.
+        // A pool in play keeps its gauge when idle. A pool that no run
+        // reserved gets none.
         s.apply(&ev(5, pool_usage("memory", 0, 16 << 30, 0)));
         s.apply(&ev(5, pool_usage("docker", 0, 2, 0)));
         assert_eq!(pools(&s), ["cpu", "memory", "sandbox", "docker"]);
     }
 
-    /// The line's `cpu` segment, like the header's gauge, waits for
-    /// something to run: an idle report alone draws nothing.
+    /// The line's `cpu` segment, like the header's gauge, appears once
+    /// something runs. An idle report alone draws nothing.
     #[test]
     fn the_line_shows_cpu_once_anything_runs() {
         let mut v = TuiProgressView::new("L");
@@ -4167,7 +4164,7 @@ mod tests {
     }
 
     /// A waiter that fits and is held back for the oldest one says so in its
-    /// row, the amount in the unit of the pool it yields, which is not
+    /// row. The amount has the unit of the pool it yields, which is not
     /// always the pool it waits on.
     #[test]
     fn admission_wait_row_names_what_it_yields_to() {
@@ -4222,7 +4219,7 @@ mod tests {
         let mut v = TuiProgressView::new("L");
         v.apply(&ev(1_000, admission_wait_start("//a:b")));
 
-        // The line counts it…
+        // The line counts it.
         let line = |v: &TuiProgressView, now| -> String {
             v.render("⠋", now, 200, 1)
                 .iter()
@@ -4235,14 +4232,15 @@ mod tests {
             line(&v, 42_000)
         );
 
-        // …the Pending tab lists it, with the pool it waits on.
+        // The Pending tab lists it, with the pool it waits on.
         v.open_dashboard();
         v.list.set_tab(Tab::Pending);
         let pending = dash_frame(&mut v, 42_000).join("\n");
         assert!(pending.contains("//a:b"), "{pending}");
         assert!(pending.contains("waits cpu"), "{pending}");
 
-        // Granted: it leaves Pending for Running, and the line stops counting it.
+        // Once granted, it moves from Pending to Running, and the line stops
+        // counting it.
         v.apply(&ev(
             43_000,
             BuildEventKind::AdmissionWaitEnd {
@@ -4313,8 +4311,8 @@ mod tests {
     #[test]
     fn op_timeline_records_execute_then_local_cache_write_breakdown() {
         // Execute runs 0→3s (completed), then LocalCacheWrite opens at 3s and is
-        // still live: the finished op is folded into the record, the live one
-        // is the open op.
+        // still live. The finished op is folded into the record, and the live
+        // one is the open op.
         let mut s = BuildState::new();
         s.apply(&ev(0, execute_start("//a:b")));
         s.apply(&ev(3_000, execute_end("//a:b")));
@@ -4330,8 +4328,8 @@ mod tests {
 
     #[test]
     fn op_timeline_overlap_folds_dangling_active() {
-        // A new op opening while one is still active folds the dangling one into
-        // completed (defensive against a missing/reordered end).
+        // When a new op opens while one is still active, the active one is folded
+        // as completed: its end may be lost or arrive out of order.
         let mut s = BuildState::new();
         s.apply(&ev(0, execute_start("//a:b")));
         s.apply(&ev(3_000, local_write_start("//a:b")));
@@ -4344,7 +4342,7 @@ mod tests {
 
     #[test]
     fn op_timeline_mismatched_end_ignored() {
-        // An end for an op that is not the active one is a no-op.
+        // An end for an op that is not the active one does nothing.
         let mut s = BuildState::new();
         s.apply(&ev(0, execute_start("//a:b")));
         s.apply(&ev(1_000, local_write_end("//a:b")));
@@ -4375,7 +4373,7 @@ mod tests {
     #[test]
     fn a_result_end_closes_its_open_op_even_a_failing_one() {
         // A `ResultEnd` with an op still open (a lost End) must not leave the
-        // target in the index the slow rows and busy count walk.
+        // target in the index that the slow rows and the busy count read.
         for error in [None, Some("boom".to_owned())] {
             let mut s = BuildState::new();
             s.apply(&ev(0, execute_start("//a:b")));
@@ -4388,10 +4386,10 @@ mod tests {
 
     #[test]
     fn a_remote_cache_write_that_trails_result_end_opens_and_closes() {
-        // `RemoteCacheWrite` is pushed from a detached background task
-        // (`Engine::spawn_remote_upload`) that the engine does not await inside
-        // the `ResultEnd` scope, so its Start/End can legitimately arrive after
-        // `ResultEnd`. It shows while open and leaves the index at its End.
+        // A detached background task (`Engine::spawn_remote_upload`) sends the
+        // `RemoteCacheWrite` events. The engine does not wait for it, so its
+        // Start and End can arrive after `ResultEnd`. The op shows while open
+        // and leaves the index at its End.
         let mut s = BuildState::new();
         s.apply(&ev(0, execute_start("//a:b")));
         s.apply(&ev(1_000, execute_end("//a:b")));
@@ -4407,8 +4405,8 @@ mod tests {
 
     #[test]
     fn busy_workers_counts_only_active_execute() {
-        // One target mid-Execute, one mid-LocalCacheWrite: only Execute counts as
-        // a busy worker (the semaphore-bound slot).
+        // One target is in Execute, one in LocalCacheWrite. Only Execute counts
+        // as a busy worker, because only it holds a slot.
         let mut s = BuildState::new();
         s.apply(&ev(0, execute_start("//a:exec")));
         s.apply(&ev(0, local_write_start("//a:write")));
@@ -4425,8 +4423,7 @@ mod tests {
 
     #[test]
     fn op_timeline_non_execute_op_alone_surfaces_target() {
-        // A non-Execute op (cache write) with no Execute event still opens an
-        // op on the target, proving the timeline is not Execute-specific.
+        // A cache write with no Execute event still opens an op on the target.
         let mut s = BuildState::new();
         s.apply(&ev(0, local_write_start("//a:b")));
         assert_eq!(open_addrs(&s), ["//a:b"]);
@@ -4470,14 +4467,14 @@ mod tests {
         s.apply(&ev(1, result_start("//a:b")));
         assert_eq!(s.dash.in_flight_count(), 1);
         s.apply(&ev(2, result_end("//a:b", None)));
-        // A duplicate's second ResultEnd for an already-ended addr must not
-        // double-count, even failing.
+        // A second, duplicate ResultEnd for an addr that ended must not count,
+        // even when it fails.
         let mut dup = result_end("//a:b", Some("late".into()));
         if let BuildEventKind::ResultEnd { duplicate, .. } = &mut dup {
             *duplicate = true;
         }
         s.apply(&ev(3, dup));
-        // Nor does a start after the end reopen it.
+        // A start after the end does not reopen it.
         s.apply(&ev(4, result_start("//a:b")));
         assert_eq!(s.completed, 1);
         assert_eq!(s.errored, 0);
@@ -4486,10 +4483,10 @@ mod tests {
         assert_eq!((tabs.done, tabs.failed), (1, 0));
     }
 
-    /// A culprit blamed after its own scope ended ok: the blame's failing,
-    /// non-duplicate end turns its Done row into a failed root, and the
-    /// counts move it from done to errored, so done + errored stays within
-    /// the total. A duplicate's end after that changes nothing more.
+    /// A culprit can be blamed after its own scope ended ok. The failing,
+    /// non-duplicate end of the blame turns its Done row into a failed root.
+    /// The counts move it from done to errored, so done + errored stays within
+    /// the total. A duplicate end after that changes nothing.
     #[test]
     fn culprit_end_after_ok_reopens_row_as_failed() {
         let mut s = BuildState::new();
@@ -4499,7 +4496,7 @@ mod tests {
         s.apply(&ev(4, result_end("//a:ok", None)));
         assert_eq!((s.completed, s.errored), (2, 0));
 
-        // The blame re-runs its scope: a start that reopens nothing, then
+        // The blame runs its scope again: a start that reopens nothing, then
         // the failing end.
         s.apply(&ev(5, result_start("//a:c")));
         s.apply(&ev(6, result_end("//a:c", Some("c broke".into()))));
@@ -4521,7 +4518,7 @@ mod tests {
             ["//a:c"]
         );
 
-        // Once failed, a later end of either kind is a no-op.
+        // Once failed, a later end of either kind changes nothing.
         let mut dup = result_end("//a:c", Some("c broke".into()));
         if let BuildEventKind::ResultEnd { duplicate, .. } = &mut dup {
             *duplicate = true;
@@ -4534,9 +4531,9 @@ mod tests {
         assert_eq!((tabs.done, tabs.failed), (1, 1));
     }
 
-    /// What the engine sends since CQ-M2 for a culprit whose scope already
-    /// opened: the ok end, then the blame's failing end, with no second
-    /// start. The row reopens as a failed root just the same.
+    /// For a culprit whose scope already opened, the engine sends the ok end,
+    /// then the failing end of the blame, with no second start. The row still
+    /// reopens as a failed root.
     #[test]
     fn culprit_end_after_ok_without_a_second_start_reopens_row_as_failed() {
         let mut s = BuildState::new();
@@ -4562,9 +4559,9 @@ mod tests {
         );
     }
 
-    /// D28: a credentialed cache that was turned off, or sat out lookups, is
-    /// named in the summary with its skips by reason; the latest skip report
-    /// is the total, and the sign-in command appears only where it helps.
+    /// The summary names a cache with a credential that was turned off or
+    /// skipped lookups, with its skips by reason. The latest skip report is the
+    /// total. The sign-in command appears only where it helps.
     #[test]
     fn a_disabled_cache_is_named_in_the_summary() {
         use hcore::events::CacheDisablePhase;
@@ -4618,9 +4615,9 @@ mod tests {
         );
     }
 
-    /// A stale entry is a miss in the counts, and the summary names it with
-    /// the engine's reason, and says when its rebuild changed the output.
-    /// Past the cap, the rest are counted.
+    /// A stale entry is a miss in the counts. The summary names it with the
+    /// engine's reason, and says when its rebuild changed the output. Past the
+    /// cap, the rest are counted.
     #[test]
     fn stale_entries_are_named_in_the_summary() {
         let mut s = BuildState::new();
@@ -4674,9 +4671,9 @@ mod tests {
                 "… and 2 more stale cache entries rebuilt, the first //b:8, host path /nix/store/x"
             )
         );
-        // Only the named entries are held, however many go stale.
+        // Only the named entries are kept, however many are stale.
         assert_eq!(s.stale.len(), STALE_LINES_MAX);
-        // An omitted entry's changed output finds nothing to mark.
+        // The changed output of an omitted entry has no line to mark.
         s.apply(&ev(
             6,
             BuildEventKind::StaleOutputChanged {
@@ -4684,8 +4681,8 @@ mod tests {
             },
         ));
         assert_eq!(s.stale_lines(), lines);
-        // A host predating `stale_host_path` still names the first omitted
-        // target.
+        // An older host does not send `stale_host_path`. The first omitted
+        // target is still named.
         let mut old = BuildState::new();
         for i in 0..=STALE_LINES_MAX {
             old.apply(&ev(
@@ -4753,8 +4750,8 @@ mod tests {
         );
     }
 
-    /// The summary line and the header's cached count, over the stream every
-    /// consumer is tested against.
+    /// Checks the summary line and the header's cached count on the event
+    /// stream that every consumer is tested with.
     #[test]
     fn cache_counts_agree_across_consumers() {
         let mut s = BuildState::new();
@@ -4773,21 +4770,22 @@ mod tests {
         );
     }
 
-    /// A cache hit the engine later has to rebuild must stop counting as a hit.
+    /// A cache hit that the engine later has to rebuild must stop counting as a
+    /// hit.
     ///
-    /// The engine decides a hit from the revision's manifest, which can outlive
-    /// its blobs — a local GC, an expiry rule on a shared cache, or blobs that
-    /// were never pulled and a remote that is now unreachable. It announces the
-    /// hit, discovers the bytes are unreadable, and rebuilds. Counting both would
-    /// let "executed + cached" exceed the number of targets, and would report a
-    /// fully-offline rebuild of the whole graph as "N cached" — the header would
-    /// say the opposite of what happened.
+    /// The engine decides a hit from the revision's manifest, which can exist
+    /// without its blobs: after a local GC, after an expiry rule on a shared
+    /// cache, or when the blobs were never pulled and the remote is unreachable.
+    /// The engine announces the hit, finds that the bytes are unreadable, and
+    /// rebuilds. If both counted, "executed + cached" could exceed the number of
+    /// targets, and an offline rebuild of the whole graph would show as
+    /// "N cached".
     #[test]
     fn a_hit_that_rebuilds_stops_counting_as_a_hit() {
         let mut s = BuildState::new();
-        // A hit can be announced before or after its addr is matched, so
-        // retraction has to survive both orders. `//a:local` and `//a:stands`
-        // are matched first and hit after; `//a:remote` hits first and is
+        // A hit can be announced before or after its addr is matched, and the
+        // retraction must work in both orders. `//a:local` and `//a:stands`
+        // are matched first and hit after. `//a:remote` hits first and is
         // matched after.
         s.apply(&ev(1, matched(&["//a:local", "//a:stands"], false)));
         s.apply(&ev(2, local_cache_hit("//a:local")));
@@ -4796,7 +4794,7 @@ mod tests {
         s.apply(&ev(5, matched(&["//a:remote"], true)));
         assert_eq!(cache3(&s), (2, 1, 0));
 
-        // Two of the three revisions turn out to be unreadable and get rebuilt.
+        // Two of the three revisions are unreadable and are rebuilt.
         use hcore::events::CacheHitKind;
         s.apply(&ev(6, hit_rebuilt("//a:local", CacheHitKind::Local)));
         s.apply(&ev(6, execute_start("//a:local")));
@@ -4819,7 +4817,7 @@ mod tests {
         for addr in ["//a:local", "//a:remote", "//a:stands"] {
             s.apply(&ev(10, result_end(addr, None)));
         }
-        // Through the counts the user reads: `executed + cached` (2 + 1) does
+        // In the counts that the user reads, `executed + cached` (2 + 1) does
         // not exceed the three targets seen, in either scope.
         for scope in [CountScope::All, CountScope::Matched] {
             let tabs = s.dash.counts(scope);
@@ -4836,9 +4834,9 @@ mod tests {
         );
     }
 
-    /// An execute is not cache accounting: a hit that stands stays a hit
-    /// however many `ExecuteStart`s land, and only `CacheHitRebuilt` takes it
-    /// back — the inference this replaced counted per caller.
+    /// An execute changes no cache count. A hit stays a hit however many
+    /// `ExecuteStart`s arrive, and only `CacheHitRebuilt` takes it back. Taking
+    /// it back on an `ExecuteStart` would count once per caller.
     #[test]
     fn executing_moves_no_cache_count() {
         let mut s = BuildState::new();
@@ -4852,8 +4850,8 @@ mod tests {
 
     #[test]
     fn long_running_ops_keep_their_start() {
-        // Each open op carries the instant it opened, which is what a live
-        // elapsed is measured from.
+        // Each open op has the instant it opened. The live elapsed time is
+        // measured from it.
         let mut s = BuildState::new();
         s.apply(&ev(0, execute_start("//slow:a")));
         s.apply(&ev(1_000, execute_start("//mid:b")));
@@ -4900,10 +4898,9 @@ mod tests {
         }
     }
 
-    /// Waits are grouped by *cache*: many blocked targets collapse into one
-    /// group. A shared `exclusive` cache with hundreds of consumers produces
-    /// that many simultaneous waits; a spotlight each would bury every other
-    /// diagnostic.
+    /// Waits are grouped by *cache*: many blocked targets make one group.
+    /// Hundreds of targets can wait for one `exclusive` cache, and a spotlight
+    /// for each would hide every other notice.
     #[test]
     fn scratch_waits_collapse_to_one_row_per_cache() {
         let mut st = BuildState::new();
@@ -4948,9 +4945,10 @@ mod tests {
         );
     }
 
-    /// A scratch wait must not render as a result-lock wait. They are different
-    /// problems: one is "another process holds this target", the other is "your
-    /// own build is serialized on a cache you declared `exclusive`".
+    /// A scratch wait must not render as a result-lock wait, because they are
+    /// different problems. In a result-lock wait, another process holds the
+    /// target. In a scratch wait, the build itself is serialized on a cache that
+    /// the user declared `exclusive`.
     #[test]
     fn a_scratch_wait_is_not_rendered_as_a_result_lock_wait() {
         let mut st = BuildState::new();
@@ -4966,9 +4964,8 @@ mod tests {
         assert_eq!(phase, "waits //build:gocache", "not `locked`");
     }
 
-    /// The row disappears the moment the slot is acquired — it reflects only
-    /// currently-blocked waits, and a stale row would send someone chasing a
-    /// bottleneck that has already cleared.
+    /// The row disappears as soon as the slot is acquired. A stale row would
+    /// make someone look for a wait that is over.
     #[test]
     fn a_scratch_wait_row_clears_when_the_slot_is_acquired() {
         let mut st = BuildState::new();
@@ -4981,15 +4978,15 @@ mod tests {
         assert_eq!(wait_words_at(&st, "//a:x", 9_000), None);
         assert!(st.spot.by_cache.is_empty(), "the cache's group leaves too");
 
-        // …and is remembered as a total, which is what the summary reports.
+        // The wait stays in the total, which the summary reports.
         assert_eq!(
             st.scratch_wait_totals(),
             vec![("//build:gocache", 1, 8_000)]
         );
     }
 
-    /// Totals accumulate across every consumer, so the summary can say what the
-    /// contention actually cost rather than what one target saw.
+    /// The total adds the waits of all consumers, so the summary shows what the
+    /// cache cost the build, not what one target waited.
     #[test]
     fn scratch_wait_totals_sum_every_waiter() {
         let mut st = BuildState::new();
@@ -5010,8 +5007,8 @@ mod tests {
         );
     }
 
-    /// One line per contended cache, however many targets are queued behind it.
-    /// Without the dedup a large build writes one identical line per target.
+    /// One line per cache that targets wait for, however many wait. Otherwise a
+    /// large build writes one identical line per target.
     #[test]
     fn the_ci_view_announces_each_contended_cache_once() {
         let mut v = CiProgressView::new("Running");
@@ -5038,11 +5035,10 @@ mod tests {
         );
     }
 
-    /// The contract that keeps a CI log readable: a warm cache says nothing,
-    /// and neither does a cold one — the normal first run.
-    ///
-    /// Every target that uses a cache emits a prepare span, so a regression here
-    /// puts one line per target into a GitHub log — thousands on a real build.
+    /// A warm cache has no line in a CI log, and neither does a cold one, which
+    /// is the normal first run. Every target that uses a cache emits a prepare
+    /// span, so a line for each would put thousands into the log of a real
+    /// build.
     #[test]
     fn a_warm_or_cold_prepare_logs_nothing() {
         assert_eq!(prepare_note("//build:c", "warm", 0, None), None);
@@ -5054,7 +5050,7 @@ mod tests {
         );
     }
 
-    /// Every outcome that cost the build something says so.
+    /// Every outcome that cost the build something has a line.
     #[test]
     fn each_non_warm_outcome_reports_itself() {
         let note = |o: &str| prepare_note("//build:c", o, 2048, None).expect("a line");
@@ -5073,16 +5069,16 @@ mod tests {
         assert!(note("dropped_over_max").text.contains("runs cold"));
     }
 
-    /// An outcome this build has never heard of is printed, not dropped. This is
-    /// why `outcome` is a string: a newer host can add one without a decode
-    /// failure, and the word is written to be readable.
+    /// An outcome this build does not know is printed, not dropped. `outcome` is
+    /// a string for this reason: a newer host can add a readable word, and the
+    /// decode does not fail.
     #[test]
     fn an_unknown_outcome_is_printed_verbatim() {
         let note = prepare_note("//build:c", "reflinked", 0, None).expect("a line");
         assert!(note.text.contains("reflinked"), "{}", note.text);
     }
 
-    /// A failure outranks any outcome.
+    /// When a prepare fails, the line shows the error, whatever the outcome.
     #[test]
     fn a_failed_prepare_warns_with_its_error() {
         let note = prepare_note("//build:c", "pulled", 9, Some("disk full")).expect("a line");
@@ -5093,8 +5089,9 @@ mod tests {
         );
     }
 
-    /// The inert-restore line names the command that explains it — the failure
-    /// is invisible otherwise, and an operator cannot act on "it will be inert".
+    /// The line for a restore at another path names the command that explains
+    /// it. Nothing else shows this problem, and a user cannot act on "it will be
+    /// inert" alone.
     #[test]
     fn the_path_mismatch_note_names_the_command_to_run() {
         let text = path_mismatch_note("//build:gocache");
@@ -5104,8 +5101,8 @@ mod tests {
         );
     }
 
-    /// The prepare span joins the per-target timeline, so a target sitting in a
-    /// multi-GB pull is visibly *doing* something rather than looking queued.
+    /// The prepare span is in the per-target timeline. Without it, a target that
+    /// pulls several GB looks queued.
     #[test]
     fn a_slow_scratch_prepare_shows_in_the_target_breakdown() {
         let mut st = BuildState::new();
@@ -5134,8 +5131,8 @@ mod tests {
         assert_eq!(rec(&st, "//a:x").op_ms(Op::ScratchPrepare), 42_000);
     }
 
-    /// Ordering is the pipeline order, so a row reads left-to-right as the
-    /// target's own history rather than in event-arrival order.
+    /// Ops are in the order the engine runs them, not in the order their events
+    /// arrive, so a row reads as the target's own history.
     #[test]
     fn scratch_prepare_sorts_between_remote_read_and_execute() {
         let mut ops = [
@@ -5200,8 +5197,8 @@ mod tests {
         let mut v = CiProgressView::new("Running //a:b");
         v.apply(&ev(1, result_start("//a:b")));
         v.apply(&ev(2, result_end("//a:b", Some("boom".into()))));
-        // The failing ResultEnd bumps the errored counter; the message itself is
-        // not retained — rich diagnostics come from the failure registry.
+        // The failing ResultEnd increases the errored count. The state does not
+        // keep the message: the failure registry has the full text.
         assert_eq!(v.core.state.errored, 1);
     }
 
@@ -5271,8 +5268,9 @@ mod tests {
         assert_eq!(log, "", "{log}");
     }
 
-    /// The line backend's lock and scratch notices name the live session
-    /// holding for the pid; with none recorded (here: it ended), the pid alone.
+    /// The line backend's lock and scratch notices name the live session of the
+    /// holder's pid. With no live session (here: it ended), they name only the
+    /// pid.
     #[test]
     fn ci_view_lock_notices_name_the_holding_session() {
         let pid = std::process::id();
@@ -5313,8 +5311,8 @@ mod tests {
         );
     }
 
-    /// Admission waits stay off the CI log, and so does the execute that
-    /// follows: no per-target "running" line.
+    /// An admission wait has no line in the CI log, and neither does the execute
+    /// that follows it.
     #[test]
     fn ci_view_logs_nothing_for_an_admission_wait() {
         let log = ci_view_log(&[
@@ -5335,9 +5333,9 @@ mod tests {
         assert_eq!(log, "", "an execute start logged: {log}");
     }
 
-    /// D7: the line backend's progress summary prints for a build that did
-    /// something and nothing failed. A pure read (no activity) prints none
-    /// before its error, and a failed build none after its boxes.
+    /// The line backend prints its progress summary only for a build that did
+    /// something and had no failure. A pure read (no activity) prints none
+    /// before its error, and a failed build prints none after its boxes.
     #[test]
     fn ci_view_summary_only_without_failures_or_for_a_read() {
         let view = |events: &[BuildEventKind]| {
@@ -5397,9 +5395,9 @@ mod tests {
 
     const TAIL: &str = "one\ntwo\nthree\nfour\nfive\n";
 
-    /// A root failure prints its block the moment it fails: the report's
-    /// header, then exactly the last `--log-lines` lines of its tail, after
-    /// the row that counts the lines it leaves out.
+    /// A root failure prints its block as it fails: the report's header, a row
+    /// that counts the lines left out, then exactly the last `--log-lines`
+    /// lines of its tail.
     #[test]
     fn ci_view_prints_a_root_failures_tail_as_it_fails() {
         let end = failed_end("//a:b", None, false, Some(TAIL));
@@ -5440,9 +5438,10 @@ mod tests {
         end
     }
 
-    /// An end that carries its culprit's record prints the record's box, the
-    /// one the end of the run draws, not the block built from the end's
-    /// flat fields; a `FileFailed` with one too. Each prints once.
+    /// An end that carries its culprit's record prints the box of the record,
+    /// which is the one the end of the run draws. It does not print the block
+    /// built from the end's own fields. A `FileFailed` with a record does the
+    /// same. Each prints once.
     #[test]
     fn ci_view_prints_the_records_box_as_it_fails() {
         let rec = record_of("//a:b", "the record's message");
@@ -5475,10 +5474,11 @@ mod tests {
         assert!(!log.contains("flat"), "{log}");
     }
 
-    /// D6.1c in the line backend: a matched target a culprit took down gets
-    /// one `skipped:` line naming it (a target or a file), once; a dependency
-    /// taken down and a stop get none. The run ends with the totals line,
-    /// the culprits in print order; a run where nothing failed has none.
+    /// A matched target that did not run because a culprit failed has one
+    /// `skipped:` line, which names the culprit (a target or a file). A
+    /// dependency that did not run has none, and neither does a stop. The run
+    /// ends with the totals line, with the culprits in print order. A run where
+    /// nothing failed has no totals line.
     #[test]
     fn ci_view_prints_skipped_and_totals_lines() {
         let run = |events: &[BuildEventKind]| -> Vec<String> {
@@ -5526,7 +5526,7 @@ mod tests {
         ]);
         let plain: Vec<&String> = lines.iter().filter(|l| !l.starts_with('✗')).collect();
         // `skipped` counts the lines above it: requested targets, not the
-        // dependency taken down.
+        // dependency that did not run.
         assert_eq!(
             plain,
             [
@@ -5541,9 +5541,8 @@ mod tests {
         assert!(lines.is_empty(), "nothing failed: {lines:?}");
     }
 
-    /// With the backend's sink, each box is one write: however many views
-    /// print boxes at once, every box is whole inside one sink line, with
-    /// no other line inside it.
+    /// With the backend's sink, each box is one write. However many views print
+    /// boxes at once, every box is whole, with no other line inside it.
     #[test]
     fn line_backend_boxes_never_interleave() {
         const THREADS: usize = 8;
@@ -5589,9 +5588,9 @@ mod tests {
         }
     }
 
-    /// D6.1 in the line backend: a tail that streamed to a terminal is not
-    /// printed again; the block points at the log and counts it, from the
-    /// tail's start line and its own lines.
+    /// A tail that streamed to a terminal is not printed again. The block points
+    /// at the log and gives its number of lines, computed from the tail's start
+    /// line and its own lines.
     #[test]
     fn ci_view_streamed_failure_shows_the_pointer_not_the_tail() {
         let mut end = failed_end("//a:b", None, false, Some(TAIL));
@@ -5602,8 +5601,8 @@ mod tests {
             t.streamed = true;
             t.start_line = 96;
         }
-        // U26: without word that the log can be read there is no command to
-        // point at, so the tail is shown.
+        // When the event does not say that the log can be read, there is no
+        // command to point at, so the tail is shown.
         assert_eq!(
             ci_live_log(3, std::slice::from_ref(&end)),
             "ERROR ✗ //a:b · exit status: 1\
@@ -5626,10 +5625,10 @@ mod tests {
         );
     }
 
-    /// U26: an end with no record and no tail reads the slot it names with
-    /// the end's fill id, so a newer run's log in that slot is never shown as
-    /// this failure's; an older host's end names no fill and reads whatever
-    /// the slot holds.
+    /// An end with no record and no tail reads the slot it names with the end's
+    /// fill id, so the log of a newer run in that slot is never shown as this
+    /// failure's. The end from an older host has no fill id, and any log in the
+    /// slot is shown.
     #[test]
     fn ci_view_no_record_fallback_reads_the_slot_with_the_ends_fill() {
         let ws = tempfile::tempdir().expect("ws");
@@ -5674,13 +5673,13 @@ mod tests {
         );
     }
 
-    /// D6.1c, U6 in the line backend: a culprit whose process failed while
-    /// its output streamed was told in the CLI's one line, so the view prints
-    /// no box for it, yet still counts it in the totals line. One that
-    /// streamed and then failed after the run (its outputs, the cache store)
-    /// gets its box, and so does one that failed before it ran. One whose
-    /// failure_out was not kept after the exit gets the line naming that,
-    /// and no box (U43).
+    /// When a culprit's process fails while its output streams, the CLI prints
+    /// one line for it. The view then prints no box, but still counts the
+    /// culprit in the totals line. If its failure_out was not kept after the
+    /// exit, the view prints a line that says so, and no box.
+    ///
+    /// A culprit that streamed and then failed after the run (its outputs, the
+    /// cache store) has a box. So has one that failed before it ran.
     #[test]
     fn ci_view_told_streamed_no_box_but_counted() {
         let run = |events: &[BuildEventKind]| -> Vec<String> {
@@ -5706,8 +5705,8 @@ mod tests {
             rec.failed_in = failed_in;
             failed_end_with(addr, rec)
         };
-        // U43: a streamed exec failure whose failure_out was not kept: its
-        // line of its own, still no box.
+        // A streamed exec failure whose failure_out was not kept has a line
+        // for that, and no box.
         let not_kept = {
             let mut rec = record_of("//a:kept", "//a:kept message");
             rec.streamed = true;
@@ -5718,8 +5717,8 @@ mod tests {
             });
             failed_end_with("//a:kept", rec)
         };
-        // FQ: and one whose in_place write-back wrote fixes, one that wrote
-        // none and says why: each its lines, no box.
+        // In one the in_place write-back wrote fixes. In another it wrote none
+        // and says why. Each has its lines, and no box.
         let with_fixes = |addr: &str, fixes| {
             let mut rec = record_of(addr, &format!("{addr} message"));
             rec.streamed = true;
@@ -5788,10 +5787,10 @@ mod tests {
         );
     }
 
-    /// The block ends with the rows the end-of-run box would have carried,
-    /// after the tail and in the box's order, and the view says it printed
-    /// it: the end of the run then leaves the box out. A collateral failure
-    /// and a stop print nothing, so the box stays theirs.
+    /// The block ends with the rows of the end-of-run box, after the tail and in
+    /// the box's order. The view reports that it printed the block, so the end
+    /// of the run does not print the box. A failure that a dependency caused
+    /// and a stop print nothing here, so the end of the run prints their box.
     #[test]
     fn ci_view_live_block_carries_the_box_rows() {
         let end = BuildEventKind::ResultEnd {
@@ -5845,7 +5844,7 @@ mod tests {
         );
     }
 
-    /// A same-addr `ResultEnd` double-fire prints one block.
+    /// Two `ResultEnd`s with the same addr print one block.
     #[test]
     fn ci_view_prints_a_root_failure_once() {
         let end = failed_end("//a:b", None, false, Some(TAIL));
@@ -5853,9 +5852,10 @@ mod tests {
         assert_eq!(log.matches('✗').count(), 1, "{log}");
     }
 
-    /// The printed set is keyed by the end's typed address, args included:
-    /// a variant's second end prints nothing, a sibling variant prints its
-    /// own block, and the set holds both addresses as the ends named them.
+    /// The set of printed failures is keyed by the end's typed address, args
+    /// included. The second end of a variant prints nothing, and another variant
+    /// prints its own block. The set holds both addresses as the ends named
+    /// them.
     #[test]
     fn ci_view_prints_a_variant_once_by_its_typed_addr() {
         use hcore::events::test_support::addr;
@@ -5875,10 +5875,10 @@ mod tests {
         );
     }
 
-    /// An end that lost the culprit's claim prints no box, even when it
-    /// arrives before the announcing one, which then prints the only block;
-    /// the finished line counts one failure, one root. A file culprit's
-    /// `FileFailed` prints one block headed by the file.
+    /// An end that lost the culprit's claim prints no box, even when it arrives
+    /// before the announcing one. The announcing end prints the only block, and
+    /// the finished line counts one failure, one root. The `FileFailed` of a
+    /// file culprit prints one block, with the file as its header.
     #[test]
     fn ci_view_prints_no_box_for_a_non_announcing_end() {
         let mut dup = failed_end("//a:b", None, false, Some(TAIL));
@@ -5918,8 +5918,8 @@ mod tests {
         assert!(log.contains("✗ d/BUILD"), "{log}");
     }
 
-    /// A target only a query's look started: its row closes, and a run that
-    /// ended well still reads as one.
+    /// The row of a target that only a query's look started closes, and a run
+    /// that ended well still reads as a success.
     #[test]
     fn an_end_that_is_neither_success_nor_failure_counts_as_nothing() {
         let mut never = failed_end("//p:looked", None, true, None);
@@ -5937,12 +5937,12 @@ mod tests {
         assert_eq!(s.dash.in_flight_count(), 0);
     }
 
-    /// A broken file announced through `//d:t1`, and `//d:t2` in the same
-    /// file ending `duplicate` with `upstream_file` and no `upstream_of`:
-    /// one block, one root and one taken down, nothing left waiting for an
-    /// announcing end that never comes, and `//d:t2`'s row is a dependency
-    /// failure under the file's row rather than a second failure. In either
-    /// order of the two events the counts agree.
+    /// A broken file is announced through `//d:t1`. `//d:t2`, in the same file,
+    /// ends as a `duplicate` with `upstream_file` and no `upstream_of`. There is
+    /// one block, one root and one failure because of it. Nothing waits for an
+    /// announcing end that never comes. The row of `//d:t2` is a dependency
+    /// failure under the file's row, not a second failure. The counts are the
+    /// same in either order of the two events.
     #[test]
     fn duplicate_end_in_a_broken_file_is_taken_down_by_it() {
         use crate::tui::dashboard::RowState;
@@ -5993,9 +5993,9 @@ mod tests {
         assert_eq!(rec(&s, "//d:t2").state, RowState::DepFailed);
     }
 
-    /// U3: a culprit three deep names how the request reached it, after the
-    /// header and before the tail; one that was itself requested gets no row.
-    /// A file culprit's block names the edge into the file.
+    /// The block of a culprit three deep names how the request reached it,
+    /// after the header and before the tail. A culprit that was itself
+    /// requested gets no such row. The block of a file names the edge into it.
     #[test]
     fn ci_view_live_block_shows_reached_by() {
         let mut deep = failed_end("//a:t", None, false, Some("one\n"));
@@ -6032,8 +6032,9 @@ mod tests {
         );
     }
 
-    /// Collateral failures and stops print nothing live: the root's block
-    /// explains the first, and a stop is not a failure.
+    /// A target that failed because of a dependency prints nothing live: the
+    /// block of that dependency explains it. A stopped target prints nothing
+    /// either, because a stop is not a failure.
     #[test]
     fn ci_view_prints_nothing_for_an_upstream_failure_or_a_stop() {
         let upstream = failed_end("//a:c", Some("//a:b"), false, Some(TAIL));
@@ -6041,10 +6042,10 @@ mod tests {
         assert_eq!(ci_live_log(10, &[upstream, stopped]), "");
     }
 
-    /// A timeout names its limit as the report does; a failure with no
-    /// status shows its error; control bytes in the tail are shown escaped
-    /// (D6.1b), and in the address and the error removed: none reaches the
-    /// log; a target that printed nothing gets no row about it (RUN-19).
+    /// A timeout names its limit as the report does, and a failure with no
+    /// status shows its error. No control byte reaches the log: the tail shows
+    /// them escaped, and the address and the error drop them. A target that
+    /// printed nothing gets no row about it.
     #[test]
     fn ci_view_live_block_words_and_sanitizing() {
         let timed_out = BuildEventKind::ResultEnd {
@@ -6076,7 +6077,7 @@ mod tests {
              \n  │ b\\x07ell\
              \n  │ 10%\\r20%\n",
         );
-        // A timeout's tail is held to --log-lines like any failure's.
+        // `--log-lines` limits a timeout's tail like any failure's.
         assert_eq!(
             ci_live_log(2, &[timed_out]),
             "ERROR ✗ //e2e:it · timed out after 10m (its timeout)\
@@ -6111,8 +6112,8 @@ mod tests {
         );
     }
 
-    /// A stop reads first on the CI summary line, as on the TUI's final
-    /// line; without one the summary is unchanged.
+    /// After a stop, the CI summary line starts with `stopped`, as the TUI's
+    /// final line does. The rest of the line is the same as without a stop.
     #[test]
     fn ci_summary_says_stopped_after_a_stop() {
         let mut v = CiProgressView::new("Running");
@@ -6155,7 +6156,8 @@ mod tests {
         assert!(!h.last_render(&core).is_empty());
     }
 
-    /// What gc freed of replaced outputs is shown, and why it left the others.
+    /// The header shows what gc freed of replaced outputs, and why it left the
+    /// others.
     #[test]
     fn gc_header_shows_replaced_outputs() {
         let render = |removed, bytes_removed, revisions_left| {
@@ -6182,8 +6184,9 @@ mod tests {
         );
     }
 
-    /// The failure-log sweep is appended after the unchanged revision segment,
-    /// and a sweep without one (`clean`) keeps the old text exactly.
+    /// The failure-log sweep adds its part after the revisions, and changes
+    /// nothing before it. A sweep that has none (`heph tool clean`) does not
+    /// mention failure logs.
     #[test]
     fn gc_header_appends_failure_logs() {
         let core = BuildState::new();
@@ -6202,7 +6205,7 @@ mod tests {
         let after = ProgressHeader::segment(&h);
         assert_eq!(after, format!("{before} · 3 failure logs, 2.0 KiB freed"));
 
-        // Only failure logs removed: still worth a final line.
+        // Only failure logs removed: the final line still prints.
         let mut only = GcHeader::new("GC");
         only.apply(&ev(
             0,
@@ -6240,8 +6243,8 @@ mod tests {
         }
     }
 
-    /// The `cache.db` pass is the last segment, in each of its outcomes, and
-    /// alone is still worth a final line.
+    /// The `cache.db` pass is the last segment, in each of its outcomes. A
+    /// sweep that did nothing else still prints a final line.
     #[test]
     fn gc_header_renders_the_cache_db_pass() {
         const GIB: u64 = 1 << 30;
@@ -6349,7 +6352,7 @@ mod tests {
         core.apply(&ev(1, result_end("//a:b", None)));
         let before = core.counts_segment(CountScope::Matched);
         assert_eq!(before, "1 done · 0 cached · 0 failed");
-        // A gc event must not perturb the build counters.
+        // A gc event must not change the build counters.
         core.apply(&ev(2, gc_swept(9, 9)));
         assert_eq!(core.counts_segment(CountScope::Matched), before);
     }
@@ -6360,7 +6363,7 @@ mod tests {
         let empty = TuiProgressView::new("Spec //a:b");
         assert!(!empty.state.has_activity());
 
-        // Any observed event flips it on.
+        // Any event of a target counts as activity.
         let mut active = TuiProgressView::new("Running //a:b");
         active.apply(&ev(1, result_start("//a:b")));
         active.apply(&ev(2, result_end("//a:b", None)));
@@ -6375,8 +6378,9 @@ mod tests {
     }
 
     /// The header's label ("Running //…", an entrypoint's "Invoking //…") is
-    /// never on the line, while the matcher streams, while dependencies
-    /// build, or once the run has ended: the command above already names it.
+    /// never on the line: the command above already names it. That holds while
+    /// the matcher streams, while dependencies build, and once the run has
+    /// ended.
     #[test]
     fn the_label_is_never_on_the_line() {
         let text = |v: &TuiProgressView| line_text(&v.line("⠋", 1, 200, true));
@@ -6390,9 +6394,9 @@ mod tests {
         assert!(!text(&v).contains("Invoking"), "finished: {}", text(&v));
     }
 
-    /// The line and the exit summary count the matched targets only, whatever
-    /// scope the dashboard was left on: the dashboard opens on every target,
-    /// and its `m` toggle never reaches the line.
+    /// The line and the final summary count the matched targets only, whatever
+    /// the scope of the dashboard is. The dashboard opens on every target, and
+    /// its `m` toggle never changes the line.
     #[test]
     fn line_and_final_summary_count_matched_targets_only() {
         let mut v = TuiProgressView::new("L");
@@ -6403,7 +6407,7 @@ mod tests {
         v.apply(&ev(3, result_start("//dep:x")));
         v.apply(&ev(4, result_end("//dep:x", None)));
 
-        // The production seam itself — `last_render` prints exactly this.
+        // `last_render` prints this segment.
         let segment = |v: &TuiProgressView| v.final_summary_segment();
         let line = |v: &TuiProgressView| line_at(v, 100);
         let check = |v: &TuiProgressView, when: &str| {
@@ -6423,9 +6427,10 @@ mod tests {
         check(&v, "dashboard on Matched");
     }
 
-    /// The families a selection skipped close both summaries, the TUI's
-    /// final line and the CI log's, and neither says anything of none. A
-    /// selection of nothing but families still prints its summary.
+    /// Both summaries, the TUI's final line and the CI log's, end with the
+    /// number of families the selection skipped. Neither mentions families when
+    /// it skipped none. A selection of nothing but families still prints its
+    /// summary.
     #[test]
     fn families_skipped_close_the_summaries_only_when_some() {
         let skipped = |count| BuildEventKind::FamiliesSkipped { count };
@@ -6471,8 +6476,8 @@ mod tests {
     }
 
     /// A run where something failed prints the totals line in place of the
-    /// summary, and the families the selection skipped close it too (board
-    /// r1 product-vision 10).
+    /// summary. That line also ends with the number of families the selection
+    /// skipped.
     #[test]
     fn families_skipped_close_the_failure_totals() {
         let run = |events: &[BuildEventKind]| -> Vec<String> {
@@ -6528,8 +6533,8 @@ mod tests {
         assert!(s.summary().contains("matched 1 / 2"), "{}", s.summary());
     }
 
-    /// The target's local-hit outcome — what the header counts, not the tier
-    /// event.
+    /// The target's local-hit outcome. The header counts this event, not the
+    /// event of the cache tier.
     fn local_cache_hit(addr: &str) -> BuildEventKind {
         BuildEventKind::CacheOutcome {
             addr: addr.into(),
@@ -6564,9 +6569,9 @@ mod tests {
         )
     }
 
-    /// The two matched intersections (finished, finished from the cache)
-    /// computed the slow way, over every record. The oracle for the bucket
-    /// counts the model keeps.
+    /// How many matched targets finished, and how many finished from the cache,
+    /// computed by a scan of every record. The tests compare the counts that
+    /// the model keeps with this scan.
     fn scan_matched(s: &BuildState) -> (usize, usize) {
         use crate::tui::dashboard::RowState as S;
         let recs: Vec<_> = (0..s.dash.id_count())
@@ -6581,7 +6586,7 @@ mod tests {
         )
     }
 
-    /// The same two intersections as the render path reports them.
+    /// The same two counts as the render path reports them.
     fn rendered_matched(s: &BuildState) -> (usize, usize) {
         let (done, _, _) = s.matched_progress().expect("a Matched event has landed");
         (done, s.dash.counts(CountScope::Matched).cached)
@@ -6589,12 +6594,12 @@ mod tests {
 
     #[test]
     fn matched_counters_track_the_full_scan_under_out_of_order_events() {
-        // `matched ∩ finished` and `matched ∩ cached` are bucket counts kept
-        // as events fold rather than rescanned every frame, so they have to
-        // move at *both* edges of each intersection. `Engine::result` really
-        // does emit a target's `ResultEnd` before the `Matched` event that
-        // names it, so a count kept only on the result edge undercounts. Pin
-        // both against a full scan of the records, after every interleaving.
+        // The model keeps `matched ∩ finished` and `matched ∩ cached` as it
+        // folds events, and does not scan the records every frame. So each
+        // count must move both when a target finishes and when it is matched.
+        // `Engine::result` can emit a target's `ResultEnd` before the `Matched`
+        // event that names it, so a count that moves only on the result is too
+        // low. Compare both with a full scan, after every order of events.
         let mut s = BuildState::new();
         let mut clock = 0u64;
         let mut apply = |s: &mut BuildState, kind| {
@@ -6602,14 +6607,14 @@ mod tests {
             s.apply(&ev(clock, kind));
         };
 
-        // Edge 1: these finish (and one hits cache) BEFORE anything is matched.
+        // These finish, one of them from the cache, before anything is matched.
         apply(&mut s, result_start("//early:a"));
         apply(&mut s, local_cache_hit("//early:a"));
         apply(&mut s, result_end("//early:a", None));
         apply(&mut s, result_start("//early:b"));
         apply(&mut s, result_end("//early:b", None));
-        // A transitive dep that is never matched — proves these are
-        // intersections, not running totals.
+        // A transitive dep that is never matched, so neither count may include
+        // it.
         apply(&mut s, result_start("//dep:x"));
         apply(&mut s, remote_cache_hit("//dep:x"));
         apply(&mut s, result_end("//dep:x", None));
@@ -6628,7 +6633,7 @@ mod tests {
         );
         assert_eq!(rendered_matched(&s), (2, 1));
 
-        // Edge 2: these finish AFTER the Matched event that named them.
+        // This one finishes after the `Matched` event that named it.
         apply(&mut s, result_start("//late:c"));
         apply(&mut s, remote_cache_hit("//late:c"));
         apply(&mut s, result_end("//late:c", None));
@@ -6639,8 +6644,8 @@ mod tests {
         );
         assert_eq!(rendered_matched(&s), (3, 2));
 
-        // A cache hit on a matched target that has not finished moves
-        // neither: cached is a target finished from the cache.
+        // A cache hit on a matched target that has not finished moves neither
+        // count: a cached target is one that finished from the cache.
         apply(&mut s, local_cache_hit("//late:d"));
         assert_eq!(
             rendered_matched(&s),
@@ -6649,18 +6654,17 @@ mod tests {
         );
         assert_eq!(rendered_matched(&s), (3, 2));
 
-        // A matched target that *fails* still advances the done count — the
-        // header reads `4 / 5 done · … · 1 failed`. The scan oracle cannot
-        // see a regression here (it reads the same states), so this one
-        // needs the literal.
+        // A matched target that fails still advances the done count: the header
+        // reads `4 / 5 done · … · 1 failed`. The scan reads the same states, so
+        // it cannot catch a mistake here. Only the literal counts below can.
         apply(&mut s, result_start("//late:e"));
         apply(&mut s, result_end("//late:e", Some("boom".into())));
         assert_eq!(rendered_matched(&s), scan_matched(&s), "matched failure");
         assert_eq!(rendered_matched(&s), (4, 2));
 
-        // Repeats on every path are idempotent: a duplicate `ResultEnd`, a second
-        // cache hit on an already-cached addr, and a `Matched` event re-naming an
-        // addr already in the set.
+        // A repeated event changes nothing: a duplicate `ResultEnd`, a second
+        // cache hit on a cached address, and a `Matched` event that names an
+        // address already in the set.
         apply(&mut s, result_end("//early:a", None));
         apply(&mut s, remote_cache_hit("//early:a"));
         apply(&mut s, matched(&["//early:a", "//late:c"], true));
@@ -6687,8 +6691,8 @@ mod tests {
         assert_eq!(done, "1 / 1 done", "matched done");
         assert_eq!(cached, "1 cached", "matched cached");
 
-        // All scope: every observed target — both finished deps over the running
-        // total (incl. the in-flight one), and both cache hits.
+        // All scope: the two finished targets out of all three, the one in
+        // flight included, and both cache hits.
         let (done, cached, _) = s.count_fields(CountScope::All);
         assert_eq!(done, "2 / 3 done", "all done");
         assert_eq!(cached, "2 cached", "all cached");
@@ -6708,18 +6712,18 @@ mod tests {
         (field(" done"), field(" cached"), field(" failed"))
     }
 
-    /// Shorthand for a `(done, cached, failed)` golden.
+    /// An expected `(done, cached, failed)`.
     fn fields(done: &str, cached: &str, failed: &str) -> (String, String, String) {
         (done.to_string(), cached.to_string(), failed.to_string())
     }
 
     #[test]
     fn split_header_count_fields_match_the_plain_count_fields() {
-        // The line draws its counts from the dashboard's tab counts;
-        // `count_fields` renders `Counts` as flat strings for the final
-        // summary. The two must stay character-identical in every branch of
-        // the done segment. The line is always the matched scope, whatever
-        // the dashboard's list shows.
+        // The line draws its counts from the dashboard's tab counts.
+        // `count_fields` renders `Counts` as plain strings for the final
+        // summary. The two must be the same text in every branch of the done
+        // segment. The line always counts the matched scope, whatever the
+        // dashboard's list shows.
         let mut v = TuiProgressView::new("L");
         let agree = |v: &mut TuiProgressView| {
             for scope in [CountScope::Matched, CountScope::All] {
@@ -6742,8 +6746,9 @@ mod tests {
         v.apply(&ev(3, result_start("//a:failed")));
         v.apply(&ev(4, result_end("//a:failed", Some("boom".into()))));
         agree(&mut v);
-        // The no-denominator branch is the one the done segment re-sources, so
-        // pin it to a literal rather than only cross-checking it.
+        // `agree` compares two texts made from the same counts, so it cannot
+        // catch a wrong count. Compare the text without a denominator with a
+        // literal too.
         assert_eq!(
             header_count_fields(&v),
             fields("2 done", "1 cached", "1 failed"),
@@ -6753,9 +6758,10 @@ mod tests {
             fields("2 / 3 done", "1 cached", "1 failed"),
         );
 
-        // Provisional matched total (`~`): three matched, one finished from
-        // cache, one with a hit still running. A hit counts once its target
-        // ends; the unmatched failure is out of the matched scope.
+        // Provisional matched total (`~`): three matched, one finished from the
+        // cache, and one with a hit still running. A hit counts once its target
+        // ends. The failed target is not matched, so the matched scope leaves
+        // it out.
         v.apply(&ev(5, matched(&["//m:x", "//m:y", "//m:z"], false)));
         v.apply(&ev(6, result_start("//m:x")));
         v.apply(&ev(7, local_cache_hit("//m:x")));
@@ -6799,9 +6805,9 @@ mod tests {
 
     #[test]
     fn matched_progress_is_order_independent() {
-        // Regression: in `Engine::result` the spawned target tasks emit their
-        // ResultEnd before the `Matched` event lands. Matched progress must
-        // still reconcile against results that already finished.
+        // In `Engine::result`, the spawned target tasks can emit their
+        // `ResultEnd` before the `Matched` event arrives. Matched progress must
+        // still count the results that already finished.
         let mut s = BuildState::new();
         s.apply(&ev(1, result_start("//a:b")));
         s.apply(&ev(2, result_end("//a:b", None)));
@@ -6830,14 +6836,14 @@ mod tests {
 
     #[test]
     fn human_elapsed_starts_compact_then_grows_monotonically() {
-        // Seconds band is natural width (compact start).
+        // Under a minute, the text has no padding.
         assert_eq!(human_elapsed(9_000), "9s");
         assert_eq!(human_elapsed(59_000), "59s");
         // Past a minute, width is padded so the field never shrinks.
         for ms in [65_000, 3_600_000, 90_000_000] {
             assert!(human_elapsed(ms).chars().count() >= ELAPSED_MIN_WIDTH);
         }
-        // Width is non-decreasing as time advances across band boundaries.
+        // The width never shrinks as time passes from one unit to the next.
         let mut prev = 0usize;
         for secs in [0u64, 30, 59, 60, 600, 3_599, 3_600, 86_399, 86_400] {
             let w = human_elapsed(secs * 1_000).chars().count();
@@ -6854,7 +6860,7 @@ mod tests {
         assert_eq!(human_elapsed_ms(9_123), "9.123s");
         assert_eq!(human_elapsed_ms(59_007), "59.007s");
         assert_eq!(human_elapsed_ms(500), "0.500s");
-        // Past a minute it falls back to the coarse seconds band.
+        // Past a minute it is the same text as `human_elapsed`.
         assert_eq!(human_elapsed_ms(65_000), human_elapsed(65_000));
     }
 
@@ -6868,10 +6874,11 @@ mod tests {
         assert_eq!(s.elapsed_ms(9_000), 7_000);
     }
 
-    /// STAGE-18: a request's `RequestConfig`, sent before anything resolves,
-    /// starts the clock on its own. Through a slow provider no target event
-    /// arrives, and the line still counts the seconds; the first target event
-    /// does not move the anchor. bin-e2e: `tui_clock_ticks_during_slow_get`.
+    /// A request's `RequestConfig`, sent before anything resolves, starts the
+    /// clock on its own. While a provider is slow, no target event arrives, and
+    /// the line must still count the seconds. The first target event does not
+    /// move the start of the clock. The test `tui_clock_ticks_during_slow_get`
+    /// of `bin-e2e` checks the same in the shipped binary.
     #[test]
     fn elapsed_ticks_from_request_config() {
         let mut v = TuiProgressView::new("L");
@@ -6899,9 +6906,9 @@ mod tests {
         );
     }
 
-    /// `heph session show`'s frame: the line, then the dashboard's All list
-    /// with its titles, capped at 15 rows, no key hints, measured against
-    /// the clock it is given.
+    /// The frame of `heph session show` is the line, then the dashboard's All
+    /// list with its titles and at most 15 rows. It has no key hints, and its
+    /// durations use the clock it is given.
     #[test]
     fn snapshot_lines_render_one_plain_frame() {
         let mut v = TuiProgressView::new("L");
@@ -6968,8 +6975,8 @@ mod tests {
 
     #[test]
     fn header_items_are_freestanding_without_separators() {
-        // Each count field must carry no ` · ` — `counts_segment` owns the
-        // joins.
+        // A count field must hold no ` · `, because `counts_segment` adds the
+        // separators.
         let mut core = BuildState::new();
         core.apply(&ev(0, matched(&["//a:b"], false)));
         core.apply(&ev(1, execute_start("//a:b")));
@@ -7036,9 +7043,9 @@ mod tests {
     #[test]
     fn hold_after_finish_only_off_main_view() {
         let mut v = TuiProgressView::new("L");
-        // On the default (main) view: auto-exit, no hold.
+        // On the main view, the default, heph exits when the run ends.
         assert!(!v.hold_after_finish());
-        // On another tab: hold the viewport open.
+        // On another tab, the view stays open.
         v.tab(true);
         assert!(v.hold_after_finish());
     }
@@ -7074,14 +7081,14 @@ mod tests {
         v.apply(&ev(0, execute_start("//a:b"))); // anchor the clock at t=0
         v.open_dashboard();
 
-        // Live: two frames at different wall clocks show different elapsed —
-        // on the dashboard's title and on the line.
+        // While the run is live, two frames at different times show different
+        // elapsed times, on the dashboard's title and on the line.
         let title = |v: &mut TuiProgressView, now: u64| dash_frame(v, now)[0].clone();
         let header = |v: &TuiProgressView, now: u64| line_at(v, now);
         assert_ne!(title(&mut v, 5_000), title(&mut v, 9_000));
         assert_ne!(header(&v, 5_000), header(&v, 9_000));
 
-        // Frozen: after finish both are identical regardless of `now_ms`.
+        // After the finish, both are the same whatever `now_ms` is.
         v.set_finished(50_000);
         assert_eq!(title(&mut v, 100_000), title(&mut v, 999_000));
         assert_eq!(header(&v, 100_000), header(&v, 999_000));
@@ -7113,9 +7120,8 @@ mod tests {
         );
     }
 
-    /// The prompt row names the oldest request and how many are pending,
-    /// and offers Enter; its ✦ flashes once a second unless motion is
-    /// reduced.
+    /// The prompt row names the oldest request and how many are pending, and
+    /// offers Enter. Its ✦ flashes once a second unless motion is reduced.
     #[test]
     fn approval_prompt_row_names_the_oldest_and_counts() {
         let center = crate::tui::approval::ApprovalCenter::new();
@@ -7129,7 +7135,7 @@ mod tests {
             row(&view, 0),
             "✦ approval required: //a:1 · 2 pending · enter to review"
         );
-        // Yellow throughout; bold up to the address, as the mockup.
+        // The whole row is yellow, and bold up to the end of the address.
         let spans = &view.render("⠋", 0, 200, 2)[0].spans;
         let bold = Style::default()
             .fg(Color::Yellow)
@@ -7168,7 +7174,7 @@ mod tests {
     }
 
     /// The Done and Cached tabs list every target the run touched, until `m`
-    /// narrows them to the matched targets; a failure is in neither.
+    /// narrows them to the matched targets. A failure is in neither.
     #[test]
     fn done_and_cached_tabs_follow_the_count_scope() {
         use crate::tui::dashboard::Tab;
@@ -7221,9 +7227,9 @@ mod tests {
 
     #[test]
     fn a_failed_row_keeps_its_error_on_one_line() {
-        // A `\n` inside a `Span` does not wrap in ratatui, it corrupts the
-        // screen the dashboard is laid out on — and multi-line stderr is
-        // exactly what lands on the Failed tab.
+        // In ratatui, a `\n` inside a `Span` does not wrap: it corrupts the
+        // dashboard's screen. The errors on the Failed tab often hold several
+        // lines of stderr.
         use crate::tui::dashboard::Tab;
         let mut v = TuiProgressView::new("L");
         v.apply(&ev(0, result_start("//a:bad")));
@@ -7245,10 +7251,10 @@ mod tests {
         assert!(!text.contains("second line"), "{text}");
     }
 
-    /// `frame_does_no_io`, through the view: the LAST LINE column shows a
-    /// running target's latest line, read by the view's background reader —
-    /// every call to the log reader is made off the thread drawing frames —
-    /// and read again once the log grew.
+    /// The LAST LINE column shows the latest line of a running target, and the
+    /// new one once the log grew. The view's background thread makes every call
+    /// to the log reader, never the thread that draws frames. The test
+    /// `frame_does_no_io` checks the same for the list alone.
     #[test]
     fn last_line_column_reads_off_the_frame_thread() {
         use std::sync::Mutex;
@@ -7294,7 +7300,8 @@ mod tests {
         );
         v.open_dashboard();
 
-        // Frames a reader's interval apart, until the row shows `want`.
+        // Draws frames until the row shows `want`. They are 300 ms apart on the
+        // view's clock, more than the shortest time between two reads.
         let mut now = 1_000;
         let mut until = |v: &mut TuiProgressView, want: &str| {
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -7330,9 +7337,9 @@ mod tests {
 
     #[test]
     fn the_live_op_index_holds_only_open_ops_not_the_whole_run() {
-        // The model keeps every target's record (none of these 2,000 get a
-        // `ResultEnd` here, so all stay Running); the frame path walks the
-        // open-op index instead, which stays in-flight-sized.
+        // The model keeps the record of every target. None of these 2,000 gets a
+        // `ResultEnd`, so all stay Running. A frame walks the index of open ops
+        // instead, which holds only what is in flight.
         let mut s = BuildState::new();
         for i in 0..2_000 {
             let addr = format!("//pkg{i}:t");
@@ -7355,8 +7362,8 @@ mod tests {
 
     #[test]
     fn open_op_index_survives_duplicate_and_mismatched_boundaries() {
-        // The index is maintained beside each record's open-op bit; every
-        // event order the fold tolerates must leave the two agreeing.
+        // The model keeps the index beside the open-op bit of each record. The
+        // two must agree after every order of events that the fold accepts.
         let open_recs = |s: &BuildState| -> Vec<(u32, Option<Op>)> {
             let mut v: Vec<_> = (0..s.dash.id_count())
                 .filter_map(|id| {
@@ -7378,8 +7385,8 @@ mod tests {
         let steps = [
             execute_start("//a:1"),
             execute_start("//a:2"),
-            // A second start on an open target: the overlap guard closes the
-            // first span and reopens — still one slot held.
+            // A second start on an open target closes the first span and opens
+            // another, so the target still holds one slot.
             execute_start("//a:1"),
             // A mismatched close is ignored: //a:1 is executing, not writing.
             local_write_end("//a:1"),
@@ -7408,16 +7415,16 @@ mod tests {
         assert_eq!(s.dash.id_count(), 2, "both targets stay in the history");
     }
 
-    /// `System` with a per-thread allocation counter. Test binary only — the
-    /// shipped allocator is untouched.
+    /// `System` with allocation counters per thread. Only the test binary uses
+    /// it, not the shipped one.
     struct CountingAlloc;
 
     use std::cell::Cell;
 
     thread_local! {
-        /// Allocations made by this thread. A `Cell` with a const initializer:
-        /// no allocation and no destructor, so the allocator can bump it without
-        /// re-entering itself.
+        /// Allocations made by this thread. A `Cell` with a const initializer
+        /// never allocates and has no destructor, so the allocator can change it
+        /// without calling itself.
         static ALLOCS: Cell<usize> = const { Cell::new(0) };
         /// Bytes this thread allocated minus the bytes it freed. Signed: a
         /// block freed here may have been allocated on another thread.
@@ -7441,9 +7448,9 @@ mod tests {
     }
 
     // SAFETY: every method forwards to `System`, which upholds the `GlobalAlloc`
-    // contract; the wrapper adds no assumptions of its own. The counters are
-    // const-initialised thread-local `Cell`s — they never allocate and have
-    // no destructor, so bumping them cannot re-enter the allocator.
+    // contract. The wrapper adds no assumptions of its own. The counters are
+    // const-initialised thread-local `Cell`s. They never allocate and have no
+    // destructor, so a change to them cannot re-enter the allocator.
     unsafe impl std::alloc::GlobalAlloc for CountingAlloc {
         unsafe fn alloc(&self, layout: std::alloc::Layout) -> *mut u8 {
             ALLOCS.with(|c| c.set(c.get() + 1));
@@ -7497,9 +7504,9 @@ mod tests {
         ALLOCS.with(Cell::get).saturating_sub(before)
     }
 
-    /// What `f` returns, the heap bytes this thread still holds once it has
-    /// returned (what `f` built and kept, net of what it freed), and the most
-    /// it held at any point while it ran.
+    /// Three values: what `f` returns, the heap bytes that `f` allocated on this
+    /// thread minus the bytes it freed, and the highest value of that
+    /// difference while `f` ran.
     fn live_bytes_during<T>(f: impl FnOnce() -> T) -> (T, isize, isize) {
         let before = LIVE.with(Cell::get);
         PEAK.with(|p| p.set(before));
@@ -7511,9 +7518,9 @@ mod tests {
         )
     }
 
-    /// A scripted 100k-target build, folded: the matcher streams the
-    /// addresses in batches, then each target starts, and a tenth come from
-    /// the cache while the rest run.
+    /// Gives `state` the events of a build of 100,000 targets. The matcher
+    /// streams the addresses in batches, then each target starts. A tenth of
+    /// the targets come from the cache, and the rest run.
     fn fold_100k(state: &mut impl FnMut(&BuildEvent)) {
         const N: usize = 100_000;
         const BATCH: usize = 1_000;
@@ -7533,9 +7540,9 @@ mod tests {
                 complete: b + 1 == N / BATCH,
             });
         }
-        // Every target's result starts before any runs, as the engine starts
-        // a dependent's while it waits on its deps: the peak in flight is the
-        // whole build.
+        // Every result starts before any target runs, because the engine starts
+        // the result of a dependent while it waits on its deps. So at the peak
+        // the whole build is in flight.
         for i in 0..N {
             ev(BuildEventKind::ResultStart { addr: addr(i) });
         }
@@ -7583,18 +7590,18 @@ mod tests {
         }
     }
 
-    /// The spec's memory budget: folding a 100k-target build keeps the
-    /// view's whole heap under 25 MB — counted by the allocator, not
-    /// `size_of` the record. The whole [`BuildState`], the dashboard's model
-    /// in it, at the end of the build and at its peak (every result in
-    /// flight). 15.5 MB at the end and 16.2 MB at the peak when written
-    /// (35 MB at the end while the box's String-keyed sets were still here).
+    /// The memory budget of the view: after a build of 100,000 targets, the
+    /// heap of the whole [`BuildState`], the dashboard's model included, is
+    /// under 25 MB. The allocator counts it, not the `size_of` a record. It
+    /// holds at the end of the build and at the peak, with every result in
+    /// flight. The measured values are about 15.5 MB at the end and 16.2 MB at
+    /// the peak. Sets keyed by `String` would put the end at about 35 MB.
     #[test]
     fn heap_at_100k_targets() {
         const BUDGET: isize = 25 * 1024 * 1024;
         // A `ResultEnd` carries a typed `Addr`, interned in a process-wide
-        // table that outlives the view: intern the build's addresses first,
-        // so the count is the view's own heap.
+        // table that outlives the view. Intern the addresses of the build first,
+        // so that the count is the view's own heap.
         fold_100k(&mut |_| {});
         let (state, end, peak) = live_bytes_during(|| {
             let mut s = BuildState::new();
@@ -7619,11 +7626,11 @@ mod tests {
 
     #[test]
     fn a_dashboard_frame_allocates_the_same_at_1k_and_20k_targets() {
-        // The list shows ~20 rows, so one frame must allocate the same whether
-        // the tab behind it holds 1k or 20k targets: a heap allocation per
-        // row, formatted and then thrown away by the window, must not come
-        // back. Allocation *count*, not bytes — the filter's match buffer is
-        // one allocation of `O(n)` bytes.
+        // The list shows about 20 rows, so one frame must allocate the same
+        // whether its tab holds 1k or 20k targets. Without this, a frame could
+        // format every row of the tab and then drop the rows outside the window.
+        // The test counts allocations, not bytes, because the filter's match
+        // buffer is one allocation of `O(n)` bytes.
         use crate::tui::dashboard::Tab;
         fn run_of(n: usize) -> TuiProgressView {
             let mut v = TuiProgressView::new("bench");
@@ -7653,15 +7660,15 @@ mod tests {
                 filter.chars().for_each(|c| v.list.filter_input(c));
                 v.list.filter_confirm();
             }
-            // The first frame settles the filter cache and the selection;
-            // measure a steady one.
+            // The first frame fills the filter cache and sets the selection, so
+            // measure the second one.
             let settled: Vec<String> = v
                 .render_full(0, 120, 30)
                 .iter()
                 .map(ToString::to_string)
                 .collect();
-            // Guard against measuring an empty tab: the footer counts rows
-            // only when the list overflows the screen.
+            // Make sure that the tab is not empty: the footer counts rows only
+            // when the list overflows the screen.
             assert!(
                 settled
                     .iter()
@@ -7674,8 +7681,8 @@ mod tests {
         let mut small = run_of(1_000);
         let mut big = run_of(20_000);
         for tab in [Tab::All, Tab::Done, Tab::Cached, Tab::Failed] {
-            // Unfiltered, then filtered — the filter has to be tried against
-            // every row, so it is its own scaling risk.
+            // Without a filter, then with one. A filter is tried against every
+            // row, so it can make a frame's cost grow with the list by itself.
             for filter in ["", "t7"] {
                 let s = frame_allocs(&mut small, tab, filter);
                 let b = frame_allocs(&mut big, tab, filter);
@@ -7689,9 +7696,9 @@ mod tests {
         }
     }
 
-    /// The full screens' title and the line count the same done figure and
-    /// total, `~` included, in either scope and before, during and after
-    /// the matcher streams.
+    /// The title of the full screens and [`BuildState::counts`] give the same
+    /// done count and the same total, `~` included. That holds in either scope,
+    /// and before, during and after the matcher streams.
     #[test]
     fn title_and_line_agree() {
         let mut v = TuiProgressView::new("heph r build //p:...");

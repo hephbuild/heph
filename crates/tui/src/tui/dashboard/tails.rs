@@ -1,19 +1,19 @@
-//! The LAST LINE column's background reader (I4, I7): a thread of its own
-//! that runs [`read_tails`] over a [`LogReader`], so no frame does IO. A
-//! frame hands it the visible rows' requests and picks up what it found on a
-//! later frame; one batch is out at a time.
+//! The LAST LINE column's background reader: a thread of its own that runs
+//! [`read_tails`] over a [`LogReader`], so no frame does IO. A frame sends
+//! it the visible rows' requests, and a later frame picks up what it found.
+//! At most one batch is in flight.
 
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 use super::list::{LogReader, TailRequest, TailUpdate, read_tails};
 
-/// How often a frame may hand the reader a new batch: a running row's log is
-/// stat'ed at most this often.
+/// The shortest time between two batches. The reader checks the size of a
+/// running row's log at most this often.
 const MIN_INTERVAL_MS: u64 = 250;
 
-/// The frame's end of the reader thread. Dropping it ends the thread once
-/// its batch in hand is read.
+/// The frame's end of the reader thread. After it is dropped, the thread
+/// finishes its current batch and ends.
 #[derive(Debug)]
 pub struct TailReader {
     requests: Sender<Vec<TailRequest>>,
@@ -63,8 +63,8 @@ impl TailReader {
         }
     }
 
-    /// Hand the reader `requests` (built only when this returns true, see
-    /// [`Self::wants`]).
+    /// Send the reader `requests`. The caller builds them only when
+    /// [`Self::wants`] returns true.
     pub fn send(&mut self, requests: Vec<TailRequest>, now_ms: u64) {
         if requests.is_empty() {
             return;
@@ -73,8 +73,8 @@ impl TailReader {
         self.last_sent_ms = Some(now_ms);
     }
 
-    /// Whether a frame at `now_ms` may send a batch: none is out, and the
-    /// last went at least [`MIN_INTERVAL_MS`] ago.
+    /// Whether a frame at `now_ms` may send a batch: none is in flight, and
+    /// the last was sent at least [`MIN_INTERVAL_MS`] ago.
     pub fn wants(&self, now_ms: u64) -> bool {
         !self.in_flight
             && self

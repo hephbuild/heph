@@ -1,24 +1,24 @@
 //! The host's side of a run on a PTY: heph is the terminal the tool talks to.
 //!
-//! [`PtySession::start`] opens the pair and makes the caller's terminal raw;
-//! one task then pumps stdin to the master and the master to fd 1, copies window
+//! [`PtySession::start`] opens the pair and makes the caller's terminal raw.
+//! One task then pumps stdin to the master and the master to fd 1, copies window
 //! size changes across, and answers the tool's stops. [`PtySession::finish`] is
-//! called when the run returned, whatever it returned: a non-zero exit is an
-//! `Err` as well, so `Err` is no reason to cut output short. It drains what the
-//! tool wrote, bounded, and only then puts the terminal back.
+//! called when the run returned, whatever it returned. A non-zero exit is an
+//! `Err` as well, so `Err` is no reason to cut output short. `finish` drains what
+//! the tool wrote, up to a limit, and only then restores the terminal.
 //!
-//! The master reaching EOF means "output done", not "tool done": a tool can
-//! close its stdio and carry on. Only `finish` ends the session. A run that
-//! failed before spawning closed the slave, so its drain ends at once.
+//! The master reaching EOF means that the output is done, not that the tool is
+//! done: a tool can close its stdio and continue. Only `finish` ends the session.
+//! A run that failed before spawning closed the slave, so its drain ends at once.
 //!
-//! Memory stays fixed: one reused buffer per direction, and a direction does not
-//! read until it has written what it holds, so a slow fd 1 backs up into the PTY
-//! and from there into the tool. Output flushes when the master has nothing more
-//! to read, since a flush is a trip to the blocking pool and the next write
-//! carries the bytes along anyway; and before a stop and throughout the drain,
-//! where nothing may be left behind.
+//! Memory stays fixed, with one reused buffer per direction. A direction does not
+//! read until it has written what it holds, so a slow fd 1 fills the PTY and then
+//! blocks the tool. Output flushes when the master has nothing more to read: a
+//! flush costs a call to the blocking pool, and the next write carries the bytes
+//! along anyway. Output also flushes before a stop and throughout the drain,
+//! because no bytes may be left behind there.
 //!
-//! Each direction advances by one `step`, whose every await is a single
+//! Each direction advances by one `step`. Every await in a `step` is a single
 //! cancel-safe primitive, because `select!` drops the losing branches.
 
 use std::io::{self, IsTerminal};
@@ -43,7 +43,8 @@ use super::tty::TtyReader;
 
 /// Stdin is a keyboard, or at worst a paste.
 const BUF_SIZE: usize = 8 * 1024;
-/// Output can be a flood, and each write of it is a trip to the blocking pool.
+/// A tool can write a lot, and each write to fd 1 costs a call to the blocking
+/// pool.
 const OUTPUT_BUF_SIZE: usize = 64 * 1024;
 /// How much a stop reads from the master before stopping regardless, so a tool
 /// that keeps writing (another process in its group) cannot delay the stop.
@@ -52,19 +53,21 @@ const STOP_READ_BOUND: usize = 64 * 1024;
 /// seen by its listener.
 const SIGNAL_SETTLE: Duration = Duration::from_millis(10);
 
-/// **Test-only.** Overrides the drain limit in milliseconds, because a test that
-/// proves the drain is bounded needs a limit it can tell from a clean exit, and
-/// bin-e2e reaches the binary through nothing else. Not a user setting.
+/// **Test-only.** Overrides the drain limit, in milliseconds. A test that proves
+/// the drain is bounded needs a limit it can tell from a clean exit, and bin-e2e
+/// has no other way to pass one to the binary. Not a user setting.
 const DRAIN_LIMIT_ENV: &str = "HEPH_PTY_DRAIN_MS";
-/// **Test-only.** Fails the opening of the PTY, because nothing else can: a test
-/// has no way of running a host out of PTYs, and that failure must stay loud.
+/// **Test-only.** Makes the opening of the PTY fail. A test cannot use up all the
+/// PTYs of a host, and it must prove that this failure is reported.
 const OPEN_FAILS_ENV: &str = "HEPH_PTY_OPEN_FAILS";
 
-/// What the run takes from a [`PtySession`]. The slave moves to the tool, and
-/// keeping no copy of it here is what lets the master reach EOF.
+/// What the run takes from a [`PtySession`]. The slave moves to the tool. The
+/// session keeps no copy of it, because a copy would stop the master from
+/// reaching EOF.
 ///
-/// The channels are plain tokio ones so this crate does not depend on `plugin`:
-/// they are exactly `PtyHandover`'s `StopSender` and `ContinueReceiver`.
+/// The channels are plain tokio ones so that this crate does not depend on
+/// `plugin`. They are the same types as `PtyHandover`'s `StopSender` and
+/// `ContinueReceiver`.
 #[derive(Debug)]
 pub struct PtyEnds {
     pub slave: OwnedFd,
@@ -74,8 +77,8 @@ pub struct PtyEnds {
     pub continues: mpsc::UnboundedReceiver<()>,
 }
 
-/// A running pump. Dropping it counts as [`finish`](Self::finish), though nobody
-/// can then wait for the drain.
+/// A running pump. Dropping it counts as [`finish`](Self::finish), but then
+/// nobody can wait for the drain.
 #[derive(Debug)]
 pub struct PtySession {
     finish: oneshot::Sender<Instant>,
@@ -85,14 +88,13 @@ pub struct PtySession {
 impl PtySession {
     /// Open the PTY, copy the caller's termios and window size to it, go raw and
     /// start pumping. Must run on the runtime. `Err` (no PTY, no raw mode) leaves
-    /// the terminal as it was and is the handover's failure; there is no
-    /// fallback.
+    /// the terminal as it was. The handover then fails: there is no fallback.
     ///
-    /// The terminal is heph's own only when fd 0 is a tty it is in the foreground
-    /// of. With none, which only an entrypoint's `--shell` can reach, it never
-    /// goes raw and never stops itself, and a stop just continues the tool.
-    /// Stdin is pumped unless fd 0 is a tty heph is in the background of, where a
-    /// read would EIO.
+    /// heph has a terminal of its own only when fd 0 is a tty and heph is in its
+    /// foreground. Only an entrypoint's `--shell` can get here without one. heph
+    /// then never goes raw and never stops itself, and a stop only continues the
+    /// tool. Stdin is pumped unless fd 0 is a tty and heph is in its background,
+    /// where a read returns EIO.
     ///
     /// Registers process-lifetime SIGTSTP, SIGWINCH, SIGTERM and SIGHUP handlers.
     pub fn start() -> anyhow::Result<(Self, PtyEnds)> {
@@ -106,7 +108,7 @@ impl PtySession {
             None
         } else {
             // A regular file on epoll or /dev/null on kqueue cannot be
-            // registered: the tool then simply gets no input.
+            // registered. The tool then gets no input.
             TtyReader::from_stdin()
                 .inspect_err(|error| tracing::debug!(%error, "not pumping stdin to the PTY"))
                 .ok()
@@ -146,7 +148,7 @@ impl PtySession {
             seen: false,
         };
 
-        // Last, so no failure above has to undo it.
+        // Last, so that no failure above has to undo it.
         let terminal = options
             .terminal
             .map(|fd| -> anyhow::Result<Terminal> {
@@ -207,10 +209,10 @@ impl PtySession {
         ))
     }
 
-    /// The run returned, whatever it returned. Stops stdin at once, drains the
-    /// master up to the limit, which starts now, and restores the terminal last.
-    /// A cut is a `tracing::warn!` with the byte count, once the terminal is
-    /// cooked again so that the line renders.
+    /// Call this when the run returned, whatever it returned. Stops stdin at once,
+    /// drains the master up to the limit, which starts here, and restores the
+    /// terminal last. If the limit cuts the drain, a `tracing::warn!` gives the
+    /// byte count. It comes after the restore, so that the line renders correctly.
     pub async fn finish(self) {
         if self.finish.send(Instant::now()).is_err() {
             tracing::debug!("the PTY pump had already gone");
@@ -239,11 +241,11 @@ fn drain_limit() -> Duration {
 struct Terminal {
     raw: RawTerminal,
     fd: RawFd,
-    /// For what skips `raw`'s `Drop` and runs the registered restore: a hard abort.
+    /// For a hard abort, which skips `raw`'s `Drop` and runs the registered restore.
     _restore_scope: hcore::shutdown::TerminalRestoreScope,
 }
 
-/// Whether heph was told to die, which a stop must not sleep through.
+/// Whether heph got a TERM or a HUP. A stopped heph would not act on it.
 struct Dying {
     term: Signal,
     hup: Signal,
@@ -251,7 +253,8 @@ struct Dying {
 }
 
 impl Dying {
-    /// `seen`, after giving a signal already delivered the time to be noticed.
+    /// Returns `seen`, after a wait that lets the listeners see a signal that is
+    /// already delivered.
     async fn settled(&mut self) -> bool {
         tokio::time::sleep(SIGNAL_SETTLE).await;
         self.seen |= self.term.recv().now_or_never().flatten().is_some();
@@ -276,8 +279,8 @@ struct Pump {
 impl Pump {
     async fn run(mut self, mut finish: oneshot::Receiver<Instant>) {
         let started = loop {
-            // Stdin goes before output, or a busy tool starves the keyboard. A
-            // master that is full pends, so stdin cannot starve output in turn.
+            // Stdin goes before output, or a busy tool starves the keyboard. Stdin
+            // cannot starve output, because a write to a full master pends.
             tokio::select! {
                 biased;
                 // A dropped session counts, so its terminal still gets restored.
@@ -294,9 +297,9 @@ impl Pump {
                     }
                 }
                 () = self.output.step() => {
-                    // Nobody has the slave open, so nobody can read this. `Input`
-                    // looks for itself before each read; this lets go of stdin
-                    // without waiting for one.
+                    // Nobody has the slave open, so nobody can read the input.
+                    // `Input` checks this itself before each read. This releases
+                    // stdin without waiting for a read.
                     if self.output.eof {
                         self.input.stdin = None;
                     }
@@ -304,14 +307,15 @@ impl Pump {
             }
         };
 
-        // A stdin read must not outlive the tool, or it eats the next keystroke.
+        // A stdin read must not outlive the tool, or it takes the next keystroke
+        // from the shell.
         self.input.stdin = None;
         let drained_from = self.output.read;
         let limit = self.limit.saturating_sub(started.elapsed());
         let done = self.output.drain();
         let cut = tokio::time::timeout(limit, done).await.is_err();
         drop(self.terminal.take());
-        // After the restore, so the lines render cooked.
+        // After the restore, because lines do not render correctly in raw mode.
         if cut {
             tracing::warn!(
                 bytes_drained = self.output.read - drained_from,
@@ -322,9 +326,9 @@ impl Pump {
         self.output.report_loss();
     }
 
-    /// Answer a stop, in the order the terminal needs. Step 1, no polling of
-    /// stdin until the end of this, holds because `run` is not in its `select!`:
-    /// `bg` wakes the process, and a read then returns EIO for good.
+    /// Answer a stop, in the order the terminal needs. Nothing may poll stdin until
+    /// this returns: `bg` wakes the process, and from then on a read returns EIO.
+    /// That holds because `run` is not in its `select!` while this runs.
     async fn answer_stop(&mut self) {
         if self.terminal.is_some() {
             self.output.settle(self.limit).await;
@@ -335,11 +339,11 @@ impl Pump {
         }
     }
 
-    /// Stop until heph is the foreground again, or skip it when nobody could ever
+    /// Stop until heph is in the foreground again. Skip the stop when nobody could
     /// resume heph: the terminal closed, the parent shell exited, no shell above
-    /// heph shares its session, a wrapper shares its group, or it was told to die.
-    /// The checks also guard the first stop, as a HUP-trapping tool can survive a
-    /// closed terminal and then stop.
+    /// heph shares its session, or a wrapper shares its group. Skip it too when
+    /// heph got a TERM or a HUP. The checks also run before the first stop, because
+    /// a tool that traps HUP can survive a closed terminal and then stop.
     async fn stop_and_resume(&mut self) {
         let Some(terminal) = &self.terminal else {
             return;
@@ -353,19 +357,20 @@ impl Pump {
                 && parent_in_session(unsafe { libc::getppid() })
                 && leads_own_group();
             if !resumable || self.dying.settled().await {
-                // Not going raw, and neither reading a terminal that a stopped
-                // heph may have lost.
+                // Do not go raw, and do not read a terminal that heph may have lost
+                // while it was stopped.
                 if !is_foreground(terminal.fd) {
                     self.input.stdin = None;
                 }
                 return;
             }
             terminal.raw.restore();
-            // `raise`, not `kill(getpid(), …)`: this call returning is the resume,
-            // so there is no SIGCONT listener. On Linux `kill` targets the group
-            // leader, and on a tokio worker it can return before the stop reaches
-            // this thread, which would then go raw on a stopping process. `raise`
-            // targets the calling thread, which stops before it returns.
+            // The return of this call is the resume, so there is no SIGCONT
+            // listener. That needs `raise`, not `kill(getpid(), …)`. On Linux
+            // `kill` targets the group leader. On a tokio worker it can return
+            // before the stop reaches this thread, which would then go raw in a
+            // process that is stopping. `raise` targets the calling thread, which
+            // stops before `raise` returns.
             // SAFETY: no preconditions; SIGSTOP has no handler to run.
             unsafe { libc::raise(libc::SIGSTOP) };
             if is_foreground(terminal.fd) {
@@ -378,8 +383,8 @@ impl Pump {
         self.sync_size();
     }
 
-    /// Copy the caller's size to the PTY; the kernel signals the tool if it
-    /// differs. So a resize reaches the tool once, and after the size has landed.
+    /// Copy the caller's size to the PTY. The kernel signals the tool if the size
+    /// differs, so a resize reaches the tool once, and after the new size is set.
     fn sync_size(&self) {
         let Some(size) = caller_winsize() else {
             return;
@@ -390,11 +395,13 @@ impl Pump {
     }
 }
 
-/// Whether heph's parent is in heph's session. A job-control shell always is, so
-/// without it (`ssh -t host heph run //x`, `tmux new heph …`, heph leading the
-/// session or otherwise orphaned) a stopped heph has nobody to resume it. An
-/// error counts as no, and so does parent 0: `getppid` returns it when the parent
-/// is in another PID namespace (`docker exec -it`, `kubectl exec -it`), and
+/// Whether heph's parent is in heph's session. A job-control shell always is. If
+/// the parent is not, nobody can resume a stopped heph. Examples are
+/// `ssh -t host heph run //x`, `tmux new heph …`, and a heph that leads the
+/// session or is orphaned.
+///
+/// An error counts as no, and so does parent 0. `getppid` returns 0 when the
+/// parent is in another PID namespace (`docker exec -it`, `kubectl exec -it`).
 /// `getsid(0)` would then answer for heph itself, which always matches.
 fn parent_in_session(parent: libc::pid_t) -> bool {
     if parent <= 0 {
@@ -406,9 +413,9 @@ fn parent_in_session(parent: libc::pid_t) -> bool {
     parent_session >= 0 && parent_session == unsafe { libc::getsid(0) }
 }
 
-/// Whether heph is its group's leader, as a shell's job is. Otherwise a wrapper
-/// shares the group (`/bin/sh -c 'heph run //x; echo after'`, `make`) and does
-/// not stop with heph, so the shell never sees a stop and its prompt never comes.
+/// Whether heph is the leader of its group, as a shell's job is. Otherwise a
+/// wrapper shares the group (`/bin/sh -c 'heph run //x; echo after'`, `make`). The
+/// wrapper does not stop with heph, so the shell sees no stop and prints no prompt.
 fn leads_own_group() -> bool {
     // SAFETY: no preconditions.
     let group = unsafe { libc::getpgrp() };
@@ -430,8 +437,8 @@ struct Input {
 
 impl Input {
     /// `true` when a read of the terminal failed because heph is in its
-    /// background (`kill -STOP <heph>`, `bg`). That is no end of stdin: the
-    /// keyboard comes back with `fg`, so the caller goes through the stop path.
+    /// background (`kill -STOP <heph>`, `bg`). That is not the end of stdin: `fg`
+    /// gives the keyboard back. So the caller handles it as a stop.
     async fn step(&mut self) -> bool {
         let Some(stdin) = self.stdin.as_mut() else {
             return std::future::pending().await;
@@ -441,10 +448,11 @@ impl Input {
                 let written = self.writer.write(pending).await;
                 written.map(|n| self.pos += n).map(|()| true)
             } else {
-                // Looked at on every wake, right before the read: a pump that was
-                // not scheduled between the tool's exit and the next line typed
-                // wakes to both at once, and that line is the shell's. Waiting
-                // for `Output::eof` or `finish` would read it first.
+                // Check on every wake, right before the read, whether the tool has
+                // gone. The pump may not be scheduled between the tool's exit and
+                // the next typed line, and then wakes to both at once. That line
+                // belongs to the shell. A pump that waited for `Output::eof` or
+                // `finish` would read it first.
                 let writer = &self.writer;
                 let buf = self.buf.as_mut_slice();
                 let mut buf = ReadBuf::new(buf);
@@ -484,12 +492,12 @@ struct Output {
     pos: usize,
     len: usize,
     flush_owed: bool,
-    /// The slave closed: output is done, the tool may not be.
+    /// The slave closed: output is done, but the tool may still run.
     eof: bool,
-    /// fd 1 failed. Reading goes on and discards until the tool exits, or a
-    /// HUP-trapping tool would block on a full buffer forever.
+    /// fd 1 failed. The pump still reads, and discards, until the tool exits.
+    /// Otherwise a tool that traps HUP would block forever on a full buffer.
     sink_dead: bool,
-    /// What killed fd 1, unless it was the terminal or pipe simply going away.
+    /// The error that fd 1 failed with, unless the terminal or the pipe closed.
     sink_error: Option<io::Error>,
     dropped: u64,
     read: u64,
@@ -500,8 +508,8 @@ impl Output {
         self.pos < self.len || self.flush_owed
     }
 
-    /// One step while the tool runs: a flush waits for as long as the master has
-    /// more, and is immediate once it has none, so a prompt is not held back.
+    /// One step while the tool runs. A flush waits while the master has more to
+    /// read, and happens at once when it has none, so a prompt shows without delay.
     async fn step(&mut self) {
         if self.flush_owed && self.pos >= self.len && !self.eof && self.read_ahead() {
             return;
@@ -519,9 +527,9 @@ impl Output {
         true
     }
 
-    /// One step that flushes as soon as all it holds is written. Bounded paths
-    /// take this: a tool that keeps writing would otherwise put the flush off past
-    /// the end of the bound.
+    /// One step that flushes as soon as all it holds is written. The drain and
+    /// [`Self::settle`] have a limit, so they use this. Otherwise a tool that keeps
+    /// writing would delay the flush past that limit.
     async fn step_flushing(&mut self) {
         if let Some(pending) = self.buf.get(self.pos..self.len).filter(|p| !p.is_empty()) {
             if self.sink_dead {
@@ -577,9 +585,9 @@ impl Output {
     fn lose_sink(&mut self, error: io::Error) {
         self.sink_dead = true;
         self.flush_owed = false;
-        // EIO is a closed terminal and EPIPE a closed pipe. EAGAIN from a
-        // non-blocking fd 1 does lose output nobody chose to lose: that one is
-        // reported.
+        // EIO is a closed terminal and EPIPE a closed pipe. Any other error is
+        // reported, such as EAGAIN from a non-blocking fd 1, because it loses
+        // output that the user expects to see.
         if !matches!(error.raw_os_error(), Some(libc::EIO | libc::EPIPE)) {
             self.sink_error = Some(error);
         }
@@ -592,8 +600,8 @@ impl Output {
         }
     }
 
-    /// Before a stop: what the tool has written reaches the terminal ahead of
-    /// the shell's prompt. Reads until EAGAIN or the byte bound, and neither a
+    /// Runs before a stop, so that what the tool has written reaches the terminal
+    /// before the shell's prompt. Reads until EAGAIN or the byte bound. Neither a
     /// tool that keeps writing nor a stalled fd 1 can delay the stop past `limit`.
     async fn settle(&mut self, limit: Duration) {
         let settled = async {
@@ -632,8 +640,8 @@ mod tests {
     use std::os::fd::AsRawFd as _;
     use tokio::io::{DuplexStream, duplex};
 
-    /// Parent 0 is what a parent in another PID namespace reads as: without the
-    /// guard `getsid(0)` is heph's own session, and heph would stop itself with
+    /// `getppid` returns 0 for a parent in another PID namespace. Without the
+    /// guard, `getsid(0)` is heph's own session, and heph would stop itself with
     /// nobody to resume it.
     #[test]
     fn parent_in_another_pid_namespace_is_not_in_session() {
@@ -703,16 +711,16 @@ mod tests {
             PtySession::start_with(options(sink, LONG_LIMIT)).expect("start the session");
         let mut slave = nonblocking(ends.slave);
 
-        // Nothing reads the sink, so the pump can write 1 KiB of it. The rest
-        // must back up into the tool rather than into the pump's memory.
+        // Nothing reads the sink, so the pump can write only 1 KiB to it. The rest
+        // must block the tool, and not collect in the pump's memory.
         let total = write_until_full(&mut slave).await;
         assert!(
             total <= STALL_BOUND,
             "a stalled sink took {total} bytes: the pump is buffering"
         );
 
-        // Released: not one of them was lost or reordered. Read before the slave
-        // closes, since macOS discards what is unread when it does.
+        // Once the sink is read, no byte is lost or reordered. Read before the
+        // slave closes, because macOS discards what is unread at the close.
         let mut out = vec![0; total];
         timeout(Duration::from_secs(30), released.read_exact(&mut out))
             .await
@@ -736,8 +744,8 @@ mod tests {
         out.read_exact(&mut got).await.expect("read the sink");
         assert_eq!(&got, b"last words");
 
-        // The tool closes its stdio and carries on. That is output done, and only
-        // that: the session must still answer the tool.
+        // The tool closes its stdio and continues. Only its output is done: the
+        // session must still answer the tool.
         drop(slave);
         sleep(Duration::from_millis(100)).await;
         assert!(!session.task.is_finished(), "EOF ended the session");
@@ -747,16 +755,18 @@ mod tests {
             .expect("the stop is answered after EOF")
             .expect("the pump is still there");
 
-        // The tool exits: nothing is left to drain, so no waiting for the limit.
+        // The tool exits. Nothing is left to drain, so `finish` does not wait for
+        // the limit.
         let started = Instant::now();
         session.finish().await;
         assert!(started.elapsed() < LONG_LIMIT / 2);
     }
 
-    /// A non-zero exit and a failure to spawn both reach `finish` the same way,
-    /// and neither may wait out the limit: the slave closed, so EOF is immediate.
-    /// That the terminal comes back is `default_run_restores_the_terminal`'s: a
-    /// restore needs the foreground of a controlling terminal, and this has none.
+    /// A non-zero exit and a failure to spawn both reach `finish` the same way.
+    /// Neither may wait for the limit: the slave closed, so EOF is immediate.
+    /// `default_run_restores_the_terminal` tests that the terminal is restored. A
+    /// restore needs the foreground of a controlling terminal, and this test has
+    /// none.
     #[tokio::test]
     async fn pty_run_error_before_spawn_ends_pump() {
         let (terminal, terminal_slave) = open_pty().expect("a terminal to take over");
@@ -784,8 +794,8 @@ mod tests {
         drop(terminal);
     }
 
-    /// A line-buffered fd 1 in miniature: what it was written shows only once
-    /// flushed, which is how `tokio::io::stdout` treats a line with no newline yet.
+    /// A small model of a line-buffered fd 1: written bytes show only after a flush.
+    /// `tokio::io::stdout` treats a line with no newline yet in the same way.
     struct FlushedSink {
         unflushed: Vec<u8>,
         shown: std::sync::Arc<std::sync::Mutex<Vec<u8>>>,
@@ -848,9 +858,9 @@ mod tests {
         (Box::new(sink), shown, flushes)
     }
 
-    /// A flush is a trip to the blocking pool, so a tool that keeps writing must not
-    /// pay for one per chunk. The sink's delay gives the tool the time to keep the
-    /// master's queue from running dry, which is what a flush waits on.
+    /// A flush costs a call to the blocking pool, so a tool that keeps writing must
+    /// not cause one per chunk. A flush waits until the master's queue is empty. The
+    /// sink's delay gives the tool the time to keep that queue filled.
     #[tokio::test]
     async fn a_burst_flushes_far_less_than_once_per_chunk() {
         const CHUNKS: usize = 256;
@@ -892,8 +902,8 @@ mod tests {
         session.finish().await;
     }
 
-    /// A prompt has no newline and nothing follows it. With the master idle, the
-    /// flush has to come by itself, with the slave still open and the run going.
+    /// A prompt has no newline and nothing follows it. When the master is idle, the
+    /// pump must flush by itself, while the slave is open and the run continues.
     #[tokio::test]
     async fn an_idle_master_flushes_at_once() {
         let (sink, shown) = flushed_sink();
@@ -917,8 +927,8 @@ mod tests {
         session.finish().await;
     }
 
-    /// A drain cut at the limit, the slave still open: what it read has reached
-    /// fd 1 by the time the session ends, ahead of the terminal coming back.
+    /// The limit cuts a drain while the slave is still open. What the drain read
+    /// must reach fd 1 before the terminal is restored and the session ends.
     #[tokio::test]
     async fn a_cut_drain_leaves_nothing_unflushed() {
         let (sink, shown) = flushed_sink();
@@ -936,9 +946,8 @@ mod tests {
         drop(slave);
     }
 
-    /// A tool that never pauses must neither put off a stop nor the flush ahead of
-    /// it: the settle reads a bounded amount, then flushes, whatever is still
-    /// arriving.
+    /// A tool that never pauses must delay neither a stop nor the flush before it.
+    /// `settle` reads a bounded amount and then flushes, even if more arrives.
     #[tokio::test]
     async fn a_stop_flushes_under_a_tool_that_keeps_writing() {
         let (_terminal, terminal_slave) = open_pty().expect("a terminal to take over");
@@ -967,7 +976,8 @@ mod tests {
                 }
             }
         });
-        // Or the stop can be answered with nothing yet written to flush.
+        // Without this wait, the stop can be answered before there is anything to
+        // flush.
         wrote.await.expect("the writer wrote");
         ends.stops.send(()).expect("send the stop");
         timeout(Duration::from_secs(30), ends.continues.recv())
@@ -979,7 +989,8 @@ mod tests {
             "the stop did not flush"
         );
         writing.store(false, std::sync::atomic::Ordering::Relaxed);
-        // Blocking would keep the pump from the read the writer is waiting on.
+        // A blocking join here would stop the pump, and the writer waits for the
+        // pump to read.
         tokio::task::spawn_blocking(move || writer.join().expect("the writer ends"))
             .await
             .expect("join the writer");
@@ -998,9 +1009,9 @@ mod tests {
         drop(ends);
     }
 
-    /// With no resuming it, a stop must not happen: this test binary would stop
-    /// and the run would hang. A pty slave that is nobody's controlling terminal
-    /// answers `tcgetpgrp` with an error, exactly as a closed terminal does.
+    /// heph must not stop when nobody can resume it. Otherwise this test binary
+    /// would stop and the run would hang. `tcgetpgrp` fails on a PTY slave that is
+    /// nobody's controlling terminal, exactly as it does on a closed terminal.
     #[tokio::test]
     async fn a_stop_nobody_could_resume_only_continues_the_tool() {
         let (_terminal, terminal_slave) = open_pty().expect("a terminal to take over");
@@ -1094,16 +1105,16 @@ mod tests {
         session.finish().await;
     }
 
-    /// A line typed once the tool has gone is the shell's, even when the pump
-    /// was not scheduled in between and wakes to both at once. The test never
-    /// yields between the two, so on this one-thread runtime that is always so.
+    /// A line typed after the tool has gone belongs to the shell. That holds even
+    /// when the pump was not scheduled in between and wakes to both at once. This
+    /// one-thread test never yields between the two, so it always hits that case.
     #[tokio::test]
     async fn a_line_typed_after_the_tool_has_gone_is_not_read() {
         let (sink, mut out) = duplex(64 * 1024);
         let (mut keyboard, stdin) = std::os::unix::net::UnixStream::pair().expect("socketpair");
         stdin.set_nonblocking(true).expect("nonblocking");
-        // The shell's descriptor of the same keyboard: what the pump leaves
-        // unread is there for it.
+        // The shell's descriptor of the same keyboard. It can read what the pump
+        // leaves unread.
         let mut shell = stdin.try_clone().expect("dup");
         let (session, ends) = PtySession::start_with(Options {
             stdin: Some(Box::new(
@@ -1122,7 +1133,8 @@ mod tests {
             .expect("the input arrives")
             .expect("read the slave");
         assert_eq!(&got, b"hi\n");
-        // Idle: the echo is out, so its next wake is for what follows.
+        // Once the echo is out, the pump is idle, so its next wake is for what
+        // follows.
         let mut echo = [0; 4];
         timeout(Duration::from_secs(30), out.read_exact(&mut echo))
             .await
@@ -1133,7 +1145,7 @@ mod tests {
 
         drop(tool);
         keyboard.write_all(b"ls\n").expect("type");
-        // Long enough for the pump to have taken it, were it going to.
+        // Long enough for a faulty pump to take the line.
         sleep(Duration::from_millis(100)).await;
         let mut left = [0; 8];
         let n = io::Read::read(&mut shell, &mut left).expect("the line is still there");

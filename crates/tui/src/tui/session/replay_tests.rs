@@ -1,7 +1,6 @@
 //! The log sink's numbered lines, through a real recorder and the file it
 //! writes: numbering across threads at the terminal's filter, `Log` records
-//! past the cap up to the ceiling, and the replay a closed full screen prints
-//! (I3).
+//! past the cap up to the ceiling, and the replay a closed full screen prints.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -204,16 +203,17 @@ fn log_records_outlive_the_cap_up_to_the_ceiling() {
     slot.finish(Some(0));
 }
 
-/// Feed-level `replay_by_sequence_prints_each_line_once` (I3): the lines a
-/// closed full screen kept off the terminal, read back from disk, are exactly
-/// `(last printed, through]`: none before, none twice, in order, and a line
-/// sent just before the replay — still in the recorder's 250 ms batch — is
-/// in it, because the replay flushes first. Then several threads emitting
-/// while a printer opens and closes screens at varied points around the
-/// batch: the terminal shows every line once, numbered 1..=N in order.
+/// The lines a closed full screen kept off the terminal, read back from disk,
+/// are exactly `(last printed, through]`: none before, none twice, in order. A
+/// line sent just before the replay is still in the recorder's 250 ms batch,
+/// and is in the replay because the replay flushes first.
 ///
-/// Its screen clause (the dashboard's alternate screen, scrollback restored)
-/// is asserted by unit 5's `logs_while_dashboard_open_flush_in_order`.
+/// Then several threads emit while a printer opens and closes screens at varied
+/// points around the batch: the terminal shows every line once, numbered 1..=N
+/// in order.
+///
+/// `logs_while_dashboard_open_flush_in_order` in `crates/bin-e2e` covers the
+/// screen itself: the dashboard's alternate screen and the restored scrollback.
 #[test]
 fn replay_by_sequence_prints_each_line_once() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -356,10 +356,10 @@ fn concurrent_screens(
     assert_eq!(out, on_disk, "the terminal shows what the file numbers");
 }
 
-/// A recorder that stopped (here a panic in it, as a bug would) fails the
-/// replay's flush at once rather than being waited on: the replay prints the
-/// lines that reached the disk before it stopped and one WARN with the count
-/// of those that did not.
+/// When the recorder has stopped (here on a panic, as a bug would cause), the
+/// replay's flush fails at once instead of waiting. The replay prints the lines
+/// that reached the disk before the stop, and one WARN with the count of those
+/// that did not.
 #[test]
 fn replay_after_the_recorder_stopped() {
     let root = tempfile::tempdir().expect("tempdir");

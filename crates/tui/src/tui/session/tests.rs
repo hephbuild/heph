@@ -186,7 +186,7 @@ fn recorder_round_trip_matches_live_view() {
     );
 }
 
-/// I6: the root, the session directory and every file are user-only.
+/// Only the user can access the root, the session directory and every file.
 #[test]
 fn files_are_user_only() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -203,7 +203,8 @@ fn files_are_user_only() {
 }
 
 /// A lock that cannot be taken (NFS `ENOLCK`) fails the open, says which step
-/// failed, and leaves no session directory behind — every run, not a leak each.
+/// failed, and leaves no session directory behind. Otherwise every run would
+/// leak one.
 #[test]
 fn failed_lock_leaves_no_directory() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -244,9 +245,9 @@ fn newer_status_is_unreadable_not_missing() {
     assert!(listed[0].status_unreadable);
 }
 
-/// A read-only `HOME`: the root cannot be created. The open fails naming the
-/// directory, and nothing is written. Root ignores the mode bits, so this
-/// says nothing there.
+/// With a read-only `HOME` the root cannot be created. The open fails and names
+/// the directory, and nothing is written. The root user ignores the mode bits,
+/// so the test is skipped there.
 #[test]
 fn unwritable_root_fails_cleanly() {
     // SAFETY: geteuid has no preconditions.
@@ -265,8 +266,8 @@ fn unwritable_root_fails_cleanly() {
     assert!(!sessions.exists());
 }
 
-/// I2: the lock is held while the session lives, released by `finish`, and
-/// its fd (like the events fd) is close-on-exec, so no child keeps it alive.
+/// The lock is held while the session lives, and `finish` releases it. Its fd,
+/// like the events fd, is close-on-exec, so no child keeps the lock held.
 #[test]
 fn lock_released_on_exit_and_not_inherited() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -291,8 +292,8 @@ fn lock_released_on_exit_and_not_inherited() {
     let session = Session::open(&SessionRoot::new(root.path()), start()).expect("open");
     let lock_path = session.dir().join(files::LOCK);
     assert!(lockfile::is_held(&lock_path).expect("probe"));
-    // A child spawned now does not inherit it: the lock frees on finish even
-    // while the child lives.
+    // A child does not inherit the lock: `finish` frees it even while the child
+    // lives.
     let mut child = std::process::Command::new("sleep")
         .arg("5")
         .spawn()
@@ -368,11 +369,10 @@ impl Captured {
     /// can land in it.
     ///
     /// The recorder thread logs through its own clone of the test's
-    /// dispatcher, and sets the stopped latch *before* its `warn!` (A9): a
-    /// test that sees `is_stopped()` can read the log before the warning is
-    /// in it. The clone is dropped only when the thread exits, so the
-    /// subscriber (and the writer it holds) outliving the test's own
-    /// `with_default` is exactly "the recorder may still log".
+    /// dispatcher, and sets the stopped latch *before* its `warn!`. So a test
+    /// that sees `is_stopped()` can read the log before the warning is in it.
+    /// The thread drops its clone only when it exits. While the writer has
+    /// another owner, the recorder may still log.
     #[track_caller]
     pub(super) fn settled_log(&self) -> String {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
@@ -395,8 +395,8 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Captured {
     }
 }
 
-/// I1/A9: a full disk stops the recording with exactly one warning, the
-/// senders keep going without error, and finish still releases the lock.
+/// A full disk stops the recording with exactly one warning. The senders
+/// continue without error, and `finish` still releases the lock.
 #[test]
 fn enospc_warns_once() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -429,9 +429,9 @@ fn enospc_warns_once() {
     assert!(!lockfile::is_held(&dir.path().join(files::LOCK)).expect("probe"));
 }
 
-/// A send after `finish` (a log line on the way out: `--pprof-cpu`'s, the
-/// telemetry's) is dropped silently. `End` is counted like any other message,
-/// so the pending count cannot underflow into a false "fell behind" stop.
+/// A send after `finish` is dropped silently. `--pprof-cpu` and the telemetry
+/// log that late. `End` is counted like any other message, so the pending count
+/// cannot underflow into a false "fell behind" stop.
 #[test]
 fn send_after_finish_is_dropped_silently() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -458,8 +458,8 @@ fn send_after_finish_is_dropped_silently() {
     assert_eq!(log.matches("WARN").count(), 0, "{log}");
 }
 
-/// I1/A8: a write that never returns blocks neither the sender nor the
-/// finisher past its timeout.
+/// A write that never returns does not block the sender, and blocks `finish`
+/// only up to its timeout.
 #[test]
 fn recorder_blocked_write_does_not_block_app() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -492,7 +492,7 @@ fn recorder_blocked_write_does_not_block_app() {
     cv.notify_all();
 }
 
-/// I1: a recorder that panics costs the recording, not the run.
+/// A recorder that panics loses the recording. The run continues.
 #[test]
 fn recorder_panic_does_not_fail_app() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -514,7 +514,7 @@ fn recorder_panic_does_not_fail_app() {
     assert!(!lockfile::is_held(&dir.path().join(files::LOCK)).expect("probe"));
 }
 
-/// A10: past the cap, one `Truncated` and nothing else but `End`.
+/// Past the cap, the log gets one `Truncated` and then only `End`.
 #[test]
 fn events_cap_truncates() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -557,10 +557,10 @@ fn events_cap_truncates() {
     );
 }
 
-/// Past the cap, the view records a truncated session still needs at its end
-/// are written: the failure report, a label change, every approval prompt
-/// (its notices' sources, its clear, the standing decision) and `Finished`, and
-/// log lines (a replay reads them). A build event is not.
+/// Past the cap, the records that a replay needs at the end are still written:
+/// the failure report, a label change, every approval prompt, `Finished` and
+/// log lines. A prompt includes the sources of its notices, its clear and the
+/// standing decision. A build event is not written.
 #[test]
 fn events_cap_keeps_the_ending_view_records() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -624,10 +624,10 @@ fn events_cap_keeps_the_ending_view_records() {
     assert_eq!(kinds, want);
 }
 
-/// `status.json` stays bounded however many targets wait: 50k lock waits and
-/// 50k admission waits through a real recorder, read back from the file it
-/// wrote — while live and after `End` — have every list cut to
-/// `STATUS_LIST_CAP` and every total and count in full.
+/// `status.json` stays bounded however many targets wait. A real recorder gets
+/// 50k lock waits and 50k admission waits, and the test reads back the file it
+/// wrote, while live and after `End`. Every list is cut to `STATUS_LIST_CAP`,
+/// and every total and count is in full.
 #[test]
 fn status_json_is_capped_through_the_recorder() {
     const N: u64 = 50_000;
@@ -696,8 +696,8 @@ fn status_json_is_capped_through_the_recorder() {
         }
         assert!(!s.totals.failed.truncated, "{when}");
         assert_eq!(s.counts.in_flight, 2 * N, "{when}");
-        // Every running target waits: the count says so though the lists
-        // were cut.
+        // Every running target waits. The count is right although the lists
+        // are cut.
         assert_eq!(s.counts.running_unblocked, Some(0), "{when}");
         assert_eq!(s.lock_waits[0].addr, "//l:t00000", "{when}");
         assert_eq!(s.lock_waits[0].holder_pid, Some(4242), "{when}");
@@ -726,7 +726,7 @@ fn status_json_is_capped_through_the_recorder() {
     check("after End", size, &last);
 }
 
-/// A12: a taken id is skipped for a fresh draw.
+/// When an id is taken, the session draws a new one.
 #[test]
 fn id_collision_retries() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -787,7 +787,7 @@ impl App for EmitApp {
     }
 }
 
-/// Run an app on the line backend against `slot`; whether it ran.
+/// Run an app on the line backend against `slot`. Returns whether it ran.
 async fn run_in(slot: &Arc<SessionSlot>, records: bool) -> bool {
     let ran = Arc::new(AtomicBool::new(false));
     let (shutdown, _rx) = hcore::shutdown::ShutdownTrigger::new();
@@ -842,7 +842,7 @@ async fn run_app_records_through_the_slot() {
     );
 }
 
-/// A3: a viewer's app records nothing.
+/// A viewer's app records nothing.
 #[tokio::test]
 async fn viewer_does_not_record_itself() {
     let home = tempfile::tempdir().expect("tempdir");
@@ -867,13 +867,17 @@ fn killed_private_session(private: &Path) -> std::path::PathBuf {
     dir
 }
 
-/// `HEPH_NO_SESSION=1` (injected through `from_env`: never `set_var` in a
-/// shared test binary) records into a private directory, outside the
-/// sessions root the session list reads, so it is not listed, even beside a
-/// public session that is; a public start leaves it alone while it is live,
-/// and it is removed when the session finishes. After a `kill -9` (its
-/// directory left with the lock free), the next start sweeps it, whether
-/// that run records publicly or privately.
+/// `HEPH_NO_SESSION=1` records into a private directory, outside the sessions
+/// root that the session list reads. So it is not listed, even beside a public
+/// session that is.
+///
+/// A public start leaves the directory alone while its session is live, and the
+/// directory is removed when that session finishes. A `kill -9` leaves the
+/// directory with the lock free. The next start then removes it, whether that
+/// run records publicly or privately.
+///
+/// The variable is injected through `from_env`: `set_var` would reach the other
+/// tests of this binary.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn no_session_private_dir() {
     let home = tempfile::tempdir().expect("tempdir");
@@ -915,7 +919,7 @@ async fn no_session_private_dir() {
     }
 }
 
-/// A4: no `HOME` means no session, and the build still runs.
+/// Without `HOME` there is no session, and the build still runs.
 #[tokio::test]
 async fn home_unset_runs_without_session() {
     let slot = Arc::new(SessionSlot::new());
@@ -939,7 +943,7 @@ async fn home_unset_runs_without_session() {
 
 /// The file source follows a live session from its directory: the records so
 /// far, `CaughtUp`, each new record, then `Ended` with the exit code once the
-/// owner writes `End` — and `list` reads the lock, meta and status only.
+/// owner writes `End`. `list` reads only the lock, meta and status.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn file_source_follows_until_end() {
     use futures::StreamExt as _;
@@ -986,7 +990,7 @@ async fn file_source_follows_until_end() {
 }
 
 /// Read a follow stream up to its `CaughtUp`, counting the records before it.
-/// An `Ended` first fails the test: the cases below need the follower to be
+/// An `Ended` before it fails the test: the cases below need the follower to be
 /// past its first read before the owner acts.
 async fn until_caught_up(
     stream: &mut futures::stream::BoxStream<'static, anyhow::Result<SessionItem>>,
@@ -1005,9 +1009,9 @@ async fn until_caught_up(
     }
 }
 
-/// `End` written while the follower is already polling the tail (not found
-/// in its first read): every record after `CaughtUp` arrives, then `Ended`
-/// with the exit code, not lost.
+/// The owner writes `End` while the follower already polls the tail, so its
+/// first read does not find it. Every record after `CaughtUp` arrives, then
+/// `Ended` with the exit code. The session does not read as lost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn follow_sees_an_end_written_mid_follow() {
     use futures::StreamExt as _;
@@ -1025,7 +1029,7 @@ async fn follow_sees_an_end_written_mid_follow() {
     let mut stream = source.subscribe(session.id()).await.expect("subscribe");
     assert_eq!(until_caught_up(&mut stream).await, 1);
 
-    // The follower is in its tail loop now; the rest of the run happens.
+    // The follower is in its tail loop. Record the rest of the run.
     let rest = evs.len();
     for ev in evs {
         tap.event(ev);
@@ -1049,9 +1053,9 @@ async fn follow_sees_an_end_written_mid_follow() {
     assert_eq!(records, rest + 1, "the remaining events plus `End`");
 }
 
-/// The owner's lock freed without an `End` while the follower polls (a
-/// `SIGKILL`ed heph): the follower keeps waiting while the lock is held, and
-/// reads the release as lost, with no exit code.
+/// A `SIGKILL`ed heph frees its lock without an `End` while the follower polls.
+/// The follower waits while the lock is held, and reads the release as lost,
+/// with no exit code.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn follow_reads_a_lock_freed_without_end_as_lost() {
     use futures::StreamExt as _;
@@ -1101,9 +1105,9 @@ async fn follow_reads_a_lock_freed_without_end_as_lost() {
     );
 }
 
-/// A live session whose owner never said it answers in-flight requests (an
-/// older heph, no `inflight` capability) is refused by name, and the viewer
-/// writes no request file into it: nobody would ever answer one.
+/// An older heph does not declare the `inflight` capability, so it does not
+/// answer in-flight requests. Its live session is refused by name, and the
+/// viewer writes no request file into it, because nothing would answer one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn inflight_is_refused_without_the_capability() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -1142,9 +1146,9 @@ fn lock_wait(addr: &str, pid: u32) -> BuildEvent {
     }
 }
 
-/// The backend's receiver resolves a holder pid before it folds the event that
-/// first carries it, so the view names the session on that very event while
-/// reading only the cache; the second event with the pid is not resolved again.
+/// The backend's receiver resolves a holder pid before it folds the first event
+/// that carries it. So the view names the session on that same event, and reads
+/// only the cache. The second event with the pid is not resolved again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn receiver_resolves_the_holder_before_the_fold() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -1235,9 +1239,9 @@ async fn until_named(names: &HolderNames, pid: u32) {
     panic!("pid {pid} was never named");
 }
 
-/// A `recv` dropped while its event's holder resolves (a `select!` arm losing)
-/// loses nothing and reorders nothing: the event is parked, and once its scan
-/// has answered the teardown drain folds it first, named, exactly once.
+/// A `select!` can drop a `recv` while the holder of its event resolves. That
+/// loses no event and changes no order: the event is parked. Once its scan has
+/// answered, the teardown drain folds it first, named, exactly once.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn receiver_keeps_a_parked_event_across_a_dropped_recv() {
     use futures::FutureExt as _;
@@ -1274,9 +1278,9 @@ async fn receiver_keeps_a_parked_event_across_a_dropped_recv() {
     assert_eq!(lookup.calls(), 1, "scanned once");
 }
 
-/// A scan that hangs (a hung `~/.heph`) holds the event for the bounded wait
-/// only: it is folded showing the pid, the pid is not rescanned on the next
-/// event, and the answer that comes later still names it.
+/// A scan that hangs (a hung `~/.heph`) holds the event only for the bounded
+/// wait. The event is then folded and shows the pid. The next event does not
+/// scan the pid again, and the late answer still names it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn receiver_folds_after_a_slow_scan_with_the_pid() {
     let lookup = GatedLookup::new(false);
@@ -1316,7 +1320,7 @@ async fn receiver_folds_after_a_slow_scan_with_the_pid() {
     assert_eq!(lookup.calls(), 1);
 }
 
-/// A pid with no session is cached as such: the next event is not rescanned.
+/// A pid with no session is cached as such: the next event does not scan again.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn receiver_caches_a_negative_answer() {
     let lookup = GatedLookup::new(true);
@@ -1390,9 +1394,9 @@ async fn record_only_takes_the_parked_event_first() {
     assert_eq!(addrs, ["//a:parked", "//a:next"]);
 }
 
-/// An `Output` record is cut to 1 MiB with a marker, so the failure report
-/// written past the event log's cap keeps that overshoot bounded. The cut
-/// falls on a character boundary.
+/// An `Output` record is cut to 1 MiB with a marker. The failure report is
+/// written past the cap of the event log, so this bounds how far the log goes
+/// over it. The cut falls on a character boundary.
 #[test]
 fn output_records_are_capped() {
     let short = "failed: //a:bad\n";

@@ -1,10 +1,8 @@
 //! Client-side terminal input reader.
 //!
-//! Lives in the CLI/TUI side rather than in a driver: drivers receive a
-//! generic `AsyncRead` over the wrapper, and the client is responsible for
-//! sourcing those bytes from wherever the user is typing. This keeps the
-//! transport-stdio<->driver-stdio boundary intact for a future where the
-//! driver runs in a separate process or on a different host.
+//! It is on the CLI/TUI side, not in a driver. A driver receives a generic
+//! `AsyncRead`, and the client gets the bytes from wherever the user types. So a
+//! driver does not depend on running in the process that owns the terminal.
 //!
 //! We cannot use `tokio::io::stdin()`: per tokio's docs, it spawns a global
 //! blocking thread parked on `read(0, …)` that cannot be cancelled, so
@@ -16,29 +14,28 @@
 //!
 //! `O_NONBLOCK` is a property of the *open file description*, not of the file
 //! descriptor. A terminal is opened once and dup'd onto fds 0, 1 and 2, so all
-//! three normally share one description — and setting `O_NONBLOCK` on fd 0 sets
+//! three normally share one description. Setting `O_NONBLOCK` on fd 0 then sets
 //! it on **stdout and stderr too**.
 //!
-//! That is not academic. It is what made `heph run --shell` lose output: with
-//! stdout non-blocking, a write that filled the terminal's output queue
-//! returned `EAGAIN` instead of blocking, and the target's output was dropped
-//! on the floor — silently, and only once a command printed enough to fill the
-//! queue, which is why it read as a flaky test rather than as a bug.
+//! With stdout non-blocking, `heph run --shell` loses output. A write that fills
+//! the terminal's output queue returns `EAGAIN` instead of blocking, and the
+//! target's output is dropped silently. It happens only once a command prints
+//! enough to fill the queue, so it looks like a flaky test.
 //!
 //! So when the fd is a terminal we open its device a second time and set
-//! `O_NONBLOCK` on *that* description, leaving the one stdout writes through
-//! untouched. Reads are equivalent: both descriptions refer to the same
-//! terminal, and the input queue is a property of the device.
+//! `O_NONBLOCK` on *that* description. The one stdout writes through is not
+//! touched. Reads are equivalent: both descriptions refer to the same terminal,
+//! and the input queue is a property of the device.
 //!
 //! A non-terminal fd 0 (a pipe, a file) cannot be sharing a description with
-//! stdout, so there is nothing to protect and the fd is switched in place, with
-//! its original flags restored on drop.
+//! stdout, so there is nothing to protect. The fd is switched in place, and its
+//! original flags are restored on drop.
 //!
-//! Still only one at a time. A private description stops this stomping on other
-//! *fds*, not on the terminal's single input queue: two live readers both
-//! consume from it and a keystroke lands in whichever the kernel picks. The
-//! engine is what guarantees one — at most one target per run gets the terminal
-//! (see `Engine::result`'s handling of `ResultOptions::interactive`).
+//! Only one reader may live at a time. A private description protects the other
+//! *fds*, not the terminal's single input queue: two live readers both consume
+//! from it, and the kernel picks which one gets a keystroke. The engine
+//! guarantees one reader: at most one target per run gets the terminal (see
+//! `Engine::result`'s handling of `ResultOptions::interactive`).
 
 use std::io;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -51,7 +48,7 @@ use tokio::io::{AsyncRead, Interest, ReadBuf};
 /// Where a [`TtyReader`]'s bytes come from, and what cleanup it owes.
 enum Source {
     /// A private second open of the same terminal. Closing it is the whole
-    /// cleanup — the caller's fds never saw a flag change.
+    /// cleanup, because the flags of the caller's fds never change.
     Owned(OwnedFd),
     /// The caller's own fd, switched to non-blocking in place because it is not
     /// a terminal. `original_flags` goes back on drop.
@@ -84,16 +81,16 @@ impl TtyReader {
 
     /// Read the terminal (or pipe) behind `fd`.
     ///
-    /// Takes the descriptor rather than reaching for `stdin()` so the
-    /// non-blocking policy above is testable against a pty pair, which is the
-    /// only shape in which the bug it exists for can be observed.
+    /// Takes the descriptor instead of calling `stdin()`, so a test can pass one
+    /// side of a pty pair. Only with a terminal can a test see that the caller's
+    /// fd stays blocking.
     ///
     /// # Safety
     ///
-    /// When `fd` is not a terminal it is registered with the reactor as is, so
-    /// it must stay open — and must not be closed and reused, or `dup2`'d over —
-    /// for the reader's whole lifetime. The reactor deregisters *that number*
-    /// on drop, and would otherwise deregister whatever fd took its place.
+    /// When `fd` is not a terminal it is registered with the reactor as is. So
+    /// it must stay open for the reader's whole lifetime, and must not be closed
+    /// and reused, or `dup2`'d over. The reactor deregisters *that number* on
+    /// drop, and would otherwise deregister whatever fd took its place.
     unsafe fn from_fd(fd: RawFd) -> io::Result<Self> {
         let source = match reopen_terminal(fd) {
             Some(owned) => Source::Owned(owned),
@@ -124,7 +121,7 @@ fn restore_flags_of(source: &Source) -> impl Fn() + use<> {
     };
     move || {
         if let Some((fd, flags)) = borrowed {
-            // SAFETY: the fd is the caller's and still valid — we never owned
+            // SAFETY: the fd is the caller's and still valid. We never owned
             // it, and only put back the flags it arrived with.
             unsafe { libc::fcntl(fd, libc::F_SETFL, flags) };
         }
@@ -147,10 +144,9 @@ fn set_nonblocking(fd: RawFd) -> io::Result<libc::c_int> {
 
 /// Open a second, private description of the terminal `fd` refers to, already
 /// non-blocking. `None` when `fd` is not a terminal, or when the terminal
-/// cannot be reopened — both leave the caller to switch `fd` itself.
+/// cannot be reopened. The caller then switches `fd` itself.
 ///
-/// `O_NOCTTY` because acquiring a controlling terminal is emphatically not what
-/// this open is for.
+/// `O_NOCTTY` because this open must not acquire a controlling terminal.
 fn reopen_terminal(fd: RawFd) -> Option<OwnedFd> {
     // SAFETY: isatty only inspects the fd.
     if unsafe { libc::isatty(fd) } != 1 {
@@ -174,9 +170,9 @@ fn reopen_terminal(fd: RawFd) -> Option<OwnedFd> {
     }
     // SAFETY: `open` handed us ownership of this fd.
     let owned = unsafe { OwnedFd::from_raw_fd(opened) };
-    // The name is resolved, then opened — two steps, so what came back is only
-    // *probably* the same terminal. Compare the device identity and fall back
-    // rather than read someone else's keystrokes.
+    // Resolving the name and opening it are two steps, so the result is only
+    // *probably* the same terminal. Compare the device identity, and fall back
+    // when it differs, so as not to read the keystrokes of another terminal.
     same_char_device(fd, owned.as_raw_fd()).then_some(owned)
 }
 
@@ -275,14 +271,12 @@ mod tests {
         (master, slave)
     }
 
-    /// The regression, stated as the property that was violated: reading a
-    /// terminal must not turn the caller's descriptor non-blocking.
+    /// Reading a terminal must not turn the caller's descriptor non-blocking.
     ///
-    /// Stdin, stdout and stderr share one open file description whenever the
-    /// terminal was opened once and dup'd — the ordinary case — and
-    /// `O_NONBLOCK` lives on the description. Setting it here therefore made
+    /// Stdin, stdout and stderr normally share one open file description, and
+    /// `O_NONBLOCK` is a property of the description. Setting it here would make
     /// *writes to stdout* fail with `EAGAIN` once the terminal's output queue
-    /// filled, and `heph run --shell` dropped that output on the floor.
+    /// is full, and `heph run --shell` would lose that output.
     #[tokio::test]
     async fn reading_a_terminal_leaves_the_callers_fd_blocking() {
         let (_master, slave) = open_pty();
@@ -303,8 +297,8 @@ mod tests {
         assert_eq!(before, flags(fd), "the caller's fd was left modified");
     }
 
-    /// …and it still reads what is typed. The point of the reopen is that it is
-    /// the *same* terminal, so bytes written to the master arrive.
+    /// The reopened descriptor is the *same* terminal, so bytes written to the
+    /// master arrive.
     #[tokio::test]
     async fn a_terminal_reader_still_receives_input() {
         let (master, slave) = open_pty();
@@ -322,7 +316,7 @@ mod tests {
     }
 
     /// A non-terminal stdin cannot be sharing a description with stdout, so it
-    /// takes the in-place path — and gets its flags back on drop.
+    /// takes the in-place path and gets its flags back on drop.
     #[tokio::test]
     async fn a_pipe_is_switched_in_place_and_restored() {
         let mut fds = [0 as libc::c_int; 2];

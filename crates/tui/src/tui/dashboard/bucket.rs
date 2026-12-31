@@ -1,5 +1,6 @@
-//! One row state's targets in the order they entered it, with the n-th row
-//! and a row's position each a `log n` walk, so a frame costs what it shows.
+//! The targets of one row state, in the order they entered it. Finding the
+//! n-th row, or the position of a row, is a `log n` walk. So the cost of a
+//! frame depends on the rows it shows, not on the size of the build.
 
 use super::intern::Id;
 
@@ -113,9 +114,9 @@ impl Counts {
 
 /// The targets of one row state, oldest arrival first.
 ///
-/// A target that leaves its state leaves a vacant slot behind; once vacant
-/// slots outnumber live ones the bucket compacts, and the caller re-reads
-/// [`Bucket::slots`] to update the slots its records keep.
+/// A target that leaves its state leaves a vacant slot behind. Once vacant
+/// slots outnumber live ones, the bucket compacts. The caller then reads
+/// [`Bucket::slots`] again to update the slots that its records keep.
 #[derive(Debug, Default)]
 pub struct Bucket {
     slots: Vec<Id>,
@@ -174,14 +175,14 @@ impl Bucket {
         let counts = self.counts(matched_only);
         let before = counts.prefix(slot as usize) as usize;
         if rev {
-            // The entries after it: all, less those before, less itself.
+            // The entries after it: all, minus those before, minus itself.
             (counts.total as usize).saturating_sub(before + 1)
         } else {
             before
         }
     }
 
-    /// The live targets in arrival order, every scope.
+    /// The live targets in arrival order, matched or not.
     pub fn ids(&self) -> impl DoubleEndedIterator<Item = Id> + '_ {
         self.slots.iter().copied().filter(|&id| id != VACANT)
     }
@@ -191,8 +192,9 @@ impl Bucket {
         &self.slots
     }
 
-    /// Drop the vacant slots once they outnumber the live ones. `true` when
-    /// it did: every live target's slot moved.
+    /// Drop the vacant slots once they outnumber the live ones. A bucket with
+    /// fewer than 64 slots is left alone. `true` means that it compacted, so
+    /// the slots of the live targets changed.
     pub fn compact_if_sparse(&mut self, is_matched: impl Fn(Id) -> bool) -> bool {
         let live = self.all.total as usize;
         if self.slots.len() < 64 || live * 2 >= self.slots.len() {

@@ -13,20 +13,21 @@
 //! - [`cleanup`]: removing ended sessions, at session start only.
 //! - [`run_logs`]: finding a running target's live log through the sessions
 //!   that recorded it ([`find_run_log`]).
-//! - [`SessionSlot`]: the process's one session. `main` builds it and hands it
-//!   to whoever needs it — every command, which passes it to `new_engine` and
+//! - [`SessionSlot`]: the process's one session. `main` builds it, hands it to
+//!   whoever needs it, and finishes it with the exit code. `run_app` opens it
+//!   lazily. Its users are every command, which passes it to `new_engine` and
 //!   `run_app` as their own argument; the [`LogSink`](crate::tui::LogSink),
-//!   which only tees log lines into it; the diag sweeper; the error renderer —
-//!   and finishes it with the exit code. `run_app` opens it lazily.
+//!   which only tees log lines into it; the diag sweeper; and the error
+//!   renderer.
 //!
 //! The types live here, in `tui`, rather than in `hcore`, because the snapshot
 //! is built from [`crate::tui::BuildState`] and every consumer (the root crate's
 //! commands, a future daemon client) already depends on `tui`.
 //!
-//! Nothing here reaches a hash, a target's argv, env or files (I1): the session
-//! root is injected by the front end, and the id and directory are never put in
-//! the environment — the session runner and `pass_env = ["*"]` would carry them
-//! into targets.
+//! Nothing here reaches a hash, or a target's argv, env or files. The front end
+//! injects the session root. The id and the directory are never put in the
+//! environment, because the session runner and `pass_env = ["*"]` would carry
+//! them into targets.
 
 pub mod cleanup;
 pub mod feed;
@@ -96,11 +97,11 @@ impl SessionRoot {
         }
     }
 
-    /// A root for private sessions (`HEPH_NO_SESSION=1`): what is recorded
-    /// there serves only this process — its replay of its own lines after a
-    /// full screen — and is removed at exit. `heph session list` and
-    /// `attach` never read it, and an ended one is swept by the next session
-    /// that starts, whatever its age.
+    /// A root for private sessions (`HEPH_NO_SESSION=1`). What is recorded
+    /// there serves only this process, which replays its own lines after a
+    /// full screen, and is removed at exit. `heph session list` and `attach`
+    /// never read it. The next session that starts sweeps an ended one,
+    /// whatever its age.
     pub fn private(path: impl Into<PathBuf>) -> Self {
         Self {
             path: path.into(),
@@ -132,7 +133,7 @@ impl SessionRoot {
     /// `Err`: it cannot be recorded (no `HOME`), said once at the first run.
     ///
     /// `HEPH_NO_SESSION` is off when unset, empty, `0`, or `false`/`no`/`off` in
-    /// any case, and on for anything else — like `HEPH_NO_LISTED_FACTS`.
+    /// any case, and on for anything else, like `HEPH_NO_LISTED_FACTS`.
     pub fn from_env(
         no_session: Option<&OsStr>,
         home: Option<&OsStr>,
@@ -229,8 +230,8 @@ impl Session {
             .mode(0o700)
             .create(root_dir)
             .with_context(|| format!("creating {}", root_dir.display()))?;
-        // An existing root keeps whatever mode it had; it is ours, make it
-        // user-only (I6).
+        // A root that already exists keeps its old mode, and only the user may
+        // read sessions.
         std::fs::set_permissions(root_dir, Permissions::from_mode(0o700))
             .with_context(|| format!("making {} user-only", root_dir.display()))?;
         let started = hcore::events::now_unix_ms();
@@ -342,7 +343,7 @@ impl Session {
     }
 }
 
-/// Create `root/<id>` with `create_dir` — never `create_dir_all` — drawing a new
+/// Create `root/<id>` with `create_dir`, never `create_dir_all`, drawing a new
 /// id while the name is taken. Uniqueness comes from the filesystem, not from
 /// the id's random bits.
 pub(crate) fn create_session_dir(
@@ -397,10 +398,9 @@ struct SlotInner {
     attempted: bool,
 }
 
-/// The process's session (design amendment A2): built and configured by the
-/// front end, opened lazily by the first `run_app` that records, finished by
-/// `main` with the exit code. There is no process-wide instance: `main` owns
-/// it and hands it out.
+/// The process's session. The front end builds and configures it, the first
+/// `run_app` that records opens it, and `main` finishes it with the exit code.
+/// There is no process-wide instance: `main` owns it and hands it out.
 ///
 /// Nothing may log while holding `inner`: the log sink tees `info!` lines
 /// into the open session through [`record_log`](Self::record_log), which
@@ -494,8 +494,8 @@ impl SessionSlot {
     /// The session, opening it on the first call. `None` when recording is off,
     /// unavailable or failed to open (each said at most once).
     pub fn open(&self, header: SessionHeader, interactive: bool) -> Option<OpenedSession> {
-        // `Err(Err(why))`: unavailable, warned below — outside the lock, which
-        // the log sink's tee takes.
+        // `Err(Err(why))`: unavailable. The warning comes after the lock is
+        // released, because the log sink's tee takes the same lock.
         let prepared = self.with(|s| {
             if let Some(session) = &s.session {
                 return Err(Ok(Some(OpenedSession {
@@ -596,10 +596,10 @@ impl SessionSlot {
     }
 
     /// Record line `seq` of the log sink, formatted, of `level` (empty for a
-    /// diagnostic; design amendment A11). Lossy UTF-8, verbatim otherwise: a
-    /// viewer escapes control bytes when it prints. Nothing when no session
-    /// is open or its recording stopped. Called inside the sink's lock, so it
-    /// never logs: a stop it latched is returned for the sink to report.
+    /// diagnostic). Lossy UTF-8, verbatim otherwise: a viewer escapes control
+    /// bytes when it prints. Does nothing when no session is open or its
+    /// recording stopped. The sink calls it inside its own lock, so it never
+    /// logs: a stop it latched is returned for the sink to report.
     #[must_use = "a latched stop must be reported outside the sink's lock"]
     pub fn record_log(&self, seq: u64, level: &'static str, line: &[u8]) -> Option<StopNotice> {
         let tap = self.tap()?;
@@ -663,7 +663,7 @@ impl SessionSlot {
 /// (`Engine::set_run_log_announcer`); it is recorded as a `RunLog` record of
 /// the open session, past the cap too. One channel push; nothing when no
 /// session is open or its recording stopped. Carries no session id: the
-/// engine never learns it (I1).
+/// engine never learns it, so it cannot reach a target.
 impl hcore::session_record::RunLogAnnouncer for SessionSlot {
     fn run_log_created(&self, record: RunLogRecord) {
         if let Some(tap) = self.tap() {
@@ -673,8 +673,8 @@ impl hcore::session_record::RunLogAnnouncer for SessionSlot {
 }
 
 /// The most bytes of text one `Output` record keeps. A failure report is
-/// written past the event log's cap (it is what a viewer needs at the end),
-/// so without this a huge report would make the cap no bound at all.
+/// written past the event log's cap, because a viewer needs it at the end.
+/// Without this limit, a huge report could grow the log without bound.
 pub(crate) const OUTPUT_CAP: usize = 1024 * 1024;
 
 /// `text` cut to its first [`OUTPUT_CAP`] bytes (at a character boundary),

@@ -230,9 +230,9 @@ fn one_target_on_two_downloads() {
     assert!(!row(&events, "//a:x").contains("downloading"));
 }
 
-/// The download's end and the wait's come in either order, and with any
-/// outcome: the target no longer waits, its bar ends at the first of them, and
-/// nothing is held.
+/// The download's end and the wait's end come in either order, and with any
+/// outcome. The first of them ends the target's wait and its bar, and nothing
+/// is held.
 #[test]
 fn whichever_end_comes_first_ends_the_wait() {
     use DownloadOutcome::{Cancelled, Done, Failed, Unknown};
@@ -271,8 +271,8 @@ fn whichever_end_comes_first_ends_the_wait() {
     }
 }
 
-/// A download that no target waits for has no row: the status line names it,
-/// also while a target runs, and lets go of it at its end.
+/// A download that no target waits for has no row. The status line names it
+/// until it ends, also while a target runs.
 #[test]
 fn a_download_nobody_waits_for_takes_the_status_line() {
     let mut events = events(vec![

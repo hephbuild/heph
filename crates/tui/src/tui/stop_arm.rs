@@ -2,13 +2,14 @@
 //!
 //! On the dashboard and the target screens the first ctrl-c only arms a stop
 //! for [`WINDOW_MS`]; a second inside that window stops the build as one
-//! press does elsewhere. Any other key disarms it. Everything else keeps one
-//! press (E6): the line, a finished build, an attached viewer, and every
-//! press once a stop is under way, so the hard abort still takes today's
-//! number of presses. A real SIGINT never reaches this: it goes straight to
-//! the shutdown trigger.
+//! press does elsewhere. Any other key disarms it.
 //!
-//! The rule lives here, once: [`StopArm::press`] decides, the backend acts.
+//! One press is enough everywhere else: on the line, for a finished build and
+//! for an attached viewer. It is also enough once a stop is under way, so the
+//! arming adds no press to the hard abort. A real SIGINT never reaches this: it
+//! goes straight to the shutdown trigger.
+//!
+//! [`StopArm::press`] decides, and the backend acts.
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
@@ -24,8 +25,7 @@ pub enum CtrlC {
     /// Nothing reaches the build: the stop is armed, and the hint row asks
     /// for a second press.
     Arm,
-    /// One press as it has always been: stop the build (detach, for a
-    /// viewer), and leave a finished one.
+    /// Stop the build. A viewer detaches, and a finished build is left.
     Stop,
 }
 
@@ -56,8 +56,8 @@ impl StopArm {
         self.armed_at = None;
         let one_press = !at.full_screen || at.attached || at.finished;
         if one_press || at.stopping || self.stopped || armed {
-            // A finished build has nothing to stop: the press leaves, which
-            // is the backend's half of `Stop`. Not a stop under way either.
+            // A finished build has nothing to stop. The backend reads `Stop` as
+            // "leave" there, so the press does not count as a stop under way.
             self.stopped |= !at.finished;
             return CtrlC::Stop;
         }
@@ -65,7 +65,7 @@ impl StopArm {
         CtrlC::Arm
     }
 
-    /// Any other key: the stop is off, and the build never noticed.
+    /// Any other key cancels the armed stop. Nothing reaches the build.
     pub fn disarm(&mut self) {
         self.armed_at = None;
     }
@@ -103,8 +103,8 @@ pub fn is_ctrl_c(ev: &Event) -> bool {
 }
 
 /// Whether `ev` disarms an armed stop: any key press but ctrl-c. A mouse
-/// event, a resize, a focus change or a paste does not; nobody meant those
-/// as an answer.
+/// event, a resize, a focus change or a paste does not, because the user does
+/// not mean it as an answer to the prompt.
 pub fn disarms(ev: &Event) -> bool {
     matches!(
         ev,
@@ -132,15 +132,15 @@ mod tests {
         Event::Key(KeyEvent::new(code, modifiers))
     }
 
-    /// After the confirming press every further ctrl-c goes to the shutdown
-    /// without arming, so the hard abort keeps its press count; a build that
-    /// finishes inside the window leaves the arming moot; a mouse event or a
-    /// resize does not disarm, any key does; and the approval view, opened
-    /// from the line, arms like the other full screens.
+    /// After the confirming press, every further ctrl-c goes to the shutdown
+    /// without arming, so the hard abort needs no extra press. When the build
+    /// finishes inside the window, one press leaves. A mouse event or a resize
+    /// does not disarm, and any key does. The approval view, opened from the
+    /// line, arms like the other full screens.
     #[test]
     fn ctrl_c_after_stop_goes_direct() {
         // The approval view is a full screen: the first press arms, the
-        // second stops; closed, the line stops at once.
+        // second stops. Once it is closed, one press on the line stops.
         {
             use crate::tui::app::TUIAppView;
             let center = crate::tui::approval::ApprovalCenter::new();
@@ -215,9 +215,8 @@ mod tests {
         assert_eq!(s.press(DASH, 100), CtrlC::Arm, "disarmed: arms again");
     }
 
-    /// The line, a viewer and a finished build keep one press.
     #[test]
-    fn one_press_where_e6_keeps_it() {
+    fn one_press_stops_on_the_line_a_viewer_and_a_finished_build() {
         for at in [
             Press::default(),
             Press {

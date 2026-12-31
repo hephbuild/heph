@@ -1,15 +1,18 @@
 //! The approval view: one pending request full screen, under the target
-//! screens' header. Each notice the target declared is a tab; the whole
-//! notice scrolls, nothing is cut. It is the only screen that decides: `y`/`n`
-//! decide the request on screen by its number, `Y`/`N` set the standing
-//! decision. Every decision key is locked out for [`LOCKOUT_MS`] after a
-//! request first appears on screen, and a press then is dropped, not queued.
+//! screens' header. Each notice the target declared is a tab. The whole
+//! notice scrolls, so nothing is cut.
 //!
-//! A notice is read from the store by the sources recorded for it
-//! ([`NoticeStore`], the one capped reader every viewer uses) on a thread of
-//! its own, never on the render task, only once it is on screen, and drawn
-//! sanitized (I13) with heph's home redacted (I9). A notice that cannot be
-//! read shows [`hcore::approval_notice::NOTICE_UNAVAILABLE`], never a path.
+//! This is the only screen that decides. `y`/`n` decide the request on screen
+//! by its number, and `Y`/`N` set the standing decision. Every decision key is
+//! locked for [`LOCKOUT_MS`] after a request first appears on screen. A press
+//! during that time is dropped, not queued.
+//!
+//! A notice is read from the store by the sources recorded for it, once it is
+//! on screen. Every viewer reads through [`NoticeStore`], which caps the size.
+//! The read runs on its own thread, never on the render task. The text is
+//! sanitized, so that it cannot send control sequences to the terminal, and
+//! the path of heph's home is redacted. A notice that cannot be read shows
+//! [`hcore::approval_notice::NOTICE_UNAVAILABLE`], never a path.
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -38,10 +41,11 @@ pub const FLASH_MS: u64 = 1000;
 /// The decision keys' hint, greyed out during the lockout.
 pub const DECISION_HINTS: &str =
     "y approve · n reject · Y approves all, and later · N rejects all, and later (fails them)";
-/// The decision keys' place while the decision just taken shows: a key
-/// pressed then is dropped, and this says so.
+/// Replaces the decision keys' hint while the decision just taken shows. It
+/// tells the user that a key pressed then is dropped.
 pub const FLASH_HINT: &str = "keys wait for the next request…";
-/// An attached viewer's hint in their place: it decides nothing (I11).
+/// Replaces the decision keys' hint in an attached viewer, which cannot
+/// decide. Only the terminal that runs the build can.
 pub const READ_ONLY_HINT: &str = "read only · decisions happen in the terminal that runs it";
 /// The view's other keys.
 pub const VIEW_HINTS: &str = "←/→ notice · ↑/↓ scroll · esc back";
@@ -50,8 +54,8 @@ pub const VIEW_HINTS: &str = "←/→ notice · ↑/↓ scroll · esc back";
 const WHEEL_ROWS: isize = 3;
 
 /// Where notices are read from: the run's store under `roots` (heph's home
-/// and the workspace root), through `read` — the engine's
-/// `read_notice_from_store`, which this crate cannot reach.
+/// and the workspace root). `read` is the engine's `read_notice_from_store`,
+/// passed in because this crate cannot reach the engine.
 #[derive(Clone)]
 pub struct NoticeStore {
     roots: NoticeRoots,
@@ -72,8 +76,8 @@ impl NoticeStore {
     }
 
     /// The notice kept in `sources`, at most `NOTICE_READ_CAP` bytes plus the
-    /// truncation line; `None` when a source is not where it was recorded or
-    /// there is none. Blocking.
+    /// truncation line. `None` when there is no source, or when one is not
+    /// where it was recorded. This call blocks.
     pub fn read(&self, sources: &[NoticeSource]) -> Option<String> {
         if sources.is_empty() {
             return None;
@@ -90,16 +94,16 @@ enum NoticeText {
     Lines(Vec<String>),
 }
 
-/// Which notice a text is: the request's number, and the notice's place
-/// among the request's notices.
+/// Identifies a notice: the request's number, and the notice's index among
+/// the request's notices.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct NoticeKey {
     seq: u64,
     index: usize,
 }
 
-/// The notice reader's thread: a notice's sources in, the drawable lines
-/// out.
+/// The thread that reads notices. It takes a notice's sources and returns the
+/// lines to draw.
 #[derive(Debug)]
 struct NoticeFeed {
     ask: Sender<(NoticeKey, Vec<NoticeSource>)>,
@@ -126,8 +130,8 @@ impl NoticeFeed {
     }
 }
 
-/// Notice text as lines a cell grid can draw (I13), heph's home redacted
-/// (I9).
+/// Notice text as lines that a cell grid can draw: sanitized, and with the
+/// path of heph's home redacted.
 fn drawable(text: &str, redact: &Redact) -> Vec<String> {
     sanitize_log(text.as_bytes())
         .split('\n')
@@ -135,7 +139,7 @@ fn drawable(text: &str, redact: &Redact) -> Vec<String> {
         .collect()
 }
 
-/// A notice row's text, and whether its line goes on in the next row.
+/// A notice row's text, and whether its line continues in the next row.
 type WrappedRow = (String, bool);
 
 /// The columns a notice's rows are indented by.
@@ -147,8 +151,8 @@ fn notice_row(text: &str) -> Line<'static> {
     Line::raw(format!("{:indent$}{text}", ""))
 }
 
-/// `line` wrapped to `cols`, each piece no wider: a long line shows whole
-/// on several rows.
+/// Wrap `line` into pieces of at most `cols` columns, so that a long line
+/// shows whole on several rows.
 fn wrap(line: &str, cols: usize, out: &mut Vec<String>) {
     let mut rest = line;
     if rest.is_empty() {
@@ -191,7 +195,7 @@ pub struct ApprovalInputs<'a> {
     pub gauges: &'a [&'a Gauge],
     /// Every pending request, oldest first.
     pub queue: &'a [QueuedApproval],
-    /// The approval glyph this frame (`✦`/`❖`).
+    /// The approval glyph for this frame (`✦`/`❖`).
     pub glyph: &'static str,
     pub now_ms: u64,
 }
@@ -202,31 +206,32 @@ pub struct ApprovalScreen {
     req: QueuedApproval,
     notice: usize,
     scroll: usize,
-    /// When a frame first drew this request: the lockout's start.
+    /// When a frame first drew this request. The lockout starts then.
     shown_since: Option<u64>,
-    /// The notices drawn, by index: what a `y`/`n` line says was read.
+    /// Whether each notice was drawn, by index. The line that reports a
+    /// `y`/`n` decision lists these notices as read.
     read: Vec<bool>,
     flash: Option<Flash>,
     texts: HashMap<NoticeKey, NoticeText>,
     feed: Option<NoticeFeed>,
-    /// The current notice wrapped at a width: `(cols, notice, rows)`, each
-    /// row with whether its line goes on in the next.
+    /// The current notice wrapped at a width: `(cols, notice, rows)`.
     wrapped: Option<(usize, usize, Vec<WrappedRow>)>,
-    /// The notice's rows on the last frame, the full width of them.
+    /// The area of the notice's rows on the last frame, at full width.
     body_area: Rect,
-    /// The notice the last [`Self::selection_doc`] came from.
+    /// The notice that the last [`Self::selection_doc`] came from.
     doc_of: Option<NoticeKey>,
-    /// The tab row's notice labels, by column, as the last frame drew them.
+    /// The columns of each notice label in the tab row of the last frame.
     tabs: Vec<(Range<u16>, usize)>,
     rows: u16,
     body_rows: usize,
-    /// An attached viewer's: no decision key (see [`Self::read_only`]).
+    /// The view is in an attached viewer (see [`Self::read_only`]).
     read_only: bool,
 }
 
 impl ApprovalScreen {
-    /// The view on `req`, its first notice up. Its notices are read from
-    /// `store` (none: every notice reads "notice unavailable").
+    /// The view on `req`, with its first notice on screen. Its notices are
+    /// read from `store`. Without a store, every notice reads "notice
+    /// unavailable".
     pub fn open(req: QueuedApproval, store: Option<NoticeStore>, redact: &Redact) -> Self {
         let feed = store.and_then(|s| NoticeFeed::spawn(s, redact.clone()));
         let read = vec![false; req.notices.len()];
@@ -258,9 +263,9 @@ impl ApprovalScreen {
         &self.req.addr
     }
 
-    /// This view in an attached viewer: it shows the request and its
-    /// notices, offers no decision key and never arms; its hint says where
-    /// the decision is made (I11).
+    /// The view for an attached viewer. It shows the request and its notices,
+    /// but it takes no decision key: only the terminal that runs the build
+    /// decides. The hint says so.
     pub fn read_only(mut self) -> Self {
         self.read_only = true;
         self
@@ -288,7 +293,7 @@ impl ApprovalScreen {
             .collect()
     }
 
-    /// The request on screen was decided: the header shows it for
+    /// The request on screen was decided. The header shows the decision for
     /// [`FLASH_MS`], then the view moves on.
     pub fn decided(&mut self, approved: bool, now_ms: u64) {
         let addr = clean_inline(&self.req.addr).into_owned();
@@ -305,9 +310,10 @@ impl ApprovalScreen {
     }
 
     /// Move on once the decision has shown: to the oldest pending request,
-    /// on its first notice, with its own lockout. A request on screen that
-    /// left the queue undecided here (a standing decision, a cancel) moves
-    /// on at once. `false`: none is left, the view closes.
+    /// on its first notice, with its own lockout. When the request on screen
+    /// left the queue without a decision here (a standing decision, a cancel),
+    /// the view moves on at once. `false` means that no request is left and
+    /// the view closes.
     pub fn advance(&mut self, now_ms: u64, queue: &[QueuedApproval]) -> bool {
         match &self.flash {
             Some(f) if now_ms < f.until_ms => return true,
@@ -341,7 +347,8 @@ impl ApprovalScreen {
         })
     }
 
-    /// ←/→ (and tab): the next or previous notice. The lockout runs on.
+    /// ←/→ (and tab): the next or previous notice. This does not restart the
+    /// lockout.
     pub fn cycle_notice(&mut self, forward: bool) {
         let n = self.req.notices.len();
         if n == 0 {
@@ -369,8 +376,9 @@ impl ApprovalScreen {
     }
 
     /// The notice's whole text when `at` is in its rows on the last frame,
-    /// for a drag to select and scroll in. `None` off it, or with no
-    /// notice text on screen (being read, unavailable, none declared).
+    /// for a drag to select and scroll in. `None` when `at` is elsewhere, or
+    /// when no notice text is on screen (being read, unavailable, none
+    /// declared).
     pub fn selection_doc(&mut self, at: Position) -> Option<SelectDoc> {
         if !self.body_area.contains(at) {
             return None;
@@ -399,10 +407,10 @@ impl ApprovalScreen {
         })
     }
 
-    /// A drag left the notice scrolled to row `top`. Only the notice the
-    /// drag's doc came from: the request on screen can move on under a
-    /// held button (decided elsewhere, cancelled), and the next one opens
-    /// at its top.
+    /// A drag left the notice scrolled to row `top`. This scrolls only the
+    /// notice that the drag's doc came from. The view can move on to another
+    /// request while the button is held (decided elsewhere, cancelled), and
+    /// that request must open at its top.
     pub fn scroll_to(&mut self, top: usize) {
         if self
             .doc_of
@@ -414,7 +422,7 @@ impl ApprovalScreen {
     }
 
     /// A click at `(col, row)` of the last frame: the breadcrumb or a
-    /// notice tab. Nothing on this screen decides.
+    /// notice tab. No click decides a request.
     pub fn click(&mut self, col: u16, row: u16) -> ApprovalClick {
         if row != TABS_ROW || self.rows <= TABS_ROW + 1 {
             return ApprovalClick::Nothing;
@@ -444,7 +452,7 @@ impl ApprovalScreen {
                         self.texts.insert(key, text);
                     }
                     Err(TryRecvError::Empty) => break,
-                    // The thread is gone: what it was reading never comes.
+                    // The thread is gone, so what it was reading never comes.
                     Err(TryRecvError::Disconnected) => {
                         self.feed = None;
                         for t in self.texts.values_mut() {
@@ -477,8 +485,8 @@ impl ApprovalScreen {
         self.texts.insert(key, text);
     }
 
-    /// The body: the current notice wrapped to `cols`, or why it is not
-    /// there.
+    /// The body: the current notice wrapped to `cols`, or the reason why
+    /// there is none.
     fn body(&mut self, cols: usize) -> Vec<Line<'static>> {
         let dim = Style::default().fg(Color::DarkGray);
         let Some(key) = self.notice_key() else {
@@ -503,7 +511,7 @@ impl ApprovalScreen {
                     for l in lines {
                         let first = rows.len();
                         wrap(l, room, &mut rows);
-                        // Each of a line's rows but its last goes on in the next.
+                        // Every row of a line except its last continues in the next.
                         let last = rows.len().saturating_sub(1);
                         joined.extend((first..rows.len()).map(|k| k < last));
                     }
@@ -554,7 +562,7 @@ impl ApprovalScreen {
 
     /// ` ◂ esc  ✦ //addr  │  plan    changelog      1 of 2 pending` and the
     /// rule under it, heavy under the notice on screen. The status is the
-    /// decision just taken while it shows, else where the request is in
+    /// decision just taken while that shows, otherwise the request's place in
     /// `queue`.
     fn tab_rows(
         &mut self,
@@ -602,8 +610,8 @@ impl ApprovalScreen {
         })
     }
 
-    /// The hint row: the decision keys, greyed out while they are locked
-    /// out (no countdown), then the view's own keys.
+    /// The hint row: the decision keys, then the view's own keys. The decision
+    /// keys are grey while they are locked, without a countdown.
     fn hints(&self, now_ms: u64, cols: usize) -> Line<'static> {
         let room = cols.saturating_sub(2);
         let keys = if self.read_only {
@@ -615,7 +623,7 @@ impl ApprovalScreen {
         };
         let decision = cut_right(keys, room).into_owned();
         let left = room.saturating_sub(width(&decision));
-        // A read-only hint is never greyed: it is not a key that arms.
+        // A read-only hint is never grey: it names no key that could unlock.
         let decision_style = if self.read_only || self.armed(now_ms) {
             Style::default().fg(Color::Yellow)
         } else {
@@ -631,9 +639,9 @@ impl ApprovalScreen {
     }
 }
 
-/// A store as the tests keep one, in place of the engine's reader, which
-/// this crate cannot reach: each source a file under the workspace root,
-/// read only while it still hashes to the `hashout` recorded for it.
+/// A store for tests, in place of the engine's reader, which this crate cannot
+/// reach. Each source is a file under the workspace root. It is read only
+/// while it still hashes to the `hashout` recorded for it.
 #[cfg(test)]
 pub(crate) mod test_store {
     use std::hash::{Hash as _, Hasher as _};
@@ -649,7 +657,7 @@ pub(crate) mod test_store {
         format!("{:016x}", h.finish())
     }
 
-    /// The reader: every source's file, concatenated; `None` when one is
+    /// The reader: the files of all sources, concatenated. `None` when one is
     /// missing or changed. Matches [`hcore::approval_notice::ReadNotice`].
     pub fn read(roots: &NoticeRoots, sources: &[NoticeSource]) -> Option<String> {
         let mut text = String::new();
@@ -679,7 +687,7 @@ pub(crate) mod test_store {
         dir.join("store").join(name)
     }
 
-    /// Notice `name`, its text `content` kept in the store under `dir`.
+    /// Notice `name`, with its text `content` kept in the store under `dir`.
     pub fn kept(dir: &Path, name: &str, content: &str) -> ApprovalNoticeView {
         let path = file(dir, name);
         std::fs::create_dir_all(dir.join("store")).expect("store dir");

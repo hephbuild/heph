@@ -1,13 +1,13 @@
-//! Shared state bridging an approval-gated target (engine side) and the
-//! interactive TUI (render + keyboard). The engine's approval handler enqueues a
-//! request and awaits a one-shot decision; the [`TuiProgressView`] renders the
-//! pending prompt on the main view, and the interactive backend resolves it from
-//! a keypress.
+//! Shared state between a target that needs approval (engine side) and the
+//! interactive TUI (render and keyboard). The engine's approval handler queues
+//! a request and awaits a one-shot decision. The [`TuiProgressView`] renders
+//! the pending prompt on the main view, and the interactive backend resolves it
+//! from a keypress.
 //!
 //! Each request gets a sequence number when it is queued, and a decision names
-//! the number it decides ([`ApprovalCenter::respond`]), so a key decides the
-//! request on screen even when it is no longer the front of the queue. A
-//! number no longer queued decides nothing. A queued request whose receiver
+//! the number it decides ([`ApprovalCenter::respond`]). So a key decides the
+//! request on screen, even when that is not the front of the queue. A number
+//! that is not in the queue decides nothing. A queued request whose receiver
 //! closed (its target was cancelled) is dropped from the queue.
 //!
 //! A standing decision ([`ApprovalCenter::set_standing`], Y/N) approves or
@@ -18,7 +18,7 @@
 //! the center's mutex, so no request slips between them.
 //!
 //! Every decision logs one line ([`ApprovalDecision::line`]) once the lock is
-//! released, a request decided by a standing decision included: the run's
+//! released, also when a standing decision made it. These lines are the run's
 //! record of what was approved.
 //!
 //! [`TuiProgressView`]: crate::tui::progress::TuiProgressView
@@ -34,10 +34,10 @@ use crate::tui::LogSink;
 pub use crate::tui::session::ApprovalStanding;
 
 /// One notice of a request: the input group name and the sources its text is
-/// kept in (`hcore::approval_notice`). Never the text: the approval view
-/// reads it from the store when it is on screen, through the one capped
-/// reader every viewer uses, and a session records the same sources for a
-/// viewer in another process.
+/// kept in (`hcore::approval_notice`), never the text. The approval view
+/// reads the text from the store when it is on screen, through the one capped
+/// reader every viewer uses. A session records the same sources for a viewer
+/// in another process.
 #[derive(Clone, Debug)]
 pub struct ApprovalNoticeView {
     pub name: String,
@@ -159,14 +159,13 @@ pub struct ApprovalDecision {
 impl ApprovalDecision {
     /// The scrollback line recording this decision, e.g.
     /// `✓ approved //x · by standing approval (Y) after 2m16s · notices not
-    /// read`. The duration is how long the prompt waited for the decision.
+    /// read`. The duration is the time since the build started.
     pub fn line(&self) -> String {
         self.line_in(false)
     }
 
-    /// [`line`](Self::line), painted as the spec's mockup when `color`: `✓
-    /// approved` green bold or `✗ rejected` red bold, the address plain, the
-    /// details after it dim.
+    /// [`line`](Self::line), painted when `color`: `✓ approved` green bold or
+    /// `✗ rejected` red bold, the address plain, the details after it dim.
     pub fn line_in(&self, color: bool) -> String {
         use crossterm::style::Stylize;
         let decided = if self.approved {
@@ -219,7 +218,7 @@ impl ApprovalDecision {
 /// With a sink (the interactive TUI, [`ApprovalCenter::set_log_sink`]) the
 /// line goes to it as written, painted when the sink has colour: `tracing`
 /// would escape the paint and prefix a level. Without one it is an INFO
-/// event, as it always was.
+/// event.
 fn record(sink: Option<&LogSink>, decisions: &[ApprovalDecision]) {
     for d in decisions {
         match sink {
@@ -259,8 +258,8 @@ pub struct QueuedApproval {
     pub waited: Duration,
 }
 
-/// A notice by name and the sources its text is kept in. None: it reads
-/// "notice unavailable".
+/// A notice by name and the sources its text is kept in. Without a source, a
+/// viewer shows "notice unavailable".
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NoticeRef {
     pub name: String,
@@ -273,8 +272,8 @@ impl ApprovalCenter {
     }
 
     /// Write decision lines to `sink`, the interactive TUI's, instead of
-    /// through `tracing`: the line is the spec's, painted when the sink has
-    /// colour, with no level in front.
+    /// through `tracing`: painted when the sink has colour, with no level in
+    /// front.
     pub fn set_log_sink(&self, sink: LogSink) {
         self.lock().log = Some(sink);
     }
@@ -286,8 +285,9 @@ impl ApprovalCenter {
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Inner> {
-        // A poisoned lock means a panic while holding it; the queue is plain data,
-        // so recover the guard rather than cascading the panic into the renderer.
+        // A poisoned lock means that a thread panicked while it held the lock.
+        // The queue is plain data, so take the guard anyway: a second panic
+        // here would stop the renderer.
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -579,7 +579,8 @@ mod tests {
         let t = center.request(&build, "//a:b".to_string(), vec![]);
         let d = center.respond(t.seq, true, Vec::new()).expect("decided");
         let got = rx.try_recv().expect("a line");
-        // Colour follows the test's stderr; the paint taken off, the line.
+        // The sink has colour or not depending on the test's stderr, so
+        // compare the line without its paint.
         let text = String::from_utf8(got.bytes).expect("utf-8");
         assert_eq!(
             crate::tui::text::clean_inline(text.trim_end_matches('\n')),
@@ -588,9 +589,9 @@ mod tests {
         assert!(text.ends_with('\n'), "{text:?}");
     }
 
-    /// With colour the decision line is painted as the spec's mockup — the
-    /// verdict green or red bold, the details dim — and without it is the
-    /// plain line, which CI and the log record keep.
+    /// With colour, the verdict of the decision line is green or red bold and
+    /// its details are dim. Without colour it is the plain line, which CI and
+    /// the log record keep.
     #[test]
     fn decision_line_colours() {
         use crossterm::style::Stylize;
@@ -643,11 +644,10 @@ mod tests {
         assert_eq!(center.front(), None);
     }
 
-    /// Feed-level half of the spec's `y_decides_the_request_on_screen`: with
-    /// the view on the second of three requests, y decides that one, not the
-    /// front of the queue; and a number already decided decides nothing. The
-    /// screen clause (opened from the Approvals tab) is unit 6's
-    /// `approval_view_decides_and_returns`.
+    /// With the view on the second of three requests, y decides that one, not
+    /// the front of the queue. A number already decided decides nothing. This
+    /// test covers only the center. `approval_view_decides_and_returns` in
+    /// `crates/bin-e2e` covers the screen.
     #[test]
     fn y_decides_the_request_on_screen() {
         let center = ApprovalCenter::new();
@@ -693,11 +693,11 @@ mod tests {
         assert!(center.prompt().is_none());
     }
 
-    /// Feed-level half of the spec's `standing_yes_covers_later_requests`.
-    /// The screen clauses (no prompt row or view, the indicator on the line,
-    /// the title row and `heph session show`) are unit 6's
-    /// `approval_view_decides_and_returns`; an attached viewer holds no
-    /// center, so it cannot set one (`only_the_live_view_acts_on_the_run`).
+    /// Y approves the pending requests of its build and the later ones, and
+    /// ends with the build. This test covers only the center.
+    /// `approval_view_decides_and_returns` in `crates/bin-e2e` covers the
+    /// screen. An attached viewer holds no center, so it cannot set a standing
+    /// decision (`only_the_live_view_acts_on_the_run`).
     #[test]
     fn standing_yes_covers_later_requests() {
         let center = ApprovalCenter::new();
@@ -762,8 +762,9 @@ mod tests {
         assert!(t.rx.try_recv().is_err(), "a new build prompts again");
     }
 
-    /// A request racing Y is decided exactly once: either queued before Y and
-    /// decided by it, or decided as it arrives — never left pending.
+    /// A request that arrives at the same time as Y is decided exactly once.
+    /// Either it is queued before Y and Y decides it, or it is decided as it
+    /// arrives. It is never left pending.
     #[test]
     fn standing_races_request_without_losing_one() {
         const N: usize = 64;

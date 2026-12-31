@@ -1,14 +1,13 @@
 //! Reading `events.ndjson` back.
 //!
-//! The rules (I4, design amendment A5):
+//! The rules:
 //!
-//! - A record is a *complete* line. A trailing line with no newline yet is the
-//!   owner mid-write: it stays buffered, and the next call after the file grows
-//!   picks it up. Nothing is lost or decoded early.
+//! - A record is a *complete* line. A trailing line with no newline yet is one
+//!   the owner is still writing: it stays buffered, and the next call after the
+//!   file grows picks it up. Nothing is lost or decoded early.
 //! - A complete line that does not decode is skipped and **counted**, and
-//!   reading goes on. This is the opposite of the plugin SDK's pull loop, which
-//!   stops at the first bad frame: a file a newer heph appended to must not end
-//!   at the first record this heph does not understand.
+//!   reading goes on. Otherwise a file that a newer heph wrote would end at the
+//!   first record this heph does not understand.
 //! - A line with neither `kind` nor `session` is skipped (not counted: it
 //!   decoded, it just carries nothing for this heph).
 //! - No line-length cap. A long log line is still one record.
@@ -51,11 +50,11 @@ impl<R: Read> RecordReader<R> {
         self.next_filtered(None)
     }
 
-    /// [`next_record`](Self::next_record), passing over every complete line
-    /// in which `needle` finds nothing without decoding it (nor counting it
-    /// as skipped). A cheap prefilter for a reader after one kind of record:
-    /// a line it does find in is decoded as usual, so a false positive costs
-    /// a decode and never a wrong record.
+    /// [`next_record`](Self::next_record), but a complete line in which
+    /// `needle` finds nothing is passed over: neither decoded nor counted as
+    /// skipped. A cheap prefilter for a reader that wants one kind of record.
+    /// A line with a match is decoded as usual, so a false positive costs a
+    /// decode and never gives a wrong record.
     pub fn next_containing(
         &mut self,
         needle: &memchr::memmem::Finder<'_>,
@@ -162,8 +161,8 @@ mod tests {
         std::iter::from_fn(|| reader.next_record().expect("read")).collect()
     }
 
-    /// I4: a line still being written is not decoded early, and is read whole
-    /// once its newline lands — following the same open file.
+    /// A line still being written is not decoded early. It is read whole once
+    /// its newline is there, through the same open file.
     #[test]
     fn reader_waits_for_a_torn_line() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -185,7 +184,7 @@ mod tests {
         assert_eq!(r.partial_len(), 0);
     }
 
-    /// A5: a complete line that does not decode is skipped and counted, and the
+    /// A complete line that does not decode is skipped and counted, and the
     /// lines after it are still read. A line with neither key is skipped
     /// without counting.
     #[test]

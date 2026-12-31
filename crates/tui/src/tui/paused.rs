@@ -1,12 +1,12 @@
 /// Pause the TUI for the duration of a block, then resume on drop.
 ///
-/// Accepts anything exposing async `.pause()` returning a guard
+/// Accepts any value with an async `.pause()` that returns a guard
 /// (`AppContext`, `Pauser`). The guard is held until the block exits,
-/// so any prints, stdin reads, or subprocess I/O inside the block see
-/// a clean terminal. The block's trailing expression is the macro's
+/// so prints, stdin reads and subprocess I/O inside the block see a
+/// clean terminal. The block's trailing expression is the macro's
 /// value.
 ///
-/// Must be invoked in an `async` context — expands to `.await`.
+/// It expands to an `.await`, so call it in an `async` context.
 ///
 /// ```ignore
 /// let n = paused!(ctx, {

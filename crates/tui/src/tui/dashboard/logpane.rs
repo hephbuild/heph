@@ -1,8 +1,10 @@
 //! The Log tab's pane: the last [`HELD_MAX`] bytes of one target's log, its
 //! line starts, and where the view is in it. It follows the end until the
-//! user scrolls; `/` searches only what it holds and says so. Text is
-//! sanitized (I13) and heph's home redacted (I9) only for the lines a frame
-//! draws, so a frame costs the visible window, not the log (I7).
+//! user scrolls. `/` searches only what the pane holds, and says so.
+//!
+//! No control byte of a log and no path of heph's home may reach the screen.
+//! A frame sanitizes and redacts only the lines it draws, so its cost
+//! depends on the visible window, not on the size of the log.
 
 use std::collections::VecDeque;
 
@@ -64,8 +66,8 @@ pub struct LogPane {
     /// The column the last frame's log text starts at, past the line
     /// numbers; `None` when it drew a notice instead of lines.
     text_col: Option<u16>,
-    /// The rows of its top line the last frame left above the pane (a
-    /// wrapped line, following the end).
+    /// How many rows of its top line the last frame left above the pane. Not
+    /// zero only for a wrapped line while the pane follows the end.
     skip: usize,
     /// The log line on each row of the last [`Self::doc`].
     doc_lines: Vec<u64>,
@@ -162,8 +164,8 @@ impl LogPane {
         self.trim();
     }
 
-    /// Drop the front past [`HELD_MAX`], at a line start when one is in
-    /// reach, else inside the one long line.
+    /// Drop the oldest bytes past [`HELD_MAX`]: up to a line start when there
+    /// is one to cut at, else inside the one long line.
     fn trim(&mut self) {
         let len = self.buf.len();
         if len <= HELD_MAX {
@@ -194,7 +196,8 @@ impl LogPane {
         self.base = cut;
     }
 
-    /// Bytes before what is held: search and the counts cover a tail.
+    /// The log has bytes before the held ones, so search and the counts cover
+    /// only its tail.
     pub fn is_cut(&self) -> bool {
         self.base > 0
     }
@@ -247,8 +250,8 @@ impl LogPane {
     pub fn last_lines(&self, n: usize, redact: &Redact) -> Vec<String> {
         let mut out: Vec<String> = (0..self.line_count())
             .rev()
-            // A blank line costs no allocation: a blank log is a frame's
-            // worth of lines, every Overview frame.
+            // Skip a blank line before it is copied. In a log of only blank
+            // lines, every Overview frame goes through every held line.
             .filter(|&k| !self.line_is_blank(k))
             .map(|k| self.line_text(k, redact))
             .filter(|l| !l.trim().is_empty())
@@ -332,7 +335,8 @@ impl LogPane {
         self.cur = None;
     }
 
-    /// Enter: search from the view, the last match when following.
+    /// Enter: go to the first match from the top of the view, or to the last
+    /// match when following.
     pub fn search_confirm(&mut self, redact: &Redact) {
         self.editing = false;
         if self.query.is_empty() {
@@ -533,13 +537,14 @@ impl LogPane {
         Line::from(spans)
     }
 
-    /// Every held line as the last [`Self::body`] drew its rows, at `cols`,
-    /// for a drag to select and scroll in, and the row at its top. A row
-    /// cut to the width carries the line whole. `None` when that frame drew
-    /// a notice rather than lines.
+    /// Every held line, in rows drawn as the last [`Self::body`] drew them at
+    /// `cols`, and the index of the row at the top of that frame. A drag
+    /// selects and scrolls in these rows. A row cut to the width also carries
+    /// the whole line. `None` when that frame drew a notice rather than
+    /// lines.
     ///
-    /// The one call that costs the whole held log rather than the visible
-    /// window (I7), once a press.
+    /// This costs the whole held log rather than the visible window, so it
+    /// runs once per mouse press and never per frame.
     pub fn doc(&mut self, cols: usize, redact: &Redact) -> Option<(Vec<DocRow>, usize)> {
         let count = self.line_count();
         if self.text_col.is_none() || count == 0 {
@@ -589,12 +594,14 @@ impl LogPane {
         Some((rows, top))
     }
 
-    /// A drag left the last [`Self::doc`] scrolled to its row `top`: the
-    /// line on it goes to the top, the pane no longer following, unless
-    /// the drag ended at the end of a pane that was. The pane's top is a
-    /// line, so a row in the middle of a wrapped line lands on that line's
-    /// first row. A line the log has dropped since lands on the oldest
-    /// held.
+    /// A drag left the last [`Self::doc`] scrolled to its row `top`. The line
+    /// on that row goes to the top of the pane, and the pane stops following
+    /// the end. A pane that followed keeps following when the drag ended at
+    /// the end.
+    ///
+    /// The pane's top is a line, so a row in the middle of a wrapped line
+    /// scrolls to that line's first row. If the pane has dropped the line
+    /// since, the oldest held line goes to the top.
     pub fn scroll_to_doc_row(&mut self, top: usize) {
         let lines = std::mem::take(&mut self.doc_lines);
         if self.doc_followed && top + self.rows >= lines.len() {
@@ -717,10 +724,10 @@ mod tests {
         l.spans.iter().map(|s| s.content.as_ref()).collect()
     }
 
-    /// A drag's doc is every held line as the frame draws its rows, from
-    /// the row the frame drew at the top; scrolled to a row, the pane puts
-    /// its line at the top and stops following, unless the drag ended at
-    /// the end of a pane that followed.
+    /// A drag's doc holds every held line as the frame draws its rows, and
+    /// says which row the frame drew at the top. After a scroll to a row, the
+    /// pane puts that row's line at the top and stops following. A pane that
+    /// followed keeps following when the drag ended at the end.
     #[test]
     fn a_drags_doc_is_the_held_log_as_drawn() {
         let r = Redact::default();
@@ -758,16 +765,16 @@ mod tests {
         assert!(!p.following());
         assert_eq!(texts(&mut p, 40, 2), ["5 line5", "6 line6"]);
 
-        // Wrapped: a line's rows go on in the next, the top past the rows
-        // of its line the frame left above the pane.
+        // Wrapped: a line's row is joined to the next one, and the top comes
+        // after the rows of its line that the frame left above the pane.
         p.toggle_wrap();
         p.follow_end();
         let drawn = p.body(16, 1, &r);
         let (rows, top) = p.doc(16, &r).expect("lines drawn");
         assert_eq!(rows.len(), 20 + 3, "the long line on three rows");
         assert_eq!(top, 22, "the long line's last row on screen");
-        // Its text as drawn; the frame numbers the row it starts on screen
-        // with, the doc only the line's first.
+        // Compare the text without the line number: the frame numbers the
+        // first row it shows of a line, the doc only the line's first row.
         let text = |l: &Line<'_>| line_text_of(l).get(3..).map(str::to_owned);
         assert_eq!(text(&rows[top].line), text(&drawn[0]));
         assert_eq!(text(&drawn[0]).as_deref(), Some("e pane"));
@@ -781,10 +788,10 @@ mod tests {
         assert_eq!(p.top, 20);
     }
 
-    /// What a drag copies is what the pane draws: heph's home redacted (I9),
-    /// control bytes gone (I13), tabs expanded, in the drawn row, the whole
-    /// one and the wrapped ones alike. The clipboard is the one place a
-    /// raw line would leave the terminal.
+    /// What a drag copies is what the pane draws: heph's home redacted,
+    /// control bytes gone, tabs expanded. This holds for the drawn row, the
+    /// whole line and the wrapped rows. Without this, a raw line leaves the
+    /// terminal through the clipboard.
     #[test]
     fn a_drags_doc_is_redacted_and_sanitized() {
         let r = Redact::of(["/hh/home".into()]);
@@ -995,7 +1002,8 @@ mod tests {
         assert_eq!(p.line_text(2, &r), "a       b");
     }
 
-    /// I13: the log-text table, drawn in the Log tab.
+    /// Without this, a log's control bytes reach the terminal through the Log
+    /// tab.
     #[test]
     fn control_bytes_never_reach_terminal_log_tab() {
         let long = "z".repeat(1 << 20);

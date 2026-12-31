@@ -4,13 +4,13 @@ use std::thread::ThreadId;
 
 /// The last panic the hook saw: what the default hook printed, kept so the
 /// interactive backend can print it again once it has left the alternate
-/// screen. The hook never touches the alternate screen (it also fires for
-/// panics that are caught, under a screen that stays up), so a panic that
-/// ends the run is first printed onto the dashboard's screen and lost when
-/// the restore guard leaves it.
+/// screen. The hook never leaves the alternate screen itself, because it also
+/// fires for a panic that is caught while the screen stays up. So a panic that
+/// ends the run is first printed onto the dashboard's screen, and is lost when
+/// the restore guard leaves that screen.
 ///
-/// One slot, overwritten by each panic: the backend matches what it takes
-/// against its own panic (the thread it unwinds on, or the payload it
+/// There is one slot, and each panic overwrites it. The backend matches what
+/// it takes against its own panic (the thread it unwinds on, or the payload it
 /// resumes), so a caught panic elsewhere is never printed in its place.
 static LAST_PANIC: Mutex<Option<PanicReport>> = Mutex::new(None);
 
@@ -26,11 +26,11 @@ struct PanicReport {
 /// Install a panic hook that records the panic (see [`LAST_PANIC`]) and
 /// invokes the previous hook.
 ///
-/// It touches neither the terminal nor the sink (I12): it also fires for a
+/// The hook restores neither the terminal nor the sink. It also fires for a
 /// panic that is caught, under a TUI that stays up and must keep its raw mode,
-/// its hidden cursor and its buffered sink. A panic that unwinds the
-/// interactive backend is restored by the backend's guards on the way out;
-/// one that aborts goes through `hcore::shutdown`'s restore closure.
+/// its hidden cursor and its buffered sink. When a panic unwinds the
+/// interactive backend, the backend's guards restore the terminal. When one
+/// aborts, `hcore::shutdown`'s restore closure does.
 pub fn install() {
     static INSTALLED: Mutex<bool> = Mutex::new(false);
     {
@@ -48,18 +48,18 @@ pub fn install() {
     }));
 }
 
-/// Run `f` with stderr's output processing on, when raw mode turned it off,
-/// so the default hook's `\n` starts a new line instead of a staircase. The
-/// output flags only: the keyboard stays raw (a caught panic's TUI keeps
-/// reading keys as they are pressed), and they are put back as they were.
+/// Run `f` with stderr's output processing on, when raw mode turned it off, so
+/// the default hook's `\n` also returns to the first column. Only the output
+/// flags change, and they are put back as they were. The keyboard stays raw,
+/// because the TUI of a caught panic keeps reading keys as they are pressed.
 fn with_newlines(f: impl FnOnce()) {
     with_newlines_on(libc::STDERR_FILENO, f);
 }
 
 /// [`with_newlines`] on `fd`. The output flags are put back only while the
-/// keyboard is still raw: a backend that tore down meanwhile (another task's
-/// caught panic, printing while the TUI exits normally) left cooked mode,
-/// and raw output flags over it would staircase the user's shell.
+/// keyboard is still raw. The TUI can exit normally while another task's caught
+/// panic prints, and that restores cooked mode. Raw output flags on top would
+/// leave the user's shell without carriage returns.
 fn with_newlines_on(fd: libc::c_int, f: impl FnOnce()) {
     let oflag = |t: &mut libc::termios| {
         // SAFETY: `t` points at valid, correctly-sized storage; a non-tty fd
@@ -136,10 +136,11 @@ pub(crate) fn take_for_current_thread() -> Option<String> {
 }
 
 /// The text of the panic whose payload is being resumed on another thread
-/// (an app task's, through its `JoinError`). Matched on the payload's text,
-/// and a payload with none (`panic_any(5)`) on a record with none; without a
-/// matching record, the payload's own text, or a line saying it had none, so
-/// something always shows once the full screen it was printed on is gone.
+/// (an app task's, through its `JoinError`). It matches on the payload's text;
+/// a payload with none (`panic_any(5)`) matches a record with none. Without a
+/// matching record it returns the payload's own text, or a line saying it had
+/// none. So something always shows once the full screen it was printed on is
+/// gone.
 pub(crate) fn take_for_payload(payload: &(dyn Any + Send)) -> String {
     let message = payload_message(payload);
     take_if(|r| r.message.as_deref() == message).unwrap_or_else(|| match message {
@@ -256,9 +257,9 @@ mod tests {
         assert_eq!(rc, 0, "tcsetattr");
     }
 
-    /// The hook prints with output processing on and puts raw output back
-    /// while the terminal is still raw; once the backend restored cooked
-    /// mode meanwhile, it leaves the cooked flags alone.
+    /// The hook prints with output processing on, and puts raw output back
+    /// while the terminal is still raw. When the backend restored cooked mode
+    /// meanwhile, the hook leaves the cooked flags alone.
     #[test]
     fn newlines_restore_raw_output_only_onto_a_raw_terminal() {
         use std::os::fd::AsRawFd as _;

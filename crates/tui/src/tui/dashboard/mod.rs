@@ -1,5 +1,5 @@
-//! The full-screen dashboard's model and list view (unit 5b). Not wired to
-//! the terminal yet: Tab still opens the box.
+//! The full-screen dashboard: its model, its list and the screen of one
+//! target.
 //!
 //! - [`model::Model`] folds the event stream into one fixed-size record per
 //!   target, its address interned once, kept in per-state buckets in

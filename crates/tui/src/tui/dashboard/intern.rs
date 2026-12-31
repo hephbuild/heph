@@ -15,7 +15,7 @@ pub type Id = u32;
 pub struct Interner {
     /// Every address, back to back.
     arena: String,
-    /// `ends[id]`: where address `id` ends in `arena`; it starts where
+    /// `ends[id]` is where address `id` ends in `arena`. It starts where
     /// `id - 1` ends.
     ends: Vec<usize>,
     table: HashTable<Id>,
@@ -35,8 +35,8 @@ impl Interner {
         if let Some(&id) = table.find(hash, |&id| slice(arena, ends, id) == addr) {
             return (id, false);
         }
-        // Past `u32::MAX` addresses the table would alias ids; a build of
-        // four billion targets is out of reach of everything else first.
+        // Past `u32::MAX` addresses, several would share an id. A build cannot
+        // reach four billion targets: everything else fails first.
         let id = Id::try_from(ends.len()).unwrap_or(Id::MAX);
         arena.push_str(addr);
         ends.push(arena.len());

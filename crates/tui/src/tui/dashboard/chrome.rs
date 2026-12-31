@@ -9,12 +9,12 @@ use ratatui::text::{Line, Span};
 
 use crate::tui::text::{clean_inline, cut_right, width};
 
-/// The breadcrumb that starts a sub-screen's tab row; a click on it goes
+/// The breadcrumb that starts a sub-screen's tab row. A click on it goes
 /// back.
 pub(super) const BACK: &str = " ◂ esc  ";
-/// Rows a screen keeps besides its body: the dashboard's four of header, or
-/// a sub-screen's two of header, its tab row and rule; then a blank and the
-/// hint row.
+/// Rows a screen keeps besides its body. The first four are the dashboard's
+/// header, or a sub-screen's two header rows, tab row and rule. The last two
+/// are a blank and the hint row.
 pub(super) const CHROME_ROWS: u16 = 6;
 /// The tab row's place in the frame: the third row on every screen.
 pub(super) const TABS_ROW: u16 = 2;
@@ -29,9 +29,9 @@ pub(super) fn on_back(col: u16) -> bool {
 }
 
 /// A sub-screen's tab row, ` ◂ esc  <crumb>  │  <tab>    <tab>      <status>`,
-/// and the rule under it, heavy under tab `active`. `hit` is told where each
-/// tab's label is, by its index, for a click. The status is drawn in
-/// `status_style` while there is room for it.
+/// and the rule under it, heavy under tab `active`. `hit` receives each tab's
+/// index and the columns of its label, so that a click can find the tab. The
+/// status is drawn in `status_style` when there is room for it.
 pub(super) fn sub_tab_rows<S: Into<Cow<'static, str>>>(
     crumb: impl IntoIterator<Item = Span<'static>>,
     tabs: impl IntoIterator<Item = S>,
@@ -89,7 +89,8 @@ pub(super) fn sub_tab_rows<S: Into<Cow<'static, str>>>(
     (line, Line::styled(rule, dim()))
 }
 
-/// The hint row: `text` on one line, cut to `cols` two columns in.
+/// The hint row: `text` on one line, indented by two columns and cut to
+/// `cols`.
 pub(crate) fn hint_line(text: &str, cols: usize, style: Style) -> Line<'static> {
     Line::styled(
         format!(
@@ -100,8 +101,8 @@ pub(crate) fn hint_line(text: &str, cols: usize, style: Style) -> Line<'static> 
     )
 }
 
-/// Ends a frame of `rows` rows: a blank, then `hint`. A frame already
-/// taller than `rows` keeps its top and the hint row last.
+/// Ends a frame of `rows` rows with a blank and `hint`. A frame taller than
+/// `rows` keeps its top rows, and the hint row stays last.
 pub(super) fn end_frame(out: &mut Vec<Line<'static>>, hint: Line<'static>, rows: u16) {
     out.push(Line::default());
     out.push(hint);
@@ -113,8 +114,8 @@ pub(super) fn end_frame(out: &mut Vec<Line<'static>>, hint: Line<'static>, rows:
     }
 }
 
-/// [`end_frame`] for a sub-screen, whose body may be short: blank rows
-/// first, so the hint row is the last of `rows`.
+/// [`end_frame`] for a sub-screen, whose body may be short. It adds blank rows
+/// first, so that the hint row is the last of `rows`.
 pub(super) fn end_sub_frame(out: &mut Vec<Line<'static>>, hint: Line<'static>, rows: u16) {
     let above = usize::from(rows.saturating_sub(2));
     if out.len() < above {

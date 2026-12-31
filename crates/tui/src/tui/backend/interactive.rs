@@ -37,45 +37,47 @@ use hcore::shutdown::ShutdownTrigger;
 
 const SPINNER_FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
 const TICK: Duration = Duration::from_millis(80);
-// Wall-clock cap on how long a single tick's log drain may run — bounds
-// redraw latency during a burst without ever dropping a line: the same `rx`
-// persists across ticks, so anything left over just renders on the next one.
-// Well under `TICK` so a capped drain still leaves room for the redraw.
+// The most time the log drain of one tick may take, so a burst of lines does
+// not delay the redraw. No line is lost: the same `rx` persists across ticks,
+// so the next tick prints what is left. Well under `TICK`, to leave time for
+// the redraw.
 const LOG_DRAIN_TICK_BUDGET: Duration = Duration::from_millis(20);
 
 type StderrTerminal = Terminal<StderrBackend>;
 
-/// Whether heph has the terminal on its alternate screen. Stored with
-/// `Release` on each switch, read with `Acquire` by the hard abort's restore
-/// closure ([`record_raw_mode_restore`]), which runs on whatever thread calls
-/// `_exit` and has no other way to know the screen is up.
+/// Whether heph has the terminal on its alternate screen. Each switch stores it
+/// with `Release`. The hard abort's restore closure
+/// ([`record_raw_mode_restore`]) reads it with `Acquire`: that closure runs on
+/// the thread that calls `_exit`, which cannot know otherwise that the screen
+/// is up.
 static ALT_SCREEN_UP: AtomicBool = AtomicBool::new(false);
 
-/// CSI ?1049l: back to the main screen, cursor restored to where `?1049h`
-/// saved it. The byte string the hard abort writes with `libc::write`.
+/// CSI ?1049l: go back to the main screen, and put the cursor where `?1049h`
+/// saved it. The hard abort writes these bytes with `libc::write`.
 const LEAVE_ALT_SCREEN: &[u8] = b"\x1b[?1049l";
 
-/// Whether heph has the mouse captured, as [`ALT_SCREEN_UP`] is for the
-/// screen: set (Release) before the capture is written, cleared (Release)
-/// after it is turned off, read (Acquire) by the hard abort. A race costs
-/// at worst one extra "off", never a capture left on.
+/// Whether heph has the mouse captured, with the orderings of
+/// [`ALT_SCREEN_UP`]. It is set before the capture is written and cleared after
+/// the capture is turned off. So a race with the hard abort costs at most one
+/// extra "off", and never leaves a capture on.
 static MOUSE_UP: AtomicBool = AtomicBool::new(false);
 
-/// Button presses, and motion while a button is down (1002), reported in SGR
-/// encoding (1006): the motion is what a drag selects with (see
-/// [`super::select`]). Not crossterm's `EnableMouseCapture`, which also turns
-/// on any-motion reporting (1003): an event for every cell the pointer
-/// crosses, button or not.
+/// Report button presses, and motion while a button is down (1002), in SGR
+/// encoding (1006). A drag selects with that motion (see [`super::select`]).
+/// crossterm's `EnableMouseCapture` is not used because it also turns on
+/// any-motion reporting (1003): one event for every cell the pointer crosses,
+/// even with no button down.
 ///
-/// Then alternate scroll (1007) off: a terminal with it on turns the wheel
-/// into ↑/↓ on the alternate screen, which would move the selection instead
-/// of scrolling the view. Most terminals already send wheel reports once
-/// 1000 is on; this is for the ones that let 1007 win. Nothing turns it back
-/// on at leave: whether it was on is learnt only by a query (DECRQM), and the
-/// input stream is live by then. Mode 1007 only acts on the alternate
-/// screen, so leaving it off changes nothing on the main screen; the cost
-/// is a later full-screen program without mouse reporting (`less`) whose
-/// wheel no longer scrolls in a terminal that had 1007 on.
+/// Then turn alternate scroll (1007) off. A terminal with it on turns the wheel
+/// into ↑/↓ on the alternate screen, which would move the selection instead of
+/// scrolling the view. Most terminals send wheel reports once 1000 is on, but
+/// some let 1007 win.
+///
+/// Nothing turns 1007 on again at leave. Only a query (DECRQM) can tell whether
+/// it was on, and the input stream is live by then. Mode 1007 acts only on the
+/// alternate screen, so the main screen is not affected. The cost falls on a
+/// later full-screen program without mouse reporting (`less`): in a terminal
+/// that had 1007 on, the wheel does not scroll it.
 ///
 /// 1000 goes first: a terminal that knows it but not 1002 still reports
 /// clicks and the wheel. One that knows both takes the last one set.
@@ -84,7 +86,8 @@ const MOUSE_ON: &[u8] = b"\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?1007l";
 const MOUSE_OFF: &[u8] = b"\x1b[?1002l\x1b[?1000l\x1b[?1006l";
 
 /// Whether the full screens capture the mouse: yes, unless `HEPH_NO_MOUSE`
-/// is set to anything but `0` or nothing. No config key (spec decision).
+/// is set to anything but `0` or nothing. There is no config key for it, on
+/// purpose.
 fn mouse_wanted() -> bool {
     std::env::var_os("HEPH_NO_MOUSE").is_none_or(|v| v.is_empty() || v == "0")
 }
@@ -98,13 +101,14 @@ fn write_stderr(bytes: &[u8]) -> io::Result<()> {
 /// A full screen while it is up: the alternate screen, and a full-screen
 /// terminal drawing on it.
 ///
-/// It is the restore guard. Dropping it leaves the alternate screen, so every
-/// way out of [`run`] that unwinds its stack — `q`, the end of the run, `?`,
-/// and the `resume_unwind` of an app panic — hands the user back the main
-/// screen and the scrollback on it as they were. The panic hook never touches
-/// the alternate screen: it also fires for panics that are caught, under a
-/// screen that stays up. The one exit with no destructors, the hard abort,
-/// reads [`ALT_SCREEN_UP`] instead.
+/// It is the restore guard: dropping it leaves the alternate screen. So every
+/// way out of [`run`] that drops its locals gives the user the main screen and
+/// its scrollback as they were: `q`, the end of the run, `?`, and the
+/// `resume_unwind` of an app panic. The hard abort is the one exit that runs no
+/// destructors. It reads [`ALT_SCREEN_UP`] instead.
+///
+/// The panic hook never touches the alternate screen, because it also fires for
+/// a panic that is caught, while the screen stays up.
 ///
 /// The inline terminal is kept, untouched, while this is up: rebuilding it
 /// costs a cursor query, which must not run while the input stream is live.
@@ -113,16 +117,15 @@ struct FullScreen {
     /// The terminal was resized since the last draw: the next one repaints
     /// every cell, not only the ones that changed. See [`FullScreen::draw`].
     resized: bool,
-    /// The mouse's selection: a left press held down freezes the frame,
-    /// drawn in place of the view's until the release (see
-    /// [`super::select`]).
+    /// The mouse's selection. While the left button is held, the frame of the
+    /// press is drawn in place of the view's (see [`super::select`]).
     select: Selection,
-    /// Whether the approval view was up at the press: a release-click on a
-    /// screen that changed under the button is dropped, not matched against
-    /// a hit map the user never saw.
+    /// Whether the approval view was up at the press. If the screen changed
+    /// before the release, the click is dropped: it must not be matched
+    /// against a hit map the user never saw.
     press_approval: bool,
-    /// When the selection was last drawn from a motion report, to draw at
-    /// most every [`SELECT_REPAINT`] (the tick catches up).
+    /// When a motion report last drew the selection. Motion reports draw at
+    /// most every [`SELECT_REPAINT`]; the tick draws what they skip.
     painted: Instant,
     /// The note a copy leaves on the hint row, and when it was made.
     notice: Option<(String, Instant)>,
@@ -148,11 +151,11 @@ impl FullScreen {
             },
         )
         .context("building the full-screen terminal")?;
-        // Each flag goes up before its write, so a hard abort in between
-        // undoes a mode that may not be on yet rather than miss one that is.
+        // Each flag is set before its write. A hard abort in between then
+        // undoes a mode that may not be on yet, but never misses one that is.
         ALT_SCREEN_UP.store(true, Ordering::Release);
-        // Built before the write: from here on dropping it is the restore,
-        // the `?` below included.
+        // Built before the write, so the `?` below drops it and restores the
+        // screen.
         let screen = Self {
             terminal,
             resized: false,
@@ -174,21 +177,20 @@ impl FullScreen {
     /// ones that changed since the last draw.
     ///
     /// ratatui repaints in full only when the size it reads as it draws
-    /// differs from the one it last drew at. Two resizes inside one tick
-    /// that end at that size (a window shrunk and grown back, a zoom
-    /// toggled) look like no resize to it, but the terminal reflowed its
-    /// screen at the size in between — cut rows, pushed the top off — and
-    /// a diff draw leaves that wreck up for good. `resize` to the current
-    /// size clears the screen and drops ratatui's idea of what is on it;
-    /// unlike `clear`, it sends no cursor query, which must not race the
-    /// input stream.
+    /// differs from the size of its last draw. Two resizes inside one tick
+    /// can end at that same size (a window shrunk and grown back, a zoom
+    /// toggled), so ratatui sees no resize. But the terminal reflowed its
+    /// screen at the size in between: it cut rows and pushed the top off. A
+    /// diff draw would never repair that. `resize` to the current size clears
+    /// the screen and resets what ratatui thinks is on it. Unlike `clear`, it
+    /// sends no cursor query, which must not race the input stream.
     ///
-    /// `lines` is the view's frame for the area. While a press is held it
-    /// is not asked: the frozen frame is drawn instead, with the selection
-    /// on it. A resize ends the drag, since the frame it froze no longer
-    /// fits; so does [`select::IDLE`](super::select::IDLE) with no mouse
-    /// report. A pointer held past a pane's edge scrolls it a step here,
-    /// since a still pointer sends no report.
+    /// `lines` makes the view's frame for the area. While a press is held it
+    /// is not called: the frozen frame is drawn instead, with the selection
+    /// on it. A resize ends the drag, since the frozen frame does not fit the
+    /// new size; so does [`select::IDLE`](super::select::IDLE) with no mouse
+    /// report. A pointer held past a pane's edge scrolls the pane one step
+    /// here, since a still pointer sends no report.
     fn draw(
         &mut self,
         now: Instant,
@@ -233,8 +235,9 @@ impl FullScreen {
         Ok(())
     }
 
-    /// A left press: draw the view's frame now and return it, to freeze, so
-    /// the drag that may follow selects from what is on screen.
+    /// Handle a left press: draw the view's frame now and return it. The
+    /// caller freezes it, so a drag that follows selects from what is on
+    /// screen.
     fn freeze(&mut self, lines: impl FnOnce(Rect) -> Vec<Line<'static>>) -> io::Result<Buffer> {
         self.select.cancel();
         if std::mem::take(&mut self.resized) {
@@ -248,11 +251,11 @@ impl FullScreen {
         Ok(done.buffer.clone())
     }
 
-    /// Draw the held selection now rather than on the next tick, at most
-    /// every [`SELECT_REPAINT`]. Only the frozen frame is drawn, never the
-    /// view's: a selection that no longer fits the screen ends, drawing
-    /// nothing, and the next tick draws the view. A failed draw is logged:
-    /// the next tick draws again.
+    /// Draw the held selection now instead of on the next tick, at most every
+    /// [`SELECT_REPAINT`]. This draws only the frozen frame, never the view's.
+    /// A selection that does not fit the screen ends and draws nothing, and
+    /// the next tick draws the view. A failed draw is only logged, because the
+    /// next tick draws again.
     fn repaint_selection(&mut self, now: Instant) {
         if let Err(e) = self.try_repaint_selection(now) {
             tracing::debug!(error = %e, "drawing the selection");
@@ -272,7 +275,7 @@ impl FullScreen {
         self.draw(now, |_| Vec::new())
     }
 
-    /// The drag, if any, ends without copying: a key.
+    /// End the drag, if any, without copying. A key does this.
     fn cancel_selection(&mut self) {
         self.select.cancel();
     }
@@ -301,16 +304,16 @@ fn hint_row(buf: &mut Buffer, text: &str) {
 
 impl Drop for FullScreen {
     fn drop(&mut self) {
-        // The mouse off before the screen is left, both written whether or
-        // not they were turned on (harmless when off). Each flag is cleared
-        // after its write, so a hard abort racing this drop writes a second
-        // "off" at worst and never exits with either mode on.
+        // Turn the mouse off, then leave the screen. Both are written even if
+        // they were never turned on, which is harmless. Each flag is cleared
+        // after its write, so a hard abort that races this drop writes at most
+        // a second "off", and never exits with either mode on.
         drop(write_stderr(MOUSE_OFF));
         MOUSE_UP.store(false, Ordering::Release);
         drop(crossterm::execute!(io::stderr(), LeaveAlternateScreen));
         ALT_SCREEN_UP.store(false, Ordering::Release);
-        // A panic unwinding [`run`] on this thread: the hook printed it onto
-        // the screen just left, so print it again where the user sees it.
+        // When a panic unwinds [`run`] on this thread, the hook printed it on
+        // the screen just left. Print it again where the user sees it.
         if std::thread::panicking()
             && let Some(text) = crate::tui::panic::take_for_current_thread()
         {
@@ -319,13 +322,15 @@ impl Drop for FullScreen {
     }
 }
 
-/// What a panic unwinding [`run`] must undo besides the alternate screen:
-/// raw mode, the hidden cursor, and the sink holding heph's lines for a
-/// terminal nobody draws any more. The panic hook used to do this, for every
-/// panic, so a panic caught elsewhere (a tokio task's) left a live dashboard
-/// reading keys line-buffered. Only an unwind reaches here; every other exit
-/// tears the terminal down in order at the end of [`run`], and the hard abort
-/// through `hcore::shutdown`'s restore closure.
+/// What a panic that unwinds [`run`] must undo besides the alternate screen:
+/// raw mode, the hidden cursor, and the sink, which holds heph's lines for a
+/// terminal that nothing draws.
+///
+/// The panic hook must not do this, because it also fires for a panic that is
+/// caught (a tokio task's). A live dashboard would then read its keys
+/// line-buffered. Only an unwind acts here. Every other exit tears the terminal
+/// down in order at the end of [`run`], and the hard abort uses the restore
+/// closure of `hcore::shutdown`.
 struct UnwindRestore {
     sink: LogSink,
 }
@@ -340,9 +345,10 @@ impl Drop for UnwindRestore {
     }
 }
 
-/// Print a panic's report on the main screen, below the cursor the alternate
-/// screen gave back. The line under it is stale now, so it is cleared. Raw
-/// mode may still be on, so every line ends in an explicit carriage return.
+/// Print a panic's report on the main screen, from the cursor position that
+/// leaving the alternate screen restored. What is below it is stale, so it is
+/// cleared. Raw mode may still be on, so every line ends in an explicit
+/// carriage return.
 fn print_panic_report(text: &str) {
     let mut out = String::with_capacity(text.len() + 16);
     out.push_str("\r\x1b[J");
@@ -356,11 +362,13 @@ fn print_panic_report(text: &str) {
 }
 
 /// `HEPH_DEBUG_TUI_LOG=<file>`: while `<file>` exists, a thread writes one
-/// numbered heph line every 40 ms — an `INFO`, a `DEBUG` under the
-/// `heph_debug_tui_log` target, and a diagnostic, in turn — for the PTY test
-/// that checks lines written under a full screen print once each, in order,
-/// on return (`crates/bin-e2e`'s `tui_pty.rs`). In the shipped binary for the
-/// same reason as [`DebugPanic`]; unset, it costs one environment read.
+/// numbered heph line every 40 ms. The lines are in turn an `INFO`, a `DEBUG`
+/// under the `heph_debug_tui_log` target, and a diagnostic.
+///
+/// It is for the PTY test in `tui_pty.rs` of `crates/bin-e2e`: lines written
+/// under a full screen must print once each, in order, on return. That test
+/// runs the shipped binary, so the variable works there too. Unset, it costs
+/// one environment read.
 struct DebugLog {
     stop: std::sync::Arc<AtomicBool>,
     thread: std::thread::JoinHandle<()>,
@@ -408,9 +416,9 @@ impl DebugLog {
 }
 
 /// `HEPH_DEBUG_TUI_PANIC`: make the run panic once it ends, for the PTY tests
-/// that check the terminal comes back from a panic (`crates/bin-e2e`'s
-/// `tui_pty.rs`). Those test the shipped binary, so the knob is in it; unset,
-/// it costs one environment read per run.
+/// that check that the terminal is restored after a panic (`tui_pty.rs` of
+/// `crates/bin-e2e`). Those tests run the shipped binary, so the variable works
+/// there too. Unset, it costs one environment read per run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum DebugPanic {
     /// The app task panics a second after it returns: the `resume_unwind`
@@ -419,8 +427,8 @@ enum DebugPanic {
     /// The backend panics once the finished run has been held under the
     /// dashboard for half a second: the unwind path.
     Backend,
-    /// A task of its own panics, once, as the first full screen goes up, and
-    /// tokio catches it: the run goes on, and so must the screen and raw mode.
+    /// A separate task panics once, as the first full screen goes up, and
+    /// tokio catches it. The run goes on, so the screen and raw mode must stay.
     Caught,
 }
 
@@ -453,37 +461,35 @@ pub async fn run<A: App + 'static>(
     slot: Option<&SessionSlot>,
     dashboard: bool,
 ) -> anyhow::Result<A::Output> {
-    // The app owns its view: aggregation + rendering. It lives on the loop
-    // stack so it survives pause/resume (only the terminal is rebuilt across a
-    // pause cycle, not the view's aggregated state).
+    // Declared outside the loop, so its aggregated state survives a pause and
+    // its resume. Only the terminal is rebuilt.
     let mut view = app.tui_view();
     if dashboard {
-        // Up before the first frame: the first tick enters the full screen
-        // before anything is drawn on the line.
+        // Pinned before the first frame, so the first tick enters the full
+        // screen before anything is drawn in the inline viewport.
         view.pin_dashboard();
     }
-    // No start line here: the terminal is the TUI's. `heph session list` finds it.
+    // This backend prints no session start line, because the TUI owns the
+    // terminal. `heph session list` shows the session.
     let session_tap = slot
         .and_then(|s| s.open(view.session_header(), true))
         .map(|s| s.tap);
     // After `open`, so the process's own session is never named as a holder.
     let holders = super::lock_holders(&app, slot);
     view.name_lock_holders(holders.clone());
-    // Size the inline viewport to ~1/3 of the terminal height. Queried before the
-    // viewport is built (so the first frame is already sized); the column count is
-    // re-derived from the backend below.
-    // Kept current from resize events: the view's row count depends on it.
+    // The view's row count depends on the terminal height. It is read before the
+    // viewport is built, so the first frame has the right size, and resize
+    // events keep it current.
     let mut term_height = crossterm::terminal::size()
         .map(|(_, h)| h)
         .unwrap_or(24)
         .max(1);
-    // Mutable: recomputed (and the viewport rebuilt) on terminal resize so the
-    // box stays ~1/3 of the live terminal height.
+    // Computed again, and the viewport rebuilt, when the terminal is resized.
     let mut rows = view.rows(term_height);
     let mut rx = sink.switch_to_buffered();
     let (control_tx, mut control_rx) = mpsc::unbounded_channel();
-    // We own the build-event channel: the sender goes to the app via
-    // AppContext (and into its request state); we keep the receiver.
+    // The build events. The sender goes to the app through `AppContext`, and
+    // into its request state. This loop keeps the receiver.
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let mut view_tap = session_tap.clone().map(|tap| ViewTap::new(tap, &view));
     let mut build_events: Option<TappedReceiver> =
@@ -494,10 +500,9 @@ pub async fn run<A: App + 'static>(
     // Declared before the full screen's guard, so it drops after it: the
     // alternate screen is left first, in raw mode, as on every other exit.
     let _unwind = UnwindRestore { sink: sink.clone() };
-    // StderrBackend wraps CrosstermBackend<Stderr> and overrides
-    // get_cursor_position so the DSR query goes to stderr instead of
-    // crossterm's hardcoded `io::stdout()`. Otherwise `cmd | wc -l`
-    // sees the `\x1b[6n` bytes in its pipe and miscounts.
+    // `StderrBackend` sends the cursor query to stderr. crossterm always sends
+    // it to stdout, so `cmd | wc -l` would get the `\x1b[6n` bytes in its pipe
+    // and count wrong.
     let mut terminal = Terminal::with_options(
         StderrBackend::new(io::stderr()),
         TerminalOptions {
@@ -506,20 +511,19 @@ pub async fn run<A: App + 'static>(
     )
     .context("building inline terminal")?;
     terminal.autoresize()?;
-    // The dashboard's screen while it is up; dropping it is the restore.
+    // The dashboard's screen while it is up. Dropping it restores the terminal.
     let mut full: Option<FullScreen> = None;
-    // Read once: whether the full screens capture the mouse.
     let mouse = mouse_wanted();
     let mut replay = Replay::default();
 
     let mut events: Option<EventStream> = Some(EventStream::new());
     let suppression = shutdown.suppression();
 
-    // Shared with the app's request state: the engine registers fire-and-forget
-    // sandbox cleanups against this counter. We keep rendering until the app
-    // future resolves AND this drains, so the run visibly stays up while
-    // background cleanups finish during exit (and the process doesn't tear the
-    // cleaner thread out mid-rmdir).
+    // Shared with the app's request state: the engine counts its background
+    // sandbox cleanups here. The loop renders until the app has finished and
+    // this counter is zero. So the run visibly stays up during the cleanups,
+    // and the process does not end while the cleaner thread removes a
+    // directory.
     let bg_pending = hcore::pending::Pending::new_counter();
     let ctx = AppContext::with_control(
         sink.clone(),
@@ -527,18 +531,18 @@ pub async fn run<A: App + 'static>(
         Some(event_tx),
         std::sync::Arc::clone(&bg_pending),
     );
-    // App runs on its own task so heavy sync work inside the app
-    // (e.g. `block_in_place` for filesystem scans, Starlark eval) does
-    // not block this task's ticker — the renderer task is re-polled
-    // on another worker and the spinner keeps ticking.
+    // The app runs on its own task, so its heavy sync work (`block_in_place` for
+    // filesystem scans, Starlark evaluation) does not block this task's ticker.
+    // Another worker polls this task, and the spinner keeps moving.
     let debug_panic = DebugPanic::from_env();
     let mut caught_fired = false;
     let debug_log = DebugLog::from_env(&sink);
     let mut app_handle = tokio::spawn(async move {
         let out = app.run(ctx).await;
         if debug_panic == Some(DebugPanic::App) {
-            // Long enough for the resume after the named target to put the
-            // dashboard back: the panic is to land under a full screen.
+            // The panic must come while a full screen is up. This is long
+            // enough for the resume after the named target to put the
+            // dashboard back.
             tokio::time::sleep(Duration::from_secs(1)).await;
             DebugPanic::App.fire();
         }
@@ -554,25 +558,26 @@ pub async fn run<A: App + 'static>(
     let mut paused = false;
     // A resume received but not yet carried out. Rebuilding the viewport costs a
     // cursor query, one terminal round-trip, so the resume waits for the next
-    // tick: a pause arriving first cancels it, and a run that ends first exits
+    // tick. A pause that comes first cancels it, and a run that ends first exits
     // still paused. The usual case is the pause that prints a run's results at
-    // the very end, whose resume would rebuild a box only to tear it down again.
+    // the very end: its resume would only build a box to tear it down again.
     let mut resume_pending = false;
     // Set by `Control::StayPaused`: no resume is carried out from then on.
     let mut stay_paused = false;
     let mut cols = terminal_cols(&terminal);
-    // Set when a resize event arrives; handled (coalesced) at the next tick so a
-    // drag-resize burst triggers at most one re-anchor per tick instead of a
-    // blocking DSR query per event.
+    // Set when a resize event arrives, and handled at the next tick. A burst of
+    // resizes then costs at most one re-anchor per tick, not one blocking cursor
+    // query per event.
     let mut needs_resize = false;
 
-    // The app's result once its future resolves. We don't break the loop
-    // there: the TUI stays up, rendering, until background cleanups drain too.
+    // The app's result once its future resolves. The loop does not end there:
+    // the TUI stays up and renders until the background cleanups are done too.
     let mut end: RunEnd<anyhow::Result<A::Output>> = RunEnd::new();
     let result: anyhow::Result<A::Output> = loop {
-        // App finished and the background queue is empty — decide whether to
-        // exit. A stop under way (a ctrl-c that stopped, or a signal: INT,
-        // TERM, HUP) is never held: it ends the run on any screen.
+        // Exit once the app has finished and no background work is left, unless
+        // a full screen holds the run. A stop under way (a ctrl-c that stopped,
+        // or a signal: INT, TERM, HUP) is never held: it ends the run on any
+        // screen.
         if let Some(r) = end.exit(bg_drained(&bg_pending), shutdown.fired(), &view) {
             break r;
         }
@@ -583,9 +588,9 @@ pub async fn run<A: App + 'static>(
                     Ok(inner) => inner,
                     Err(join_err) if join_err.is_panic() => {
                         let payload = join_err.into_panic();
-                        // The hook printed this panic, on its own thread,
-                        // onto the full screen if one is up: leave it, then
-                        // print the panic again on the main screen.
+                        // The hook printed this panic on the full screen, if
+                        // one is up. Leave that screen, then print the panic
+                        // again on the main screen.
                         if full.take().is_some() {
                             print_panic_report(&crate::tui::panic::take_for_payload(&*payload));
                         }
@@ -598,54 +603,53 @@ pub async fn run<A: App + 'static>(
             ctrl = control_rx.recv() => {
                 match ctrl {
                     Some(Control::Pause(ack, kind)) => {
-                        // Leaving raw mode re-arms the terminal's ISIG, so from
-                        // here until resume a Ctrl-C arrives as a real SIGINT
-                        // instead of a key event. Suppress the trigger only when
-                        // the pause is handing the keyboard to something else
-                        // (`--shell`) — that session's Ctrl-C is not a request to
-                        // cancel the build. For a plain pause (a diagnostic, a
-                        // stdout flush, a target running with the terminal
-                        // attached) the press is still heph's, and suppressing it
-                        // left `heph run //pkg:target` with no working Ctrl-C at
-                        // all for the whole of that target's run: the key handler
-                        // is not reading (the event stream is dropped below), so
-                        // the kernel SIGINT was the only surviving producer, and
-                        // dropping it also put the second-press abort out of reach.
+                        // Leaving raw mode turns the terminal's ISIG on again, so
+                        // from here until the resume a Ctrl-C is a real SIGINT,
+                        // not a key event. Ignore it only when the pause gives
+                        // the keyboard to something else (`--shell`): a Ctrl-C in
+                        // that session is not a request to cancel the build.
                         //
-                        // Set even when already paused: a resume still pending is
-                        // cancelled here, and this pause may own input where the
-                        // last one did not.
+                        // In a plain pause (a diagnostic, a stdout flush, a
+                        // target running with the terminal attached) the press is
+                        // for heph. The event stream is dropped below, so nothing
+                        // reads keys, and the SIGINT is the only way to stop.
+                        // Without it, `heph run //pkg:target` has no working
+                        // Ctrl-C while that target runs, and no abort on the
+                        // second press.
+                        //
+                        // Set even when already paused: this cancels a resume
+                        // still pending, and this pause may own the input where
+                        // the last one did not.
                         suppression.set(kind.owns_input());
                         resume_pending = false;
                         if !paused {
                             // Leave the alternate screen first, with raw mode
-                            // still on: the target gets the main screen, and
-                            // the next tick after the resume puts the
-                            // dashboard back, since the view still has it up.
-                            // What it kept off the terminal is printed before
-                            // the target writes anything.
+                            // still on, so the target gets the main screen. The
+                            // view still has its dashboard up, so the next tick
+                            // after the resume puts it back. The lines that the
+                            // dashboard kept off the terminal are printed
+                            // before the target writes anything.
                             if full.take().is_some() {
                                 replay.start(&sink);
                             }
                             replay.finish(&mut terminal, cols).await;
-                            // Drop the EventStream *before* `clear()`. `clear()`
-                            // issues a cursor DSR query (`get_cursor_position`),
-                            // which reads its reply through crossterm's single
-                            // global reader; a live EventStream monopolises that
-                            // reader and the query would deadlock (see
-                            // `stderr_backend.rs`). The stream is rebuilt on resume.
+                            // Drop the `EventStream` before `clear()`. `clear()`
+                            // sends a cursor query (`get_cursor_position`) and
+                            // reads the reply through crossterm's single global
+                            // reader. A live `EventStream` holds that reader, so
+                            // the query would deadlock (see `stderr_backend.rs`).
+                            // The resume builds a new stream.
                             events = None;
-                            // Unbounded: `LogSink::switch_to_buffered` mints a fresh
-                            // channel on resume, so anything left in `rx` here isn't
-                            // deferred like a tick-path budget would be — it's
-                            // orphaned when the old `rx` is dropped. Every byte must
-                            // come out now.
+                            // No time budget here, unlike on a tick. The resume
+                            // gets a new channel from `LogSink::switch_to_buffered`
+                            // and drops this `rx`, so a line left in it would be
+                            // lost.
                             drain_logs_to_terminal(&mut terminal, &mut rx, cols, None, replay.through);
-                            // Collapse to the viewport origin (not `terminal.clear()`,
-                            // which restores the live bottom-of-box cursor): the
-                            // cooked-mode stdout write below must land at the box's
-                            // top so the resume re-anchor reuses the cleared rows
-                            // instead of stranding them as a blank gap.
+                            // Not `terminal.clear()`, which puts the cursor back
+                            // at the bottom of the box. What is written during the
+                            // pause must start at the top of the box. Otherwise
+                            // the cleared rows stay as a blank gap, because the
+                            // resume anchors the box below that output.
                             collapse_inline_viewport(&mut terminal);
                             drop(terminal.show_cursor());
                             drop(disable_raw_mode());
@@ -653,25 +657,24 @@ pub async fn run<A: App + 'static>(
                             paused = true;
                         }
                         if ack.send(()).is_err() {
-                            // Receiver dropped — app no longer waiting on pause ack.
+                            // The receiver is gone, so nothing waits for the ack.
                         }
                     }
                     Some(Control::Resume) if paused => {
-                        // The terminal is rebuilt at the next tick (see
-                        // `resume_pending`). The keyboard is heph's again now.
-                        // Unless the run stays paused: then a later pause's
-                        // resume (a diagnostic printed after the tool) leaves
-                        // the TUI down.
+                        // The next tick rebuilds the terminal (see
+                        // `resume_pending`), but a Ctrl-C counts for heph again
+                        // from here. In a run that stays paused, the resume of a
+                        // later pause (a diagnostic printed after the tool)
+                        // leaves the TUI down.
                         resume_pending = !stay_paused;
                         suppression.set(false);
                     }
                     Some(Control::Resume) => {}
                     Some(Control::StayPaused) => {
-                        // The run's terminal was handed over for good
-                        // (`OwnedPauseGuard::keep_until_exit`): nothing reads
-                        // the keyboard again, so nothing could leave a held
-                        // screen either, and the run leaves as if `q` had
-                        // been pressed.
+                        // The terminal is handed over until the process exits
+                        // (`OwnedPauseGuard::keep_until_exit`). Nothing reads
+                        // the keyboard again, so no key could leave a held
+                        // screen. The run ends as if `q` had been pressed.
                         stay_paused = true;
                         resume_pending = false;
                         end.quit = true;
@@ -699,8 +702,9 @@ pub async fn run<A: App + 'static>(
                 }
                 match maybe_evt {
                     Some(Ok(ev)) if stop_arm::is_ctrl_c(&ev) => {
-                        // On a full screen the first press only arms; the
-                        // view says which (`stop_arm`'s one rule).
+                        // On a full screen the first press only arms the stop.
+                        // The view decides which press this is (see
+                        // `stop_arm`).
                         let finished = end.app_finished();
                         if view.ctrl_c(now_unix_ms(), finished, shutdown.fired()) == CtrlC::Stop {
                             shutdown.trigger();
@@ -708,18 +712,18 @@ pub async fn run<A: App + 'static>(
                             end.quit = true;
                         }
                     }
-                    // `q` off the main view returns to it (like Esc); on the main
-                    // view it quits a held (finished) viewport. Ignored mid-search
-                    // (captured as query input below).
+                    // Outside the main view, `q` returns to it, like Esc. On the
+                    // main view it quits a held (finished) viewport. During a
+                    // search it is query text, taken by an arm below.
                     Some(Ok(Event::Key(KeyEvent {
                         code: KeyCode::Char('q'),
                         kind: KeyEventKind::Press,
                         ..
                     }))) if !view.is_searching() => end.quit_key(&mut view),
-                    // The approval view is the only place that decides:
-                    // `y`/`n`/`Y`/`N` there, nowhere else (a `y` typed for
-                    // something else never approves; `n` stays search's).
-                    // These precede every other arm while it is up.
+                    // `y`/`n`/`Y`/`N` decide only in the approval view, so a
+                    // `y` typed for something else never approves, and `n`
+                    // keeps its search meaning elsewhere. While that view is
+                    // up, these arms come before the ones below.
                     Some(Ok(Event::Key(key)))
                         if decision_key(&key, view.in_approval_view()).is_some() =>
                     {
@@ -738,7 +742,7 @@ pub async fn run<A: App + 'static>(
                         kind: KeyEventKind::Press,
                         ..
                     }))) if view.in_approval_view() => {}
-                    // Enter on the line's prompt row, and `v` on any full
+                    // Enter on the inline prompt row, and `v` on any full
                     // screen, open the oldest pending request.
                     Some(Ok(Event::Key(KeyEvent {
                         code: KeyCode::Enter,
@@ -816,8 +820,8 @@ pub async fn run<A: App + 'static>(
                         kind: KeyEventKind::Press,
                         ..
                     }))) => view.tab(false),
-                    // `m` narrows the dashboard to the matched targets and
-                    // back; the line has no scope to toggle.
+                    // `m` narrows the dashboard to the matched targets, and
+                    // back. The inline rows have no scope to toggle.
                     Some(Ok(Event::Key(KeyEvent {
                         code: KeyCode::Char('m'),
                         kind: KeyEventKind::Press,
@@ -830,8 +834,8 @@ pub async fn run<A: App + 'static>(
                         kind: KeyEventKind::Press,
                         ..
                     }))) => view.search_start(),
-                    // Esc clears the filter whether mid-type or already confirmed;
-                    // with no filter active it returns to the main view.
+                    // Esc clears the filter, confirmed or still being typed. With
+                    // no filter it returns to the main view.
                     Some(Ok(Event::Key(KeyEvent {
                         code: KeyCode::Esc,
                         kind: KeyEventKind::Press,
@@ -843,74 +847,74 @@ pub async fn run<A: App + 'static>(
                             view.back_to_main();
                         }
                     }
-                    // The mouse, captured only while a full screen is up: a
-                    // report still in flight as it closed lands here with
-                    // the line up, and is dropped.
+                    // The mouse is captured only while a full screen is up. A
+                    // report still in flight when that screen closes arrives
+                    // here with no full screen, and is dropped.
                     Some(Ok(Event::Mouse(m))) => {
                         if let Some(f) = full.as_mut() {
                             on_mouse(f, &mut view, m);
                         }
                     }
                     Some(Ok(Event::Resize(w, h))) => {
-                        // Cheap: just record. The terminal re-anchor (which does a
-                        // DSR cursor query that must not race the EventStream) is
-                        // deferred to the tick arm below.
+                        // Only record the size. The tick arm below re-anchors
+                        // the terminal, because that sends a cursor query, which
+                        // must not race the `EventStream`.
                         cols = w.max(1);
                         term_height = h.max(1);
                         needs_resize = true;
                         if let Some(f) = full.as_mut() {
                             f.resized = true;
-                            // Now, not at the next draw: a release before it
-                            // would copy, or scroll the view, from rows laid
-                            // out at the old size.
+                            // Cancel here, not at the next draw. A release before
+                            // that draw would copy, or scroll the view, from rows
+                            // laid out at the old size.
                             f.cancel_selection();
                         }
                     }
                     _ => {}
                 }
             }
-            // Not gated on `!paused` (A1): `apply` never draws, so folding while
-            // the terminal is handed over costs nothing on screen, and a paused
-            // run (an entrypoint, `--shell`) must keep recording its session.
+            // Runs while paused too: a paused run (an entrypoint, `--shell`) must
+            // keep recording its session. `apply` never draws, so this writes
+            // nothing to the terminal that was handed over.
             maybe_build_evt = async {
                 match build_events.as_mut() {
-                    // No per-event redraw: fold into the view here, the 80ms
-                    // ticker repaints the pinned progress block.
+                    // An event only updates the view. The ticker redraws it.
                     Some(r) => r.recv(|e| view.apply(e)).await,
                     None => std::future::pending().await,
                 }
             } => {
                 if maybe_build_evt.is_none() {
-                    // Sender dropped (request finished) — stop polling.
+                    // The request finished and dropped the sender: stop polling.
                     build_events = None;
                 }
             }
-            // The app is done and only background work is holding the exit:
-            // wake on the last decrement instead of the next `TICK`.
+            // The app is done and only background work delays the exit: wake on
+            // the last decrement instead of the next `TICK`.
             () = exit_drain_wake(end.app_finished(), &bg_pending) => {}
             _ = ticker.tick() => {
-                // Deliberately NOT gated on `!paused`. While paused, the tick
-                // draws nothing — the terminal belongs to the interactive
-                // child — but it must keep firing as the loop's only
-                // self-wake: with the event stream torn down and the ticker
-                // off, the loop's sole remaining wake sources are the control
-                // channel and the app `JoinHandle`, and both of those wakes
-                // are issued from the app task, which by the end of a target
-                // has usually gone through `block_in_place` (pluginexec's
-                // macOS drain path) and lost its runtime core — so they ride
-                // tokio's cross-thread wake (`mio::Waker` → kqueue
-                // `EVFILT_USER`), observed to be droppable on macOS (see
-                // `hproc::proc_exec` and `hcore::blocking`). One dropped
-                // `Control::Resume` wake then left this loop parked forever
-                // in a runtime with no timers: frame frozen mid-pause, engine
-                // idle, process never exiting. A timer expiry is a kernel
-                // timeout on the parked driver, not an `EVFILT_USER` trigger,
-                // so the tick is the wake that cannot be lost; each one
-                // re-enters the loop and the next `select!` re-polls the
-                // control channel, observing any message whose wake vanished.
+                // The ticker must run while paused too, although a paused tick
+                // draws nothing: the terminal belongs to the interactive child.
+                // The tick is the one wake of this loop that cannot be lost.
                 //
-                // Before the paused early-out: a label set while the terminal
-                // is handed over ("Invoking …") is still the run's.
+                // While paused there is no event stream. The other wakes, from
+                // the control channel and the app's `JoinHandle`, come from the
+                // app task. By the end of a target that task has usually gone
+                // through `block_in_place` (the macOS drain path of pluginexec)
+                // and lost its runtime core. Its wakes then use tokio's
+                // cross-thread wake (`mio::Waker`, a kqueue `EVFILT_USER`),
+                // which macOS can drop (see `hproc::proc_exec` and
+                // `hcore::blocking`). With no ticker, one dropped wake for
+                // `Control::Resume` parks this loop forever: the frame is
+                // frozen, the engine is idle, and the process never exits.
+                //
+                // A timer expiry is a kernel timeout on the parked driver, not
+                // an `EVFILT_USER` trigger. Each tick re-enters the loop, and
+                // the next `select!` polls the control channel again, so it
+                // sees a message whose wake was dropped.
+                //
+                // The session tap comes before the paused `continue`: a label
+                // set while the terminal is handed over ("Invoking …") still
+                // belongs to the run.
                 if let Some(t) = view_tap.as_mut() {
                     t.observe(&view);
                 }
@@ -919,14 +923,15 @@ pub async fn run<A: App + 'static>(
                         continue;
                     }
                     drop(enable_raw_mode());
-                    // Cooked-mode writes during pause moved the cursor by an
-                    // unknown amount; ratatui's internal state (viewport_area,
-                    // last_known_cursor_pos, both buffers) is stale. Rebuild
-                    // the terminal so `with_options`+`compute_inline_size`
-                    // re-queries the cursor and positions the viewport below
-                    // the printed output instead of clobbering it.
+                    // What was written during the pause moved the cursor by an
+                    // unknown amount, so ratatui's state (`viewport_area`,
+                    // `last_known_cursor_pos`, both buffers) is stale. A new
+                    // terminal queries the cursor and puts the viewport below
+                    // that output instead of over it.
+                    //
                     // The view may have changed shape while paused (an
-                    // approval prompt came or went): rebuild at today's size.
+                    // approval prompt came or went), so ask for its row count
+                    // again.
                     let resumed_rows = view.rows(term_height);
                     if let Ok(new_term) = Terminal::with_options(
                         StderrBackend::new(io::stderr()),
@@ -943,14 +948,15 @@ pub async fn run<A: App + 'static>(
                     paused = false;
                     resume_pending = false;
                 }
-                // The approval view's flash, and a request that left the
-                // queue: either can close it, so before the check below.
+                // Before the full-screen check below, because this can close the
+                // approval view: its flash ends, or its request left the queue.
                 view.advance(now_unix_ms());
                 // A request that joined the run's approval queue rings the
-                // bell, its first ring with a desktop notification naming
-                // it. After the paused early-out: the terminal is the
-                // child's then, and a request queued meanwhile rings on
-                // resume. Between frames, so the byte lands outside one.
+                // bell. The first ring comes with a desktop notification that
+                // names the request. A paused tick never gets here, because the
+                // terminal is the child's then: a request queued during the
+                // pause rings on resume. The bytes are written between two
+                // frames, never inside one.
                 let alert = view.take_approval_bell();
                 let out = match bell.tick(alert.is_some(), Instant::now()) {
                     Ring::Quiet => None,
@@ -969,18 +975,17 @@ pub async fn run<A: App + 'static>(
                 if view.full_screen() != full.is_some() {
                     if full.take().is_some() {
                         // Back on the main screen, as the terminal saved it.
-                        // The full screen's terminal showed the cursor as it
-                        // dropped; the line keeps it hidden.
+                        // The full screen's terminal showed the cursor when it
+                        // was dropped, but the inline rows keep it hidden.
                         drop(terminal.hide_cursor());
                         replay.start(&sink);
                     } else if !replay.pending() {
-                        // Opened again before the last replay printed: it
-                        // opens once that has, so the mark below starts
-                        // after it.
+                        // While the last replay still runs, a full screen waits
+                        // for it, so that the mark below starts after its lines.
                         //
-                        // Every line queued until now is printed before the
-                        // screen goes up; from here on each is dropped as it
-                        // arrives, and the replay brings it back.
+                        // Every line queued so far is printed before the screen
+                        // opens. Each later line is dropped as it arrives, and
+                        // the replay prints it on return.
                         let (queued, mark) = sink.replay_mark(&mut rx);
                         for line in queued.iter().filter(|l| l.seq > replay.through) {
                             print_log_bytes(&mut terminal, &line.bytes, cols);
@@ -1000,21 +1005,21 @@ pub async fn run<A: App + 'static>(
                 spinner_idx = (spinner_idx + 1) % SPINNER_FRAMES.len();
                 let frame = SPINNER_FRAMES.get(spinner_idx).copied().unwrap_or("");
                 if let Some(f) = full.as_mut() {
-                    // heph's lines are not printed under a full screen, nor
-                    // held: the sink numbered and recorded each one as it was
-                    // sent, and the replay reads them back on return.
+                    // heph's lines are neither printed nor kept while a full
+                    // screen is up. The sink numbered and recorded each one as
+                    // it was sent, and the replay reads them back on return.
                     while rx.try_recv().is_ok() {}
-                    // A resize while the full screen is up re-anchors the
-                    // inline rows once back on the line: `needs_resize`
-                    // stays set. The full-screen terminal sizes itself from
-                    // the ioctl as it draws, and repaints every cell after
-                    // a resize.
+                    // After a resize while the full screen is up,
+                    // `needs_resize` stays set, so the inline rows are
+                    // re-anchored when they are back. The full-screen terminal
+                    // reads its size with an ioctl as it draws, and repaints
+                    // every cell after a resize.
                     let now = now_unix_ms();
                     drop(f.draw(Instant::now(), |area| {
                         view.render_full(now, area.width, area.height)
                     }));
-                    // Under the held dashboard, once it has been up a while
-                    // (so a test sees it before the panic takes it down).
+                    // Panic only after the held dashboard has been up for a
+                    // while, so that a test sees it first.
                     if debug_panic == Some(DebugPanic::Backend)
                         && end.held
                         && end.at.is_some_and(|at| now.saturating_sub(at) >= 500)
@@ -1028,26 +1033,26 @@ pub async fn run<A: App + 'static>(
                     }
                     continue;
                 }
-                // The view changed shape (a prompt came or went): re-anchor
-                // through the same path a resize takes, which tears the event
-                // stream down across the cursor query.
+                // The view changed shape (a prompt came or went). Re-anchor as
+                // for a resize, which drops the event stream during the cursor
+                // query.
                 if view.rows(term_height) != rows {
                     needs_resize = true;
                 }
                 if needs_resize {
                     // Re-anchor the inline viewport at the new size before drawing.
-                    // The tick is a synchronous draw-owning point, so the
-                    // EventStream teardown/restore inside has no `.await` between
-                    // them — the no-race invariant holds (see stderr_backend.rs).
+                    // This drops the `EventStream` and builds a new one with no
+                    // `.await` in between, so nothing races the cursor query
+                    // (see `stderr_backend.rs`).
                     reanchor_after_resize(&mut terminal, &mut events, &mut cols, &mut rows, |h| {
                         view.rows(h)
                     });
                     needs_resize = false;
                 }
-                // Budgeted: `rx` persists across ticks (only pause/resume ever
-                // replace it), so anything left over after the budget trips just
-                // renders on the next tick — deferred, never dropped. A replay
-                // still running holds live lines back, so they print after it.
+                // The drain has a time budget. Only a pause and its resume replace
+                // `rx`, so the next tick prints what this one leaves, and no line
+                // is lost. While a replay runs, live lines wait and print after
+                // it.
                 if replay.ready() {
                     replay.finish(&mut terminal, cols).await;
                 }
@@ -1070,17 +1075,18 @@ pub async fn run<A: App + 'static>(
     };
 
     // The run can finish while the TUI is paused (a target holding the terminal,
-    // a `BufferedStdout` flush, the pause that prints the results), resume still
-    // pending or not. The pause already did this teardown: it
-    // drained `rx`, collapsed the box, showed the cursor, left raw mode and
-    // flipped the sink to direct writes. The cursor sits just below whatever
-    // the target wrote, which is where the summary belongs. Rebuilding a
-    // terminal here only to tear it down again cost a cursor query at exit:
-    // one terminal round-trip on every `heph r //pkg:target`, up to its
-    // 2s timeout on a terminal that never answers.
+    // a `BufferedStdout` flush, the pause that prints the results), with a resume
+    // pending or not. The pause already did this teardown: it drained `rx`,
+    // collapsed the box, showed the cursor, left raw mode and switched the sink
+    // to direct writes. The cursor is just below what the target wrote, which is
+    // where the summary belongs.
     //
-    // Back to the main screen first (a pause already left it), so the
-    // teardown and the summary below land in the scrollback.
+    // So no terminal is rebuilt here. That would cost a cursor query at exit:
+    // one terminal round-trip on every `heph r //pkg:target`, or the 2s timeout
+    // on a terminal that never answers.
+    //
+    // Go back to the main screen first (a pause already left the full screen),
+    // so the teardown and the summary below are in the scrollback.
     if let Some(d) = debug_log {
         d.stop();
     }
@@ -1089,16 +1095,17 @@ pub async fn run<A: App + 'static>(
         replay.start(&sink);
     }
     if !paused {
-        // What the screen kept off the terminal, before the lines after it.
+        // First the lines that the full screen kept off the terminal, then the
+        // lines after them.
         replay.finish(&mut terminal, cols).await;
-        // Flush any still-buffered build-event logs into the terminal scrollback
-        // *above* the viewport. This must stay on the terminal path (`insert_before`):
-        // it wraps to the viewport width and skips blank lines. The post-teardown
-        // `drain_logs_to_stderr` fallback writes raw bytes, so letting empties fall
-        // through to it dumps stray newlines after the box.
+        // Print the lines still queued into the scrollback above the viewport.
+        // This must go through the terminal (`insert_before`), which wraps to the
+        // viewport width and skips blank lines. `drain_logs_to_stderr` below
+        // writes raw bytes, so a blank line left for it is a stray newline after
+        // the box.
         drain_logs_to_terminal(&mut terminal, &mut rx, cols, None, replay.through);
-        // Collapse the viewport to its origin so the final summary (printed below)
-        // lands where the box started, not below it.
+        // Collapse the viewport to its origin, so the final summary starts where
+        // the box started, not below it.
         collapse_inline_viewport(&mut terminal);
         {
             let backend = terminal.backend_mut();
@@ -1111,19 +1118,16 @@ pub async fn run<A: App + 'static>(
     sink.switch_to_direct();
     drain_logs_to_stderr(&mut rx, replay.through);
 
-    // The app completing breaks the loop, but build events emitted just before
-    // it returned may still be buffered (the sender closes only once the
-    // request state drops). Drain them so the final summary reflects the full
-    // stream rather than the snapshot at the last tick.
+    // Build events sent just before the app returned may still be in the channel
+    // when the loop ends. Apply them, so the final summary covers every event.
     if let Some(r) = build_events.as_mut() {
         r.drain(|e| view.apply(e));
     }
 
-    // Persistent final summary, printed straight to stderr below the
-    // torn-down inline viewport (interactive mode only). Measured at the
-    // instant the app ended, the clock the screens froze at; recorded as
-    // `Finished` so a viewer prints the same line, and so it knows what
-    // follows was printed below it.
+    // Print the final summary to stderr, where the inline viewport was. Its time
+    // is the instant the app ended, the same at which the clocks on screen
+    // stopped. It is recorded as `Finished`, so a viewer prints the same line and
+    // knows that what follows was printed below it.
     let at = end.at.unwrap_or_else(now_unix_ms);
     if end.stopped {
         view.set_stopped();
@@ -1137,19 +1141,21 @@ pub async fn run<A: App + 'static>(
     result
 }
 
-/// A captured mouse event on the full screen `f`. A left press freezes the
-/// frame; a drag selects on it, and scrolls the pane it started in when the
-/// wheel turns or the pointer is held past the pane's edge; the release
-/// copies the selection and says so on the hint row, or is a click when
-/// there was no drag. A wheel step that is not a drag's ends any drag and
-/// scrolls the view. Other buttons and modified presses mean nothing.
+/// Handle a captured mouse event on the full screen `f`.
+///
+/// A left press freezes the frame, and a drag selects on it. The drag scrolls
+/// the pane it started in when the wheel turns or the pointer is held past the
+/// pane's edge. The release copies the selection and says so on the hint row. A
+/// release without a drag is a click. A wheel step that does not belong to a
+/// drag ends any drag and scrolls the view. Other buttons and modified presses
+/// do nothing.
 fn on_mouse(f: &mut FullScreen, view: &mut impl TUIAppView, m: MouseEvent) {
     let (col, row) = (m.column, m.row);
     let at = Position::new(col, row);
     let now = Instant::now();
     match m.kind {
-        // Not as the screen closes (esc or `q` went in before the tick
-        // takes it down): there is no frame of it to freeze.
+        // After esc or `q`, the full screen stays up until the next tick, but
+        // the view has no frame of it to freeze.
         MouseEventKind::Down(MouseButton::Left) if m.modifiers.is_empty() && view.full_screen() => {
             let ms = now_unix_ms();
             match f.freeze(|area| view.render_full(ms, area.width, area.height)) {
@@ -1168,8 +1174,8 @@ fn on_mouse(f: &mut FullScreen, view: &mut impl TUIAppView, m: MouseEvent) {
         }
         MouseEventKind::Up(MouseButton::Left) => {
             let released = f.select.release(at);
-            // Not on a screen that changed under the button: a click or a
-            // scroll is matched against what the user saw.
+            // A click or a scroll must match what the user saw at the press,
+            // so drop it when the screen changed since then.
             let same_screen = view.in_approval_view() == f.press_approval;
             if let Some(top) = released.scrolled.filter(|_| same_screen) {
                 view.selection_scrolled(top);
@@ -1201,10 +1207,9 @@ fn on_mouse(f: &mut FullScreen, view: &mut impl TUIAppView, m: MouseEvent) {
     }
 }
 
-/// The most text one copy sends, in bytes: about 87 KB once base64'd into
-/// the OSC 52. Some terminals silently drop a much larger one while the
-/// note would still say "copied"; past this, the copy is cut and the note
-/// says so.
+/// The most text one copy sends, in bytes: about 87 KB as base64 in the OSC 52.
+/// Some terminals silently drop a much larger one, and the note would still say
+/// "copied". A longer copy is cut, and the note says so.
 const COPY_CAP: usize = 64 * 1024;
 
 /// `text` cut to [`COPY_CAP`] bytes, on a character boundary.
@@ -1226,11 +1231,10 @@ fn copy_note(sent: &str, text: &str) -> String {
     )
 }
 
-/// Put `text` on the system clipboard through the terminal: an OSC 52
-/// ("set the clipboard selection to this base64"). The terminal decides
-/// whether to honour it; one that does not (or a multiplexer not set to
-/// pass it on, as tmux's `set-clipboard` default) drops it, and nothing
-/// says so — heph cannot learn the outcome without a query racing the
+/// Put `text` on the system clipboard through the terminal, with an OSC 52
+/// ("set the clipboard selection to this base64"). A terminal may ignore it, and
+/// so may a multiplexer that is not set to pass it on (tmux's default for
+/// `set-clipboard`). heph cannot tell: that takes a query, which would race the
 /// input stream.
 fn copy_to_clipboard(text: &str) -> io::Result<()> {
     crossterm::execute!(
@@ -1241,7 +1245,7 @@ fn copy_to_clipboard(text: &str) -> io::Result<()> {
 
 /// The decision `key` asks for: `y`/`n`/`Y`/`N` pressed (without ctrl)
 /// while the approval view is up. Anywhere else no key decides, so `n`
-/// stays a log search's next match.
+/// still goes to the next match of a log search.
 pub(crate) fn decision_key(key: &KeyEvent, in_approval_view: bool) -> Option<Decide> {
     if !in_approval_view
         || key.kind != KeyEventKind::Press
@@ -1270,17 +1274,15 @@ pub(crate) fn screen_key(code: KeyCode) -> Option<ScreenKey> {
     })
 }
 
-/// Whether background work no longer holds the exit: the loop's break
-/// predicate once the app has finished.
+/// Whether no background work is left to delay the exit.
 fn bg_drained(bg_pending: &hcore::pending::Pending) -> bool {
     bg_pending.load(std::sync::atomic::Ordering::Acquire) == 0
 }
 
-/// The run loop's drain arm: resolves on the decrement that drains the
-/// background work, but only once the app has finished and work is still
-/// outstanding. Otherwise it never resolves, so a held viewport (count
-/// already zero, waiting for `q`) does not spin the loop and a running app
-/// is not woken by every drain mid-run.
+/// Resolves when the last background work ends, if the app has finished and work
+/// is left. Otherwise it never resolves. So a held viewport (the count is
+/// already zero, and it waits for `q`) does not spin the loop, and the loop does
+/// not wake each time the count reaches zero while the app runs.
 async fn exit_drain_wake(app_done: bool, bg_pending: &hcore::pending::Pending) {
     if app_done && !bg_drained(bg_pending) {
         bg_pending.wait_drained().await;
@@ -1297,13 +1299,13 @@ struct RunEnd<R> {
     result: Option<R>,
     /// When the app's future resolved: the instant the run ended.
     at: Option<u64>,
-    /// A stop (a ctrl-c that stopped, or a signal: INT, TERM, HUP) had
-    /// reached the run when the app ended: the final line says "stopped".
+    /// Whether a stop (a ctrl-c that stopped, or a signal: INT, TERM, HUP) had
+    /// reached the run when the app ended. The final line then says "stopped".
     /// Read at that instant, so the ctrl-c that quits a held, finished run
-    /// is not one.
+    /// does not count.
     stopped: bool,
-    /// Latched once the finished run is held open on a full screen: the
-    /// viewport keeps rendering until the user quits explicitly.
+    /// Set once the finished run is held open on a full screen. The viewport
+    /// then renders until the user quits it.
     held: bool,
     /// Set by `q` / Ctrl-C to break out of a held viewport.
     quit: bool,
@@ -1320,11 +1322,10 @@ impl<R> RunEnd<R> {
         }
     }
 
-    /// The app's future resolved at `at` with `result`: the run is over,
-    /// whatever background work (sandbox removal, cache uploads) is still
-    /// draining. The view says so now: the dashboard's title takes the
-    /// verdict and every clock on screen stops at `at`, rather than counting
-    /// on, verdict-less, until the drain lets the loop leave.
+    /// The app's future resolved at `at` with `result`. The run is over, even if
+    /// background work (sandbox removal, cache uploads) goes on. So the view
+    /// shows the end at once: the dashboard's title says how the run ended, and
+    /// every clock on screen stops at `at`.
     fn app_done(&mut self, result: R, at: u64, stopped: bool, view: &mut impl TUIAppView) {
         if stopped {
             view.set_stopped();
@@ -1338,15 +1339,15 @@ impl<R> RunEnd<R> {
     /// `q`, outside a search.
     fn quit_key(&mut self, view: &mut impl TUIAppView) {
         if self.holds(view) {
-            // The run ended under an open dashboard: `q` leaves, from
-            // whichever screen is up, once background work has drained.
+            // The run ended while a dashboard was open: `q` leaves from any
+            // screen, once the background work is done.
             self.quit = true;
         } else if view.is_on_main_view() || view.quits_from_any_screen() {
             if !self.app_finished() {
                 view.quit_while_running();
             }
-            // A viewer's `q` is a detach: it leaves, even when its feed has
-            // already seen the session end and would otherwise hold it.
+            // In a viewer, `q` detaches. It leaves even when the feed has
+            // already seen the session end, which would otherwise hold it.
             if view.quits_from_any_screen() {
                 self.quit = true;
             }
@@ -1355,21 +1356,21 @@ impl<R> RunEnd<R> {
         }
     }
 
-    /// Whether the app has finished: its result is in hand.
+    /// Whether the app has finished, and its result is still here.
     fn app_finished(&self) -> bool {
         self.result.is_some()
     }
 
-    /// Whether the finished run is, or will be once background work
-    /// drains, held on screen: `q` then leaves from whichever screen is up.
+    /// Whether the finished run is held on screen, or will be once the
+    /// background work is done. `q` then leaves from any screen.
     fn holds(&self, view: &impl TUIAppView) -> bool {
         self.held || (self.app_finished() && view.hold_after_finish())
     }
 
-    /// The app's result once the loop is to leave with it: background work
-    /// drained (`drained`), and the run not held on screen. A run ended on
-    /// a full screen is held until an explicit quit, a stop under way
-    /// (`stopping`), or the user closing the dashboard back to the line.
+    /// The app's result, when the loop must leave with it: the background work
+    /// is done (`drained`) and the run is not held on screen. A run that ended
+    /// on a full screen is held until the user quits, a stop is under way
+    /// (`stopping`), or the user closes the dashboard.
     fn exit(&mut self, drained: bool, stopping: bool, view: &impl TUIAppView) -> Option<R> {
         if !drained || self.result.is_none() {
             return None;
@@ -1388,17 +1389,18 @@ impl<R> RunEnd<R> {
     }
 }
 
-/// Capture stderr's pre-raw-mode `termios` and register a restore closure
-/// with `hcore::shutdown` before raw mode mutates it. The closure is the
-/// only thing that still runs if the run ends via `bootstrap`'s hard abort
-/// on the second Ctrl-C (`_exit`, which skips destructors) — it
-/// restores cooked mode and re-shows the cursor with direct syscalls only,
-/// never crossterm: the abort path must not risk contending crossterm's own
-/// raw-mode mutex, which a concurrently-aborting thread could already hold.
+/// Capture stderr's `termios` before raw mode changes it, and register a
+/// restore closure with `hcore::shutdown`. The closure is the only thing that
+/// runs when the second Ctrl-C ends the run through the hard abort of
+/// `bootstrap` (`_exit`, which skips destructors).
 ///
-/// A failed `tcgetattr` (stderr is not a tty — output redirected) records
-/// nothing, so a non-interactive run's hard abort stays a no-op: no stray
-/// escape bytes land in redirected output.
+/// It restores cooked mode and shows the cursor with direct syscalls only,
+/// never with crossterm. crossterm has a mutex for raw mode, which another
+/// thread could hold during the abort.
+///
+/// When `tcgetattr` fails (stderr is redirected, not a tty), nothing is
+/// registered. The hard abort of such a run then writes no escape bytes into
+/// the redirected output.
 fn record_raw_mode_restore() {
     let fd = io::stderr().as_raw_fd();
     let mut termios = std::mem::MaybeUninit::<libc::termios>::uninit();
@@ -1412,29 +1414,29 @@ fn record_raw_mode_restore() {
     // SAFETY: `tcgetattr` returned success above, so `termios` is initialized.
     let termios = unsafe { termios.assume_init() };
     hcore::shutdown::set_terminal_restore(move || {
-        // Nothing else reaches the terminal from here to `_exit`:
-        // the render loop keeps drawing on its own thread until then, and a
-        // frame flushed after the bytes below hides the cursor again (and
-        // can draw the dashboard over the main screen). Every frame goes
-        // through `io::Stderr`, so holding its lock, never released, stops
-        // them; a frame being written finishes first. The writes below are
-        // `libc::write`s, which do not take it. (A task, not a signal
-        // handler: allocating here is fine.)
+        // Nothing else may write to the terminal from here to `_exit`. The
+        // render loop draws on its own thread until then, and a frame flushed
+        // after the bytes below would hide the cursor again, or draw the
+        // dashboard over the main screen. Every frame goes through
+        // `io::Stderr`, so this takes its lock and never releases it. A frame
+        // being written finishes first. The writes below are `libc::write`s,
+        // which do not take the lock. This runs in a task, not in a signal
+        // handler, so it may allocate.
         let _held: &'static mut io::StderrLock<'static> = Box::leak(Box::new(io::stderr().lock()));
-        // The dashboard's mouse capture and alternate screen first:
-        // `_exit` runs no destructor, so [`FullScreen`]'s drop never
-        // will. A capture left on would turn every click in the user's
-        // shell into escape codes; leaving the screen puts the main screen
-        // and its scrollback back before the notice below.
+        // First undo the dashboard's mouse capture and alternate screen:
+        // `_exit` runs no destructor, so [`FullScreen`] is never dropped. A
+        // capture left on would turn every click in the user's shell into
+        // escape codes. Leaving the screen restores the main screen and its
+        // scrollback before the notice below.
         if MOUSE_UP.load(Ordering::Acquire) {
-            // SAFETY: as for the notice below — a valid pointer for exactly
+            // SAFETY: as for the notice below, the pointer is valid for exactly
             // its own length, and a short write is ignored.
             unsafe {
                 libc::write(fd, MOUSE_OFF.as_ptr().cast(), MOUSE_OFF.len());
             }
         }
         if ALT_SCREEN_UP.load(Ordering::Acquire) {
-            // SAFETY: as for the notice below — a valid pointer for exactly
+            // SAFETY: as for the notice below, the pointer is valid for exactly
             // its own length, and a short write is ignored.
             unsafe {
                 libc::write(fd, LEAVE_ALT_SCREEN.as_ptr().cast(), LEAVE_ALT_SCREEN.len());
@@ -1445,17 +1447,14 @@ fn record_raw_mode_restore() {
         unsafe {
             libc::tcsetattr(fd, libc::TCSANOW, &termios);
         }
-        // Cursor-show escape, then a plain notice on its own line: the TUI
-        // buffers `tracing` output through its log sink and only drains it
-        // to the terminal on the next render tick — a tick the hard abort
-        // never reaches — so without this direct write the process just
-        // vanishes with no visible sign it force-killed itself rather than
-        // finishing normally.
+        // Show the cursor, then print a notice on its own line. A `tracing`
+        // event would never appear: the log sink prints on the next render
+        // tick, and the hard abort does not get that far. Without this write
+        // nothing tells the user that heph aborted instead of finishing.
         let notice = b"\r\n\x1b[?25hheph: aborted (second Ctrl-C)\r\n";
-        // SAFETY: `notice` is a valid pointer for exactly its own length;
-        // the return value is intentionally ignored — this runs right
-        // before `_exit`, so there is nothing left to do with a
-        // short write.
+        // SAFETY: `notice` is a valid pointer for exactly its own length. The
+        // return value is ignored on purpose: this runs right before `_exit`,
+        // so nothing can be done about a short write.
         unsafe {
             libc::write(fd, notice.as_ptr().cast(), notice.len());
         }
@@ -1467,20 +1466,21 @@ fn terminal_cols(terminal: &StderrTerminal) -> u16 {
 }
 
 /// Re-anchor an inline viewport to the backend's current size. `autoresize()`
-/// re-runs `compute_inline_size`, which issues a DSR cursor query via the
-/// backend. Kept generic and free of the EventStream choreography so it can be
-/// exercised with a `TestBackend`.
+/// runs `compute_inline_size` again, which sends a cursor query through the
+/// backend. This is generic and does not handle the `EventStream`, so a test can
+/// run it on a `TestBackend`.
 fn reanchor_terminal<B: ratatui::backend::Backend>(terminal: &mut Terminal<B>) {
     drop(terminal.autoresize());
 }
 
-/// Re-anchor after a terminal resize, keeping the inline viewport at ~1/3 of the
-/// new terminal height. The DSR query (inside `autoresize`, and again when we
-/// rebuild the terminal for a new row count) reads its reply through crossterm's
-/// shared reader; the `EventStream` monopolises that reader, so it must be torn
-/// down across the query (see `stderr_backend.rs`). There must be no `.await`
-/// between the two `events` writes — callers run this from the synchronous tick
-/// arm.
+/// Re-anchor the inline viewport after a terminal resize, with the row count
+/// that `rows_for_height` gives for the new height.
+///
+/// `autoresize` sends a cursor query, and so does building the terminal again
+/// for a new row count. The reply comes through crossterm's shared reader, which
+/// the `EventStream` holds, so the stream must not exist during the query (see
+/// `stderr_backend.rs`). There must be no `.await` between the two writes to
+/// `events`.
 fn reanchor_after_resize(
     terminal: &mut StderrTerminal,
     events: &mut Option<EventStream>,
@@ -1499,32 +1499,29 @@ fn reanchor_after_resize(
         .ok()
     });
     *events = Some(EventStream::new());
-    // The backend size ratatui actually re-anchored to is the source of truth.
+    // Use the backend size that ratatui re-anchored to.
     *cols = terminal_cols(terminal);
 }
 
-/// Re-anchor the inline viewport to the backend's current size. `rows_for_height`
-/// is the view's own sizing policy — the same one that sized the viewport at
-/// startup, so a resize can't quietly swap a bespoke view onto the progress
-/// view's ~1/3-of-height rule. Generic over the backend and over how a new
-/// terminal is built, so the ordering below can be exercised with a `TestBackend`;
-/// `reanchor_after_resize` layers the EventStream choreography on top.
+/// Re-anchor the inline viewport to the backend's current size.
+/// `rows_for_height` must be the view's own rule for its row count, the one that
+/// sized the viewport at startup. This is generic over the backend and over how
+/// a new terminal is built, so a test can run it on a `TestBackend`.
+/// `reanchor_after_resize` adds the handling of the `EventStream`.
 ///
-/// Two things must happen for a resize to land without artifacts:
+/// A resize leaves no stale cells only if two things happen, in this order:
 ///
-/// 1. `reanchor_terminal` (`autoresize`) — ratatui recomputes the inline origin,
-///    erases the viewport region and resets the back buffer, so the next `draw`
-///    is a full repaint rather than a diff against cells laid out at the old
-///    width. Without it the box is patched in place and the stale tail of every
-///    row survives the resize.
-/// 2. If the row count changed, the terminal is rebuilt so the viewport reserves
-///    the new height — but the old viewport must be collapsed away *first*.
-///    `autoresize` restores the pre-resize cursor, which sits at the *bottom* of
-///    the live box; a rebuilt terminal anchors its viewport wherever the cursor
-///    is, so skipping the collapse walks the box down the screen on every resize
-///    and strands the rows it used to occupy as a blank gap. The collapse parks
-///    the cursor back at the box's origin so the new viewport reuses those rows.
-///    Same reason the pause/resume rebuild collapses.
+/// 1. `reanchor_terminal` (`autoresize`) runs. ratatui computes the inline origin
+///    again, erases the viewport and resets the back buffer, so the next `draw`
+///    repaints everything. Without it, `draw` compares with cells laid out at the
+///    old width, and the old end of every row stays on screen.
+/// 2. If the row count changed, the old viewport is collapsed, and only then is
+///    the terminal rebuilt with the new height. `autoresize` puts the cursor back
+///    at the bottom of the live box, and a new terminal anchors its viewport at
+///    the cursor. Without the collapse, the box moves down on every resize and
+///    leaves a blank gap above it. The collapse puts the cursor at the box's
+///    origin, so the new viewport uses the same rows. The rebuild after a pause
+///    needs the collapse for the same reason.
 fn reanchor_inline<B: Backend>(
     terminal: &mut Terminal<B>,
     rows: &mut u16,
@@ -1545,17 +1542,19 @@ fn reanchor_inline<B: Backend>(
 }
 
 /// Collapse the inline viewport: erase the box and leave the cursor at the
-/// viewport's origin (top-left). Used at pause, at exit, and before a
-/// resize-driven terminal rebuild, so whatever is drawn next — a cooked-mode
-/// stdout flush, the final summary, or the re-anchored box — lands where the box
-/// started rather than below it.
+/// viewport's origin (top-left). Used at pause, at exit, and before a resize
+/// rebuilds the terminal. What is written next (the output of the pause, the
+/// final summary, or the re-anchored box) then starts where the box started, not
+/// below it.
 ///
-/// Unlike [`ratatui::Terminal::clear`], this issues no cursor DSR query (so it
-/// can't race crossterm's reader) and does not restore the live bottom-of-box
-/// cursor. Restoring the live cursor is what stranded the cleared rows as a
-/// blank gap: on pause, the stdout write then landed at the box's bottom and the
-/// resume re-anchored a full viewport-height lower. The empty `draw` diffs the
-/// box away; `Frame::area().y` is ratatui's own inline anchor.
+/// Unlike [`ratatui::Terminal::clear`], this sends no cursor query, which could
+/// race crossterm's reader. It also does not put the cursor back at the bottom
+/// of the box. That would leave the cleared rows as a blank gap: the output of a
+/// pause would start at the bottom of the box, and the resume would anchor the
+/// box one viewport height lower.
+///
+/// The empty `draw` erases the box. `Frame::area().y` is ratatui's own inline
+/// anchor.
 fn collapse_inline_viewport<B: Backend>(terminal: &mut Terminal<B>) {
     let mut anchor_row: u16 = 0;
     drop(terminal.draw(|f| anchor_row = f.area().y));
@@ -1567,16 +1566,16 @@ fn collapse_inline_viewport<B: Backend>(terminal: &mut Terminal<B>) {
     drop(backend.clear_region(ClearType::AfterCursor));
 }
 
-/// Drain buffered log bytes into the terminal's scrollback. `budget` bounds how
-/// long a single call may run: `None` drains to completion (required at the
-/// pause and exit call sites, where `rx` is about to be replaced or torn down
-/// and anything left behind would be lost, not deferred); `Some(d)` stops once
-/// `d` has elapsed, leaving the remainder in `rx` for the next call — safe only
-/// where the same `rx` is guaranteed to be drained again (the tick path).
+/// Print the queued log lines into the terminal's scrollback. `budget` limits
+/// how long one call may take:
 ///
-/// The budget is checked between messages, never mid-message: a message already
-/// taken off the channel is always rendered in full, so a call never abandons
-/// partially-processed data.
+/// - `None` prints every queued line. A pause and the exit need this, because
+///   `rx` is replaced or dropped afterwards, and a line left in it is lost.
+/// - `Some(d)` stops once `d` has passed and leaves the rest in `rx`. This is
+///   safe only on a tick, where a later call drains the same `rx`.
+///
+/// The budget is checked between messages: a message taken off the channel is
+/// always printed in full.
 ///
 /// A line numbered at most `through` is dropped: a replay printed it already.
 fn drain_logs_to_terminal<B: Backend>(
@@ -1597,8 +1596,8 @@ fn drain_logs_to_terminal<B: Backend>(
     }
 }
 
-/// One of heph's lines into the scrollback above the inline viewport,
-/// wrapped to `cols`; blank lines are skipped.
+/// Print one of heph's lines into the scrollback above the inline viewport,
+/// wrapped to `cols`. Blank lines are skipped.
 fn print_log_bytes<B: Backend>(terminal: &mut Terminal<B>, bytes: &[u8], cols: u16) {
     let cols = cols.max(1);
     let text = bytes
@@ -1628,7 +1627,7 @@ fn rows_needed(width: u16, cols: u16) -> u16 {
     u16::try_from(rows).unwrap_or(u16::MAX).max(1)
 }
 
-/// Like [`drain_logs_to_terminal`], raw onto stderr.
+/// Like [`drain_logs_to_terminal`], but writes the raw bytes to stderr.
 fn drain_logs_to_stderr(rx: &mut mpsc::UnboundedReceiver<SinkLine>, through: u64) {
     let mut stderr = io::stderr().lock();
     while let Ok(SinkLine { seq, bytes }) = rx.try_recv() {
@@ -1638,15 +1637,15 @@ fn drain_logs_to_stderr(rx: &mut mpsc::UnboundedReceiver<SinkLine>, through: u64
     }
 }
 
-/// Flip `sink` to direct writes without losing anything still queued.
-/// `LogSink::switch_to_buffered` mints a brand-new channel on the next resume,
-/// so a line written between the pause-time terminal drain and this flip —
-/// which lands in the same still-buffered `rx`, since the sink hasn't flipped
-/// yet — must be caught here or it is orphaned when `rx` is replaced, not
-/// merely deferred like a tick-path budget would defer it. `switch_to_direct`
-/// is a happens-before boundary: once it returns, no writer can reach `rx`
-/// again, so draining right after it is guaranteed to catch the whole gap.
-/// Mirrors the double-drain the exit path already relies on.
+/// Switch `sink` to direct writes without losing a queued line.
+///
+/// A line written after the pause drained `rx` and before this switch still goes
+/// into `rx`. It must be printed here: `LogSink::switch_to_buffered` makes a new
+/// channel on the next resume, so a line left in the old one is lost.
+///
+/// `switch_to_direct` is a happens-before boundary: once it returns, no writer
+/// can reach `rx`. So a drain right after it gets every such line. The exit
+/// drains twice in the same way.
 fn flip_sink_to_direct_draining_the_gap(
     sink: &LogSink,
     rx: &mut mpsc::UnboundedReceiver<SinkLine>,
@@ -1656,23 +1655,24 @@ fn flip_sink_to_direct_draining_the_gap(
     drain_logs_to_stderr(rx, through);
 }
 
-/// heph's lines a full screen kept off the terminal, printed again when it
-/// closes (I3). While a screen is up the backend holds only `mark`, never a
-/// line's text; the lines come back from the session's `events.ndjson`.
+/// Prints heph's lines that a full screen kept off the terminal, once that
+/// screen closes. While a screen is up, the backend holds only `mark`, never a
+/// line's text. The lines are read back from the session's `events.ndjson`.
 #[derive(Default)]
 struct Replay {
-    /// Where the full screen that is up took the terminal over.
+    /// The point in heph's lines at which the open full screen took the
+    /// terminal.
     mark: Option<ReplayMark>,
-    /// The replay of the screen last closed, running off the render task:
-    /// it waits for the recorder's flush and reads the file.
+    /// The replay of the screen closed last. It does not run on the render
+    /// task, because it waits for the recorder's flush and reads the file.
     running: Option<tokio::task::JoinHandle<(Vec<Vec<u8>>, Replayed)>>,
-    /// The last line a replay printed. A live line numbered at most this
-    /// was printed by it, and is dropped.
+    /// The number of the last line that a replay covered. A live line with this
+    /// number or a lower one is dropped, because the replay had it.
     through: u64,
 }
 
 impl Replay {
-    /// The screen closed: replay what it kept off the terminal.
+    /// Start to replay what the screen just closed kept off the terminal.
     fn start(&mut self, sink: &LogSink) {
         if let Some(mark) = self.mark.take() {
             let sink = sink.clone();
@@ -1686,8 +1686,8 @@ impl Replay {
         }
     }
 
-    /// A replay is still running: live lines wait behind it, and no screen
-    /// opens until it is done.
+    /// Whether a replay has lines still to print. Until they are printed, live
+    /// lines wait and no full screen opens.
     fn pending(&self) -> bool {
         self.running.is_some()
     }
@@ -1751,15 +1751,13 @@ mod tests {
         );
     }
 
-    /// Regression: while the app future does CPU-bound sync work between
-    /// awaits (e.g. `block_in_place` for a filesystem walk or Starlark
-    /// eval), the render ticker must keep firing. Pre-fix the app and the
-    /// renderer shared a `tokio::select!` task; a sync chunk inside the
-    /// app starved the ticker. Post-fix the app is `tokio::spawn`ed so
-    /// the renderer task is re-polled on another worker.
+    /// The render ticker must fire while the app does sync work between awaits
+    /// (`block_in_place` for a filesystem walk or a Starlark evaluation). If the
+    /// app and the renderer share one task, that work stops the ticker. So the
+    /// app is `tokio::spawn`ed, and another worker polls the renderer.
     ///
-    /// This mirrors the architecture of `interactive::run` (spawn the app,
-    /// drive a ticker alongside) without pulling in a real terminal.
+    /// This has the structure of `interactive::run` (spawn the app, drive a
+    /// ticker beside it) without a real terminal.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn renderer_ticks_while_app_blocks_in_place() {
         const BLOCK_MS: u64 = 400;
@@ -1779,9 +1777,9 @@ mod tests {
             }
         }
 
-        // 400 ms at TICK=80 ms ⇒ ~5 ticks. Allow slack for scheduler
-        // jitter and the initial immediate tick; require ≥3 to clearly
-        // distinguish from pre-fix behaviour (which would yield 0–1).
+        // 400 ms at TICK=80 ms gives about 5 ticks. At least 3 leaves room for
+        // scheduler jitter, and is clearly more than the 0 or 1 of a ticker that
+        // the app blocks.
         let observed = ticks.load(Ordering::SeqCst);
         assert!(
             observed >= 3,
@@ -1789,41 +1787,34 @@ mod tests {
         );
     }
 
-    /// Regression for the darwin-only CI hang in `bin-e2e`'s
-    /// `tui_renders_the_run_and_restores_the_terminal`: the run finished
-    /// engine-side (stall watchdog reported `open=0`), the frame stayed frozen
-    /// at the pre-pause render, and the process never exited.
+    /// The ticker must run while the TUI is paused. Without it, a run on macOS
+    /// can hang after its last target: the frame stays as it was before the
+    /// pause, and the process never exits. In `bin-e2e`,
+    /// `tui_renders_the_run_and_restores_the_terminal` then hangs on darwin.
     ///
-    /// While the TUI is paused for an interactive target, the event stream is
-    /// torn down and the ticker used to be gated off (`, if !paused`), so the
-    /// loop's only remaining wake sources were the control channel and the app
-    /// `JoinHandle`. Both of those wakes are issued by the app task, which by
-    /// the end of a target has typically passed through `block_in_place`
-    /// (pluginexec's macOS drain path) and lost its runtime core, so they ride
-    /// tokio's cross-thread wake — kqueue `EVFILT_USER`, observed to drop on
-    /// macOS (see `hproc::proc_exec`, `hcore::blocking`). One dropped
-    /// `Control::Resume` wake left the loop parked in a runtime with no timers
-    /// registered at all: nothing could ever poll it again. The fix keeps the
-    /// ticker armed while paused (drawing nothing) as a wake the kernel
-    /// timeout delivers, so a message whose wake vanished is still observed on
-    /// the next tick's re-poll of the select.
+    /// During a pause there is no event stream, so without the ticker only the
+    /// control channel and the app's `JoinHandle` can wake the loop. Those wakes
+    /// come from the app task, which has usually lost its runtime core in
+    /// `block_in_place` (the macOS drain path of pluginexec). They then use
+    /// tokio's cross-thread wake, a kqueue `EVFILT_USER`, which macOS can drop
+    /// (see `hproc::proc_exec`, `hcore::blocking`). The ticker's wake is a kernel
+    /// timeout, which is not dropped, and each tick polls the control channel
+    /// again.
     ///
-    /// A genuinely dropped tokio wake cannot be forced from a test, so — like
-    /// the other tests in this module — this mirrors the loop's shape rather
-    /// than driving `run` itself (which needs a real terminal). The dropped
-    /// wake is modelled precisely: state that is observable by polling but
-    /// whose change produces *no* wake (an atomic flipped from a plain OS
-    /// thread), next to a control arm that never wakes. With the pre-fix shape
-    /// (tick arm gated on `!paused`) this loop has no wake source left and
-    /// hangs until the timeout; with the ticker armed it converges within a
-    /// few frames. What it does not prove: that `run`'s real arm carries no
-    /// gate — that line is covered by review, not by this mirror.
+    /// A test cannot force tokio to drop a wake, and `run` needs a real
+    /// terminal. So this is a loop of the same shape. The dropped wake is an
+    /// atomic set from a plain OS thread, which causes no wake, beside a control
+    /// arm that never wakes. If the tick arm had an `if !paused` guard, nothing
+    /// would wake this loop, and it would hang until the timeout.
+    ///
+    /// This does not prove that the tick arm of `run` has no such guard. Only
+    /// review checks that line.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn paused_loop_keeps_ticking_so_a_wakeless_resume_is_still_observed() {
         use std::sync::atomic::AtomicBool;
 
-        // "A Resume is queued, but the wake that should announce it was
-        // dropped": observable state, zero waker traffic.
+        // Stands for a queued resume whose wake was dropped: a poll sees it, but
+        // setting it wakes nothing.
         let resume_queued = Arc::new(AtomicBool::new(false));
         {
             let resume_queued = Arc::clone(&resume_queued);
@@ -1843,10 +1834,9 @@ mod tests {
                     // The control channel whose wake never arrives.
                     () = std::future::pending::<()>() => {}
                     _ = interval.tick() => {
-                        // Mirrors the fix: the tick arm is NOT gated on
-                        // `!paused`; while paused it only re-enters the loop,
-                        // which is what lets the next poll observe the queued
-                        // resume.
+                        // As in `run`, the tick arm has no pause guard. While
+                        // paused it only re-enters the loop, and so the next
+                        // poll sees the queued resume.
                         if paused && resume_queued.load(Ordering::Acquire) {
                             paused = false;
                         }
@@ -1867,17 +1857,16 @@ mod tests {
         );
     }
 
-    /// A paused run keeps recording its session (A1): an entrypoint or `--shell`
+    /// A paused run keeps recording its session. An entrypoint or `--shell`
     /// holds the terminal for the whole of its run, and `heph session attach`
-    /// must keep seeing what it builds meanwhile.
+    /// must keep seeing what it builds during that time.
     ///
-    /// Two halves, because `run` itself needs a real terminal. This one drives
-    /// the real recording path (`Session`, its tap, `TappedReceiver`) through a
-    /// loop shaped like `run`'s: a `Control::Pause` is taken first, then every
-    /// build event sent after it must reach `events.ndjson`.
-    /// `run_does_not_gate_the_build_event_arm_on_pause` checks that `run`'s
-    /// own build-event arm carries no pause guard, the edit that would stop
-    /// recording while this loop still passed.
+    /// `run` needs a real terminal, so two tests cover this. This one drives the
+    /// real recording path (`Session`, its tap, `TappedReceiver`) in a loop with
+    /// the shape of `run`'s. It takes a `Control::Pause` first, and then every
+    /// build event sent must reach `events.ndjson`. The other,
+    /// `run_does_not_gate_the_build_event_arm_on_pause`, checks that `run`'s own
+    /// arm has no pause guard, which this loop would not notice.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_paused_loop_still_records_build_events() {
         use crate::tui::app::{Control, PauseFor};
@@ -1974,8 +1963,8 @@ mod tests {
     /// `run`'s build-event arm must not be guarded on `paused`: with the guard,
     /// a paused run (an entrypoint, `--shell`) stops recording its session for
     /// as long as it holds the terminal. `run` needs a real terminal, so this
-    /// reads its source; `a_paused_loop_still_records_build_events` proves
-    /// the unguarded shape records.
+    /// reads its source. `a_paused_loop_still_records_build_events` proves that
+    /// a loop without the guard records.
     #[test]
     fn run_does_not_gate_the_build_event_arm_on_pause() {
         let src = include_str!("interactive.rs");
@@ -1990,14 +1979,13 @@ mod tests {
         );
     }
 
-    /// The exit loop must not break the moment the app future resolves: it keeps
-    /// rendering until the shared background-cleanup counter drains to zero. It
-    /// drives the same break predicate (`bg_drained`) and drain arm
-    /// (`exit_drain_wake`) that `run` uses, without a real terminal.
+    /// The loop must not end when the app future resolves: it renders until the
+    /// shared counter of background cleanups is zero. This test uses the same
+    /// `bg_drained` and `exit_drain_wake` as `run`, without a real terminal.
     ///
-    /// It also exits on the decrement itself rather than on the next `TICK`:
-    /// under paused time the loop returns at exactly the drain instant (120 ms),
-    /// where waiting for the ticker would return at 160 ms.
+    /// The loop must also end on the decrement itself, not on the next `TICK`.
+    /// Under paused time it returns at exactly 120 ms, when the counter gets to
+    /// zero. A loop that waits for the ticker would return at 160 ms.
     #[tokio::test(start_paused = true)]
     async fn loop_stays_open_until_bg_pending_drains() {
         const DRAIN_AT: Duration = Duration::from_millis(120);
@@ -2055,15 +2043,15 @@ mod tests {
         );
     }
 
-    /// The drain arm stays silent unless it has something to wake for: not
-    /// while the app is still running (even with work outstanding), and not
-    /// once the count is already zero (a held viewport would otherwise spin).
+    /// `exit_drain_wake` must not resolve while the app runs, even with work
+    /// left. It must not resolve when the count is already zero either, or a
+    /// held viewport would spin.
     #[tokio::test(start_paused = true)]
     async fn drain_arm_only_resolves_after_the_app_with_work_outstanding() {
         let silent = Duration::from_secs(5);
         let bg = hcore::pending::Pending::new_counter();
 
-        // Count zero, app done: a held viewport — must not resolve.
+        // Count zero, app done (a held viewport): must not resolve.
         assert!(
             tokio::time::timeout(silent, exit_drain_wake(true, &bg))
                 .await
@@ -2072,7 +2060,7 @@ mod tests {
         );
 
         bg.fetch_add(1, Ordering::AcqRel);
-        // App still running: a drain mid-run is not an exit wake.
+        // App still running: the count at zero must not wake the loop.
         let running = exit_drain_wake(false, &bg);
         tokio::pin!(running);
         assert!(
@@ -2082,7 +2070,7 @@ mod tests {
             "the arm must stay silent while the app runs"
         );
 
-        // App done, work outstanding: resolves exactly at the decrement.
+        // App done, work left: resolves exactly at the decrement.
         let started = tokio::time::Instant::now();
         let drainer = {
             let bg = Arc::clone(&bg);
@@ -2096,10 +2084,10 @@ mod tests {
         drainer.await.expect("drainer");
     }
 
-    /// Mirrors the held-viewport logic in `interactive::run`: when the app
-    /// finishes on a non-main view (`hold_after_finish == true`), the loop must
-    /// keep rendering and only break once an explicit quit (`q` / Ctrl-C) is
-    /// observed — never auto-exit.
+    /// A copy of the held-viewport logic of `interactive::run`. When the app
+    /// finishes while the user is not on the main view (`hold_after_finish ==
+    /// true`), the loop must render until the user quits (`q` or Ctrl-C). It must
+    /// never exit on its own.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn held_viewport_waits_for_explicit_quit() {
         let app = tokio::spawn(async { 7u8 });
@@ -2108,7 +2096,7 @@ mod tests {
         let mut app_result: Option<u8> = None;
         let mut held = false;
         let mut quit = false;
-        // Simulate the user being off the main view at finish time.
+        // The user is not on the main view when the app finishes.
         let hold_after_finish = true;
         let mut ticks_after_finish = 0usize;
         let mut interval = tokio::time::interval(TICK);
@@ -2116,7 +2104,7 @@ mod tests {
 
         let result = loop {
             if let Some(r) = app_result.take() {
-                // Background queue drained (== 0) immediately in this model.
+                // This loop has no background work to wait for.
                 if held {
                     if quit {
                         break r;
@@ -2153,11 +2141,10 @@ mod tests {
     }
 
     /// The run ends when the app does, not when its background work (sandbox
-    /// removal, cache uploads) has drained: from that instant the dashboard's
-    /// title carries the verdict and every clock on screen stops, the line's
-    /// included. Regression: both waited for the drain, so a run whose
-    /// targets were all done kept counting, verdict-less, for as long as its
-    /// sandboxes took to remove.
+    /// removal, cache uploads) is done. From that instant the dashboard's title
+    /// says how the run ended, and every clock on screen stops, the inline one
+    /// included. Otherwise a run whose targets are all done keeps counting, with
+    /// no result shown, until its sandboxes are removed.
     #[test]
     fn the_run_ends_on_screen_when_the_app_does_not_when_background_work_drains() {
         use crate::tui::app::TUIAppView;
@@ -2176,7 +2163,7 @@ mod tests {
 
             let mut run = RunEnd::new();
             run.app_done((), T0 + 2_000, false, &mut view);
-            // Background work outstanding: the loop stays up.
+            // Background work is left: the loop stays up.
             assert_eq!(run.exit(false, false, &view), None);
             let shown = title(&mut view, T0 + 7_000);
             assert!(shown.contains(verdict), "no {verdict:?} in {shown:?}");
@@ -2191,10 +2178,11 @@ mod tests {
                 line(&view, T0 + 60_000),
                 "the line's clock kept counting"
             );
-            // `q` leaves even before the drain: the run is over.
+            // The run is over, so a `q` pressed here quits it, although
+            // background work is left.
             assert!(run.holds(&view));
 
-            // Drained: held on the dashboard, as it was, until `q`.
+            // Background work done: held on the same dashboard until `q`.
             assert_eq!(run.exit(true, false, &view), None);
             assert_eq!(title(&mut view, T0 + 90_000), shown);
             run.quit = true;
@@ -2202,10 +2190,10 @@ mod tests {
         }
     }
 
-    /// `heph session attach`: a viewer that saw its session end stays up on
-    /// the dashboard, where a run's own view would leave, until `q` or a
-    /// Ctrl-C (the stop under way); one that detached leaves at once, though
-    /// it is on the dashboard too.
+    /// `heph session attach`: a viewer that saw its session end stays up on the
+    /// dashboard, where a run's own view would leave. It leaves on `q` or on a
+    /// Ctrl-C (the stop under way). A viewer that detached leaves at once,
+    /// although it is on the dashboard too.
     #[test]
     fn an_attached_view_holds_its_ended_session_until_quit() {
         use crate::tui::app::TUIAppView;
@@ -2247,11 +2235,11 @@ mod tests {
         }
     }
 
-    /// `q` in a viewer whose session has already ended, pressed before the
-    /// viewer's own app has finished reading it (attaching to a session that
-    /// is over, on a slow machine): the viewer detaches and leaves at once.
-    /// Regression: the detach ended the app, the feed had seen the end, so the
-    /// viewer held "ended · q to quit" and waited for a second `q`.
+    /// A viewer can get a `q` when its session has already ended but its own app
+    /// has not finished reading it (an attach to a finished session, on a slow
+    /// machine). It must detach and leave at once. Otherwise the detach ends the
+    /// app, the feed has seen the end, and the viewer shows "ended · q to quit"
+    /// and waits for a second `q`.
     #[test]
     fn a_viewer_quit_before_its_app_finishes_leaves_although_it_saw_the_end() {
         use crate::tui::progress::TuiProgressView;
@@ -2276,18 +2264,15 @@ mod tests {
         assert_eq!(run.exit(true, false, &view), Some(0), "the one q leaves");
     }
 
-    /// Regression: resizing the terminal broke inline-viewport rendering. The
-    /// `Event::Resize` arm only updated the local width; the viewport itself was
-    /// never re-anchored in a window where the DSR cursor query could run safely,
-    /// so the next `draw()` raced crossterm's EventStream on /dev/tty and the box
-    /// rendered garbled / at the stale width.
+    /// After `reanchor_terminal`, the inline viewport has the new backend size,
+    /// and the next frame is laid out at the new width. If a resize only updated
+    /// the width, the next `draw()` would send its cursor query while crossterm's
+    /// `EventStream` reads /dev/tty. The box would then be garbled or keep the
+    /// old width.
     ///
-    /// The real /dev/tty race needs a PTY and injected timing to reproduce and is
-    /// not honestly unit-testable here. This freezes the observable contract the
-    /// fix restores: after `reanchor_terminal`, the inline viewport tracks the new
-    /// backend size and the next frame lays out at the new width — using a
-    /// `TestBackend` whose deterministic cursor lets `compute_inline_size` run
-    /// without a tty.
+    /// That race needs a PTY and controlled timing, so this test does not
+    /// reproduce it. The cursor of a `TestBackend` is deterministic, so
+    /// `compute_inline_size` runs without a tty.
     #[test]
     fn resize_reanchors_inline_viewport_and_reflows() {
         use super::reanchor_terminal;
@@ -2326,20 +2311,18 @@ mod tests {
 
         draw_view(&mut terminal);
 
-        // Shrink the terminal, then re-anchor (the load-bearing call the fix runs
-        // inside the EventStream-down window).
-        // Narrower than 80, but wide enough for the idle header to fit: a
+        // Shrink the terminal, then re-anchor, which `run` does while there is no
+        // `EventStream`. The new width is wide enough for the idle header: a
         // header that overflows has no closing corner to look for.
         terminal.backend_mut().resize(56, 24);
         reanchor_terminal(&mut terminal);
         draw_view(&mut terminal);
 
         let buf = terminal.backend().buffer();
-        // Buffers re-anchored to the new width, not stale 80.
         assert_eq!(buf.area.width, 56, "viewport width should track resize");
 
-        // The box reflowed to the new width: the rounded corners pin to the
-        // last column of the header (top-right) and footer (bottom-right) rows.
+        // The box has the new width: its right corners are in the last column of
+        // the header and footer rows.
         let last_col = buf.area.right() - 1;
         let header_y = (buf.area.top()..buf.area.bottom())
             .find(|&y| row_string(buf, y).trim_start().starts_with('╭'))
@@ -2373,9 +2356,9 @@ mod tests {
         (term_height / 3).max(MIN_ROWS)
     }
 
-    /// A `cols` × `rows` box: `╭─…─╮`, `│ … │` rows, `╰─…─╯`. A stand-in for an
-    /// inline view taller than one row, every row of it painted, its right
-    /// edge on the last column.
+    /// A `cols` × `rows` box: `╭─…─╮`, `│ … │` rows, `╰─…─╯`. It stands for an
+    /// inline view taller than one row. Every row is painted, and the right edge
+    /// is in the last column.
     fn box_lines(cols: u16, rows: u16) -> Vec<ratatui::text::Line<'static>> {
         let inner = usize::from(cols.saturating_sub(2));
         let edge = |l: char, fill: char, r: char| {
@@ -2394,9 +2377,8 @@ mod tests {
             .collect()
     }
 
-    /// Rows carrying at least one non-blank cell. The box is the only thing ever
-    /// drawn in these tests, so this is "where the box is" — and, more usefully,
-    /// "where anything the box left behind is".
+    /// The rows with at least one non-blank cell. These tests draw only the box,
+    /// so these are the rows of the box and of anything it left behind.
     fn painted_rows(buf: &ratatui::buffer::Buffer) -> Vec<u16> {
         (buf.area.top()..buf.area.bottom())
             .filter(|&y| {
@@ -2405,8 +2387,8 @@ mod tests {
             .collect()
     }
 
-    /// An inline terminal anchored below `origin_row` with a progress box already
-    /// drawn into it, i.e. the state a live run is in when SIGWINCH arrives.
+    /// An inline terminal anchored at `origin_row` with a box already drawn in
+    /// it: the state of a live run when SIGWINCH arrives.
     fn live_inline_terminal(
         width: u16,
         height: u16,
@@ -2420,8 +2402,8 @@ mod tests {
         use ratatui::{Terminal, TerminalOptions, Viewport};
 
         let mut backend = TestBackend::new(width, height);
-        // Anchor away from row 0 so "cursor is at the viewport origin" is a real
-        // assertion and not accidentally satisfied by any cursor-home.
+        // Not row 0: there, a cursor sent home would also pass the check that the
+        // cursor is at the viewport's origin.
         backend
             .set_cursor_position(Position::new(0, origin_row))
             .expect("park cursor");
@@ -2440,20 +2422,16 @@ mod tests {
         terminal
     }
 
-    /// Regression: a resize that changes the viewport row count rebuilds the
-    /// inline terminal, and `Terminal::with_options` anchors the new viewport at
-    /// wherever the cursor happens to be. `autoresize` leaves that cursor at the
-    /// *bottom* of the live box, so rebuilding straight after it walks the box a
-    /// box-height down the screen on every resize and strands the rows it used to
-    /// occupy as leftover artifacts. The path must collapse the viewport first,
-    /// parking the cursor back at the box's origin.
+    /// A resize that changes the row count rebuilds the inline terminal, and
+    /// `Terminal::with_options` anchors the new viewport at the cursor.
+    /// `autoresize` leaves the cursor at the bottom of the live box, so the
+    /// viewport must be collapsed first, which puts the cursor at the box's
+    /// origin. Without that, each resize moves the box down by its own height.
     ///
-    /// The discriminating observable is *where the rebuilt box lands*, asserted
-    /// against the origin captured before the rebuild: `autoresize` has already
-    /// erased the old region, so a skipped collapse does not leave glyphs behind —
-    /// it silently re-anchors the box a box-height lower (measured: origin 5 → 12
-    /// on one resize) and leaves the rows above it as a blank gap that grows with
-    /// every subsequent resize.
+    /// The test compares the origin of the rebuilt box with the origin before the
+    /// rebuild. It cannot look for leftover glyphs: `autoresize` has already
+    /// erased the old rows, so a missing collapse leaves only a blank gap. Here
+    /// the origin would go from 5 to 12 in one resize.
     #[test]
     fn resize_rebuild_anchors_at_the_old_origin_not_the_live_cursor() {
         use super::reanchor_inline;
@@ -2475,8 +2453,8 @@ mod tests {
             box_before.first().is_some_and(|&y| y >= ORIGIN),
             "precondition: the box is anchored below row 0, got {box_before:?}"
         );
-        // The draw left the cursor at the last cell it wrote — inside the box, not
-        // at its origin. That is what a naive rebuild would anchor to.
+        // The draw left the cursor at the last cell it wrote, inside the box and
+        // not at its origin. A rebuild without the collapse would anchor there.
         assert_ne!(
             terminal
                 .backend_mut()
@@ -2486,9 +2464,9 @@ mod tests {
             "precondition: a live box leaves the cursor away from the viewport origin"
         );
 
-        // Grow the terminal (same width, so ratatui's horizontal-shrink clear-all
-        // doesn't paper over the anchor) into a height whose ~1/3 row count
-        // differs — the branch that rebuilds the terminal.
+        // Grow the terminal to a height with another row count, so that it is
+        // rebuilt. The width stays the same: when it shrinks, ratatui clears
+        // everything, which would hide a wrong anchor.
         let new_height = 60;
         let expected_rows = rows_for_height(new_height);
         assert_ne!(
@@ -2497,16 +2475,15 @@ mod tests {
         );
         terminal.backend_mut().resize(WIDTH, new_height);
 
-        // `autoresize` (the first thing `reanchor_inline` does) recomputes the
-        // inline anchor; that is the origin the rebuilt viewport has to reuse.
+        // The rebuilt viewport must have this origin.
         let origin_before = terminal.get_frame().area().y;
         reanchor_inline(
             &mut terminal,
             &mut rows,
             rows_for_height,
             |desired, collapsed| {
-                // Carry the backend across, exactly as production does — the rebuild
-                // re-wraps the same stderr, it does not get a fresh screen.
+                // Keep the same backend. `run` also builds the new terminal on the
+                // same stderr, so it does not get a blank screen.
                 Terminal::with_options(
                     collapsed.backend().clone(),
                     TerminalOptions {
@@ -2535,9 +2512,9 @@ mod tests {
         );
     }
 
-    /// The common resize: a width-only drag. The row count is unchanged, so the
-    /// terminal must not be rebuilt at all — `autoresize` alone re-anchors and
-    /// resets the back buffer, and the box reflows to the new width in place.
+    /// The common resize changes only the width. The row count is the same, so the
+    /// terminal must not be rebuilt: `autoresize` alone re-anchors and resets the
+    /// back buffer, and the box gets the new width in place.
     #[test]
     fn width_only_resize_reflows_without_rebuilding() {
         use super::reanchor_inline;
@@ -2548,7 +2525,7 @@ mod tests {
         let start_rows = rows_for_height(24);
         let mut rows = start_rows;
         let mut terminal = live_inline_terminal(80, 24, 5, rows);
-        // Same height, so `rows_for_height` is unchanged — only the width moved.
+        // The same height gives the same row count.
         terminal.backend_mut().resize(50, 24);
 
         let mut rebuilds = 0;
@@ -2576,9 +2553,9 @@ mod tests {
         );
     }
 
-    /// `Terminal::with_options` re-queries the cursor and can fail on a terminal
-    /// that never answers. The old viewport has already been collapsed by then, so
-    /// the kept terminal must still repaint cleanly rather than sit blank.
+    /// `Terminal::with_options` queries the cursor and can fail on a terminal that
+    /// never answers. The old viewport is already collapsed by then, so the old
+    /// terminal, which is kept, must still repaint and not stay blank.
     #[test]
     fn failed_rebuild_keeps_the_old_terminal_usable() {
         use super::reanchor_inline;
@@ -2643,11 +2620,9 @@ mod tests {
         assert_eq!(total, 3, "width should count visible chars only");
     }
 
-    /// A budgeted drain (the tick path) must never throw a message away when it
-    /// stops early — it must leave it queued in `rx` for the next call. The tick
-    /// path is the only call site where budgeting is safe *because* it reuses the
-    /// same `rx` across calls (see `drain_logs_to_terminal`'s docs); this freezes
-    /// that contract.
+    /// A drain with a budget that stops early must leave the other messages in
+    /// `rx` for the next call, never drop them. Only the tick may use a budget,
+    /// because it drains the same `rx` again (see `drain_logs_to_terminal`).
     #[test]
     fn tick_budget_defers_excess_messages_instead_of_dropping_them() {
         use super::{SinkLine, drain_logs_to_terminal};
@@ -2672,12 +2647,9 @@ mod tests {
             .expect("send");
         }
 
-        // The deadline is captured once, before the loop, as `Instant::now() +
-        // Duration::ZERO` — i.e. already in the past the moment any real work
-        // happens after it. The budget is only checked after a message has been
-        // fully rendered (`terminal.insert_before`, never instantaneous), so the
-        // very first check is guaranteed to trip: this deterministically drains
-        // exactly one message and stops, on any of the three supported targets.
+        // With a zero budget, the deadline is the instant before the loop. It is
+        // checked only after a message is printed, so the first check always
+        // stops the drain. This call prints exactly one message.
         drain_logs_to_terminal(&mut terminal, &mut rx, 80, Some(Duration::ZERO), 0);
 
         let mut remaining = Vec::new();
@@ -2693,12 +2665,10 @@ mod tests {
         );
     }
 
-    /// A burst that outlasts a single budgeted drain must still fully drain once
-    /// enough ticks have run — deferral has to actually converge, not just hold
-    /// for one call. Each of the `messages.len()` calls below is budgeted to
-    /// process exactly one message (same zero-budget reasoning as the test
-    /// above), mirroring `messages.len()` consecutive render ticks against the
-    /// same `rx`.
+    /// A burst that takes more than one drain with a budget must be printed in
+    /// full after enough ticks. Each call below stands for one tick on the same
+    /// `rx`. With its zero budget it prints exactly one message, as in the test
+    /// above.
     #[test]
     fn tick_budget_converges_across_multiple_ticks_without_losing_or_reordering() {
         use super::{SinkLine, drain_logs_to_terminal};
@@ -2724,9 +2694,7 @@ mod tests {
             .expect("send");
         }
 
-        // One zero-budget call per message, exactly mirroring one render tick
-        // each — plus one extra call to prove the channel is empty afterward,
-        // not just down to one leftover message.
+        // One call with a zero budget per message, each like one render tick.
         for _ in 0..messages.len() {
             drain_logs_to_terminal(&mut terminal, &mut rx, 80, Some(Duration::ZERO), 0);
         }
@@ -2736,33 +2704,20 @@ mod tests {
             "a burst spanning multiple ticks must fully drain once enough \
              budgeted calls have run — deferral must converge, not stall"
         );
-        // `drain_logs_to_terminal` unconditionally renders a message via
-        // `terminal.insert_before` before it can be taken off `rx` (see its
-        // body) — so with `rx` empty and no panic, all `messages.len()` sends
-        // were rendered exactly once across the loop above, none silently
-        // skipped.
+        // `drain_logs_to_terminal` prints each message that it takes off `rx`
+        // here, since all are numbered above `through` (0). So an empty `rx`
+        // means that every message was printed exactly once.
     }
 
-    /// Regression for the pause-path loss: `LogSink::switch_to_buffered` mints a
-    /// brand-new channel every time the TUI resumes, so the pause handler cannot
-    /// budget its drain like the tick path does — anything left in the old `rx`
-    /// when resume replaces it is gone for good, not merely delayed to a future
-    /// call. Worse, a line written in the gap between the pause-time drain and
-    /// the sink flipping to direct writes still lands in that same soon-to-be-
-    /// replaced `rx`, since the sink hasn't flipped yet.
+    /// A line written after the pause drained `rx`, but before the sink switches
+    /// to direct writes, still goes into `rx`. It must be printed before the
+    /// resume: `LogSink::switch_to_buffered` then makes a new channel, and a line
+    /// left in the old one is lost.
     ///
-    /// This drives the actual `LogSink`/`MakeLogSink` types and the real
-    /// `flip_sink_to_direct_draining_the_gap` function `interactive::run`'s
-    /// `Control::Pause` arm calls — not a hand-mirrored copy — so it exercises
-    /// the production fix directly. Only the surrounding pause/resume cycle
-    /// (which needs a real terminal) is left out, for the same reason the resize
-    /// test above does: not honestly unit-testable without a PTY.
-    ///
-    /// Verified red without the fix: with the `drain_logs_to_stderr(rx)` call
-    /// removed from `flip_sink_to_direct_draining_the_gap`, the gap message stays
-    /// in `rx` and the final assertion fails — exactly what would happen on a
-    /// real resume, where `switch_to_buffered` mints a replacement channel and
-    /// silently drops whatever the old one still held.
+    /// This uses the real `LogSink` and `MakeLogSink`, and the real
+    /// `flip_sink_to_direct_draining_the_gap` that the `Control::Pause` arm of
+    /// `interactive::run` calls. The rest of the pause and the resume needs a
+    /// real terminal, so it is not covered here.
     #[test]
     fn pause_gap_message_is_drained_not_orphaned_before_resume_can_replace_rx() {
         use super::{drain_logs_to_terminal, flip_sink_to_direct_draining_the_gap};
@@ -2785,8 +2740,8 @@ mod tests {
         )
         .expect("terminal");
 
-        // Steady-state log line, drained the way the pause handler drains before
-        // collapsing the viewport.
+        // An ordinary log line, drained as the pause does before it collapses the
+        // viewport.
         writer.write_all(b"before pause\n").expect("write");
         drain_logs_to_terminal(&mut terminal, &mut rx, 80, None, 0);
         assert!(
@@ -2794,12 +2749,10 @@ mod tests {
             "precondition: the steady-state drain leaves nothing behind"
         );
 
-        // The race: a line written in the gap between that drain and the sink
-        // flipping to direct writes. It lands in the same `rx` — the sink hasn't
-        // flipped yet — exactly like a real writer racing the pause transition.
+        // The race: another writer writes a line between that drain and the switch
+        // to direct writes.
         writer.write_all(b"during the gap\n").expect("write");
 
-        // The fix under test: the real function `run`'s pause arm calls.
         flip_sink_to_direct_draining_the_gap(&sink, &mut rx, 0);
 
         assert!(

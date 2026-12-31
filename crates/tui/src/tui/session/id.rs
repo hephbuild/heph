@@ -1,25 +1,25 @@
 //! Session ids: 10 Crockford base32 characters that sort by start time.
 //!
-//! The id is opaque to a user — a future daemon runs many sessions in one
-//! process, so a pid cannot name one — but it is built so that sorting ids sorts
-//! sessions: the top 42 bits are the start time in unix milliseconds (good until
-//! the year 2109), the low 8 bits are random. 50 bits, 5 per character.
+//! The id is opaque to a user. It is not a pid, because a future daemon runs many
+//! sessions in one process. Sorting ids sorts sessions: the top 42 bits are the
+//! start time in unix milliseconds (enough until the year 2109), and the low 8 bits
+//! are random. That is 50 bits, 5 per character.
 //!
-//! Uniqueness does not rest on those 8 bits: the owner creates its directory with
-//! `create_dir` (never `create_dir_all`) and draws a new id when the name is
-//! taken, so two sessions started in the same millisecond still get two ids.
+//! Uniqueness does not depend on those 8 bits. The owner creates its directory with
+//! `create_dir` (never `create_dir_all`) and draws a new id when the name is taken.
+//! So two sessions started in the same millisecond still get two ids.
 //!
-//! The encoding is hand-rolled (it is twenty lines) and lowercase. Decoding
-//! accepts upper case and Crockford's aliases (`i`/`l` → `1`, `o` → `0`), so an
-//! id read off a screen and retyped still resolves.
+//! The encoding is lowercase, and written here because it is only twenty lines.
+//! Decoding accepts upper case and Crockford's aliases (`i`/`l` → `1`, `o` → `0`),
+//! so an id that a user reads from a screen and types still resolves.
 
 use std::fmt;
 use std::str::FromStr;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
-/// Crockford's base32 alphabet, lowercase. Ascending in ASCII, so a
-/// fixed-width id sorts lexicographically exactly as its value sorts.
+/// Crockford's base32 alphabet, lowercase. It ascends in ASCII, so the text of a
+/// fixed-width id sorts exactly as its value sorts.
 const ALPHABET: &[u8; 32] = b"0123456789abcdefghjkmnpqrstvwxyz";
 
 /// Characters in an id.
@@ -36,14 +36,15 @@ pub struct SessionId(u64);
 
 impl SessionId {
     /// The id for a session started at `start_unix_ms`, with `random` as its
-    /// low bits. Milliseconds past the 42-bit range wrap; that is year 2109.
+    /// low bits. Milliseconds past the 42-bit range wrap, in the year 2109.
     pub fn new(start_unix_ms: u64, random: u8) -> Self {
         let time = start_unix_ms & ((1u64 << TIME_BITS) - 1);
         Self((time << RANDOM_BITS) | u64::from(random))
     }
 
-    /// A fresh id for a session starting now, its random byte drawn from a v4
-    /// uuid (already in the dependency tree; no second RNG).
+    /// A fresh id for a session that starts at `start_unix_ms`. Its random byte comes
+    /// from a v4 uuid, because that crate is already a dependency and a second RNG
+    /// is not needed.
     pub fn generate(start_unix_ms: u64) -> Self {
         Self::new(start_unix_ms, random_byte())
     }
@@ -84,8 +85,8 @@ impl SessionId {
 }
 
 /// The value of one id character, or `None` for a character outside the
-/// alphabet. Exposed for prefix and suffix matching, which accept the same
-/// spellings a full id does.
+/// alphabet. Public for prefix and suffix matching, which accept the same
+/// spellings as a full id.
 pub fn decode_char(c: char) -> Option<u8> {
     let c = match c.to_ascii_lowercase() {
         'i' | 'l' => '1',
@@ -98,8 +99,8 @@ pub fn decode_char(c: char) -> Option<u8> {
         .and_then(|p| u8::try_from(p).ok())
 }
 
-/// Normalise a (partial) id as typed — aliases resolved, lowercased — so a
-/// prefix or suffix compares against [`SessionId::encode`] text. `None` when a
+/// Normalise a full or partial id as typed: resolve aliases and lowercase it. A
+/// prefix or suffix then compares against [`SessionId::encode`] text. `None` when a
 /// character is outside the alphabet.
 pub fn normalize(s: &str) -> Option<String> {
     s.chars()

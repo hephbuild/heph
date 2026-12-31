@@ -1,20 +1,21 @@
 //! The on-disk shapes of a session directory, shared by the recorder (this
 //! crate) and every viewer (`heph session …`, a future daemon's replies).
 //!
-//! Three independent version axes (design amendment A6), each bumped only on an
+//! The parts are versioned independently. A version is bumped only on an
 //! incompatible change:
 //!
 //! - [`META_FORMAT`] versions the *directory contract*: the file names, the
 //!   `lock` semantics, the id scheme, the cleanup rules. A viewer refuses a
-//!   newer one by name ([`MetaError::TooNew`]).
+//!   newer one with an error that names both versions ([`MetaError::TooNew`]).
 //! - [`SNAPSHOT_VERSION`] versions [`SessionSnapshot`] (`status.json`, a
 //!   viewer's `--json`).
-//! - `events.ndjson` has no version: it only ever grows additively, under the
-//!   same skew rules as the plugin wire (`hcore::events` module docs).
+//! - `events.ndjson` has no version. Changes to it only add, under the same skew
+//!   rules as the plugin wire (`hcore::events` module docs).
 //!
-//! Everywhere: a new field is `#[serde(default)]`, an unknown field is ignored,
-//! an unknown enum variant decodes to `Unknown`. No untagged enums — their
-//! failure mode is a silent misparse rather than an error or an `Unknown`.
+//! In all of them, a new field is `#[serde(default)]`, an unknown field is
+//! ignored, and an unknown enum variant decodes to `Unknown`. There are no untagged
+//! enums: they can decode to the wrong variant silently, with no error and no
+//! `Unknown`.
 
 use std::fmt;
 
@@ -31,8 +32,8 @@ pub const META_FORMAT: u32 = 1;
 pub const SNAPSHOT_VERSION: u32 = 1;
 
 /// The capability a session advertises when its process answers an in-flight
-/// request (`inflight.request` → `inflight.txt`). A viewer refuses to ask a
-/// session that does not list it rather than wait out a timeout.
+/// request (`inflight.request` → `inflight.txt`). A viewer does not ask a session
+/// that does not list it, because the viewer would only wait until a timeout.
 pub const CAPABILITY_INFLIGHT: &str = "inflight";
 
 /// File names inside a session directory. Frozen for every format: cleanup and
@@ -46,8 +47,8 @@ pub mod files {
     pub const EVENTS: &str = "events.ndjson";
     /// The latest [`super::SessionSnapshot`], rewritten atomically.
     pub const STATUS: &str = "status.json";
-    /// Created by a viewer to ask for an in-flight report; the only file a
-    /// viewer ever writes.
+    /// Created by a viewer to ask for an in-flight report. It is the only file a
+    /// viewer writes.
     pub const INFLIGHT_REQUEST: &str = "inflight.request";
     /// The in-flight report the owner wrote in answer.
     pub const INFLIGHT_REPORT: &str = "inflight.txt";
@@ -81,13 +82,13 @@ pub struct SessionMeta {
     /// [`META_FORMAT`] of the heph that wrote it.
     pub format: u32,
     pub id: SessionId,
-    /// The process that owns the session. A detail: a session is named by its
-    /// id, and under a daemon one pid holds many sessions.
+    /// The process that owns the session. It does not identify the session: the id
+    /// does, and under a daemon one pid would hold many sessions.
     pub owner_pid: u32,
     pub started_unix_ms: u64,
     pub heph_version: String,
-    /// The command line, lossily decoded. Nothing the terminal would not have
-    /// shown (I6).
+    /// The command line, lossily decoded. A session records nothing that the
+    /// terminal would not have shown.
     #[serde(default)]
     pub argv: Vec<String>,
     #[serde(default)]
@@ -134,8 +135,9 @@ impl fmt::Display for MetaError {
 impl std::error::Error for MetaError {}
 
 impl SessionMeta {
-    /// Decode a `meta.json`, refusing a newer [`META_FORMAT`] by name *before*
-    /// decoding the rest — a newer format may have changed any other field.
+    /// Decode a `meta.json`. Refuses a newer [`META_FORMAT`] with an error that
+    /// names both versions, *before* it decodes the rest: a newer format may have
+    /// changed any other field.
     pub fn decode(bytes: &[u8]) -> Result<Self, MetaError> {
         #[derive(Deserialize)]
         struct Probe {
@@ -159,11 +161,10 @@ impl SessionMeta {
 
 /// One line of `events.ndjson`.
 ///
-/// Both keys optional: a build event has `kind` (a [`BuildEventKind`] encoded
+/// Both keys are optional. A build event has `kind`: a [`BuildEventKind`] encoded
 /// exactly as on the plugin wire, so a `BuildEvent`'s own JSON *is* a valid
-/// record), a session record has `session`. A line with neither is skipped by
-/// a reader; one that does not decode is skipped and counted
-/// ([`super::reader::RecordReader`]).
+/// record. A session record has `session`. A reader skips a line with neither. It
+/// skips and counts a line that does not decode ([`super::reader::RecordReader`]).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionRecord {
     pub at_unix_ms: u64,
@@ -193,22 +194,22 @@ impl SessionRecord {
     }
 }
 
-/// The records only a session has — never [`BuildEventKind`] variants, because a
-/// plugin hook must not receive them.
+/// The records only a session has. They are not [`BuildEventKind`] variants,
+/// because a plugin hook must not receive them.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type")]
 pub enum SessionRecordKind {
     /// A line the terminal showed, at the terminal's filter (so `debug!` too
-    /// under `-v`), lossy UTF-8 and stored verbatim: a viewer escapes control
-    /// bytes on output. `level` is empty for a diagnostic the process wrote
-    /// to the sink itself.
+    /// under `-v`). It is lossy UTF-8 and stored without escapes: a viewer must
+    /// escape control bytes on output. `level` is empty for a diagnostic the
+    /// process wrote to the sink itself.
     Log {
         #[serde(default)]
         level: String,
         #[serde(default)]
         msg: String,
-        /// The line's number in this process's log sink, from 1: what a
-        /// replay after a full screen selects by.
+        /// The line's number in this process's log sink, from 1. A replay after a
+        /// full screen selects lines by it.
         #[serde(default)]
         seq: u64,
     },
@@ -221,31 +222,32 @@ pub enum SessionRecordKind {
         #[serde(default)]
         panicked: bool,
     },
-    /// `events.ndjson` reached its size cap; no build event follows (`End`,
+    /// `events.ndjson` reached its size cap, and no build event follows. `End`,
     /// `InflightWritten`, `Finished`, `Output`, `Label`, `RunLog` and an
-    /// `Approval` clearing the prompt still do). `Log` records follow it
-    /// until the bytes they add past the cap reach `LOG_CEILING` (256 MiB),
-    /// and are dropped beyond. `status.json` keeps updating.
+    /// `Approval` that clears the prompt still do. `Log` records follow until the
+    /// bytes they add past the cap reach `LOG_CEILING` (256 MiB), and are then
+    /// dropped. `status.json` is still updated.
     Truncated,
     /// The owner answered an in-flight request: `inflight.txt` is fresh.
     InflightWritten,
-    /// The TUI's label changed mid-run (`heph run` learning it invokes an
-    /// entrypoint): `meta.json`'s `label` is only the first one.
+    /// The TUI's label changed during the run, for example when `heph run` learns
+    /// that it invokes an entrypoint. `meta.json`'s `label` is only the first one.
     Label {
         #[serde(default)]
         label: String,
     },
-    /// The approval prompt the TUI shows, or `None` once none is pending, and
-    /// the standing Y/N decision in force. The prompt's keys act on the run,
-    /// so a viewer shows it without them; a notice's content stays out (a
-    /// viewer reads it from the store by the sources recorded instead).
-    /// Written past the cap, so the notice sources and the standing decision
-    /// are there to read however long the build ran.
+    /// The approval prompt the TUI shows, or `None` when none is pending, and the
+    /// standing Y/N decision in force. The prompt's keys act on the run, so a
+    /// viewer shows the prompt without them. The record does not hold a notice's
+    /// text: a viewer reads it from the store by the recorded sources. Written past
+    /// the cap too, so that a viewer of a long build still finds the notice sources
+    /// and the standing decision.
     Approval {
         #[serde(default)]
         prompt: Option<Box<ApprovalPrompt>>,
-        /// Absent while none stands. A value this heph does not know reads as `None`
-        /// rather than dropping the whole record (and with it the prompt).
+        /// Absent when there is no standing decision. A value this heph does not
+        /// know reads as `None`. An error would drop the whole record, and the
+        /// prompt with it.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -253,27 +255,27 @@ pub enum SessionRecordKind {
         )]
         standing: Option<ApprovalStanding>,
     },
-    /// The TUI was torn down at `at_unix_ms`, the instant its final summary
-    /// measured the elapsed time against. What follows (`Log`, `Output`) the
-    /// terminal printed below that summary.
+    /// The TUI was torn down at `at_unix_ms`. Its final summary measured the
+    /// elapsed time against that time. The terminal printed what follows (`Log`,
+    /// `Output`) below that summary.
     Finished {
         /// The user stopped the run, so its summary said `stopped`. Absent
         /// (and so `false`) when not stopped.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stopped: bool,
     },
-    /// Text the process wrote straight to its terminal rather than through
-    /// the log: the rendered failure report. Stored verbatim, like `Log`, up
-    /// to its first 1 MiB; past that, cut with a marker line.
+    /// Text the process wrote directly to its terminal and not through the log: the
+    /// rendered failure report. Stored without escapes, like `Log`. Text longer
+    /// than 1 MiB is cut there, with a marker line.
     Output {
         #[serde(default)]
         text: String,
     },
-    /// A run's live log was created: where its output is going while it
-    /// runs (`file`, relative to `meta.json`'s home). Written past the cap,
-    /// so a follower finds a run that starts after it. Trusted only while
-    /// the session's lock is held and no `ExecuteEnd` for the addr follows
-    /// it; read through [`super::run_logs`], never by joining `file` itself.
+    /// A run's live log was created. `file`, relative to `meta.json`'s home, says
+    /// where the run writes its output. Written past the cap too, so a follower
+    /// finds a run that starts after the cap. Trust it only while the session's
+    /// lock is held and no `ExecuteEnd` for the addr follows it. Read it through
+    /// [`super::run_logs`], and never join `file` to a path directly.
     RunLog(Box<RunLogRecord>),
     /// A record a newer heph writes.
     #[serde(other)]
@@ -283,32 +285,32 @@ pub enum SessionRecordKind {
 /// A pending approval prompt as [`SessionRecordKind::Approval`] records it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalPrompt {
-    /// Every pending request, oldest first: the front one is what the prompt
-    /// row names, and the whole queue is what an attached viewer's Approvals
-    /// tab and approval view show. Never empty in a written record: no
-    /// request pending is an absent prompt.
+    /// Every pending request, oldest first. The prompt row names the first one. An
+    /// attached viewer's Approvals tab and approval view show the whole queue.
+    /// Never empty in a written record: with no pending request, the prompt is
+    /// absent.
     #[serde(default)]
     pub queue: Vec<ApprovalQueued>,
 }
 
-/// One pending request of [`ApprovalPrompt::queue`]: its number, target and
-/// notices by where their text is kept, never the text itself.
+/// One pending request of [`ApprovalPrompt::queue`]: its number, its target and
+/// its notices. A notice says where its text is kept, never the text itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalQueued {
     #[serde(default)]
     pub seq: u64,
     #[serde(default)]
     pub addr: String,
-    /// When the request was queued: the viewer measures its wait from it.
+    /// When the request was queued. The viewer measures the wait from this time.
     #[serde(default)]
     pub queued_at_unix_ms: u64,
     #[serde(default)]
     pub notices: Vec<ApprovalPromptNotice>,
 }
 
-/// One notice of an [`ApprovalPrompt`]: where its text is kept, not what it
-/// says. No notice is written anywhere; a reader reads it from the store
-/// (heph's local cache, or a source file in the workspace) by these sources.
+/// One notice of an [`ApprovalPrompt`]: where its text is kept, not what it says.
+/// A session never writes the text. A reader uses these sources to read it from
+/// the store: heph's local cache, or a source file in the workspace.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalPromptNotice {
     #[serde(default)]
@@ -319,12 +321,12 @@ pub struct ApprovalPromptNotice {
 }
 
 impl ApprovalPromptNotice {
-    /// The notice's text, read by `read` (the engine's
-    /// `read_notice_from_store`, capped) from [`Self::sources`] under
-    /// `roots` — the session's home and its `meta.workspace_root` — or
-    /// [`hcore::approval_notice::NOTICE_UNAVAILABLE`] when a source is not
-    /// where it was recorded or the record names none. Blocking: call it off
-    /// the render task.
+    /// The notice's text. `read` (the engine's `read_notice_from_store`, capped)
+    /// reads it from [`Self::sources`] under `roots`: the session's home and its
+    /// `meta.workspace_root`. Returns
+    /// [`hcore::approval_notice::NOTICE_UNAVAILABLE`] when a source is not where it
+    /// was recorded, or when the record names none. This blocks, so do not call it
+    /// on the render task.
     pub fn read(
         &self,
         roots: &hcore::approval_notice::NoticeRoots,
@@ -337,7 +339,7 @@ impl ApprovalPromptNotice {
     }
 }
 
-/// A recorded notice could not be read back: show
+/// A recorded notice could not be read back. Show
 /// [`hcore::approval_notice::NOTICE_UNAVAILABLE`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct NoticeUnavailable;
@@ -387,18 +389,18 @@ impl ApprovalStanding {
     }
 }
 
-/// The most entries each list of a `status.json` snapshot keeps (U3, which
-/// reverses design amendment A17). `totals` carries each list's full length;
-/// a viewer that needs every entry folds `events.ndjson` instead.
+/// The most entries each list of a `status.json` snapshot keeps. `totals` holds
+/// each list's full length. A viewer that needs every entry folds `events.ndjson`
+/// instead.
 pub const STATUS_LIST_CAP: usize = 100;
 
 /// `status.json`, a viewer's `--json`, and later a daemon's reply: what the
 /// session is doing now.
 ///
 /// In `status.json` each list holds at most its first [`STATUS_LIST_CAP`]
-/// entries, so the file stays small whatever the build's size; `totals` says
-/// how long each list really is and whether it was cut. A fold of the event
-/// log (`show`, `attach`) has every entry, and says `truncated: false`.
+/// entries, so the file stays small whatever the size of the build. `totals` says
+/// how long each list really is and whether it was cut. A fold of the event log
+/// (`show`, `attach`) has every entry, and says `truncated: false`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSnapshot {
     /// [`SNAPSHOT_VERSION`] of the heph that wrote it.
@@ -427,14 +429,14 @@ pub struct SessionSnapshot {
     pub admission_waits: Vec<AdmissionWaitEntry>,
     #[serde(default)]
     pub credential_waits: Vec<CredentialWaitEntry>,
-    /// Without an entry in `totals`: `waiting` counts its targets.
+    /// Has no entry in `totals`, because `waiting` counts its targets.
     #[serde(default)]
     pub download_waits: Vec<DownloadWaitEntry>,
     /// Each list's full length, and whether the list above was cut to
     /// [`STATUS_LIST_CAP`].
     #[serde(default)]
     pub totals: ListTotals,
-    /// `events.ndjson` hit its cap; a fold of it is short of this snapshot.
+    /// `events.ndjson` reached its cap, so a fold of it has less than this snapshot.
     #[serde(default)]
     pub truncated: bool,
     /// Set once the process wrote its `End`.
@@ -542,7 +544,8 @@ impl fmt::Display for SnapshotError {
 impl std::error::Error for SnapshotError {}
 
 impl SessionSnapshot {
-    /// Decode a snapshot, refusing a newer [`SNAPSHOT_VERSION`] by name.
+    /// Decode a snapshot. Refuses a newer [`SNAPSHOT_VERSION`] with an error that
+    /// names both versions.
     pub fn decode(bytes: &[u8]) -> Result<Self, SnapshotError> {
         #[derive(Deserialize)]
         struct Probe {
@@ -562,7 +565,7 @@ impl SessionSnapshot {
 /// The header's numbers.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, output_derive::Shape)]
 pub struct SnapshotCounts {
-    /// Matched top-level targets so far; `None` before the matcher reported.
+    /// Matched top-level targets so far. `None` before the matcher reported.
     #[serde(default)]
     pub matched: Option<u64>,
     /// Whether `matched` is final.
@@ -571,8 +574,8 @@ pub struct SnapshotCounts {
     /// Matched targets that finished.
     #[serde(default)]
     pub matched_done: u64,
-    /// Matched targets that finished from the cache (a hit announced on a
-    /// target still running counts once it ends).
+    /// Matched targets that finished from the cache. A hit announced on a target
+    /// that is still running counts when the target ends.
     #[serde(default)]
     pub matched_cached: u64,
     /// Every target that finished, matched or not.
@@ -584,17 +587,16 @@ pub struct SnapshotCounts {
     /// Targets whose driver ran to success.
     #[serde(default)]
     pub executed: u64,
-    /// Targets that failed. A target a stop ended (Ctrl-C, or fail-fast
-    /// after another target failed) is not one and is not in the snapshot's
-    /// `failed` list either; it counts only in `finished`. A writer before
-    /// the dashboard counted those here.
+    /// Targets that failed. A target that a stop ended (Ctrl-C, or fail-fast after
+    /// another target failed) is not counted here and is not in the snapshot's
+    /// `failed` list. It counts only in `finished`. Snapshots from older hephs do
+    /// count those here.
     #[serde(default)]
     pub failed: u64,
-    /// Running targets that are in no `waiting` entry. Counted over the full
-    /// lists, so a viewer can tell "every running target waits" from a
-    /// capped `status.json`, whose `running` and `waiting` may each be cut.
-    /// `None` when the writer predates the field: a viewer falls back to
-    /// comparing the lists.
+    /// Running targets that are in no `waiting` entry. Counted over the full lists,
+    /// because `running` and `waiting` in `status.json` may each be cut. With it, a
+    /// viewer can still tell that every running target waits. `None` when an older
+    /// heph wrote the snapshot: a viewer then compares the lists.
     #[serde(default)]
     pub running_unblocked: Option<u64>,
 }
@@ -603,8 +605,8 @@ pub struct SnapshotCounts {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, output_derive::Shape)]
 pub struct RunningTarget {
     pub addr: String,
-    /// `execute`, `local_cache_write`, `remote_cache_read`, …; a viewer shows an
-    /// unknown name as is.
+    /// `execute`, `local_cache_write`, `remote_cache_read`, …. A viewer shows an
+    /// unknown name as it is.
     pub op: String,
     /// When the open operation started.
     pub since_unix_ms: u64,
@@ -618,13 +620,13 @@ pub struct LockWaitEntry {
     /// that process's session.
     #[serde(default)]
     pub holder_pid: Option<u32>,
-    /// With no pid: the wait is on readers of the cached revision.
+    /// Set with no pid: the target waits for readers of the cached revision.
     #[serde(default)]
     pub in_use_by_readers: bool,
     pub since_unix_ms: u64,
 }
 
-/// A target held at admission past the notice threshold.
+/// A target that has waited for admission longer than the notice threshold.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, output_derive::Shape)]
 pub struct AdmissionWaitEntry {
     pub addr: String,
@@ -686,9 +688,9 @@ mod tests {
         }
     }
 
-    /// I5/A6: a viewer refuses a newer directory format and says which two
-    /// versions disagree — before it tries to read fields the newer format may
-    /// have changed (here, an id it cannot parse).
+    /// A viewer refuses a newer directory format and names both versions. It does so
+    /// before it reads fields that the newer format may have changed (here, an id
+    /// it cannot parse).
     #[test]
     fn newer_format_is_refused_by_name() {
         let json = br#"{"format": 9, "id": "not-an-id-in-format-9"}"#;
@@ -714,8 +716,8 @@ mod tests {
         assert_eq!(SessionMeta::decode(&bytes).expect("own format decodes"), m);
     }
 
-    /// A6: new fields default, unknown fields are ignored, an unknown header
-    /// kind degrades to `Unknown`.
+    /// A missing field gets its default, an unknown field is ignored, and an unknown
+    /// header kind decodes to `Unknown`.
     #[test]
     fn meta_tolerates_missing_and_unknown_fields() {
         let json = br#"{"format":1,"id":"0000000001","owner_pid":7,"started_unix_ms":0,
@@ -726,9 +728,9 @@ mod tests {
         assert!(!m.has_capability(CAPABILITY_INFLIGHT));
     }
 
-    /// A `status.json` from a writer without `credential_waits` or
-    /// `download_waits` still reads, with none; both came without a version
-    /// bump.
+    /// A `status.json` from an older heph has no `credential_waits` and no
+    /// `download_waits`, under the same version. It must still read, with both
+    /// lists empty.
     #[test]
     fn snapshot_without_the_newer_waits_decodes() {
         let json = br#"{"version":1,"waiting":["//a:b"],
@@ -739,8 +741,8 @@ mod tests {
         assert_eq!(s.totals.credential_waits, ListTotal::default());
     }
 
-    /// I5: an event record is the plugin wire's `BuildEvent` byte for byte, and
-    /// an unknown kind of either family decodes as `Unknown`.
+    /// An event record is the plugin wire's `BuildEvent` byte for byte. An unknown
+    /// kind of build event or of session record decodes as `Unknown`.
     #[test]
     fn unknown_record_decodes_as_unknown() {
         let ev = BuildEvent {
@@ -780,9 +782,9 @@ mod tests {
         );
     }
 
-    /// Each view record round-trips, with its wire `type` named as written; a
-    /// reader that predates one (simulated by an unknown `type`) skips it as
-    /// `Unknown` rather than failing the stream.
+    /// Each view record round-trips under its wire `type`. An older reader that does
+    /// not know the record (here, an unknown `type`) reads it as `Unknown`, and the
+    /// stream does not fail.
     #[test]
     fn view_records_round_trip() {
         let prompt = ApprovalPrompt {
@@ -868,9 +870,8 @@ mod tests {
         }
     }
 
-    /// `Finished` writes `stopped` only when set: unstopped it is a bare
-    /// `{"type":"Finished"}`, which reads back unstopped, and a stopped one
-    /// round-trips.
+    /// `Finished` writes `stopped` only when it is true. Otherwise the record is only
+    /// `{"type":"Finished"}`, which reads back as not stopped.
     #[test]
     fn finished_writes_stopped_only_when_set() {
         let plain = SessionRecord::session(7, SessionRecordKind::Finished { stopped: false });
@@ -892,9 +893,9 @@ mod tests {
         assert_eq!(back.session, stopped.session);
     }
 
-    /// A notice whose record names no input — any record without `sources`
-    /// decodes as one — reads as unavailable without asking the store, and
-    /// one that names inputs is read from them.
+    /// A notice with no recorded sources reads as unavailable, and the store is not
+    /// asked. A record without `sources` decodes as such a notice. A notice with
+    /// sources is read from them.
     #[test]
     fn notice_reads_through_the_store_by_its_sources() {
         use hcore::approval_notice::{NoticeOrigin, NoticeRoots, NoticeSource};
@@ -943,8 +944,8 @@ mod tests {
         assert_eq!(notice.read(&roots, never), Err(NoticeUnavailable));
     }
 
-    /// An `Approval` from a newer writer whose standing decision this heph
-    /// does not know keeps its prompt: only the standing reads as `None`.
+    /// A newer heph may write an `Approval` with a standing decision that this heph
+    /// does not know. Only the decision then reads as `None`: the prompt is kept.
     #[test]
     fn approval_record_with_an_unknown_standing_keeps_its_prompt() {
         for standing in [r#""approve_once""#, r#"{"later":1}"#, "7"] {
@@ -968,7 +969,7 @@ mod tests {
         assert_eq!(standing, Some(ApprovalStanding::Reject));
     }
 
-    /// A6/A17: the snapshot round-trips, and a newer version is refused naming
+    /// The snapshot round-trips. A newer version is refused with an error that names
     /// both versions.
     #[test]
     fn snapshot_json_is_versioned() {

@@ -3,16 +3,17 @@
 //!
 //! ratatui's inline viewport anchors itself with an `ESC[6n` cursor query.
 //! crossterm's `cursor::position()` writes that to `io::stdout()`, which corrupts
-//! a piped stdout (`heph … | cmd`). We use the fork's [`cursor::position_to`] to
-//! send it to stderr (the tty the TUI already draws on) while still reading the
-//! reply through crossterm's shared input reader (so it demuxes from key events).
+//! a piped stdout (`heph … | cmd`). The crossterm fork's [`cursor::position_to`]
+//! sends it to stderr instead, the tty the TUI already draws on. The reply still
+//! comes through crossterm's shared input reader, which separates it from key
+//! events.
 //!
-//! No caching: this is only ever called when no `EventStream` is alive — at the
-//! initial `with_options`, and the resize/resume rebuilds, which tear the stream
-//! down first. crossterm's single global reader would deadlock a query made while
-//! the stream is actively polling, so callers must keep to those windows. The
-//! exit teardown does *not* query the cursor (see `interactive.rs`): it collapses
-//! the viewport using the origin reported by `Frame::area()`.
+//! Call this only while no `EventStream` is alive. crossterm has one global
+//! reader, and a query made while the stream polls it deadlocks. The callers are
+//! the initial `with_options` and the resize and resume rebuilds, which tear the
+//! stream down first. So no cache of the position is necessary. The exit teardown
+//! does *not* query the cursor (see `interactive.rs`): it collapses the viewport
+//! using the origin reported by `Frame::area()`.
 
 use std::io::{self, BufWriter};
 use std::ops::Range;

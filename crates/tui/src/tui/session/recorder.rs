@@ -1,9 +1,10 @@
 //! The recorder: one OS thread per session that writes what the process does.
 //!
-//! Everything a build task does to feed it is one `std::sync::mpsc` send (I1):
-//! the channel is unbounded, the thread does all the IO, and a recording failure
-//! only ever stops the recording. The thread folds its own [`BuildState`], so
-//! `status.json` does not depend on which view the command drew.
+//! Recording must never slow or fail the build. All a build task does to feed
+//! the recorder is one `std::sync::mpsc` send: the channel is unbounded, the
+//! thread does all the IO, and a recording failure only stops the recording.
+//! The thread folds its own [`BuildState`], so `status.json` does not depend on
+//! which view the command drew.
 //!
 //! Files (all `0600`, every fd `O_CLOEXEC`):
 //!
@@ -15,12 +16,12 @@
 //! - `status.json`: at most once a second and only when something changed,
 //!   written to a temp file and renamed over.
 //!
-//! Shutdown (design amendment A8): `End` is appended and flushed, then the final
-//! `status.json` (carrying the exit) is written, and only then is the lock
-//! released — so "lock free and no `End`" means exactly "crashed". The caller
-//! waits for that with a timeout, never a bare `join`.
+//! Shutdown: `End` is appended and flushed, then the final `status.json`
+//! (carrying the exit) is written, and only then is the lock released. So "lock
+//! free and no `End`" means exactly "crashed". The caller waits for that with a
+//! timeout, never a bare `join`.
 //!
-//! Failure (A9): the "stopped" latch is set *before* the single `warn!`, because
+//! Failure: the "stopped" latch is set *before* the single `warn!`, because
 //! that `warn!` reaches the log tap, which would otherwise feed the recorder
 //! that is failing. Then the thread drops its receiver, so every later send fails
 //! at once and the backlog is freed. The thread must not panic: the process's
@@ -46,7 +47,7 @@ use super::holder::{HolderNames, event_holder_pid};
 use crate::tui::app::TUIAppView;
 use crate::tui::progress::BuildState;
 
-/// `events.ndjson` stops growing past this (A10), except for the records a
+/// `events.ndjson` stops growing past this, except for the records a
 /// viewer needs at the end and for `Log` records, up to [`LOG_CEILING`].
 pub const EVENTS_CAP: u64 = 64 * 1024 * 1024;
 
@@ -119,7 +120,8 @@ impl Shared {
         !self.stopped.swap(true, Ordering::AcqRel)
     }
 
-    /// Latch the failure, then report it — in that order (A9).
+    /// Latch the failure, then report it. The order matters: the report reaches
+    /// the log tap, which must already see the latch.
     fn stop(&self, why: &str, error: Option<&io::Error>) {
         if self.latch() {
             match error {
@@ -284,23 +286,23 @@ impl SessionTap {
 }
 
 /// The build-event receiver a backend consumes, with the session tap on its
-/// receive side (A1): each event is handed to the recorder right after the view
-/// folded it, by move, so what is recorded is exactly what was folded.
+/// receive side. Each event is moved to the recorder right after the view
+/// folded it, so what is recorded is exactly what was folded.
 ///
-/// It also resolves lock holders for the view: an event carrying a holder pid
+/// It also resolves lock holders for the view. An event carrying a holder pid
 /// not yet claimed waits, parked here, while [`HolderNames::resolve_blocking`]
-/// scans the sessions directory on a thread of its own, and is folded once the
-/// answer is in the shared cache. So the view names the session on the very
-/// event that first carries the pid, never does IO itself, and the reactor
-/// never runs the scan. Each pid is scanned at most once (it is claimed before
-/// its scan starts, and the answer is cached).
+/// scans the sessions directory on a thread of its own. It is folded once the
+/// answer is in the shared cache. So the view names the session on the first
+/// event that carries the pid and never does IO itself, and the reactor never
+/// runs the scan. Each pid is scanned at most once (it is claimed before its
+/// scan starts, and the answer is cached).
 ///
 /// The wait is bounded by [`HOLDER_SCAN_WAIT`]: past it the event is folded
 /// showing the pid, and the scan is left to finish on its own. It runs on a
 /// detached thread rather than the blocking pool, because a runtime's shutdown
-/// waits for its blocking tasks, and a hung `~/.heph` (NFS) would hold up the
-/// exit. The pid stays claimed, so it is not rescanned on every later event;
-/// a late answer still lands in the cache and names the pid from then on.
+/// waits for its blocking tasks, and a hung `~/.heph` (NFS) would delay the
+/// exit. The pid stays claimed, so later events do not scan for it again. A
+/// late answer still reaches the cache and names the pid from then on.
 #[derive(Debug)]
 pub struct TappedReceiver {
     rx: EventReceiver,
@@ -419,7 +421,7 @@ impl TappedReceiver {
         while self.try_recv(&mut apply).is_ok() {}
     }
 
-    /// Await the next event and only record it — for a backend that has stopped
+    /// Await the next event and only record it. For a backend that has stopped
     /// folding (the line backend, after its summary) but whose process still
     /// emits.
     pub async fn recv_record_only(&mut self) -> Option<()> {
@@ -514,16 +516,17 @@ fn injected_panic() {
 #[cfg(not(test))]
 fn injected_panic() {}
 
-/// View records written past the cap, like `End`: what a truncated session
-/// still needs to read right at its end. `Finished` (when the summary was
-/// measured), `Output` (the failure report, once per run), a `Label` change
-/// (one short line), and every `Approval`: a few short lines per gated
-/// target, carrying the sources its notices are rendered again from and the standing
-/// Y/N decision, which a viewer needs however long the build ran (and its
-/// clear, so a prompt recorded earlier does not stay on a viewer's screen).
+/// View records written past the cap, like `End`, because a viewer of a
+/// truncated session still needs them:
 ///
-/// `RunLog` too: one short line per run that writes anything, and the only
-/// way a follower finds the log of a run that starts after the cap.
+/// - `Finished`: when the summary was measured.
+/// - `Output`: the failure report, once per run.
+/// - `Label`: a change is one short line.
+/// - `Approval`: a few short lines per gated target. They carry the sources its
+///   notices are rendered again from, the standing Y/N decision, and its clear,
+///   without which an earlier prompt would stay on a viewer's screen.
+/// - `RunLog`: one short line per run that writes anything, and the only way a
+///   follower finds the log of a run that starts after the cap.
 fn outlives_cap(kind: &SessionRecordKind) -> bool {
     match kind {
         SessionRecordKind::Finished { .. }
@@ -582,11 +585,11 @@ impl Recorder {
             finished: AtomicBool::new(false),
             lock: Mutex::new(Some(start.lock)),
         });
-        // The thread logs through whatever subscriber the spawner had — the
-        // global one in the binary, a test's own in a test. Only a scoped
-        // one is carried: the global one reaches the thread already, and a
-        // scoped default takes every thread's tracing calls off their fast
-        // path while it is set.
+        // The thread logs through the subscriber the spawner had: the global
+        // one in the binary, a test's own in a test. Only a scoped one is
+        // carried: the global one reaches the thread already, and a scoped
+        // default takes every thread's tracing calls off their fast path
+        // while it is set.
         let dispatch = hcore::blocking::has_scoped_default()
             .then(|| tracing::dispatcher::get_default(Clone::clone));
         let thread_shared = Arc::clone(&shared);
@@ -652,8 +655,8 @@ impl Recorder {
     /// recorder to say it did. Idempotent: only the first call does anything.
     ///
     /// If the recorder stopped, or does not answer in time, the lock is released
-    /// here with no `End` on disk — a viewer reads that as a lost session, which
-    /// is the truth about its records.
+    /// here with no `End` on disk. A viewer reads that as a lost session, which
+    /// is correct: its last records may be missing.
     pub fn finish(&self, exit_code: Option<i32>, panicked: bool, timeout: Duration) {
         let shared = &self.tap.shared;
         // From here every tap drops its sends: nothing may follow `End`.
@@ -844,8 +847,8 @@ impl RecorderThread {
         }
     }
 
-    /// Everything queued before `End`, then `End`, the flush, the final status
-    /// and the lock — in that order.
+    /// In this order: everything queued before `End`, `End`, the flush, the
+    /// final status, the lock.
     fn end_session(
         &mut self,
         rx: &mpsc::Receiver<Msg>,
@@ -903,9 +906,10 @@ impl RecorderThread {
         self.write_line()
     }
 
-    /// Append a `Log` record: under the cap like any record, past it (after
-    /// the `Truncated`) while the Log bytes written past it stay within the
-    /// ceiling, and dropped beyond — a replay counts the numbers it misses.
+    /// Append a `Log` record. Under the cap it is written like any record. Past
+    /// the cap (after the `Truncated`) it is written while the `Log` bytes past
+    /// the cap stay within the ceiling, then dropped. A replay counts the
+    /// numbers it misses.
     fn append_log(&mut self, record: &SessionRecord) -> io::Result<()> {
         if !self.encode(record) {
             return Ok(());
@@ -923,9 +927,9 @@ impl RecorderThread {
         let len = u64::try_from(self.line.len()).unwrap_or(u64::MAX);
         let past = self.log_bytes_past_cap.saturating_add(len);
         if past > self.log_ceiling {
-            // Latched: a shorter line after this one would still fit, but
-            // the ceiling is where Log records stop, not a gap they resume
-            // after — the numbers on disk past the cap stay a prefix.
+            // Latched: a shorter line after this one could still fit, but
+            // writing it would leave a gap. The numbers on disk past the cap
+            // must stay a prefix.
             self.log_bytes_past_cap = u64::MAX;
             return Ok(());
         }
@@ -1002,8 +1006,8 @@ impl RecorderThread {
 /// Write `value` as JSON to `dir/name` through a `0600` temp file renamed over
 /// it, so a reader sees the old file or the new one, never half of one.
 ///
-/// Encoded into memory first: serde_json writes token by token, and straight
-/// into the file that is one `write(2)` per token.
+/// Encoded into memory first: serde_json writes token by token, so writing
+/// straight into the file would cost one `write(2)` per token.
 pub(crate) fn write_atomically(
     dir: &Path,
     name: &str,

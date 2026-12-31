@@ -7,17 +7,19 @@ use super::chrome::{CHROME_ROWS, TABS_ROW, end_frame, hint_line};
 use super::header::{Title, header_lines_hits};
 use super::list::{ListInputs, ListState, list_lines};
 
-/// The dashboard's key hints, as the spec draws them.
+/// The dashboard's key hints.
 pub const DASHBOARD_HINTS: &str = "↑/↓ select · enter details · l log · tab/⇧tab list · / filter · m matched · esc close dashboard · ctrl-c stop";
 
 /// The header's rows.
 const HEADER_ROWS: u16 = 4;
 
 /// The dashboard at `cols` × `rows`: the header's four rows, the list of
-/// `st`'s tab, a blank and `hints` cut to fit. Exactly `rows` lines, none
-/// wider than `cols`. The gauges and tab counts are `inp.model`'s, in
-/// `st.scope`; `title` is the caller's, since its done figure and total
-/// are the line's.
+/// `st`'s tab, a blank and `hints` cut to fit. It has exactly `rows` lines,
+/// none wider than `cols`.
+///
+/// The gauges and tab counts come from `inp.model`, in `st.scope`. The caller
+/// passes `title`, because its done count and total are those of the one-line
+/// status.
 pub fn dashboard_frame(
     title: &Title<'_>,
     inp: &ListInputs<'_>,
@@ -34,9 +36,9 @@ pub fn dashboard_frame(
     let mut out: Vec<Line<'static>> = header.into_iter().collect();
     let list_rows = rows.saturating_sub(CHROME_ROWS);
     out.extend(list_lines(inp, st, cols, list_rows));
-    // What a click can hit: the tab row (third, kept while the hint row
-    // still fits under it) and the list's rows, under its column heads
-    // when it has room for them.
+    // What a click can hit: the tab row and the list's rows. The tab row is
+    // the third row, kept while the hint row still fits under it. The list's
+    // rows are under its column heads, when there is room for the heads.
     st.drawn.tabs_row = (rows >= 4).then_some(TABS_ROW);
     st.drawn.tabs = tabs;
     st.drawn.rows_top = HEADER_ROWS + u16::from(list_rows > 1);
@@ -162,10 +164,10 @@ mod tests {
             "",
             "  All 3    ▶ Running 0    ⧗ Pending 2    ✗ Failed 0    ✓ Done 1    ● Cached 0",
             "──━━━━━─────────────────────────────────────────────────────────────────────────",
-            // TARGET as wide as the longest address on screen; LAST LINE
+            // TARGET is as wide as the longest address on screen. LAST LINE
             // takes the rest.
             "     TARGET    PHASE              TIME LAST LINE",
-            // No line read yet: `–`, never a blank that reads as an empty log.
+            // No line read yet shows `–`. A blank would look like an empty log.
             " ▸ ✓ //a:one   done               0.0s –",
             "   · //a:two   pending",
             "   · //b:three pending",
@@ -178,7 +180,8 @@ mod tests {
         ];
         assert_eq!(drawn, want, "{}", drawn.join("\n"));
 
-        // Shorter than its chrome: still exactly `rows`, the hints last.
+        // A frame too short for a body still has exactly `rows` rows, with the
+        // hints last.
         for rows in 0..=8u16 {
             let frame = dashboard_frame(&title, &inp, &mut st, DASHBOARD_HINTS, COLS, rows);
             assert_eq!(frame.len(), usize::from(rows), "{rows} rows");

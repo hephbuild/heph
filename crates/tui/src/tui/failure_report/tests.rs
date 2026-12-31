@@ -54,7 +54,7 @@ const MODES: [RenderMode; 2] = [RenderMode::Line, RenderMode::Report];
 const P_BUILD: &str = "target(\n    name = \"t\",\n    driver = \"exec\",\n    dep = [],\n)\n";
 
 /// A workspace holding the fixtures' source files, and the fixtures: one
-/// per kind of failure the Goal's five questions are asked about.
+/// per kind of failure a renderer has to explain.
 fn fixtures(ws: &Path) -> Vec<FailureRecord> {
     let write = |rel: &str, text: &str| {
         let path = ws.join(rel);
@@ -138,11 +138,14 @@ fn fixtures(ws: &Path) -> Vec<FailureRecord> {
     vec![ran, file, missing, option, timeout]
 }
 
-/// I3: every fixture answers the Goal's five questions the same in both
-/// text modes and in `--json`'s facts: what (the culprit and its
-/// location), why (the message or status), where (the path), what now (the
-/// hints), and the agent's fields (stage, log). An absent fact is an
-/// explicit `null` in the JSON.
+/// Every fixture says the same facts in both text modes and in `--json`:
+/// - what: the culprit and its location;
+/// - why: the message or status;
+/// - where: the path;
+/// - what now: the hints;
+/// - the agent's fields: stage and log.
+///
+/// An absent fact is an explicit `null` in the JSON.
 #[test]
 fn golden_facts_equal_across_renderers() {
     let ws = tempfile::tempdir().expect("ws");
@@ -208,9 +211,9 @@ fn golden_facts_equal_across_renderers() {
     }
 }
 
-/// U4, in both text modes: an unknown option's box frames the source line
-/// and puts the marker under the kwarg, the near-miss at its end, and the
-/// valid options after the frame.
+/// In both text modes, an unknown option's box frames the source line. It
+/// puts the marker under the kwarg, the near-miss at the marker's end, and
+/// the valid options after the frame.
 #[test]
 fn unknown_option_framed_box_marker_under_kwarg() {
     let ws = tempfile::tempdir().expect("ws");
@@ -231,11 +234,11 @@ fn unknown_option_framed_box_marker_under_kwarg() {
     }
 }
 
-/// A diagnostic's causes (a plugin's host-callback failure: the host's
-/// words) show under its message, one `- ` row each in order, above its
-/// excerpt and hints, in both text modes and on the streamed line, so the
-/// callback hint's "the cause named above" names something. An empty
-/// `causes` adds no row.
+/// A diagnostic's causes show under its message, one `- ` row each in order,
+/// above its excerpt and hints. For a plugin's host-callback failure they
+/// are the host's words. This holds in both text modes and on the streamed
+/// line: without it, the callback hint's "the cause named above" names
+/// nothing. An empty `causes` adds no row.
 #[test]
 fn a_diagnostics_causes_show_under_it() {
     let ws = tempfile::tempdir().expect("ws");
@@ -444,11 +447,11 @@ fn reframe_builtin_source_no_file() {
     assert!(!b.contains("╭─["), "{b}");
 }
 
-/// A file culprit's location naming its own file, with no line, adds no
-/// `at` row: the header names the file. That is the record's typed fact,
-/// set before the scrub: the location's file reads scrubbed (a needle in
-/// the path) and differs from the culprit's, and no row comes back. A
-/// location in another file is a row.
+/// A file culprit's location that names its own file, with no line, adds no
+/// `at` row: the header names the file. The record holds this as a typed
+/// fact, set before the scrub. So no row comes back when the scrub changes
+/// the location's file (a needle in the path) and it differs from the
+/// culprit's. A location in another file is a row.
 #[test]
 fn file_only_location_in_the_culprit_file_has_no_at_row() {
     let ws = tempfile::tempdir().expect("ws");
@@ -579,7 +582,7 @@ fn every_box(ws: &Path, extra: &[FailureRecord], rel: &WorkspaceRel) -> Vec<Stri
     out
 }
 
-/// F2: the renderer adds no engine frame to what it was given.
+/// The renderer adds no engine frame to what it was given.
 #[test]
 fn rendered_messages_have_no_internal_frames() {
     let ws = tempfile::tempdir().expect("ws");
@@ -590,7 +593,7 @@ fn rendered_messages_have_no_internal_frames() {
     }
 }
 
-/// D2: heph's text names workspace paths relative: the message, a cause, a
+/// Text heph wrote names workspace paths relative: the message, a cause, a
 /// hint, the location.
 #[test]
 fn rendered_messages_have_no_absolute_workspace_paths() {
@@ -624,9 +627,9 @@ fn rendered_messages_have_no_absolute_workspace_paths() {
     assert_eq!(b, "✗ //p:t\n  cannot read p/data.txt\n  - q/BUILD: bad\n");
 }
 
-/// F2: nothing reaches a box through `Debug` (`Int(3)`, `Some(..)`, a
-/// struct's braces): a record with every fact set draws only words, and the
-/// values in its messages stay in the JSON notation they were written in.
+/// Nothing reaches a box through `Debug` (`Int(3)`, `Some(..)`, a struct's
+/// braces). A record with every fact set draws only words, and the values in
+/// its messages stay in the JSON notation they were written in.
 #[test]
 fn rendered_values_are_json_notation() {
     use hcore::htvalue::Value;
@@ -683,7 +686,7 @@ fn rendered_values_are_json_notation() {
     }
 }
 
-/// F2: a failure before the run had no log; its box does not say none was
+/// A failure before the run had no log, so its box does not say none was
 /// kept. A failure of the process that kept none still says so.
 #[test]
 fn no_log_line_for_failure_before_run() {
@@ -712,7 +715,7 @@ fn no_log_line_for_failure_before_run() {
     assert!(render_box(&ran, &RenderCtx::default()).contains("  log: none kept\n"));
 }
 
-/// PV-2: `none kept` says why when the record knows. A run whose outputs
+/// `none kept` says why when the record knows. A run whose outputs
 /// are credential material keeps its log in memory only; a log with a path
 /// the engine cannot open gives no reason.
 #[test]
@@ -757,8 +760,8 @@ fn none_kept_says_why_for_credential_material() {
     );
 }
 
-/// The rows the report had before the renderers merged (D5): what the
-/// culprit took down, and the kept `failure_out` groups, in both modes.
+/// Both modes show what the culprit took down and the kept `failure_out`
+/// groups.
 #[test]
 fn box_shows_took_down_and_kept_groups_in_both_modes() {
     let group = |name: &str, dir, files| hcore::events::KeptGroup {
@@ -893,8 +896,7 @@ fn log_rows_follow_the_slot() {
         slot(&ws.path().join("e"), Some("f1"), Some("f1"), ""),
         false,
     );
-    // A log of 0 bytes (RUN-19): nothing about it, not even that it is
-    // empty.
+    // A log of 0 bytes: nothing about it, not even that it is empty.
     assert_eq!(draw(&empty), "✗ //p:t\n  boom\n");
 
     let replaced = with(
@@ -937,8 +939,8 @@ fn log_rows_follow_the_slot() {
          10 │ j\n     ╰────\n"
     );
 
-    // U26: a streamed target whose log `heph log` cannot open shows its
-    // tail, not a pointer with no command: the memory tail of a log kept
+    // A streamed target whose log `heph log` cannot open shows its tail, not
+    // a pointer with no command. Two cases: the memory tail of a log kept
     // nowhere, and a slot's log the engine says cannot be read.
     let streamed_memory = with(
         LogRef {
@@ -965,7 +967,7 @@ fn log_rows_follow_the_slot() {
 }
 
 /// A log line's controls are escaped, never sent; heph's home is redacted
-/// from it, its workspace paths kept (D2, I9).
+/// from it, its workspace paths kept.
 #[test]
 fn log_lines_escaped_and_home_redacted() {
     let ws = tempfile::tempdir().expect("ws");
@@ -989,7 +991,7 @@ fn log_lines_escaped_and_home_redacted() {
 }
 
 #[test]
-/// A driver's own diagnostic beside an exit (CQ-1) is shown by the box, the
+/// A driver's own diagnostic beside an exit is shown by the box, the
 /// report's overflow line and the streamed line, hints too. A message that
 /// only says how the process ended (compact's `process_end_message`) is not
 /// repeated under a header that says it.
@@ -1024,8 +1026,8 @@ fn raised_diagnostic_with_exit_is_shown() {
          run go vet ./... locally"
     );
 
-    // Said only by the header: no row, no second line. Compact says so
-    // typed (`message_is_end`), never by the message's words.
+    // Only the header says it: no row, no second line. Compact marks this
+    // with a typed field (`message_is_end`), never by the message's words.
     let status_only = FailureRecord {
         message_is_end: true,
         ..exit(target(
@@ -1041,9 +1043,9 @@ fn raised_diagnostic_with_exit_is_shown() {
         "✗ //p:t · exit status 1 · heph log //p:t"
     );
 
-    // PV r2 M1: a remedy kept beside the exit frame is shown without the
-    // `: exit status 1` the header already says: compact carries the
-    // remedy's words apart (`message_without_end`), and nothing is cut from
+    // A remedy kept beside the exit frame is shown without the
+    // `: exit status 1` the header already says. Compact carries the
+    // remedy's words apart (`message_without_end`), so nothing is cut from
     // the message's text.
     let remedy = FailureRecord {
         message_without_end: Some("select a builder with `builder = \"heph\"`".into()),
@@ -1073,9 +1075,9 @@ fn raised_diagnostic_with_exit_is_shown() {
     // The record keeps the whole message, for `--json`.
     assert!(remedy.diagnostic.message.ends_with(": exit status 1"));
 
-    // R6-7/R6-9: a message that reads as the status, with neither typed
-    // field set (a cdylib's own text, a driver's diagnostic), is the
-    // driver's words and is shown, whole: the box compares no text.
+    // A message that reads as the status, with neither typed field set (a
+    // cdylib's own text, a driver's diagnostic), is the driver's words. It
+    // is shown whole: the box compares no text.
     let plugin_words = exit(target(
         "//p:cd",
         Diagnostic::new(Stage::Run, "build failed: exit status 1"),
@@ -1089,8 +1091,8 @@ fn raised_diagnostic_with_exit_is_shown() {
 }
 
 #[test]
-/// CQ r2: the streamed line words paths as the box does: heph's home
-/// redacted, the workspace's paths relative to it.
+/// The streamed line words paths as the box does: heph's home redacted, the
+/// workspace's paths relative to it.
 fn streamed_line_redacts_home_and_relativizes_workspace() {
     let home = tempfile::tempdir().expect("home");
     let ws = tempfile::tempdir().expect("ws");
@@ -1201,8 +1203,8 @@ fn header_names_exit_signal_timeout_and_diff() {
     assert_eq!(render_box(&file, &RenderCtx::default()), "✗ d/BUILD\n  m\n");
 }
 
-/// U7, the helper: of 80 failures the first 50 get a box, the other 30 a
-/// line each, then the count and where the rest are.
+/// Of 80 failures the first 50 get a box and the other 30 a line each. Then
+/// come the count and the command that reads the rest.
 #[test]
 fn tui_report_80_failures_50_boxes_30_lines() {
     let recs: Vec<FailureRecord> = (0..80)
@@ -1244,7 +1246,7 @@ fn totals_skipped_fail_fast_and_streamed_lines() {
         totals_line(&["a", "b", "c", "d", "e", "f", "g"], 0),
         "7 failed: a, b, c, d, e +2 more (heph inspect failure --json <addr>)"
     );
-    // PV-3: bounded whatever the culprits' names and count.
+    // Bounded whatever the culprits' names and count.
     let long = "x".repeat(10_000);
     let many = vec![long.as_str(); 10_000];
     let line = totals_line(&many, 3);
@@ -1307,11 +1309,15 @@ fn strip_sgr(s: &str) -> String {
         .collect()
 }
 
-/// The box's tones, with colour: the header's mark and name red bold and
-/// its `·` dim; a frame's border and bar white, its line numbers dim; an
-/// excerpt's markers red; a diff's additions green and deletions red, its
-/// headers and context plain; the target's own SGR colours kept in a log
-/// tail. Without colour, not one escape: a target's SGR is shown escaped
+/// The box's tones, with colour:
+/// - the header's mark and name are red bold, its `·` dim;
+/// - a frame's border and bar are white, its line numbers dim;
+/// - an excerpt's markers are red;
+/// - a diff's additions are green, its deletions red, its headers and
+///   context plain;
+/// - a log tail keeps the target's own SGR colours.
+///
+/// Without colour there is no escape at all: a target's SGR is shown escaped
 /// like every other control. Apart from a log's SGRs, the coloured box is
 /// the plain one painted.
 #[test]
@@ -1407,8 +1413,8 @@ fn box_tones_and_target_colours_only_with_colour() {
         );
     }
 
-    // A culprit's took-down and `log:` rows are heph's plain text, painted
-    // nothing: the coloured box is the plain one byte for byte.
+    // A culprit's took-down and `log:` rows are heph's plain text and get no
+    // colour: the coloured box is the plain one byte for byte.
     let took = FailureRecord {
         took_down: Some(hcore::events::TookDownData {
             named: vec!["//p:u".to_owned()],
@@ -1470,9 +1476,9 @@ fn box_tones_and_target_colours_only_with_colour() {
     }
     assert!(!b.contains('\u{9b}'), "{b:?}");
 
-    // In colour, heph's home in a log line is redacted and its colours
-    // kept; a line longer than the width wraps, each SGR whole and taking
-    // no column.
+    // In colour, heph's home in a log line is redacted and the line keeps
+    // its colours. A line longer than the width wraps, with each SGR whole
+    // and taking no column.
     let home = tempfile::tempdir().expect("home");
     let h = home.path().display().to_string();
     let w = |n: usize| "w".repeat(n);
@@ -1516,9 +1522,9 @@ fn box_tones_and_target_colours_only_with_colour() {
     }
 }
 
-/// U36: a bidi override or isolate in a source excerpt, or in the near-miss
-/// label under it, is shown escaped, never drawn: the box cannot show the
-/// line reordered.
+/// A bidi override or isolate in a source excerpt, or in the near-miss
+/// label under it, is shown escaped, never drawn. Without this, the box
+/// could show the line reordered.
 #[test]
 fn excerpt_escapes_bidi_controls() {
     let ws = tempfile::tempdir().expect("ws");
@@ -1556,10 +1562,10 @@ fn excerpt_escapes_bidi_controls() {
     }
 }
 
-/// R6-8, the grouping rows the old report pinned: a culprit's box holds
-/// what it took down (`+N more` past the names), then its log tail, whole
-/// when shorter than the cap, then how to read the whole log; a second
-/// culprit with no process behind it is its own box, its message only.
+/// A culprit's box holds what it took down (`+N more` past the names), then
+/// its log tail, whole when shorter than the cap, then how to read the whole
+/// log. A second culprit that ran no process has its own box, with its
+/// message only.
 #[test]
 fn box_groups_took_down_tail_and_log_row_per_culprit() {
     let ws = tempfile::tempdir().expect("ws");
@@ -1614,10 +1620,9 @@ fn box_groups_took_down_tail_and_log_row_per_culprit() {
     );
 }
 
-/// R6-8, I9's rows the old report pinned: heph's home is redacted from
-/// heph's message and from each log line, a sandbox removed as the default
-/// gets no row, and the one home path a report shows is the sandbox the
-/// user asked to keep.
+/// heph's home is redacted from heph's message and from each log line. A
+/// sandbox removed by default gets no row. The one home path a report shows
+/// is the sandbox the user asked to keep.
 #[test]
 fn box_redacts_home_and_names_only_the_kept_sandbox() {
     let home = tempfile::tempdir().expect("home");
@@ -1667,10 +1672,9 @@ fn box_redacts_home_and_names_only_the_kept_sandbox() {
     assert_eq!(b.matches(&h).count(), 1, "{b}");
 }
 
-/// R6-8, D2's rows the old report pinned: the message names workspace
-/// paths relative and escapes control bytes, through a symlinked root
-/// too, while the log line keeps the path the tool printed; with no
-/// workspace, nothing is rewritten. Both modes.
+/// In both modes, the message names workspace paths relative, through a
+/// symlinked root too, and escapes control bytes. The log line keeps the
+/// path the tool printed. With no workspace, no path is rewritten.
 #[test]
 fn box_message_relative_log_line_as_printed() {
     let tmp = tempfile::tempdir().expect("tempdir");
@@ -1723,10 +1727,10 @@ fn box_message_relative_log_line_as_printed() {
     }
 }
 
-/// R6-8, the CI box the line backend prints once (live, or at the end
-/// when it was not printed live): the tail numbered by the log's own
-/// lines, the slot's log path, the fixes row, and `log: heph log` last;
-/// the engine's answer moves only that last row.
+/// The CI box, which the line backend prints once: live, or at the end when
+/// it was not printed live. It holds the tail numbered by the log's own
+/// lines, the slot's log path, the fixes row, and `log: heph log` last. The
+/// engine's answer moves only that last row.
 #[test]
 fn line_box_rows_tail_full_log_fixes_then_log_last() {
     let ws = tempfile::tempdir().expect("ws");
@@ -1777,8 +1781,8 @@ fn line_box_rows_tail_full_log_fixes_then_log_last() {
         rows.replace("  log: heph log //web:lint\n", "  log: none kept\n")
     );
 
-    // A tail with no slot behind it: no `full log:` row, and no `log:` row
-    // until the engine answers; its answer adds only that row.
+    // A tail with no slot: no `full log:` row, and no `log:` row until the
+    // engine answers. Its answer adds only that row.
     let mut tail_only = FailureRecord {
         failed_in: FailedIn::Exec,
         log: Some(LogRef {
@@ -1810,10 +1814,9 @@ fn line_box_rows_tail_full_log_fixes_then_log_last() {
     );
 }
 
-/// R7-6, the old report's adversarial log table as box rows: whatever a
-/// log's bytes are, a box row shows them as text, escaped, never sent (a
-/// tab is laid out to its stop, an invalid byte is U+FFFD); at a width,
-/// every row fits it, a 1 MiB line included.
+/// Whatever a log's bytes are, a box row shows them as text, escaped, never
+/// sent. A tab is laid out to its stop, and an invalid byte is U+FFFD. At a
+/// width, every row fits it, a 1 MiB line included.
 #[test]
 fn box_log_rows_for_adversarial_bytes() {
     let ws = tempfile::tempdir().expect("ws");
@@ -1921,11 +1924,11 @@ fn box_log_rows_for_adversarial_bytes() {
     );
 }
 
-/// R7-6, the old report's fixes rows in the report box: a few paths named
-/// and restored by name, each quoted for the shell; ten still all named;
-/// past ten the rest counted and the restore reads the full list through
-/// the command that names it, never its path in heph's home. Nothing
-/// written says why.
+/// The fixes rows of the report box. Up to ten paths are all named, and
+/// restored by name, each quoted for the shell. Past ten the rest are
+/// counted, and the restore reads the full list through the command that
+/// names it, never its path in heph's home. When nothing was written, the
+/// row says why.
 #[test]
 fn report_box_fixes_rows() {
     let with = |fixes: hcore::events::FixesData| FailureRecord {
@@ -2010,11 +2013,10 @@ fn streamed_with(left: LeftBehindData) -> FailureRecord {
     }
 }
 
-/// U43: what failed after a streamed failure's exit is told in lines of
-/// its own, `✗ //p:t · <what>: <why>`, worded as the box words it (home
-/// redacted, workspace paths relative); the exec failure, its box and its
-/// log are not told again. A failure whose streamed line said it all
-/// renders nothing.
+/// What failed after a streamed failure's exit is told in lines of its own,
+/// `✗ //p:t · <what>: <why>`, worded as the box words it (home redacted,
+/// workspace paths relative). The exec failure, its box and its log are not
+/// told again. A failure whose streamed line said it all renders nothing.
 #[test]
 fn streamed_failure_tells_only_what_failed_after_the_exit() {
     use hcore::events::FixesData;
@@ -2076,8 +2078,8 @@ fn streamed_failure_tells_only_what_failed_after_the_exit() {
         );
         assert!(fixed.contains("\n    p/a.go\n"), "{mode:?}: {fixed}");
         assert!(fixed.contains("restore with"), "{mode:?}: {fixed}");
-        // Past the box's paths: the list by its path in a CI log, by the
-        // command that prints it on the report (I9).
+        // With more paths than the box names, a CI log names the list by its
+        // path, and the report by the command that prints it.
         let many: Vec<String> = (0..40).map(|i| format!("p/f{i}.go")).collect();
         let fixed = render_failure(&written(many), &ctx);
         match mode {
@@ -2131,12 +2133,12 @@ fn streamed_failure_tells_only_what_failed_after_the_exit() {
     );
 }
 
-/// U43: a box says what failed after the exit in rows of its own, beside
-/// the write-back's, each once, whether its message is a driver's own
-/// diagnostic or the status heph made (a record's message never says
-/// them): why its failure_out was not kept, and what its write-back's error
-/// said, worded as the box words text (home redacted, workspace paths
-/// relative). Past the cap, its one line names each from the typed fields.
+/// A box says what failed after the exit in rows of its own, each once: why
+/// its failure_out was not kept, and what its write-back's error said. A
+/// record's message never says them, so the rows are the same whether the
+/// message is a driver's own diagnostic or the status heph made. They are
+/// worded as the box words text (home redacted, workspace paths relative).
+/// Past the cap, the failure's one line names each from the typed fields.
 #[test]
 fn boxed_diagnostic_says_what_failed_after_the_exit_once() {
     use hcore::events::FixesData;
@@ -2196,7 +2198,7 @@ fn boxed_diagnostic_says_what_failed_after_the_exit_once() {
             once(&drawn, "failure_out not kept");
             once(&drawn, message);
             // A failed write says its error on the row, as the streamed line
-            // does: "the error says why" is no row's word when no error shows.
+            // does. No row says "the error says why" when no error shows.
             assert!(
                 drawn
                     .lines()
@@ -2252,8 +2254,8 @@ fn boxed_diagnostic_says_what_failed_after_the_exit_once() {
     );
 }
 
-/// U43: past the report's box cap, a streamed failure's overflow line is
-/// its first after-exit line, never the exec failure told again.
+/// Past the report's box cap, a streamed failure's overflow line is its
+/// first after-exit line, never the exec failure told again.
 #[test]
 fn report_overflow_line_of_a_streamed_failure() {
     let not_kept = streamed_with(LeftBehindData {
@@ -2285,8 +2287,8 @@ fn report_overflow_line_of_a_streamed_failure() {
     assert_eq!(last, paint(&want, Tone::RedBold, true), "{narrow:?}");
     assert!(want.ends_with(ELLIPSIS), "{want}");
 
-    // PV NIT 1: both facts, the failure_out's line and the fixes' after it;
-    // fixes alone are their own first line.
+    // With both facts, the failure_out's line names the fixes' after it.
+    // Fixes alone are their own first line.
     use hcore::events::FixesData;
     let overflow = |left: LeftBehindData| {
         let mut recs = vec![target("//p:t", Diagnostic::new(Stage::Run, "boom")); BOX_CAP];
@@ -2334,9 +2336,9 @@ fn report_overflow_line_of_a_streamed_failure() {
     assert!(!alone.ends_with(" · fixes written"), "{alone}");
 }
 
-/// CQ N4: a failure its streamed line told in full takes no place in the
-/// report, wherever it sits: no stray blank line among the boxes, and it is
-/// not counted past the cap.
+/// A failure its streamed line told in full takes no place in the report,
+/// wherever it sits: it leaves no blank line among the boxes, and it is not
+/// counted past the cap.
 #[test]
 fn report_leaves_out_a_failure_told_in_full() {
     let told = streamed_with(LeftBehindData::default());
@@ -2362,10 +2364,10 @@ fn report_leaves_out_a_failure_told_in_full() {
     );
 }
 
-/// FQ: what a streamed failure's after-exit lines show is text off the run's
-/// error. Control bytes in it are escaped, never obeyed; a multi-line text
-/// keeps its first line on the header and the rest two spaces in, a
-/// trailing newline adding no empty line.
+/// A streamed failure's after-exit lines show text from the run's error.
+/// Control bytes in it are escaped, never sent. A multi-line text keeps its
+/// first line on the header and the rest two spaces in. A trailing newline
+/// adds no empty line.
 #[test]
 fn after_exit_lines_escape_control_bytes_and_indent_lines() {
     use hcore::events::FixesData;
@@ -2417,9 +2419,9 @@ fn after_exit_lines_escape_control_bytes_and_indent_lines() {
     );
 }
 
-/// FQ: both facts on one record, in both modes: the failure_out line
-/// first, then the write-back's, each under a header of its own, and no
-/// header twice for one fact.
+/// With both facts on one record, in both modes, the failure_out line comes
+/// first, then the write-back's. Each has a header of its own, and no fact
+/// has two.
 #[test]
 fn after_exit_lines_tell_both_facts_in_order() {
     use hcore::events::FixesData;
@@ -2477,12 +2479,12 @@ fn after_exit_lines_tell_both_facts_in_order() {
     }
 }
 
-/// RUN-20, RUN-25: a streamed failure that kept its `failure_out` matches
-/// or its sandbox says so in lines of its own, as its box would: the kept
-/// groups and where they are (the slot's `out/` in a CI log, the command
-/// that lists them on the report) under the old TUI's `kept:`, and the
-/// sandbox as the box's `sandbox:` row names it. Each is told from its
-/// typed field; what failed after the exit comes first.
+/// A streamed failure that kept its `failure_out` matches or its sandbox
+/// says so in lines of its own, as its box would. `kept:` names the kept
+/// groups and where they are: the slot's `out/` in a CI log, the command
+/// that lists them on the report. The sandbox is named as the box's
+/// `sandbox:` row names it. Each is told from its typed field, and what
+/// failed after the exit comes first.
 #[test]
 fn streamed_failure_tells_what_it_kept() {
     use hcore::events::{FixesData, KeptGroup};
@@ -2570,8 +2572,8 @@ fn streamed_failure_tells_what_it_kept() {
     assert!(streamed_with(LeftBehindData::default()).told_in_full());
 }
 
-/// FQ: `--frozen` and a signal wrote nothing and attempted nothing: a
-/// streamed failure's line says the reason alone, no detail under it.
+/// Under `--frozen` or after a signal, nothing is written or attempted. A
+/// streamed failure's line then says the reason alone, no detail under it.
 #[test]
 fn after_exit_lines_of_frozen_and_signal() {
     use hcore::events::FixesData;
@@ -2607,10 +2609,9 @@ fn after_exit_lines_of_frozen_and_signal() {
     }
 }
 
-/// U44: a failed write's line comes from the record's typed cause, never
-/// from its reason's words: a reason worded otherwise still gets `the write
-/// failed: <its error>`, and the box's reason text alone, under another
-/// cause, does not.
+/// A failed write's line comes from the record's typed cause, never from its
+/// reason's words. A reason worded otherwise still gets `the write failed:
+/// <its error>`. The box's reason text alone, under another cause, does not.
 #[test]
 fn after_exit_write_failed_line_follows_the_cause_not_the_reason() {
     use hcore::events::FixesData;
@@ -2654,9 +2655,9 @@ fn after_exit_write_failed_line_follows_the_cause_not_the_reason() {
     }
 }
 
-/// A record from before the typed cause (or with one from a newer host):
-/// the generic row, its reason as written and its detail under it, even
-/// when the reason is the write-failed one.
+/// An older record has no typed cause, and a newer host's record can have an
+/// unknown one. Both get the generic row: the reason as written and its
+/// detail under it, even when the reason is the write-failed one.
 #[test]
 fn after_exit_line_of_a_record_without_a_cause_is_the_generic_row() {
     let old = r#"{"kind":"not_written","reason":"the write failed: the error says why","detail":["permission denied"]}"#;
@@ -2678,10 +2679,10 @@ fn after_exit_line_of_a_record_without_a_cause_is_the_generic_row() {
     }
 }
 
-/// Finding 1a: a credential none of whose sources applies draws one row
-/// per source from the typed walk, its fix on the row, then the sources the
-/// record left out; the same fixes as `credential_source` hints are not
-/// drawn again. Another kind of hint still is.
+/// A credential with no source that applies draws one row per source from
+/// the typed walk, with its fix on the row, then the sources the record left
+/// out. The same fixes as `credential_source` hints are not drawn again.
+/// Another kind of hint still is.
 #[test]
 fn credential_walk_one_row_per_source_and_no_hint_twice() {
     let source = |index: u32, var: &str| hcore::failure::CredentialSourceData {

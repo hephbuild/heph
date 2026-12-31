@@ -1,13 +1,13 @@
 //! Where a viewer gets sessions from.
 //!
-//! [`SessionSource`] is the seam a future daemon slots into: `heph session`
-//! takes a list of sources and merges them, and only [`FileSource`] — the
-//! session directories under `~/.heph/sessions` — exists today. Nothing in a
-//! viewer depends on there being files.
+//! [`SessionSource`] is the interface a future daemon can implement: `heph
+//! session` takes a list of sources and merges them. The only source is
+//! [`FileSource`], the session directories under `~/.heph/sessions`. Nothing in
+//! a viewer depends on there being files.
 //!
-//! A source never writes, with one exception the design names (A13): asking a
-//! session for its in-flight report drops `inflight.request` in its directory.
-//! It never signals a process and never cleans anything up.
+//! A source never writes, with one exception: asking a session for its
+//! in-flight report puts `inflight.request` in its directory. It never signals
+//! a process and never cleans anything up.
 
 use std::fs::File;
 use std::io;
@@ -105,8 +105,8 @@ pub trait SessionSource: Send + Sync + std::fmt::Debug {
     async fn inflight(&self, id: SessionId, timeout: Duration) -> anyhow::Result<String>;
 
     /// How a viewer of session `attached` names a lock holder's pid: from
-    /// the sessions this source lists, never naming `attached` itself (the
-    /// run's own view never named its own session). Nothing by default: the
+    /// the sessions this source lists, never naming `attached` itself, as the
+    /// run's own view never names its own session. Nothing by default: the
     /// notice falls back to the pid.
     fn holder_names(&self, attached: SessionId) -> super::HolderNames {
         let _ = attached;
@@ -264,8 +264,8 @@ fn read_entry(dir: &Path, id: SessionId) -> anyhow::Result<Option<SessionEntry>>
 }
 
 /// The follower thread behind [`FileSource::subscribe`]: read what is there,
-/// say so, then poll every [`FOLLOW_TICK`] — lock first, then the tail — until
-/// `End`, a free lock, or the stream is dropped.
+/// say so, then poll every [`FOLLOW_TICK`] until `End`, a free lock, or the
+/// stream is dropped. Each poll probes the lock first, then reads the tail.
 fn follow(
     dir: &Path,
     events: Option<File>,
@@ -336,7 +336,7 @@ fn follow(
     }
 }
 
-/// A13: drop `inflight.request` (temp + rename) and wait for the owner's
+/// Write `inflight.request` (temp + rename), wait for the owner's
 /// `InflightWritten` record, then read `inflight.txt`.
 fn request_inflight(dir: &Path, id: SessionId, timeout: Duration) -> anyhow::Result<String> {
     let Some(entry) = read_entry(dir, id)? else {

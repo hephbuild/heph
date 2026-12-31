@@ -1,6 +1,7 @@
-//! `heph session attach` draws what the run drew: the run's view, recorded,
-//! replayed into its attached role, renders the same rows. The `Role` seam in
-//! `progress.rs` is the only difference, and these tests pin it down.
+//! `heph session attach` draws what the run drew. The run's view is recorded and
+//! replayed into its attached role, and renders the same rows. Only what `Role`
+//! in `progress.rs` decides may differ. The tests call those differences the
+//! seam, and check each one.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -207,8 +208,8 @@ const BAD_FIX: &str = "src/fixed.rs";
 /// The LAST LINE both views' list shows for the running target.
 const SLOW_LINE: &str = "Compiling slow";
 
-/// The run's own readers and the viewer's answer the same: what differs
-/// between them in `heph session attach` is where they read, not the view.
+/// One reader for both views, so that both get the same answers. In
+/// `heph session attach` the two readers differ only in where they read.
 struct SameReader;
 
 impl crate::tui::dashboard::TargetReader for SameReader {
@@ -280,17 +281,18 @@ fn draw_screens(view: &mut TuiProgressView) -> [Vec<String>; 4] {
     [list, overview, log, outputs]
 }
 
-/// Runs of spaces as one: a title whose session segment is gone pads its
-/// right-aligned gauges wider, and that padding is not the seam.
+/// Runs of spaces as one. A title without its session segment pads its
+/// right-aligned gauges wider, and that padding does not count as a difference.
 fn squash(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// `attached` is `live` with the seam applied: the banner without its keys,
-/// the title naming the session (while it fits), the help row ending in
-/// `q detach` instead of `esc close dashboard · ctrl-c stop`, cut where the
-/// terminal ends.
-/// Everything else row for row.
+/// `attached` is `live` row for row, apart from the seam:
+///
+/// - the banner has no keys;
+/// - the title names the session, while it fits;
+/// - the help row ends in `q detach` instead of
+///   `esc close dashboard · ctrl-c stop`, cut where the terminal ends.
 fn assert_same_but_the_seam(
     live: &[String],
     attached: &[String],
@@ -338,9 +340,9 @@ fn assert_same_but_the_seam(
 const DECISION: &str = "y approve";
 const READ_ONLY: &str = "decisions happen in the terminal that runs it";
 
-/// The approval view as a viewer draws it is the run's, apart from the title
-/// naming the session and the hint row: the decision keys there, the
-/// read-only hint here (I11).
+/// The approval view as a viewer draws it is the run's, apart from two rows.
+/// The title names the session. The hint row says that the view is read-only,
+/// where the run's shows the decision keys: a viewer never decides.
 fn assert_same_approval_view(live: &[String], attached: &[String], id: SessionId) {
     assert_eq!(live.len(), attached.len(), "approval view: same height");
     let session = format!("  session {id}");
@@ -405,10 +407,10 @@ fn draw_line(view: &mut TuiProgressView) -> Vec<String> {
     rows
 }
 
-/// The run's view, recorded through the taps the interactive backend uses,
-/// then replayed from `events.ndjson` into an attached view, draws the same
-/// frame at each point the approval prompt changed, and prints the same
-/// final line.
+/// The run's view is recorded through the taps that the interactive backend
+/// uses, then replayed from `events.ndjson` into an attached view. That view
+/// draws the same frame at each point where the approval prompt changed, and
+/// prints the same final line.
 #[test]
 fn attached_frames_match_live() {
     let root = tempfile::tempdir().expect("tempdir");
@@ -628,7 +630,7 @@ fn attached_frames_match_live() {
     );
 
     // Given the same readers, the LAST LINE column and the target screens
-    // match too: the reader seam is where attach differs, not the view.
+    // match too: attach differs in its readers, not in the view.
     let mut attached = attached
         .with_log_reader(Arc::new(SameReader))
         .with_target_reader(Arc::new(SameReader));
@@ -723,10 +725,10 @@ fn only_the_live_view_acts_on_the_run() {
 }
 
 /// Only the run's own terminal rings the bell (and posts the notification)
-/// for an approval request. A
-/// viewer of the session, attached while it runs (even one handed the run's
-/// queue) or replaying it once it is over, rings for none of the requests
-/// the session recorded, the first or one that joins while it watches.
+/// for an approval request. A viewer rings for no request that the session
+/// recorded, neither the first nor one that joins while it watches. That holds
+/// for a viewer attached while the session runs, even one given the run's
+/// queue, and for a replay of a session that is over.
 #[test]
 fn only_the_live_view_rings_the_bell() {
     let center = ApprovalCenter::new();
@@ -740,8 +742,8 @@ fn only_the_live_view_rings_the_bell() {
         live.take_approval_bell().is_some(),
         "the run's terminal rings"
     );
-    // Handed the run's queue after `attached` and before it: a viewer keeps
-    // neither.
+    // One viewer gets the run's queue after the call to `attached`, the other
+    // before it. Neither keeps the queue.
     let mut attached = viewer(&live_feed, None).with_approval(center.clone());
     let mut handed = TuiProgressView::new("run")
         .with_approval(center.clone())
@@ -810,10 +812,10 @@ fn assert_no_path(frame: &[String], home: &Path) {
     );
 }
 
-/// An attached viewer opens a pending request read-only and reads its
-/// notice from the run's store by the sources the session recorded; y/n/Y/N
-/// decide nothing and it stays pending, until the run's terminal decides it
-/// and the view closes.
+/// An attached viewer opens a pending request read-only, and reads its notice
+/// from the run's store by the sources the session recorded. y/n/Y/N decide
+/// nothing, and the request stays pending. When the run's terminal decides it,
+/// the view closes.
 #[test]
 fn attached_reads_notice_from_the_store() {
     let home = tempfile::tempdir().expect("tempdir");
@@ -874,10 +876,10 @@ fn attached_reads_notice_from_the_store() {
     assert!(!attached.in_approval_view());
 }
 
-/// The screen clause of `notice_unavailable_never_a_path`: a notice whose
-/// source is gone, whose source no longer matches its hashout, one recorded
-/// with no source, and any notice of a viewer that does not read the run's
-/// store, each read "notice unavailable", and no path shows.
+/// A notice that cannot be read shows "notice unavailable" on the screen, and
+/// never a path. The cases: its source is gone, its source does not match its
+/// hashout, it was recorded with no source, or the viewer does not read the
+/// run's store.
 #[test]
 fn notice_unavailable_never_a_path() {
     use crate::tui::session::{ApprovalPrompt, ApprovalPromptNotice, ApprovalQueued};
@@ -944,10 +946,10 @@ fn notice_unavailable_never_a_path() {
     assert_no_path(&frame, home.path());
 }
 
-/// A viewer that saw its session end holds it on every screen, saying how
-/// and when it ended and that `q` leaves; one that never saw the end (it
-/// detached while the session ran) holds nothing. A lost session is never a
-/// success, and every clock stops at the session's last record.
+/// A viewer that saw its session end holds every screen, and says how and when
+/// it ended and that `q` leaves. A viewer that detached while the session ran
+/// never saw the end, and holds nothing. A lost session is never a success, and
+/// every clock stops at the last record of the session.
 #[test]
 fn an_ended_session_holds_with_its_outcome() {
     let id = SessionId::new(BASE, 7);
@@ -1010,9 +1012,9 @@ fn an_ended_session_holds_with_its_outcome() {
             format!("{notice} · q to quit · tab dashboard"),
             "{kind:?}"
         );
-        // The line says what the build said (a session killed after a green
-        // build drew ✓); the notice says how the session ended. A lost one
-        // drew nothing final, so its line is never a ✓.
+        // The line says how the build ended: a session killed after a
+        // successful build drew ✓. The notice says how the session ended. A
+        // lost session drew nothing final, so its line is never a ✓.
         let mark = match kind {
             EndKind::Exited(Some(0) | None) => "✓ 7s",
             EndKind::Exited(Some(_)) | EndKind::Lost => "✗ 7s",

@@ -71,10 +71,10 @@ fn settled(v: &mut TuiProgressView, now: u64, cols: u16, rows: u16) -> Vec<Line<
 }
 
 /// y, n, Y and N at 0 s and 0.4 s leave the request pending and are not
-/// replayed at 0.5 s; at 0.5 s they act. The hint is greyed until then and
+/// replayed at 0.5 s. At 0.5 s they act. The hint is greyed until then, and
 /// nothing else on screen changes. After y the view moves to the next
-/// request, which starts its own lockout (a y 0.1 s later is dropped);
-/// switching notice tabs does not restart it; Esc at 0 s goes back.
+/// request, which starts its own lockout: a y 0.1 s later is dropped.
+/// Switching notice tabs does not restart the lockout. Esc at 0 s goes back.
 #[test]
 fn approve_armed_after_delay() {
     for decide in [
@@ -173,11 +173,12 @@ fn approve_armed_after_delay() {
     assert!(pending(&mut c), "Esc leaves it pending");
 }
 
-/// The run's view alerts once per request that joins its queue, naming the
-/// newest and how many are pending: not again while it is pending, once for
-/// several queued between two asks, never for a decision, a request
-/// cancelled before it was asked about, or one a standing Y decided before
-/// it queued; and again for a request that joins later.
+/// The run's view alerts once when a request joins its queue, naming the
+/// newest and how many are pending. It does not alert again while that
+/// request is pending, and alerts once for several queued between two asks. A
+/// request that joins later alerts again. These never alert: a decision, a
+/// request cancelled before the view asked, and a request that a standing Y
+/// decided before it queued.
 #[test]
 fn a_request_joining_the_queue_rings_the_bell() {
     let center = ApprovalCenter::new();
@@ -232,9 +233,10 @@ fn a_request_joining_the_queue_rings_the_bell() {
 }
 
 /// With a request pending, no decision key decides on the line, the
-/// dashboard (its list and the Approvals tab) or a target screen: the
-/// backend routes them only while the approval view is up, and the view
-/// decides nothing without it. `n` there stays a log search's next match.
+/// dashboard (its list and the Approvals tab) or a target screen. The
+/// backend routes the keys only while the approval view is up, and the view
+/// decides nothing without it. On a target screen, `n` stays a log search's
+/// next match.
 #[test]
 fn decision_keys_only_in_approval_view() {
     use crate::tui::app::ScreenKey;
@@ -307,12 +309,12 @@ fn decision_keys_only_in_approval_view() {
     assert!(center.standing().is_none());
 }
 
-/// The decide-and-move-on flow, in process: opened from the Approvals tab
-/// on the second of three requests, y decides that one; the header shows
-/// the decision for 1 s, then the oldest pending request; Y there decides
-/// it and the third, and a request arriving later is approved without a
-/// prompt; the view closes back to the dashboard, and the line and the
-/// title row show the standing decision. N does the same for rejection.
+/// The decide-and-move-on flow, opened from the Approvals tab on the second
+/// of three requests. y decides that one. The header shows the decision for
+/// 1 s, then the oldest pending request comes up. Y there decides it and the
+/// third, and a request that arrives later is approved without a prompt. The
+/// view closes back to the dashboard, and the line and the title row show the
+/// standing decision. N does the same for rejection.
 #[test]
 fn approval_view_decides_and_moves_on() {
     for (all, approve, indicator) in [
@@ -393,9 +395,8 @@ fn approval_view_decides_and_moves_on() {
     }
 }
 
-/// I13 for a notice: each row of the log-text adversarial table, drawn as
-/// a notice, leaves no control character in any cell and no row wider
-/// than the screen.
+/// Hostile text drawn as a notice leaves no control character in any cell
+/// and no row wider than the screen.
 #[test]
 fn control_bytes_never_reach_terminal_notice() {
     let long = "z".repeat(1 << 20);
@@ -452,9 +453,10 @@ fn control_bytes_never_reach_terminal_notice() {
     }
 }
 
-/// I9 on the approval view: a notice naming heph's home shows it redacted,
-/// a notice whose source is gone reads "notice unavailable", and neither the
-/// view, the prompt row nor the line ever shows a notice's path.
+/// No screen shows a path into heph's home. A notice that names the home
+/// shows it redacted, and a notice whose source is gone reads "notice
+/// unavailable". The view, the prompt row and the line never show a notice's
+/// path.
 #[test]
 fn no_home_path_on_any_screen_approval_view() {
     let home = tempfile::tempdir().expect("tempdir");
@@ -490,8 +492,8 @@ fn no_home_path_on_any_screen_approval_view() {
 }
 
 /// On a narrow or short terminal the approval view is still exactly `rows`
-/// lines, none wider than `cols`, its hint row last; the breadcrumb and the
-/// notice tabs stay clickable while the tab row is drawn.
+/// lines, none wider than `cols`, with its hint row last. The breadcrumb and
+/// the notice tabs stay clickable while the tab row is drawn.
 #[test]
 fn approval_view_narrow_and_short() {
     use crate::tui::dashboard::approval::ApprovalClick;
@@ -543,10 +545,10 @@ fn approval_view_narrow_and_short() {
     }
 }
 
-/// A drag in the notice selects in all of it: the view hands over every
-/// wrapped row, from the one on top, with a wrapped line's rows joined; off
-/// the notice it hands over nothing. Left scrolled by the drag, the notice
-/// stays there.
+/// A drag in the notice can select all of it: the view hands over every
+/// wrapped row, and which one is on top, with a wrapped line's rows joined.
+/// Off the notice it hands over nothing. A notice that the drag scrolled
+/// stays where the drag left it.
 #[test]
 fn a_drag_in_the_notice_selects_all_of_it() {
     use ratatui::layout::Position;
@@ -589,9 +591,9 @@ fn a_drag_in_the_notice_selects_all_of_it() {
     assert_eq!(texts(&lines)[body_top].trim(), "line11");
 }
 
-/// A drag's scroll lands only on the notice it selected in: the request on
-/// screen moved on under the held button (decided here, or elsewhere), and
-/// the next one opens at its top, not where the drag left the last.
+/// A drag's scroll applies only to the notice it selected in. The request on
+/// screen can be decided, here or elsewhere, while the button is held. The
+/// next one then opens at its top, not where the drag left the last.
 #[test]
 fn a_drags_scroll_stays_with_the_notice_it_came_from() {
     use ratatui::layout::Position;

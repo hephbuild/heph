@@ -1,32 +1,32 @@
-//! The target screen's background reader (I4, I7): one thread per open
-//! target screen that opens its log, follows it, and reads its outputs, so
-//! no frame does IO. The screen sends it what it wants and picks up what it
-//! found on a later frame. Closing the screen drops the [`TargetFeed`],
-//! which ends the thread and closes the log it was following.
+//! The target screen's background reader. Each open target screen has one
+//! thread that opens the target's log, follows it, and reads the outputs, so
+//! that no frame does IO. The screen sends a request to the thread and picks
+//! up the answer on a later frame. Closing the screen drops the
+//! [`TargetFeed`], which ends the thread and closes the log it follows.
 
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, SyncSender, TryRecvError};
 use std::time::Duration;
 
-/// How long the thread waits before polling a followed log again when it
-/// had nothing new.
+/// How long the thread waits before it polls a followed log again, when the
+/// log had nothing new.
 const IDLE: Duration = Duration::from_millis(100);
 
-/// Messages in flight to the screen at most. A follower reading a log
-/// faster than frames take it blocks here rather than queueing the log.
+/// The most messages in flight to the screen. A thread that reads a log faster
+/// than the frames take it blocks, so the log does not pile up in memory.
 const IN_FLIGHT: usize = 16;
 
 /// Where a target screen reads a target's log and outputs. Every call
 /// blocks (file IO, maybe a download) and runs on [`TargetFeed`]'s thread,
-/// never on the render task. Texts it returns never name a path into
-/// heph's home (I9).
+/// never on the render task. The texts it returns must never name a path
+/// inside heph's home.
 pub trait TargetReader: Send + Sync {
-    /// `addr`'s log for the Log tab: the run going on, followed from its
-    /// first byte, else the newest log held, a remote hit's fetched on
-    /// demand.
+    /// `addr`'s log for the Log tab. A run that goes on is followed from its
+    /// first byte. Otherwise this is the newest log held; the log of a remote
+    /// hit is fetched on demand.
     fn open_log(&self, addr: &str) -> LogOpened;
 
-    /// What `addr` produced: the cache entry's listing, or with `failed`,
+    /// What `addr` produced: the listing of its cache entry, or with `failed`
     /// what its failure slot kept.
     fn outputs(&self, addr: &str, failed: bool) -> OutputsFound;
 }
@@ -40,12 +40,12 @@ pub enum LogOpened {
         len: u64,
         about: String,
     },
-    /// A run going on: its bytes from the first, as they are written.
+    /// A run that goes on: its bytes from the first, as they are written.
     Follow {
         feed: Box<dyn LogFeed>,
         about: String,
     },
-    /// No log: `why` says so in words (`no log yet: the target has not run`).
+    /// No log. The text says why (`no log yet: the target has not run`).
     Nothing(String),
     /// A log that exists and cannot be read: "log unavailable: …".
     Unavailable(String),
@@ -62,7 +62,8 @@ impl std::fmt::Debug for LogOpened {
     }
 }
 
-/// A followed log: [`LogFeed::poll`] blocks on IO and never waits.
+/// A followed log. [`LogFeed::poll`] can block on IO, but it never waits for
+/// new bytes.
 pub trait LogFeed: Send {
     fn poll(&mut self) -> FeedStep;
 }
@@ -75,7 +76,7 @@ pub enum FeedStep {
     Idle,
     /// The run ended and every byte was returned.
     End,
-    /// Following failed: the words to show.
+    /// Following failed. The text is what to show.
     Failed(String),
 }
 
@@ -92,7 +93,7 @@ pub enum OutputsFound {
     },
     /// Nothing held.
     Nothing,
-    /// Reading failed: the words to show.
+    /// Reading failed. The text is what to show.
     Unavailable(String),
 }
 
@@ -128,10 +129,10 @@ pub enum FileKind {
 /// What the thread hands the screen.
 #[derive(Debug)]
 pub enum FeedMsg {
-    /// The log was opened and is read through: a tail, nothing, or
+    /// The log was opened, and nothing more follows: a tail, nothing, or
     /// unavailable (never [`LogOpened::Follow`]).
     Log(LogOpened),
-    /// A run's log is followed: its bytes come next, from the first.
+    /// The thread follows a run's log. Its bytes come next, from the first.
     Following(String),
     Bytes(Vec<u8>),
     End,
@@ -152,7 +153,7 @@ pub struct TargetFeed {
 }
 
 impl TargetFeed {
-    /// Start the thread for `addr`. `None` when it cannot be spawned: the
+    /// Start the thread for `addr`. `None` when it cannot be spawned. The
     /// screen then shows only what the events said.
     pub fn spawn(reader: Arc<dyn TargetReader>, addr: String) -> Option<Self> {
         let (cmds, todo) = mpsc::channel::<Cmd>();
@@ -222,8 +223,8 @@ fn run(reader: &dyn TargetReader, addr: &str, todo: &Receiver<Cmd>, found: &Sync
         if sent.is_err() {
             return;
         }
-        // Read what is there, a bounded number of chunks a round so a new
-        // command is not kept waiting behind a long log.
+        // Read what is there. The number of chunks per round is bounded, so
+        // that a new command does not wait behind a long log.
         if let Some(f) = follow.as_mut() {
             for _ in 0..IN_FLIGHT {
                 let msg = match f.poll() {

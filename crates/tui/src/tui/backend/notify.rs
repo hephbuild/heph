@@ -1,9 +1,9 @@
-//! The desktop notification that goes with an approval request's first
-//! ring: an escape sequence a terminal turns into a notification, in the
-//! dialect of the terminal heph runs in.
+//! The desktop notification that goes with the first bell of an approval
+//! request. It is an escape sequence that the terminal turns into a
+//! notification.
 //!
-//! None of these is a standard, so the dialect is picked from the
-//! environment the terminal sets:
+//! No such sequence is a standard, so heph picks the terminal's dialect from
+//! the environment the terminal sets:
 //!
 //! | Terminal | Sequence |
 //! | --- | --- |
@@ -12,18 +12,23 @@
 //! | anything else: iTerm2, VS Code (with an OSC notifier extension), Windows Terminal | OSC 9 |
 //!
 //! A terminal that knows none of them ignores the sequence, as it does any
-//! OSC it does not implement. Inside tmux (`TMUX`) the sequence is wrapped
-//! in tmux's passthrough, which reaches the outer terminal when tmux has
-//! `allow-passthrough on`, and is dropped by tmux otherwise; `TERM_PROGRAM`
-//! names tmux there, so the dialect is OSC 9 unless kitty's variable
-//! survived into the session.
+//! OSC it does not implement.
 //!
-//! The text names a target address, which comes from a BUILD file: every
-//! control is removed from it (an ESC or BEL in it would end the sequence
-//! and write the rest to the terminal as commands), `;` too (the field
-//! separator of OSC 99 and 777), and it is capped at [`MAX_CHARS`]. It
-//! always starts `heph:`, never with digits and a `;`, which Windows
-//! Terminal and ConEmu would read as an `OSC 9;4` progress report.
+//! Inside tmux (`TMUX`) the sequence is wrapped in tmux's passthrough. It
+//! reaches the outer terminal when tmux has `allow-passthrough on`; otherwise
+//! tmux drops it. `TERM_PROGRAM` names tmux there, so the dialect is OSC 9
+//! unless the session still has kitty's variable.
+//!
+//! The text holds a target address, which comes from a BUILD file, so it is
+//! cleaned:
+//!
+//! - Every control character is removed. An ESC or BEL would end the sequence,
+//!   and the terminal would run the rest as commands.
+//! - `;` is removed: it separates the fields of OSC 99 and 777.
+//! - The length is capped at [`MAX_CHARS`].
+//!
+//! The text always starts with `heph:`. Windows Terminal and ConEmu would read
+//! a text that starts with digits and a `;` as an `OSC 9;4` progress report.
 
 use std::ffi::OsStr;
 
@@ -32,20 +37,19 @@ use crate::tui::approval::ApprovalAlert;
 /// The longest message, in characters, after the `heph:` prefix.
 pub(crate) const MAX_CHARS: usize = 200;
 
-/// The string terminator (ST) every sequence ends with: a BEL would also
-/// terminate them, but reads as a bell in a terminal that does not parse
-/// the sequence.
+/// The string terminator (ST) that ends every sequence. A BEL would end them
+/// too, but it rings in a terminal that does not parse the sequence.
 const ST: &str = "\x1b\\";
 
 /// The notification dialect of a terminal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Dialect {
-    /// `OSC 9 ; <text> ST`: iTerm2's.
+    /// `OSC 9 ; <text> ST`, from iTerm2.
     Osc9,
-    /// `OSC 777 ; notify ; <title> ; <body> ST`: urxvt's, Ghostty and
+    /// `OSC 777 ; notify ; <title> ; <body> ST`, from urxvt. Ghostty and
     /// WezTerm show it.
     Osc777,
-    /// `OSC 99 ; ; <text> ST`: kitty's.
+    /// `OSC 99 ; ; <text> ST`, from kitty.
     Osc99,
 }
 
@@ -53,7 +57,7 @@ pub(crate) enum Dialect {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Notify {
     dialect: Dialect,
-    /// Wrapped in tmux's passthrough.
+    /// Wrap the sequence in tmux's passthrough.
     tmux: bool,
 }
 
@@ -96,8 +100,9 @@ impl Notify {
     }
 }
 
-/// `approval required: <addr>`, and how many are pending when there are
-/// several: one line, no control, no `;`, at most [`MAX_CHARS`].
+/// `approval required: <addr>`, with the number of pending requests when
+/// there are several. The result is one line of at most [`MAX_CHARS`], with
+/// no control character and no `;`.
 fn message(alert: &ApprovalAlert) -> String {
     let mut text = format!("approval required: {}", alert.addr);
     if alert.pending > 1 {
@@ -229,8 +234,8 @@ mod tests {
         }
     }
 
-    /// The address is a BUILD file's: nothing in it ends the sequence early
-    /// or reaches the terminal as a control, whichever dialect carries it.
+    /// The address comes from a BUILD file. In every dialect, nothing in it
+    /// ends the sequence early or reaches the terminal as a control.
     #[test]
     fn hostile_addresses_stay_text() {
         let long = format!("//pkg:{}", "a".repeat(1_000));

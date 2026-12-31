@@ -1,14 +1,14 @@
 //! The session `lock` file: `flock(LOCK_EX)` held by the owner while it lives.
 //!
-//! A few lines of `flock`, rather than `hlock::FLock`: the `lock` crate pulls the
-//! plugin crate into the TUI's dependency graph, and the owner needs none of its
-//! machinery (no async, no stamped holder, no unlink-on-release — the file must
-//! stay so a viewer can probe it). A viewer probes with
-//! `hlock::FLock::is_path_held`, whose `LOCK_SH` is refused while this
-//! `LOCK_EX` is held — the two agree on the one fact that matters.
+//! This calls `flock` directly and does not use `hlock::FLock`. The `lock` crate
+//! would bring the plugin crate into the TUI's dependency graph. The owner also
+//! needs none of its features: no async, no stamped holder, and no unlink on
+//! release, because the file must stay for a viewer to probe. A viewer probes with
+//! `hlock::FLock::is_path_held`, whose `LOCK_SH` is refused while this `LOCK_EX` is
+//! held.
 //!
-//! Every fd here is opened by `std`, which sets `O_CLOEXEC`: a child that
-//! outlives heph cannot keep the session looking alive (I2).
+//! `std` opens every fd here, and sets `O_CLOEXEC`. So a child that outlives heph
+//! cannot hold the lock and make an ended session look alive.
 
 use std::fs::{File, OpenOptions};
 use std::io;
@@ -17,9 +17,9 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 
-/// Attempts at the owner's `LOCK_EX`, and the gap between them. A viewer's
-/// probe takes a transient `LOCK_SH`, which makes `LOCK_EX | LOCK_NB` fail for
-/// the instant it is held; nothing else can hold a fresh session's lock.
+/// Attempts at the owner's `LOCK_EX`, and the gap between them. A viewer's probe
+/// takes a short `LOCK_SH`, and `LOCK_EX | LOCK_NB` fails while it is held. Nothing
+/// else can hold a new session's lock.
 const OWNER_ATTEMPTS: u32 = 50;
 const OWNER_GAP: Duration = Duration::from_millis(10);
 
@@ -38,9 +38,9 @@ fn flock_nb(file: &File, op: libc::c_int) -> io::Result<bool> {
     }
 }
 
-/// Create the owner's lock file (`0600`) and take `LOCK_EX` on it, retrying
-/// while a viewer's probe is in the way. The returned file *is* the lock:
-/// dropping it releases the session.
+/// Create the owner's lock file (`0600`) and take `LOCK_EX` on it. Retries while a
+/// viewer's probe holds the lock. The returned file *is* the lock: dropping it
+/// releases the session.
 pub(crate) fn acquire_owner_lock(path: &Path) -> io::Result<File> {
     acquire_owner_lock_with(path, OWNER_ATTEMPTS, OWNER_GAP)
 }
@@ -68,10 +68,10 @@ fn acquire_owner_lock_with(path: &Path, attempts: u32, gap: Duration) -> io::Res
 
 /// Take `LOCK_EX` on an existing lock file without waiting, for cleanup.
 ///
-/// `Ok(Some(file))`: nobody held it, and now this process does until `file`
-/// drops — so no other cleanup can be removing the same directory. `Ok(None)`:
-/// held (a live session, or another cleanup). A missing file is `Ok(None)` too;
-/// the caller decides what a directory without one means.
+/// `Ok(Some(file))`: nobody held it, and this process holds it until `file` drops,
+/// so no other cleanup can remove the same directory. `Ok(None)`: held by a live
+/// session or another cleanup. A missing file is `Ok(None)` too: the caller decides
+/// what a directory without one means.
 pub(crate) fn try_lock_free(path: &Path) -> io::Result<Option<File>> {
     let file = match OpenOptions::new().read(true).open(path) {
         Ok(f) => f,
@@ -81,9 +81,9 @@ pub(crate) fn try_lock_free(path: &Path) -> io::Result<Option<File>> {
     Ok(flock_nb(&file, libc::LOCK_EX)?.then_some(file))
 }
 
-/// Whether some open file description holds `path`'s lock, by the same
-/// `LOCK_SH` probe `hlock::FLock::is_path_held` uses. For tests and callers in
-/// this crate; a viewer in the root crate uses `FLock::is_path_held` itself.
+/// Whether some open file description holds `path`'s lock. It uses the same
+/// `LOCK_SH` probe as `hlock::FLock::is_path_held`. For tests and callers in this
+/// crate: a viewer in the root crate uses `FLock::is_path_held` itself.
 pub fn is_held(path: &Path) -> io::Result<bool> {
     let file = match OpenOptions::new().read(true).open(path) {
         Ok(f) => f,
@@ -102,8 +102,8 @@ pub fn is_held(path: &Path) -> io::Result<bool> {
 mod tests {
     use super::*;
 
-    /// A8: the owner's `LOCK_EX | LOCK_NB` fails while a probe's `LOCK_SH` is
-    /// held; the retry rides it out instead of failing the session.
+    /// The owner's `LOCK_EX | LOCK_NB` fails while a probe's `LOCK_SH` is held.
+    /// Without the retry, a probe at that moment makes the new session fail.
     #[test]
     fn owner_lock_retries_under_probe() {
         let dir = tempfile::tempdir().expect("tempdir");
