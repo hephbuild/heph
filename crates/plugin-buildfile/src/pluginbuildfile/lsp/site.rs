@@ -1,27 +1,26 @@
-//! The site resolver: one classification of the cursor's position, computed
-//! from the document's tokens (and, for two name sets, its last good parse),
-//! that completion, hover, definition and the `--explain` surface all read.
+//! The site resolver: one classification of the cursor's position.
+//! Completion, hover, definition and `--explain` all read it. It is computed
+//! from the document's tokens and, for two name sets, its last good parse.
 //!
-//! Everything the site kind depends on lies at or before the cursor, so an
-//! error after the cursor never changes the answer, and an error before it
-//! costs only the bytes of its span. The resolver keeps a bracket stack over
-//! the token array, so the enclosing call, its callee and the keyword the
-//! cursor sits in are known while the call is unclosed and the file does not
-//! parse.
+//! The site kind depends only on what lies at or before the cursor. An error
+//! after the cursor never changes the answer, and an error before it hides
+//! only the bytes of its span. The resolver keeps a bracket stack over the
+//! token array. So it knows the enclosing call, its callee and the keyword at
+//! the cursor even while the call is unclosed and the file does not parse.
 //!
 //! **Extents.** A closed bracket's extent ends at its linked closer. An
-//! unclosed one ends at the first later line whose first non-blank byte sits
-//! at an indent no deeper than the opener's line and is not a closer, skipping
-//! blank lines and lines that begin inside a string or comment, or at EOF; at
-//! top level that is the next column-0 line. Present keys and the selected
-//! driver are read from the extent for every feature, and a guessed extent is
-//! reported as `degraded: call_extent_guessed`.
+//! unclosed bracket's extent is a guess. It ends at the first later line that
+//! is indented no deeper than the opener's line and does not start with a
+//! closer, or at EOF. Blank lines, and lines that begin inside a string or a
+//! comment, are skipped. At top level, the extent ends at the next column-0
+//! line. Every feature reads the present keys and the selected driver from the
+//! extent. A guessed extent is reported as `degraded: call_extent_guessed`.
 //!
-//! **The AST overlay.** When the file parses, two name sets come from the AST
-//! that tokens cannot give: the names the file rebinds (a local `def target`
-//! disables heph's schema everywhere) and each loaded name with its file. They
-//! are name sets, never positions, so the last good parse is at most stale,
-//! never misplaced.
+//! **The AST overlay.** Two name sets come from the AST, because tokens cannot
+//! give them. One is the names the file rebinds: a local `def target` disables
+//! heph's schema everywhere. The other is each loaded name with its file. They
+//! hold no positions, so a set from the last good parse can be stale but never
+//! points at the wrong place.
 
 use super::lex::{Bracket, ErrorKind, Kind, NO_LINK, Tok, Tokens, line_end, line_start};
 use crate::pluginbuildfile::ast::bound_names;
@@ -126,8 +125,8 @@ pub(crate) struct Call {
 
 /// The enclosing call to any other function named by a plain identifier
 /// (`my_rule(`, `glob(`; not `x.f(` and not a `def`'s own parameter list).
-/// Whose parameters it takes is the handler's question: the resolver reads
-/// tokens only.
+/// The handler finds the parameters of the function: the resolver reads tokens
+/// only.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ArgCall {
     pub callee: String,
@@ -194,9 +193,9 @@ pub(crate) enum Site {
         value: Str,
     },
     /// The string value of any other keyword directly inside `target(` /
-    /// `provider_state(`: `workdir = "tr│"`. Whether heph has anything to
-    /// offer depends on the field's type (its literals), which only the
-    /// handlers know; everywhere else it answers as `None` does.
+    /// `provider_state(`: `workdir = "tr│"`. heph completes it only when the
+    /// field's type has literals, which only the handlers know. For any other
+    /// field, the answer is the same as for `None`.
     FieldValue {
         call: Call,
         key: String,
@@ -432,7 +431,8 @@ pub(crate) enum Degraded {
     AstStale { behind: i32 },
     /// No version of the document has parsed: no name sets at all.
     AstAbsent,
-    /// A lexer error lies before the cursor; its span costs only its bytes.
+    /// A lexer error lies before the cursor; it hides only the bytes of its
+    /// span.
     LexErrorBefore { span: Range<usize> },
 }
 
@@ -455,9 +455,9 @@ impl Degraded {
 /// The call whose arguments the cursor is in, for signature help: the
 /// innermost round bracket open at the cursor whose `(` follows a name path
 /// (`f(`, `heph.node.app(`; not `def f(`, not `x().f(`, not a grouping or
-/// tuple paren). It is read beside the site, not instead of it: the cursor
-/// in `heph.node.app(name = "//a:│")` is an `address` site and also argument
-/// 0 of `heph.node.app`.
+/// tuple paren). It does not replace the site: the cursor in
+/// `heph.node.app(name = "//a:│")` is an `address` site and also argument 0 of
+/// `heph.node.app`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CallArg {
     /// The callee's dotted path: `["heph", "node", "app"]`.
@@ -501,7 +501,7 @@ impl Resolution {
         }
     }
 
-    /// `call_arg` rides inside the `site` object, present only when the
+    /// `call_arg` is a field of the `site` object, present only when the
     /// cursor is in a call's arguments.
     pub(crate) fn to_json(&self) -> Value {
         let mut site = self.site.to_json();
@@ -600,8 +600,8 @@ impl Doc<'_> {
             .map_or(0, |b| b.matches('\n').count() as u32)
     }
 
-    /// The guessed extent of the unclosed opener at `open`: the start of the
-    /// first later line that ends it, and that line's number (or EOF).
+    /// Where the guessed extent of the unclosed opener at `open` ends: the
+    /// start of the first later line that ends it, or past EOF.
     fn guessed_extent(&self, open: usize) -> usize {
         let indent = self.indent_of(open);
         let mut ls = line_end(self.text, open) + 1;
@@ -617,8 +617,8 @@ impl Doc<'_> {
             }
             ls = le + 1;
         }
-        // Runs to EOF, the end of the text included (a cursor there is still
-        // inside the call).
+        // One past the end of the text, because a cursor at the end is still
+        // inside the call.
         self.text.len() + 1
     }
 
@@ -664,8 +664,8 @@ impl Doc<'_> {
                 _ => {}
             }
         }
-        // An unclosed opener whose guessed extent ended before the cursor is
-        // no longer open.
+        // An unclosed opener whose guessed extent ends before the cursor is
+        // not open at the cursor.
         stack.retain(|&i| {
             self.tok(i)
                 .is_none_or(|t| t.link != NO_LINK || self.guessed_extent(t.start as usize) > o)
@@ -959,9 +959,10 @@ fn resolve_site(doc: &Doc<'_>, o: usize, stack: &[usize]) -> Resolution {
         },
         Err(reason) => return Resolution::none(reason),
     };
-    // Shadowing, decided here for every feature. Every site inside a
-    // `target(` / `provider_state(` call is shadowed with its callee, so the
-    // list is `Site::call`'s, not a second copy that a new kind can miss.
+    // Shadowing is decided here for every feature. Every site inside a
+    // `target(` / `provider_state(` call is shadowed with its callee.
+    // `Site::call` gives those sites: a second list here could miss a new
+    // kind.
     let callee = match &resolution.site {
         Site::PluginNamespace { .. } | Site::PluginMember { .. } => Some("heph"),
         site => site.call().map(|call| call.callee.name()),
@@ -1145,7 +1146,8 @@ fn classify(doc: &Doc<'_>, o: usize, stack: &[usize]) -> Result<Site, Reason> {
         // Right after `(` or `,`: a key.
         None | Some(Kind::Comma) => Ok(key_site(call, edit, prefix)),
         Some(Kind::Equal) => {
-            // A value position: only `driver =` / `provider =` is a site (D9).
+            // A value position with no string yet: only `driver =` and
+            // `provider =` are sites.
             let keyword = prev
                 .and_then(|i| i.checked_sub(1))
                 .and_then(|i| doc.tok(i))
@@ -1164,8 +1166,8 @@ fn classify(doc: &Doc<'_>, o: usize, stack: &[usize]) -> Result<Site, Reason> {
                     Ok(Site::ProviderValue { call, value })
                 }
                 // Another field's value is a site only once it is a string
-                // (`string_site`): before one, the position is where a
-                // variable or an expression starts, which the stock answers.
+                // (`string_site`). Before that, a variable or an expression
+                // can start here, and the stock analysis completes those.
                 _ => Err(Reason::NotASite),
             }
         }
@@ -1330,9 +1332,9 @@ fn is_address_shaped(value: &Str) -> bool {
 }
 
 /// The selected driver (`target`) or provider (`provider_state`) of the call
-/// whose `(` is the first bracket at or after byte `from` — the callee's end.
-/// The one reading of `driver = "…"` that completion, hover and diagnostics
-/// share.
+/// whose `(` is the first bracket at or after byte `from`, the callee's end.
+/// Completion, hover and diagnostics all read `driver = "…"` through this
+/// function.
 pub(crate) fn selected_after(doc: &Doc<'_>, from: usize) -> Option<String> {
     let i = doc.first_at_or_after(from);
     let t = doc.tok(i)?;
@@ -1342,9 +1344,9 @@ pub(crate) fn selected_after(doc: &Doc<'_>, from: usize) -> Option<String> {
     doc.call_at(i, None)?.selected
 }
 
-/// The `:` trigger's light address check (D7): the cursor is inside a string
-/// literal whose text before the cursor has address shape — a leading `:`,
-/// `//pkg:`, or a package path followed by `:`.
+/// The cheap address check of the `:` trigger: whether the cursor is inside a
+/// string literal whose text before the cursor has the shape of an address.
+/// That is a leading `:`, `//pkg:`, or a package path followed by `:`.
 pub(crate) fn colon_is_address(doc: &Doc<'_>, o: usize) -> bool {
     let Some(i) = doc.inside(o) else {
         return false;
@@ -1493,8 +1495,8 @@ mod tests {
     #[test]
     fn site_comment_or_non_address_string() {
         assert_eq!(kind(&at("target(name = \"x\") # dri│\n")), "none");
-        // A field's string value is a site; the handlers decide whether heph
-        // has anything there (only a field's string literals).
+        // A field's string value is a site. The handlers decide whether heph
+        // has an answer there: only a field with string literals has one.
         assert_eq!(kind(&at("target(name = \"hel│lo\")\n")), "field_value");
         assert_eq!(kind(&at("other(name = \"hel│lo\")\n")), "none");
         assert_eq!(at("x = \"plain│\"\n").reason, Some(Reason::NotASite));
@@ -1832,8 +1834,9 @@ mod cost {
     use super::*;
     use std::time::{Duration, Instant};
 
-    /// 10,000 lines: a clean corpus, and an adversarial one where every line
-    /// is tab-indented, an unterminated string or a stray `$`.
+    /// Three corpora of 10,000 lines: a clean one, one where every line is an
+    /// unclosed call, and an adversarial one where every line is tab-indented,
+    /// an unterminated string or a stray `$`.
     fn corpora() -> [(&'static str, String); 3] {
         let mut clean = String::new();
         let mut adversarial = String::new();
@@ -1867,9 +1870,9 @@ mod cost {
     /// resolver walks every token before it).
     ///
     /// The fastest, not the slowest: a regression slows every run, while a
-    /// preempted thread on a loaded CI runner slows only some. Taking the
-    /// slowest made the bound a measure of the runner — a 6ms resolution
-    /// read as 95ms on `Test darwin/arm64`.
+    /// preempted thread on a loaded CI runner slows only some. The slowest
+    /// would measure the runner: a 6ms resolution can read as 95ms on a loaded
+    /// macOS runner.
     fn time_resolve(text: &str) -> (Duration, Resolution) {
         let tokens = lex(text);
         let doc = Doc {
@@ -1889,8 +1892,8 @@ mod cost {
         (best, last.unwrap())
     }
 
-    /// A regression trips, noise does not: the bound is an order of magnitude
-    /// above the measured figure (see the ignored bench below).
+    /// The bound is about ten times the figure that `resolver_bench` measures, so a
+    /// regression fails the test and noise does not.
     #[test]
     fn resolver_on_10k_lines_under_50ms() {
         for (name, text) in corpora() {
@@ -1904,7 +1907,7 @@ mod cost {
     }
 
     /// The real figures: lexing (once per edit) and resolving (once per
-    /// request) on both corpora. `cargo test --release -p plugin-buildfile
+    /// request) on each corpus. `cargo test --release -p plugin-buildfile
     /// resolver_bench -- --ignored --nocapture`.
     #[test]
     #[ignore = "a measurement, not a test"]

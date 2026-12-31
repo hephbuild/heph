@@ -67,8 +67,8 @@ fn binop_prec(op: &starlark::syntax::ast::BinOp) -> u8 {
     }
 }
 
-/// Binding precedence of an expression — how tightly it holds together, used to
-/// decide whether it needs parentheses in a given context.
+/// Binding precedence of an expression. It decides whether the expression needs
+/// parentheses in a given context.
 fn expr_prec(expr: &ExprP<starlark::syntax::ast::AstNoPayload>) -> u8 {
     match expr {
         ExprP::If(_) | ExprP::Lambda(_) => PREC_COND,
@@ -184,9 +184,9 @@ impl<'a> Formatter<'a> {
                 p.write("\n");
             }
             // A statement's trailing comments reach no further than the start of
-            // the next statement (or the sequence bound for the last one) — so a
-            // block never absorbs a comment that belongs to later code at the
-            // same indentation.
+            // the next statement (or the sequence bound for the last one).
+            // Otherwise a block would absorb a comment that belongs to later code
+            // at the same indentation.
             let trailing_bound = match stmts.get(i + 1) {
                 Some(next) => Some(self.start_line(next.span)),
                 None => seq_bound,
@@ -364,7 +364,8 @@ impl<'a> Formatter<'a> {
             p.write(":\n");
             // This body's trailing comments are bounded by the next branch's
             // condition, then the else block, then the statement after the whole
-            // `if` (never unbounded — that would swallow later same-indent code).
+            // `if`. Without a bound it would take the comments of later code at
+            // the same indentation.
             let before = match branches.get(i + 1) {
                 Some((next_cond, _)) => Some(self.start_line(next_cond.span)),
                 None => else_first_line.or(trailing_bound),
@@ -390,9 +391,9 @@ impl<'a> Formatter<'a> {
     }
 
     /// Format an expression that appears where the surrounding operator binds at
-    /// `min` precedence, adding parentheses when the expression binds looser —
-    /// the Rust `starlark` AST drops source parentheses, so the formatter must
-    /// re-insert the ones meaning depends on (e.g. a ternary inside `+`).
+    /// `min` precedence, adding parentheses when the expression binds looser.
+    /// The Rust `starlark` AST drops source parentheses, so the formatter must
+    /// re-insert the ones the meaning depends on (e.g. a ternary inside `+`).
     fn format_expr_prec(&mut self, p: &mut Printer, expr: &AstExpr, min: u8) {
         let parens = expr_prec(&expr.node) < min;
         if parens {
@@ -857,7 +858,7 @@ impl NodeRef<'_> {
 }
 
 /// A call is "target-like" (a BUILD target declaration) if it has no positional
-/// arguments — i.e. it is empty or every argument is named.
+/// arguments: it is empty, or every argument is named.
 fn is_target_like(args: &[AstArgument]) -> bool {
     args.iter()
         .all(|a| matches!(a.node, ArgumentP::Named(_, _)))

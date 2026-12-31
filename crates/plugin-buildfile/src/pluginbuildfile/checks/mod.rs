@@ -1,9 +1,10 @@
 //! The BUILD-file checks: `build-lint-check`, `build-format-check` and
 //! `build-format` (docs/BUILDFILE_CHECKS.md).
 //!
-//! - [`loads`]: the parse-only load walk (I8) and the ownership rule (I1).
+//! - [`loads`]: the parse-only load walk, and the rule for which files a
+//!   package owns.
 //! - [`annotations`]: the `requireTypeAnnotations` rule, shared with the LSP.
-//! - [`lint`]: the static typecheck over a walk, without executing (I4).
+//! - [`lint`]: the static typecheck over a walk, which executes no file.
 //! - [`format`]: the format check and fix, on `xstarlark-fmt`'s one rule.
 //! - [`report`]: findings and the failure text, which is the contract.
 //! - [`targets`]: the three targets' names, labels, drivers and specs.
@@ -27,9 +28,9 @@ mod test_ws;
 #[cfg(test)]
 use test_ws::{assert_matches_eval, walk, ws};
 
-/// Differential (I8): over a fixture table, the files the walk resolves are
-/// exactly the files evaluation's loader opens, and the two fail on the same
-/// inputs with the same message.
+/// Over a table of fixtures, the files the walk resolves are exactly the files
+/// evaluation's loader opens. The two fail on the same inputs with the same
+/// message.
 #[cfg(test)]
 #[test]
 fn load_walk_matches_eval() {
@@ -198,9 +199,9 @@ fn load_walk_matches_eval() {
     assert_matches_eval(tmp.path(), "a", "symlinked file");
 }
 
-/// A `./` load resolves against the package of the file it is written in: a
-/// file loaded across packages, and a file loaded through a directory load,
-/// each use their own directory, never the package that loaded them.
+/// A `./` load resolves against the package of the file it is written in, never
+/// against the package that loaded that file. This holds for a file loaded
+/// across packages and for a file loaded through a directory load.
 #[cfg(test)]
 #[test]
 fn relative_load_in_loaded_file() {
@@ -210,7 +211,7 @@ fn relative_load_in_loaded_file() {
             "a/BUILD",
             "load(\"//lib/defs.star\", \"X\")\nload(\"//dirlib\", \"Y\")\n",
         ),
-        // Decoys: a wrong resolution against `a` would find these.
+        // A wrong resolution against `a` would find these two files.
         ("a/more.star", "M = 0\n"),
         ("a/helper.star", "H = 0\n"),
         ("lib/defs.star", "load(\"./more.star\", \"M\")\nX = M\n"),
@@ -242,9 +243,10 @@ fn relative_load_in_loaded_file() {
     assert_matches_eval(tmp.path(), "a", "relative loads");
 }
 
-/// I1: a package owns its BUILD files, its `*.BUILD` helpers and the files of
-/// its own directory it loads; a sibling's file it loads is an input, not
-/// owned. A sibling loading the helper does not take it over.
+/// A package owns its BUILD files, its `*.BUILD` helpers and the files of its
+/// own directory that it loads. A file it loads from another package is an
+/// input that it does not own. A package that loads the helper of another
+/// package does not become its owner.
 #[cfg(test)]
 #[test]
 fn ownership() {
@@ -255,7 +257,7 @@ fn ownership() {
         ),
         ("x/defs.BUILD", "D = 1\n"),
         ("x/lib.star", "L = 1\n"),
-        // In x's directory but loaded by nobody: reached by no walk (E1).
+        // In x's directory, but no file loads it, so no walk reaches it.
         ("x/unloaded.star", "U = 1\n"),
         (
             "y/BUILD",
@@ -283,10 +285,10 @@ fn ownership() {
     );
 }
 
-/// I1: a symlinked file is never owned, even in the package's own directory:
-/// `build-format` neither reads nor writes it (a rewrite would land on the
-/// link's target, which another package may own), and lint discards its
-/// findings. Its interface still types the package's calls into it.
+/// A package never owns a symlinked file, even in its own directory.
+/// `build-format` neither reads nor writes it, because a rewrite would change
+/// the link's target, which another package may own. Lint discards its
+/// findings, but its interface still types the package's calls into it.
 #[cfg(test)]
 #[test]
 fn symlinked_file_not_owned() {
@@ -338,7 +340,7 @@ fn symlinked_file_not_owned() {
         .collect();
     assert_eq!(outs, [build]);
 
-    // The helper's own type error is discarded; the bad call is pkg's.
+    // The helper's own type error is discarded. The bad call is in `pkg`'s file.
     let found = lint::tests::lint_pkg(tmp.path(), "pkg", false);
     let at: Vec<(&str, usize)> = found.iter().map(|f| (f.file.as_str(), f.line)).collect();
     assert_eq!(at, [("pkg/BUILD", 7)], "{found:#?}");
@@ -391,10 +393,10 @@ fn fs_addr_round_trip() {
     assert_eq!(back, ["a b/BUILD", "c=d@e:f,g/defs.star"]);
 }
 
-/// The failure text is the contract: one line per finding sorted by file,
-/// line and column with its stable prefix and fix, the count, and the footer
-/// for the kind of check — the `requireTypeAnnotations` line only when an
-/// `annotation:` finding is present.
+/// The failure text is the contract. It has one line per finding, sorted by
+/// file, line and column, each with its stable prefix and fix. Then come the
+/// count and the footer for the kind of check. The `requireTypeAnnotations`
+/// line is present only with an `annotation:` finding.
 #[cfg(test)]
 #[test]
 fn failure_format() {
@@ -476,10 +478,10 @@ fn failure_format() {
     assert_eq!(format_failure("a/b", &[]), None);
 }
 
-/// I7: all three are cached locally, never remotely. Only `build-format` has
-/// outputs, each an `in_place` file at the path of one of its fs inputs, so
-/// the engine's in-place guard pairs them exactly; the two read-only checks
-/// declare nothing.
+/// All three are cached locally, never remotely. Only `build-format` has
+/// outputs. Each is an `in_place` file at the path of one of its fs inputs, so
+/// the engine's in-place guard pairs them exactly. The two read-only checks
+/// declare no output.
 #[cfg(test)]
 #[test]
 fn cache_and_codegen_flags() {

@@ -1,7 +1,8 @@
 //! `build-format-check` and `build-format`: the owned files against
-//! `xstarlark-fmt`, through [`hxstarlark_fmt::reformat`], the rule
-//! `heph tool build-fmt` applies too. A `heph:fmt skip-file` directive counts
-//! as formatted; a file that does not parse fails, named.
+//! `xstarlark-fmt`, through [`hxstarlark_fmt::reformat`], which
+//! `heph tool build-fmt` uses too. A file with a `heph:fmt skip-file` directive
+//! counts as formatted. A file that does not parse fails with an error that
+//! names it.
 
 use super::report::{Finding, Kind};
 use hxstarlark_fmt::{Config, Reformat};
@@ -111,8 +112,9 @@ mod tests {
         }
     }
 
-    /// The files' order in the spec is in no key, so it reaches nothing: not
-    /// the def the run names files from, nor the inputs, which share an id.
+    /// The order of the files in the spec is in no key, so nothing may depend on
+    /// it. The run names files from the def, so the def does not hold that
+    /// order. The inputs do not either: they share an id.
     #[test]
     fn def_ignores_file_order() {
         use crate::pluginbuildfile::checks::drivers::parse_spec;
@@ -201,9 +203,9 @@ mod tests {
         }
     }
 
-    /// The finding names the first line that differs, and only that line
-    /// (agreement with `heph tool build-fmt` is
-    /// `commands::tool::build_fmt::tests::check_matches_build_fmt`).
+    /// The finding names the first line that differs, and only that line. The
+    /// test `commands::tool::build_fmt::tests::check_matches_build_fmt` checks
+    /// that `heph tool build-fmt` agrees.
     #[test]
     fn first_differing_line_reported() {
         assert_eq!(first_differing_line("a\n", "b\n"), 1);

@@ -1,8 +1,8 @@
 //! The `buildfile` provider: discovers packages by walking the filesystem for
-//! BUILD files and evaluates them as Starlark, plus the BUILD-file LSP. Depends
-//! only on the `heph-plugin` contract (the LSP via the `LspEngine` trait), so
-//! the heavy `starlark` toolchain compiles here in isolation, off the engine's
-//! hot path.
+//! BUILD files and evaluates them as Starlark, plus the BUILD-file LSP. This
+//! crate does not depend on the `engine` crate: the LSP reaches the engine
+//! through the `LspEngine` trait. The `engine` library then builds without the
+//! `starlark` crates, which are slow to compile.
 #![cfg_attr(
     test,
     expect(

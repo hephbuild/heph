@@ -1,5 +1,5 @@
 //! Fixtures for the load-walk tests: a temp workspace, the walk over it, and
-//! evaluation of the same package to hold the walk against.
+//! evaluation of the same package to compare the walk with.
 
 use super::loads::{LoadWalk, ParsedLoads, walk_package};
 use crate::pluginbuildfile::provider::{PackageList, default_build_file_patterns};
@@ -41,9 +41,10 @@ pub(super) fn walk_with(parsed: &ParsedLoads, root: &Path, pkg: &str) -> anyhow:
     )
 }
 
-/// Evaluate `pkg` as the provider does, returning every file the loader
-/// evaluated (workspace-relative): the package's own BUILD files and every
-/// file a `load()` reached, read off a file cache no other evaluation shares.
+/// Evaluate `pkg` as the provider does. Returns every file the loader evaluated
+/// (workspace-relative): the package's own BUILD files and every file a
+/// `load()` reached. They come from a file cache that no other evaluation
+/// shares.
 pub(super) fn eval(root: &Path, pkg: &str) -> anyhow::Result<BTreeSet<String>> {
     let file_cache: Arc<Mutex<HashMap<PathBuf, Arc<RunResult>>>> = Arc::default();
     loader(root, Arc::clone(&file_cache)).load_pkg(pkg)?;
@@ -112,9 +113,9 @@ pub(super) fn walk_failure(err: &anyhow::Error) -> String {
         .join(" | ")
 }
 
-/// The walk of `pkg` and its evaluation agree (I8): the same files, or both
-/// failing, every message of the walk's failure carried by evaluation's.
-/// Returns the walk's failure, if any, for a caller to pin.
+/// The walk of `pkg` and its evaluation agree. Both reach the same files, or
+/// both fail and evaluation's failure holds every message of the walk's.
+/// Returns the walk's failure, if any, for the caller to check.
 pub(super) fn assert_matches_eval(root: &Path, pkg: &str, name: &str) -> Option<String> {
     match (walk(root, pkg), eval(root, pkg)) {
         (Ok(walk), Ok(opened)) => {

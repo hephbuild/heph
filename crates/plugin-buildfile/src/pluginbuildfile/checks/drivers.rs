@@ -9,7 +9,7 @@
 //! target's failure log; the error itself is the count line, with a pointer
 //! to `heph inspect failure`.
 //!
-//! All three are cached locally and never remotely (I7): a check costs
+//! All three are cached locally and never remotely: a check costs
 //! milliseconds.
 
 use super::format::{Fix, check_file, fix_file};
@@ -92,25 +92,25 @@ struct LintDef {
     version: String,
 }
 
-/// The lint key (I4). File bytes reach it through the inputs; this is
+/// The lint key. The bytes of the files reach it through the inputs. This is
 /// everything else the verdict depends on:
 ///
 /// - `requireTypeAnnotations`, which adds the annotation rule.
 /// - Heph's version, which stands for the checker (heph's code, its starlark
-///   fork). A dev build always reports `v0.0.0-dev`, so it can reuse its own
-///   stale local verdict after a checker change (E2): local only (I7), so no
-///   other machine reads it, and a stamped build is exact.
+///   fork). A dev build always reports `v0.0.0-dev`, so after a checker change
+///   it can reuse its own stale verdict. The verdict is cached locally only, so
+///   no other machine reads it. A stamped build does not have this limit.
 /// - The `(plugin, fn)` names, sorted and deduplicated, as one digest
 ///   ([`plugin_fns_digest`]). Plugin functions are hashed by name only
-///   because the checker sees each as an opaque callable taking and returning
-///   anything: a function's signature cannot move the verdict, only whether
+///   because the checker sees each as an opaque callable that takes and returns
+///   anything. The signature of a function cannot move the verdict, only whether
 ///   `heph.<plugin>.<fn>` exists. The run checks that the registry it reads
 ///   the names from has this digest.
 /// - Every driver's `heph.types.<driver>.Kwargs`, as one digest
-///   ([`DriverKwargs::digest`]): each key and its Starlark type, so a schema
-///   change the checker sees re-runs every package's lint, and a doc or
-///   `required` change does not. The run checks the kwargs it rebuilds have
-///   this digest.
+///   ([`DriverKwargs::digest`]) of each key and its Starlark type. A schema
+///   change the checker sees runs the lint of every package again. A doc or
+///   `required` change does not. The run checks that the kwargs it rebuilds
+///   have this digest.
 /// - The BUILD patterns, sorted and deduplicated: their order is not
 ///   semantic.
 /// - The walk's edges: what each `load()` string resolved to.
@@ -136,10 +136,10 @@ struct FormatDef {
     version: String,
 }
 
-/// The format key (I6): the owned files' bytes reach it through the inputs;
-/// besides those, the indent and heph's version, which stands for the
-/// formatter. As for lint, a dev build's `v0.0.0-dev` can reuse a stale local
-/// verdict (E2). The files' paths are in the inputs' hashouts already.
+/// The format key: the indent, and heph's version, which stands for the
+/// formatter. The bytes and the paths of the owned files reach the key through
+/// the hashouts of the inputs. As for lint, a dev build is always `v0.0.0-dev`,
+/// so it can reuse its own stale verdict.
 impl Hash for FormatDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.indent.hash(state);
@@ -157,9 +157,9 @@ fn hash_def(kind: CheckKind, addr: &hmodel::htaddr::Addr, def: &impl Hash) -> Ve
 }
 
 /// One hashed fs dep per file the check reads. They are a set, so they share
-/// an id: the run finds each file by its path, which its fs target's hashout
-/// holds, and goes through them in an order that is in the key (lint, by the
-/// walk) or sorted (the format kinds).
+/// an id. The run finds each file by its path, which the hashout of its fs
+/// target holds. Lint reads the files in the order of the walk, which is in the
+/// key. The format kinds read them in sorted order.
 fn file_inputs(addrs: impl IntoIterator<Item = hmodel::htaddr::Addr>) -> Vec<Input> {
     addrs
         .into_iter()
@@ -258,10 +258,9 @@ fn parse_format(
     };
     let hash = hash_def(kind, &req.target_spec.addr, &def);
     let inputs = file_inputs(def.files.iter().map(|f| hbuiltins::pluginfs::file_addr(f)));
-    // `build-format` writes the owned files back in place: the same paths as
-    // its fs inputs, which the engine's in-place guard pairs exactly. Nothing
-    // is written back on failure: a failed run is an unparseable file, and
-    // every file stays as it was.
+    // `build-format` writes the owned files back in place. The outputs have the
+    // same paths as its fs inputs, which the engine's in-place guard pairs
+    // exactly. A failed run writes nothing back, so every file stays as it was.
     let outputs = if kind.has_codegen() {
         vec![Output {
             group: FORMAT_OUTPUT_GROUP.to_string(),
@@ -285,10 +284,10 @@ fn parse_format(
     })
 }
 
-/// End a run: `failure`, when there is one, has its log text written to the
-/// run's log (so it is the target's failure log), and the run fails with its
-/// summary line plus where to find that log. The pointer is on the error
-/// only, never in the log, whose text is the contract.
+/// End a run. With a `failure`, its log text goes to the run's log, which
+/// becomes the target's failure log. The run then fails with the summary line
+/// and where to find that log. The pointer is on the error only, never in the
+/// log, because the log text is the contract.
 async fn finish(
     req: &mut RunRequest<'_, '_>,
     failure: Option<Failure>,
@@ -312,8 +311,8 @@ async fn finish(
 }
 
 /// The `(plugin, fn)` names in `registry`, checked against the digest the
-/// def was keyed on: a verdict is only ever computed against the names its
-/// key covers.
+/// def was keyed on. A verdict must be computed only against the names its key
+/// covers.
 fn registry_fns<'r>(
     registry: &'r hplugin::function::FunctionRegistry,
     digest: &str,
@@ -332,11 +331,11 @@ fn registry_fns<'r>(
 /// `kwargs`, checked against the digest the def was keyed on, as
 /// [`registry_fns`] checks the function names.
 ///
-/// Today the provider and this driver share one `DriverSource`, built once, so
-/// the check compares a value with itself and a re-read can never trip it. It
-/// guards what would make the two differ: a future split of the source (the
-/// provider and the driver each building their own), or a def handed from one
-/// engine to another whose drivers differ.
+/// The provider and this driver share one `DriverSource`, built once, so the
+/// check compares a value with itself and always passes. It guards against two
+/// changes that would make the values differ: the provider and the driver each
+/// build their own source, or an engine gets a def from another engine whose
+/// drivers differ.
 fn checked_kwargs<'k>(kwargs: &'k DriverKwargs, digest: &str) -> anyhow::Result<&'k DriverKwargs> {
     let actual = kwargs.digest();
     if actual != digest {
@@ -376,11 +375,11 @@ fn run_format_check(def: &FormatDef, pkg: &str, ws: &Path) -> anyhow::Result<Opt
     Ok(report::format_failure(pkg, &findings))
 }
 
-/// Rewrite every unformatted owned file in the sandbox. A file that does not
-/// parse, or whose formatted text would change if formatted again, fails the
-/// run, named; nothing is written back then. The engine's in-place write-back
-/// trusts the formatter to be idempotent (I5), so this is where a formatter
-/// bug that breaks it stops, rather than flipping a file on every run.
+/// Rewrite every unformatted owned file in the sandbox. The run fails and names
+/// the file when a file does not parse, or when a second format would change it
+/// again. Nothing is written back then. The engine's in-place write-back needs
+/// an idempotent formatter. Without this check, a formatter bug could change a
+/// file on every run.
 fn run_format(def: &FormatDef, pkg: &str, ws: &Path) -> anyhow::Result<Option<Failure>> {
     let config = hxstarlark_fmt::Config {
         indent_size: def.indent as usize,
@@ -426,9 +425,9 @@ fn run_format(def: &FormatDef, pkg: &str, ws: &Path) -> anyhow::Result<Option<Fa
     }))
 }
 
-/// Replace the sandbox file `rel` with `text`, keeping its mode: the
-/// in-place write-back copies the sandbox file's mode onto the user's, so a
-/// dropped exec bit would reach the workspace.
+/// Replace the sandbox file `rel` with `text` and keep its mode. The in-place
+/// write-back copies the mode of the sandbox file onto the user's file, so a
+/// lost exec bit would reach the workspace.
 fn rewrite(ws: &Path, rel: &str, text: &str) -> anyhow::Result<()> {
     let path = ws.join(rel);
     let perms = std::fs::metadata(&path)
@@ -445,9 +444,9 @@ fn rewrite(ws: &Path, rel: &str, text: &str) -> anyhow::Result<()> {
 /// A check driver: one per [`CheckKind`].
 pub(crate) struct CheckDriver {
     kind: CheckKind,
-    /// Where `build-lint-check` reads the `heph.<plugin>.<fn>` names from:
-    /// the same source as the provider's, whose spec carries only their
-    /// digest.
+    /// Where `build-lint-check` reads the `heph.<plugin>.<fn>` names from. It
+    /// is the provider's source too. The provider's spec carries only the
+    /// digest of the names.
     functions: FunctionSource,
     /// Where it reads the driver schemas `heph.types.<driver>.Kwargs` is
     /// built from: the provider's source, so both build them once.

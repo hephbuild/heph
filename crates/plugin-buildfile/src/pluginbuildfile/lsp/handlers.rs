@@ -1,25 +1,27 @@
 //! The site-kind table: for each [`Site`] kind, what completion offers, what
 //! hover shows, where definition jumps, and what happens to the stock
-//! analysis's items — under one merge policy.
+//! analysis's items.
 //!
-//! **Merge policy.** Wherever heph controls or knows the answer for sure
+//! **Merge policy.** Where heph controls the answer or knows it for sure
 //! (keyword names, driver and provider names, plugin namespaces and members,
-//! addresses, load paths and symbols) heph is authoritative and replaces the
-//! stock answer, for completion, hover and definition alike; the stock answer
-//! passes through only where heph cannot know (free expressions, locals). One
-//! site prepends instead: the keyword names of a call to a loaded, local or
-//! global function whose parameters heph can read come first, the stock items
-//! (values a positional argument could take) after them. A field's string
-//! value is decided by the field's type: its string literals replace the stock
-//! items, anything else passes them through. Every
-//! heph completion item carries a text edit over the site's token, a
-//! `filterText` matching what the editor compares against, one kind per site
-//! kind, Markdown documentation and a `sortText` of `0_<name>`; heph filters by
-//! prefix itself, dedupes by label, and the response is always an array marked
-//! complete.
+//! addresses, load paths and symbols), its answer replaces the stock one, for
+//! completion, hover and definition alike. The stock answer passes through
+//! only where heph cannot know (free expressions, locals). Two sites differ:
 //!
-//! The renderers and item builders here moved from the old response proxy;
-//! they gained the resolver's [`Site`] as input instead of re-scanning text.
+//! - In a call to a loaded, local or global function whose parameters heph can
+//!   read, the keyword names come first and the stock items (values a
+//!   positional argument could take) after them.
+//! - A field's string value is decided by the field's type: its string literals
+//!   replace the stock items, anything else passes them through.
+//!
+//! Every heph completion item has a text edit over the site's token, a
+//! `filterText` matching what the editor compares against, one kind per site
+//! kind, Markdown documentation and a `sortText` of `0_<name>`. heph filters by
+//! prefix itself and dedupes by label, and the response is always an array
+//! marked complete.
+//!
+//! The handlers take the resolver's [`Site`] as input and never scan the text
+//! to classify the cursor.
 
 use super::context::HephLspContext;
 use super::index::SharedState;
@@ -58,8 +60,8 @@ pub(crate) struct Registry {
     pub driver_source: DriverSource,
     pub providers: Vec<String>,
     pub provider_schemas: HashMap<String, StateSchema>,
-    /// The Starlark plugins whose top level fails, which no engine build
-    /// finds: it evaluates none.
+    /// The Starlark plugins whose top level fails. Building an engine does not
+    /// find these errors, because it evaluates no plugin.
     pub plugin_errors: Vec<super::plugin_errors::FileError>,
 }
 
@@ -299,9 +301,10 @@ pub(crate) fn items(site: &Site, ctx: &Ctx<'_>) -> Vec<CompletionItem> {
 /// The keyword-argument completion of a call to a function whose parameters
 /// heph can read (an `ArgKey` site): its unwritten parameters first, each
 /// inserting `name = `, then the stock items. Where the callee's parameters
-/// are unknown the stock answer passes through untouched; where they are
-/// known, heph's list replaces the stock parameter items (which neither rank
-/// nor, for a loaded or global callee, drop the keywords already written).
+/// are unknown, the stock answer passes through untouched. Where they are
+/// known, heph's list replaces the stock parameter items. Those are not
+/// ranked and, for a loaded or global callee, still hold the keywords already
+/// written.
 pub(crate) fn prepend(
     site: &Site,
     ctx: &Ctx<'_>,
@@ -866,7 +869,7 @@ fn names_in(text: &str, tokens: &Tokens) -> Vec<String> {
 /// `//…` → packages, then `//pkg:…` targets; `:…` → this package's targets.
 fn addresses(prefix: &str, ctx: &Ctx<'_>) -> Vec<Candidate> {
     // A target with a doc shows its title as the detail and the doc as the
-    // documentation; one without, what it always did.
+    // documentation. One without a doc shows `target` and `fallback`.
     let target = |pkg: &str, n: &str, label: String, fallback: String| {
         let meta = target_meta(pkg, n, ctx);
         let meta = meta.as_deref();
@@ -1292,11 +1295,13 @@ fn doc_params(sig: &hcore::htvalue::signature::FnSignature) -> starlark::docs::D
 
 /// Signature help for the call the cursor is an argument of, when its callee
 /// is a registry function (`heph.<plugin>.<fn>(`: a Starlark plugin's or a
-/// native one). The label reads like the hover's prototype; each parameter's
+/// native one). The label reads like the hover's prototype. Each parameter's
 /// doc comes from the function's docstring `Args:` section, which is taken
-/// out of the function's own doc. The active parameter is the keyword's when
-/// one is written, else the positional slot (the variadic past the last);
-/// with neither, it is past the last parameter, which highlights none.
+/// out of the function's own doc.
+///
+/// The active parameter is the keyword's when one is written, else the
+/// positional slot (the variadic past the last). With neither, it is past the
+/// last parameter, which highlights none.
 pub(crate) fn signature_help(
     call: &CallArg,
     registry: &hplugin::function::FunctionRegistry,
@@ -1570,7 +1575,7 @@ pub(crate) fn loaded_definition(
 }
 
 // ---------------------------------------------------------------------------
-// Formatting (unchanged by the redesign).
+// Formatting.
 // ---------------------------------------------------------------------------
 
 /// The `textDocument/formatting` result: one whole-document edit, an empty list

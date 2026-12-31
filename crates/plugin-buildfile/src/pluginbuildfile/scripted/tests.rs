@@ -48,7 +48,8 @@ fn export_names(files: &[(&str, &str)]) -> anyhow::Result<Vec<String>> {
         .collect())
 }
 
-/// The spec's table of what an entry file exports (D11, I11).
+/// What an entry file exports, found by parsing alone: only a public `def`
+/// directly at its top level.
 #[test]
 fn exports_from_parse() {
     const ENTRY: &str = "src/functions.star";
@@ -92,11 +93,8 @@ fn exports_from_parse() {
     assert!(err.contains("@node/src/functions.star:1:8"), "{err}");
 }
 
-/// An unannotated or `heph.types.*` parameter maps to `Any`, which the ABI
-/// refuses; the annotated ones map back to the types `param_type_to_ty`
-/// renders; the docstring is the doc.
-/// A whole number is a literal default up to 64 bits. A larger one, which no
-/// value holds, is the def's to evaluate, as a computed one is.
+/// A whole number of up to 64 bits is a literal default. No [`Value`] holds a
+/// larger one, so the def evaluates it, as it does a computed default.
 #[test]
 fn large_whole_defaults_are_literal() {
     let p = parse(&[(
@@ -116,6 +114,8 @@ fn large_whole_defaults_are_literal() {
     );
 }
 
+/// A `heph.types.*` parameter maps to `Any`. The other annotations map back to
+/// the types that `param_type_to_ty` renders. The docstring is the doc.
 #[test]
 fn signature_from_annotations() {
     let p = parse(&[(
@@ -156,9 +156,9 @@ fn signature_from_annotations() {
     assert_eq!(s.returns, ParamType::String);
 }
 
-/// `load()` never leaves the plugin's tree: `../..` above the root, an
-/// absolute path, another plugin's or a workspace path, and a near-miss case
-/// that names no recorded file are refused (I9).
+/// `load()` never leaves the plugin's tree. It refuses `../..` above the root,
+/// an absolute path, and a path of another plugin or of the workspace. It also
+/// refuses a path that differs only in case from a recorded file.
 #[test]
 fn plugin_load_stays_inside() {
     let entry = |load: &str| {
@@ -284,7 +284,7 @@ fn requires_is_an_api_level() {
         (serde_json::json!(1.5), "1.5"),
         (serde_json::json!({"level": 1}), "{\"level\":1}"),
     ] {
-        // The manifest is what is wrong, and no plugin of another version helps.
+        // The manifest is wrong, so another version of the plugin does not help.
         assert_eq!(
             check_requires("node", &v),
             Err(RequiresError::Misshapen(format!(
@@ -297,8 +297,8 @@ fn requires_is_an_api_level() {
     assert_eq!(requires_summary(), "API level 1");
 }
 
-/// A Starlark function reached through the registry by another plugin
-/// (`FunctionCaller`) is an error in v1 (D12).
+/// Another plugin that calls a Starlark function through the registry
+/// (`FunctionCaller`) gets an error.
 #[test]
 fn function_caller_refused() {
     let p = Arc::new(parse(&[("src/functions.star", "def app():\n    pass\n")]).unwrap());

@@ -1,13 +1,17 @@
 //! The compact token array the site resolver reads, built once per `didChange`.
 //!
 //! `starlark_syntax`'s lexer is public and yields byte-offset tokens and lexer
-//! errors as items, but on a broken document it does not always behave: an
-//! unterminated string's body is re-lexed as ordinary tokens after the error,
-//! an unterminated f-string yields the same error forever, and an f-string
-//! whose `{` expression is left open lexes the rest of the file in expression
-//! mode. The loop here owns all of that, so lexing always terminates and an
-//! error never leaks past its line unless the construct itself runs on (an
-//! open triple quote):
+//! errors as items, but it handles some broken documents badly:
+//!
+//! - An unterminated string's body is re-lexed as ordinary tokens after the
+//!   error.
+//! - An unterminated f-string yields the same error forever.
+//! - An f-string whose `{` expression is left open lexes the rest of the file
+//!   in expression mode.
+//!
+//! The loop here corrects this. Lexing always terminates, and an error never
+//! reaches past its line unless the construct itself does (an open triple
+//! quote):
 //!
 //! - **High-water mark.** A token or error that starts below the end of the
 //!   furthest item already kept is dropped: the re-lexed body of an
@@ -30,9 +34,9 @@ use starlark_syntax::syntax::Dialect;
 /// No link: an opener never closed, or a closer that matched nothing.
 pub(crate) const NO_LINK: u32 = u32::MAX;
 
-/// A fresh lexer per restart copies the rest of the source; past this many
-/// restarts the remainder becomes one error instead, so an adversarial file
-/// (an unterminated f-string on every line) stays linear.
+/// A fresh lexer per restart copies the rest of the source. After this many
+/// restarts the remainder becomes one error, so the cost of an adversarial
+/// file (an unterminated f-string on every line) stays linear.
 const MAX_RESTARTS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -508,17 +512,17 @@ mod tests {
     }
 }
 
-/// The raw `starlark_syntax` lexer on the 24 broken inputs the design was
-/// probed with, item by item, against a golden file. A `starlark_syntax` bump
-/// that changes any behaviour the loop above compensates for fails here first.
+/// The raw `starlark_syntax` lexer on 24 broken inputs, item by item, against
+/// a golden file. A `starlark_syntax` bump that changes any behaviour the loop
+/// above compensates for fails here first.
 #[cfg(test)]
 mod probe {
     use starlark_syntax::codemap::CodeMap;
     use starlark_syntax::lexer::Lexer;
     use starlark_syntax::syntax::Dialect;
 
-    /// The inputs, as probed during design (`U` loops forever on 0.14.2, so
-    /// every input is capped).
+    /// The lexer of version 0.14.2 never ends on `U`, so [`ITEM_CAP`] limits
+    /// every input.
     const INPUTS: &[(&str, &str)] = &[
         (
             "A unterminated string, paren on next line",
@@ -664,7 +668,7 @@ mod sweep {
                 );
             }
         }
-        // And the pathological inputs the loop exists for, unprefixed.
+        // The pathological inputs that the loop exists for, whole.
         for src in [
             "x = f\"ex",
             "x = f\"ex\n",

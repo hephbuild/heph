@@ -3,8 +3,8 @@
 //! A poller on its own thread reads the sessions through [`LspSessions`] on a
 //! timer and sends the loop a view: the live sessions of this workspace. The
 //! loop turns each view into `$/progress` ([`Progress`]). The poller only
-//! reads: nothing here writes into a session directory (I10), and nothing
-//! read here reaches anything but progress items and `heph/sessions` (I12).
+//! reads: nothing here writes into a session directory, and nothing read here
+//! reaches anything but progress items and `heph/sessions`.
 
 use anyhow::Context as _;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender};
@@ -22,15 +22,15 @@ use std::time::{Duration, Instant, SystemTime};
 /// The poll interval while a session of this workspace is live and the
 /// window is focused.
 pub const LIVE_INTERVAL: Duration = Duration::from_secs(1);
-/// The poll interval otherwise. Unfocused with no session shown: no polls.
+/// The poll interval otherwise. An unfocused window that shows no session is
+/// not polled for.
 pub const IDLE_INTERVAL: Duration = Duration::from_secs(5);
-/// How long the verdict of a read that found a session of this workspace
-/// ended or unreadable holds while neither its files nor its lock say it
-/// changed: after this it is read again. It bounds a transition both signals
-/// missed (a probe that failed and so read as not held, a stamp that did not
-/// move) at this long. The cost is one read (`meta.json`, `status.json`) per
-/// such session every 30s: 2 reads a minute per ended session of this
-/// workspace, all due in the same poll when they were read in the same one.
+/// How long after its last read an ended or unreadable session of this
+/// workspace is read again, although neither its files nor its lock say it
+/// changed. Both signals can miss a change: a failed probe reads as not held,
+/// and a stamp may not move. This limits how long such a change stays hidden.
+/// The cost is one read (`meta.json`, `status.json`) per such session every
+/// 30s. Sessions read in the same poll are all due again in the same poll.
 /// Another workspace's session is never read again.
 pub const STALE_REREAD: Duration = Duration::from_secs(30);
 
@@ -49,12 +49,13 @@ pub trait LspSessions: Send + Sync + std::fmt::Debug {
     fn stat(&self) -> anyhow::Result<Vec<SessionStat>>;
 
     /// Whether session `id`'s owner holds its lock (the session source's own
-    /// probe). Asked only of a session of this workspace that the last read
-    /// found not live or could not read, never of another workspace's: the
-    /// lock moves with no file changing, so a session read after its
-    /// `meta.json` was written but before its owner took the lock is read
-    /// again once the lock is held. A probe that fails answers `false`: the
-    /// session is still read again after [`STALE_REREAD`].
+    /// probe). Asked only of a session that the last read found not live or
+    /// could not read, and never of one known to be another workspace's. The
+    /// lock can change while no file does: a session may be read after its
+    /// `meta.json` was written but before its owner took the lock. The probe
+    /// is what gets it read again once the lock is held. A probe that fails
+    /// answers `false`: the session is still read again after
+    /// [`STALE_REREAD`].
     fn lock_held(&self, id: &str) -> bool;
 
     /// One session, read. `None`: it is gone, or has no readable `meta.json`
@@ -250,9 +251,9 @@ pub(crate) struct SessionView {
 /// How long [`Poller::stop`] waits for the poller thread before leaving it
 /// behind. A poll is a stat per session and a read of the live ones:
 /// milliseconds. A thread still polling after this is stuck in a filesystem
-/// call (a hung network mount) that nothing here can interrupt, and LSP
-/// shutdown must not wait on it: an editor kills a server that does not exit,
-/// or hangs with it. The stuck thread is left to process exit.
+/// call (a hung network mount) that nothing here can interrupt. LSP shutdown
+/// must not wait on it: an editor kills a server that does not exit, or hangs
+/// with it. The stuck thread ends when the process exits.
 const STOP_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// The poller thread and the loop's ends of its channels.
@@ -300,8 +301,8 @@ impl Poller {
     }
 
     /// Stop polling: drop the command sender, so the poller returns at its
-    /// next wait, and join it — or, if it has not returned within
-    /// [`STOP_TIMEOUT`], detach it. Stopping always completes.
+    /// next wait, and join it. If it has not returned within
+    /// [`STOP_TIMEOUT`], detach it instead. Stopping always completes.
     pub(crate) fn stop(&mut self) {
         self.commands = None;
         let Some(t) = self.thread.take() else {
@@ -518,12 +519,14 @@ impl PollState {
     }
 
     /// The live sessions of this workspace, sorted by id, at `now` on the
-    /// poller's clock. Stats every session; reads only one that is new, was
-    /// live, or that a read found ended or unreadable and whose files changed,
-    /// whose lock was taken, or whose read is [`STALE_REREAD`] old since.
-    /// Probes the lock of only those last two (another workspace's session
-    /// is read once and never probed). Also reports each session read before
-    /// and no longer listed.
+    /// poller's clock. Also reports each session read before and no longer
+    /// listed.
+    ///
+    /// Stats every session. Reads each one that is new or was live. Reads an
+    /// ended or unreadable one again only when its files changed, its lock was
+    /// taken, or its last read is [`STALE_REREAD`] old. Only the locks of
+    /// ended and unreadable sessions are probed. Another workspace's session
+    /// is read once and never probed.
     pub(crate) fn poll_at(&mut self, sessions: &dyn LspSessions, now: Instant) -> SessionView {
         let stats = match sessions.stat() {
             Ok(s) => s,
@@ -555,11 +558,11 @@ impl PollState {
                     // still differs at the next one.
                     Read::Ours { live: false } | Read::Unreadable => {
                         let held = sessions.lock_held(&stat.id);
-                        // Read with the lock held and unchanged since, or
-                        // the lock not held (so not live): the same verdict,
-                        // until it is old enough that a transition both
-                        // missed (a failed probe, a stamp that did not move)
-                        // is read anyway.
+                        // The files are unchanged, and the lock was held at
+                        // the last read or is not held (so not live): another
+                        // read would find the same. An old read is repeated
+                        // anyway, for a change that both signals missed (a
+                        // failed probe, a stamp that did not move).
                         let fresh = now.saturating_duration_since(known.read_at) < STALE_REREAD;
                         if fresh && known.stat == *stat && (known.lock_held || !held) {
                             known.lock_held = held;

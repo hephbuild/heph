@@ -1,20 +1,21 @@
-//! `heph.types.*`: type aliases for `target()`'s fields, so a wrapper `def`
-//! types the parameters it passes through (`deps: heph.types.Deps = None`)
-//! instead of falling back to `**kwargs`.
+//! `heph.types.*`: type aliases for `target()`'s fields. With them, a wrapper
+//! `def` types the parameters it passes through (`deps: heph.types.Deps = None`)
+//! and does not need `**kwargs`.
 //!
-//! **The contract.** `heph.types.X` means what `target()` accepts for the field
-//! it is built from, at this heph version, **`None` included**: every field is
+//! **The contract.** `heph.types.X` means what `target()` accepts, at this heph
+//! version, for the field it is built from. This includes `None`: every field is
 //! optional, so `def f(deps: heph.types.Deps = None)` must evaluate. An alias
-//! widens with its field and never narrows; a name, once shipped, is removed
-//! only through a deprecation. The flat aliases are built from
+//! widens with its field and never narrows. A shipped name is removed only
+//! through a deprecation. The flat aliases are built from
 //! [`target_base_fields`] only.
 //!
 //! **Per-driver `Kwargs`.** `heph.types.<driver>.Kwargs` (`heph.types.bash.Kwargs`,
-//! `heph.types.oci.image.Kwargs`) types a wrapper's `**kwargs` per key, closed:
-//! one key per `target()` field but `driver`, plus the driver's own schema
-//! fields ([`DriverKwargs`]). Built from the registered drivers' schemas, so a
-//! lint verdict depends on them: [`DriverKwargs::digest`] enters the lint key,
-//! and nothing about them reaches any other target's def.
+//! `heph.types.oci.image.Kwargs`) types a wrapper's `**kwargs` per key, and
+//! refuses any other key. It has one key per `target()` field except `driver`,
+//! plus the driver's own schema fields ([`DriverKwargs`]). It is built from the
+//! schemas of the registered drivers, so a lint verdict depends on them.
+//! [`DriverKwargs::digest`] enters the lint key, and nothing about the schemas
+//! reaches the def of any other target.
 //!
 //! Only fields whose schema a Starlark type expresses exactly get an alias. A
 //! struct-shaped field (`transitive`, `approval`) does not: Starlark has no
@@ -24,9 +25,9 @@
 //! the type a float default (`scale = 1.0`) gives an unannotated parameter. It
 //! does not include `None`, and no parameter name suggests it.
 //!
-//! Each alias is a small [`StarlarkValue`] wrapping a [`Ty`], whose
-//! `eval_type()` returns it: the evaluator checks it at runtime and the AST
-//! typechecker statically, from the same value.
+//! Each alias is a small [`StarlarkValue`] that wraps a [`Ty`] and returns it
+//! from `eval_type()`. The evaluator checks that type at runtime, and the AST
+//! typechecker checks the same type statically.
 
 use crate::pluginbuildfile::run_file::{closest, param_type_to_ty, target_base_fields};
 use allocative::Allocative;
@@ -136,8 +137,8 @@ impl Alias {
     }
 }
 
-/// The type of `target()`'s field at `path`, or `None` when the schema no
-/// longer has it (the snapshot test then fails on the missing alias).
+/// The type of `target()`'s field at `path`, or `None` when the schema does not
+/// have it (the snapshot test then fails on the missing alias).
 fn field_type(path: &[&str]) -> Option<ParamType> {
     let (first, rest) = path.split_first()?;
     let mut ty = target_base_fields()
@@ -214,8 +215,8 @@ pub(crate) struct Kwargs {
     pub keys: Vec<(String, Ty)>,
     /// `keys` as one closed typed-kwargs type, every key optional.
     pub ty: Ty,
-    /// The keys the driver's schema declares `required`, sorted. Display only
-    /// (the hover marks them): never in [`Self::ty`] or the digest.
+    /// The keys the driver's schema declares `required`, sorted. Only the hover
+    /// uses them, to mark each one. They are never in [`Self::ty`] or the digest.
     pub required: Vec<String>,
 }
 
@@ -248,27 +249,29 @@ impl Kwargs {
 /// Every registered driver's `heph.types.<driver>.Kwargs`, built once from
 /// the engine's sealed driver schemas.
 ///
-/// A key is each `target()` field but `driver` (the alias fixes it), plus
-/// each driver field not named like one (`target()` consumes those). Its type
-/// is the field's ([`key_ty`]), or `None`: never narrower than what the field
-/// accepts, so lint may miss what evaluation catches, never the reverse.
+/// The keys are the `target()` fields except `driver`, which the alias fixes,
+/// plus the driver's own fields. A driver field named like a `target()` field
+/// adds no key, because `target()` consumes it. A key accepts its field's type
+/// ([`key_ty`]) or `None`, and is never narrower than the field. So lint can
+/// miss an error that evaluation catches, but never the reverse.
 #[derive(Debug)]
 pub(crate) struct DriverKwargs {
     /// Sorted by driver name.
     drivers: Vec<Kwargs>,
     /// Each registered driver's fields that take deferred values
     /// ([`DriverField::deferred`](hplugin::driver::DriverField::deferred)), by
-    /// driver name, whether or not it has a `Kwargs`: where `target()` lets a
-    /// `${param:…}` stand (I4). Never in the lint key: no type reads it.
+    /// driver name. `target()` accepts a `${param:…}` only in these fields. A
+    /// driver without a `Kwargs` is here too. This is not in the lint key,
+    /// because no type reads it.
     deferrable: BTreeMap<String, BTreeSet<String>>,
     /// [`Self::digest`], built on first use.
     digest: OnceLock<String>,
 }
 
 /// Why the driver `name` cannot be written as an attribute path under
-/// `heph.types`, or `None` when it can: an empty segment, a `Kwargs` segment,
-/// or a first segment that is a flat alias (`heph.types.Deps`), which keeps
-/// its meaning.
+/// `heph.types`, or `None` when it can. The reasons are an empty segment, a
+/// `Kwargs` segment, or a first segment that is a flat alias
+/// (`heph.types.Deps`): the alias keeps its meaning.
 fn unwritable(name: &str) -> Option<&'static str> {
     for (i, s) in name.split('.').enumerate() {
         if s.is_empty() {
@@ -295,8 +298,9 @@ impl DriverKwargs {
     /// The `Kwargs` of every driver in `schemas`.
     ///
     /// A driver whose name cannot be written as an attribute path under
-    /// `heph.types` is left out, with a warning ([`unwritable`]). Registry
-    /// names follow the engine's `PLUGIN_NAME_RULE`, so none is in practice.
+    /// `heph.types` is left out, with a warning ([`unwritable`]). In practice
+    /// there is no such driver, because registry names follow the engine's
+    /// `PLUGIN_NAME_RULE`.
     pub(crate) fn from_schemas(schemas: &DriverSchemas) -> Self {
         let base = target_base_fields();
         let base_keys: Vec<(String, Ty)> = base
@@ -377,9 +381,10 @@ impl DriverKwargs {
     }
 
     /// The lint key's `driverKwargsDigest`: every `Kwargs` the checker sees,
-    /// by driver name, then each key and its Starlark type. Only what reaches
-    /// the checker: a schema's docs or `required` never move it.
-    /// Computed on the first call: only the lint check's spec and run read it.
+    /// by driver name, then each key and its Starlark type. It covers only what
+    /// reaches the checker, so a schema's docs or `required` never move it.
+    /// It is computed on the first call, because only the lint check's spec and
+    /// run read it.
     pub(crate) fn digest(&self) -> &str {
         self.digest.get_or_init(|| kwargs_digest(&self.drivers))
     }
@@ -433,9 +438,10 @@ impl DriverKwargs {
         emit(builder, &root);
     }
 
-    /// Why `heph.types.<path>` names nothing, naming what exists where it
-    /// stops; `None` when it is an alias, a `Kwargs`, a driver namespace, or
-    /// an attribute of one of those (evaluation's to judge).
+    /// Why `heph.types.<path>` names nothing. The message lists what exists at
+    /// the point where the path stops. `None` when the path is an alias, a
+    /// `Kwargs`, a driver namespace, or an attribute of one of those.
+    /// Evaluation judges such an attribute.
     pub(crate) fn unknown_member(&self, path: &[&str]) -> Option<String> {
         let is_driver = |p: &[&str]| self.at(p).is_some();
         let is_namespace = |p: &[&str]| {
@@ -473,8 +479,8 @@ impl DriverKwargs {
             let aliases: Vec<&str> = aliases().iter().map(|a| a.name).collect();
             let roots: Vec<&str> = next.into_iter().collect();
             if alone {
-                // A name starlark's own `typing` namespace has is not heph's to
-                // alias: point there instead of at the nearest heph alias.
+                // heph does not alias the names of starlark's own `typing`
+                // namespace. Point there, not at the nearest heph alias.
                 if TYPING_MEMBERS.contains(&name) {
                     return format!(
                         "no type alias named \"{name}\"; it is starlark's: use `typing.{name}`{}",
@@ -527,10 +533,13 @@ impl DriverKwargs {
 }
 
 /// The type of a `Kwargs` key for a field of type `t`: the field's type or
-/// `None`. A struct-shaped field (`transitive`, `approval`) is a
-/// `dict[str, typing.Any]`, at any depth: no Starlark type has fixed keys, and
-/// the key must accept everything the field does. A float is `int | float`, at
-/// any depth: heph takes an int where a float is expected (`heph.types.Number`).
+/// `None`. Two types differ from the field's, at any depth:
+///
+/// - A struct-shaped field (`transitive`, `approval`) is a
+///   `dict[str, typing.Any]`. No Starlark type has fixed keys, and the key must
+///   accept everything the field does.
+/// - A float is `int | float`, because heph takes an int where a float is
+///   expected (`heph.types.Number`).
 fn key_ty(t: &ParamType) -> Ty {
     fn field(t: &ParamType) -> Ty {
         match t {
@@ -576,8 +585,8 @@ pub(crate) fn register(builder: &mut GlobalsBuilder, kwargs: &DriverKwargs) {
     kwargs.register(builder);
 }
 
-/// The Starlark value behind `heph.types.<name>`: a type, usable wherever a
-/// type is (an annotation, `isinstance`), evaluating to its [`Ty`].
+/// The Starlark value behind `heph.types.<name>`. It evaluates to its [`Ty`],
+/// so it can stand wherever a type can (an annotation, `isinstance`).
 #[derive(Debug, ProvidesStaticType, NoSerialize, Allocative)]
 struct TypeAlias {
     /// The path under `heph.types`: `Deps`, `oci.image.Kwargs`.
@@ -800,7 +809,7 @@ pub(crate) mod tests {
     }
 
     /// Every value a field accepts passes its key, at runtime: a key is never
-    /// narrower than its field (I3).
+    /// narrower than its field.
     #[test]
     fn kwargs_key_never_narrower_than_field() {
         let kwargs = test_kwargs();
@@ -917,8 +926,8 @@ pub(crate) mod tests {
             ),
             "{msg}"
         );
-        // A name of starlark's `typing` points there, and `typing` itself
-        // evaluates, a precise callable included.
+        // For a name of starlark's `typing`, the error points there. `typing`
+        // itself evaluates, and so does a precise callable.
         let msg = fails("x = heph.types.Callable\n");
         assert!(
             msg.contains(
@@ -938,7 +947,7 @@ pub(crate) mod tests {
         let src = "def f(p: list[str] | typing.Callable[[str], bool], v: typing.Any) -> None:\n    \
                    pass\n";
         eval_source("BUILD", src.to_string(), "pkg", &loader).expect("typing evaluates");
-        // Evaluation checks a callable type's shape only: a function of the
+        // Evaluation checks only that the value is callable. A function of the
         // wrong signature evaluates (lint reports it), a non-function does not.
         let apply = "def apply(fn: typing.Callable[[str], str]) -> str:\n    return \"\"\n\n\
                      def _count(n: int) -> int:\n    return n\n\n";
@@ -962,12 +971,12 @@ pub(crate) mod tests {
             eval_source("BUILD", format!("x = typing.{m}\n"), "pkg", &loader)
                 .unwrap_or_else(|e| panic!("typing.{m} exists: {e:#}"));
         }
-        // A file that already binds one of the new global names keeps its own.
+        // A file that binds one of these global names keeps its own binding.
         let src = "typing = 1\neval_type = 2\n\ndef isinstance(x: int) -> int:\n    return x\n\n\
                    y = isinstance(typing + eval_type)\n";
         eval_source("BUILD", src.to_string(), "pkg", &loader)
             .expect("a module binding shadows the typing globals");
-        // A driver namespace is a value; an attribute of a type is evaluation's.
+        // A driver namespace is a value.
         let src = "x = heph.types.oci\ny = heph.types.oci.image\n";
         eval_source("BUILD", src.to_string(), "pkg", &loader).expect("namespaces evaluate");
         // No driver at all: the same hint.
@@ -998,7 +1007,7 @@ pub(crate) mod tests {
         }
     }
 
-    /// A float field's key takes an int too, bare or nested (I3): heph takes
+    /// A float field's key takes an int too, bare or nested, because heph takes
     /// an int wherever it expects a float.
     #[test]
     fn kwargs_float_key_takes_int() {
@@ -1035,7 +1044,8 @@ pub(crate) mod tests {
         .expect("an int passes a float key");
     }
 
-    /// A driver with no schema field: its keys are `target()`'s, but `driver`.
+    /// A driver with no schema field has the keys of `target()`, except
+    /// `driver`.
     #[test]
     fn kwargs_zero_field_driver() {
         let schemas = DriverSchemas::from([("bare".to_string(), schema_of(vec![]))]);
@@ -1056,8 +1066,8 @@ pub(crate) mod tests {
         assert_eq!(keys, base);
     }
 
-    /// Each reason a driver gets no `Kwargs`, alone in a set with a driver
-    /// that does: it is left out, and the rest are kept.
+    /// A driver that cannot have a `Kwargs` is left out, for each reason, and
+    /// the other driver of the set is kept.
     #[test]
     fn kwargs_unwritable_drivers_skipped() {
         for (name, why) in [
@@ -1085,8 +1095,8 @@ pub(crate) mod tests {
     }
 
     /// The engine's `PLUGIN_NAME_RULE` (`crates/engine/src/engine/engine.rs`),
-    /// which every driver's name segments follow: duplicated, since this crate
-    /// does not depend on the engine. Keep the two in step.
+    /// which every driver's name segments follow. This is a copy, because this
+    /// crate does not depend on the engine. Keep the two equal.
     const PLUGIN_NAME_RULE: &str = "[a-z_][a-z0-9_]*";
 
     /// Whether `s` matches [`PLUGIN_NAME_RULE`].
@@ -1096,8 +1106,8 @@ pub(crate) mod tests {
             && chars.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
     }
 
-    /// No real driver name hits [`unwritable`]: no flat alias, and not
-    /// `Kwargs`, can be a segment the naming rule allows, nor can an empty one.
+    /// [`unwritable`] refuses no real driver name: the naming rule allows no
+    /// segment that is empty, a flat alias or `Kwargs`.
     #[test]
     fn unwritable_names_break_the_name_rule() {
         assert!(matches_name_rule("bash") && matches_name_rule("_x1"));
@@ -1131,8 +1141,8 @@ pub(crate) mod tests {
         assert!(msg.contains("`k`"), "names the parameter: {msg}");
     }
 
-    /// The Goal example at evaluation: an unknown key and a wrong value each
-    /// fail the call, naming the key (D8).
+    /// At evaluation, an unknown key and a wrong value each fail the call of a
+    /// wrapper whose `**kwargs` are typed, and the error names the key.
     #[test]
     fn kwargs_evaluation_checks_keys() {
         let (_tmp, loader) = kwargs_loader();
@@ -1189,7 +1199,8 @@ pub(crate) mod tests {
             ],
             "adding an alias is an API addition; removing one needs a deprecation"
         );
-        // Every definition resolved against the schema: none silently dropped.
+        // Every definition resolves against the schema. One that does not is
+        // left out without an error.
         assert_eq!(names.len(), DEFS.len());
     }
 
@@ -1296,10 +1307,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// Each alias accepts exactly what its field's schema accepts: every value
-    /// built from the field's shape, every other alias's values, and a set of
-    /// near misses, each judged by the schema (`ParamType::matches` over what
-    /// `target()` converts the value to) and by the alias at runtime.
+    /// Each alias accepts exactly what its field's schema accepts. The values
+    /// are built from the field's shape, from every other alias, and from a set
+    /// of near misses. The schema judges each value (`ParamType::matches` over
+    /// what `target()` converts it to), and so does the alias at runtime.
     #[test]
     fn alias_matches_target_field() {
         let near_misses = [
@@ -1318,7 +1329,7 @@ pub(crate) mod tests {
             "{1: \"a\"}",
             "{\"k\": [\"a\", None]}",
         ];
-        // `Number` is no field: nothing to agree with.
+        // `Number` is not built from a field, so it has no schema to agree with.
         let params: Vec<(&str, ParamType)> = DEFS
             .iter()
             .filter_map(|d| match &d.source {

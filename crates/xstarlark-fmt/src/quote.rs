@@ -16,7 +16,7 @@ pub(crate) fn format_comment(raw: &str) -> String {
 
 /// Quote `s` using the quote string `q` (`"`, `'`, `"""` or `'''`), escaping as
 /// little as possible. Port of the Go reference `quoteWith`. The quote
-/// character is escaped on every occurrence — for a triple-quoted `q` this
+/// character is escaped on every occurrence. For a triple-quoted `q` this
 /// yields the same closing-run escaping as the reference.
 fn quote_with(s: &str, q: &str) -> String {
     let qchar = q.chars().next().expect("quote string is non-empty");

@@ -1,8 +1,8 @@
 //! What a failed check prints: one line per finding, sorted by file, line and
 //! column, each with a stable prefix and the edit that fixes it, then a count
 //! line and the footer for the kind of check. The text is the contract
-//! (docs/BUILDFILE_CHECKS.md); `checks::failure_format` pins it. The count
-//! line is also returned on its own, as the run's error.
+//! (docs/BUILDFILE_CHECKS.md), and the test `checks::failure_format` holds it.
+//! The count line is also returned on its own, as the run's error.
 
 use std::fmt;
 

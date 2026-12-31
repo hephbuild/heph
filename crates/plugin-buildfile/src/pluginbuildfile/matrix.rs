@@ -1,6 +1,6 @@
-//! `heph.core.matrix()`: the cross product of some axes, a cell function called
-//! once per cell, and a list of what each call returned, in cell order, plus
-//! the value of a default cell. See `docs/MATRIX.md`.
+//! `heph.core.matrix()`: calls a cell function once per cell of the cross
+//! product of some axes. It returns a list of what each call returned, in cell
+//! order, and the value of a default cell. See `docs/MATRIX.md`.
 //!
 //! The matrix is a generic cross product: axis names are any strings, axis
 //! values any Starlark values, passed to the cell function as they are. It
@@ -8,10 +8,10 @@
 //! equality (`exclude`, `include`, `default` and duplicate values) and shown in
 //! errors by their repr.
 //!
-//! The builtin declares nothing and never reads what a cell returns (I1, I3):
-//! a target a cell declares is exactly what the cell called, as if the BUILD
-//! file had written the same calls on that line. Cell order is a pure function
-//! of `axes`, `exclude` and `include` (I4).
+//! The builtin declares nothing and never reads what a cell returns. A target
+//! that a cell declares is exactly what the cell called, as if the BUILD file
+//! had written the same calls on that line. Cell order is a pure function of
+//! `axes`, `exclude` and `include`.
 //!
 //! The planning half (validation, the cross product, `exclude`/`include`, the
 //! default) is generic over [`AxisValue`], so it is tested over plain strings
@@ -35,9 +35,9 @@ use std::path::Path;
 use std::sync::Arc;
 
 /// The most cells one call may have, counted as the cross product (before
-/// `exclude`) plus `include`, before the first cell runs (I10). A constant, not
-/// configuration: real matrices are 3 to about 120 cells, and raising it later
-/// breaks nothing.
+/// `exclude`) plus `include`, before the first cell runs. It is a constant, not
+/// configuration: real matrices have 3 to about 120 cells, and a higher limit
+/// breaks no BUILD file.
 pub(crate) const MAX_CELLS: u64 = 1024;
 
 /// How many cells the "default names no cell" error lists before eliding.
@@ -120,7 +120,7 @@ pub(crate) type Entry<V> = Vec<(String, V)>;
 impl<V: AxisValue> Axes<V> {
     /// Validates the axes. The cross product is checked against the limit
     /// before any value is compared, so the work here is bounded by
-    /// [`MAX_CELLS`] whatever the input (I10).
+    /// [`MAX_CELLS`] whatever the input.
     pub(crate) fn new(site: &Site, entries: Vec<(String, Vec<V>)>) -> anyhow::Result<Self> {
         if entries.is_empty() {
             return Err(site.err("`axes` is empty; give at least one axis"));
@@ -196,8 +196,8 @@ fn thousands(n: u64) -> String {
 }
 
 /// Refuses a matrix of more than [`MAX_CELLS`] cells: the product of the axis
-/// lengths, multiplied with overflow checks, plus `include`. Counted before
-/// `exclude`: the count a run would pay for, not what is left after it.
+/// lengths, multiplied with overflow checks, plus `include`. `exclude` does not
+/// lower the count, because the excluded cells are enumerated too.
 pub(crate) fn check_count(
     site: &Site,
     lens: impl IntoIterator<Item = usize>,
@@ -223,8 +223,8 @@ pub(crate) fn check_count(
 }
 
 /// The cells of the matrix, in cell order: the cross product (last axis
-/// fastest) minus `exclude`, then `include` in list order (D15). Checks the
-/// cell limit before enumerating anything (I10).
+/// fastest) minus `exclude`, then `include` in list order. Checks the cell
+/// limit before enumerating anything.
 pub(crate) fn plan<V: AxisValue>(
     site: &Site,
     axes: &Axes<V>,
@@ -235,7 +235,7 @@ pub(crate) fn plan<V: AxisValue>(
 
     // An exclude may name a subset of the axes, only axes that exist, and must
     // match a cell of the full cross product: a value outside its axis is a
-    // stale exclude, which is a typo. An empty one would match every cell.
+    // typo or a stale exclude. An empty one would match every cell.
     // Each is resolved to (axis, value index) once, so the product compares
     // indices, not values.
     let mut excludes: Vec<Vec<(usize, usize)>> = Vec::with_capacity(exclude.len());
@@ -398,7 +398,7 @@ pub(crate) fn resolve_default<V: AxisValue>(
 /// The value `heph.core.matrix()` returns. `cells` is always an attribute;
 /// `default` is one only when the call named a default cell. The default's
 /// value is stored at the call, never looked up in `cells`, which BUILD code
-/// can mutate before freezing (D16).
+/// can mutate before the module freezes.
 #[derive(Debug, Trace, ProvidesStaticType, NoSerialize, Allocative)]
 pub(crate) struct MatrixGen<V> {
     cells: V,
@@ -585,8 +585,8 @@ pub(crate) fn matrix<'v>(
         })
         .collect::<starlark::Result<Vec<_>>>()?;
     drop(axes_dict);
-    // The whole count, include too, before a value is copied or compared
-    // (I10).
+    // The whole count, `include` too, is checked before a value is copied or
+    // compared.
     let include_len = args
         .include
         .and_then(ListRef::from_value)
@@ -924,7 +924,7 @@ mod tests {
         }
     }
 
-    /// T1: `cells` is a list in cell order (last axis fastest), each entry a
+    /// `cells` is a list in cell order (last axis fastest), each entry a
     /// struct of `.axes` (in axis declaration order) and `.value`.
     #[test]
     fn matrix_cells_order_and_shape() {
@@ -1096,7 +1096,6 @@ eq(heph.core.matrix(axes = {"t": [(1, "a"), (2, "b")]}, default = {"t": (2, "b")
         );
     }
 
-    /// T2.
     #[test]
     fn matrix_refuses_bad_input() {
         let cases: &[(&str, &str)] = &[
@@ -1222,7 +1221,6 @@ eq(heph.core.matrix(axes = {"t": [(1, "a"), (2, "b")]}, default = {"t": (2, "b")
         );
     }
 
-    /// T3.
     #[test]
     fn matrix_returns_cell_values_verbatim() {
         eval(
@@ -1252,7 +1250,6 @@ heph.core.matrix(axes = {"go": ["1.23"], "race": [False, True]}, cell = _cell)"#
         assert!(err.contains("_cell"), "{err}");
     }
 
-    /// T6.
     #[test]
     fn matrix_default() {
         eval(
@@ -1306,8 +1303,8 @@ eq(getattr(N, "default", "none"), "none")
         );
     }
 
-    /// D16: what `.default` reads is stored at the call, so mutating `cells`
-    /// before the module freezes does not move it.
+    /// What `.default` reads is stored at the call, so mutating `cells` before
+    /// the module freezes does not change it.
     #[test]
     fn matrix_default_survives_mutating_cells() {
         eval(
@@ -1322,7 +1319,6 @@ eq(M.default, "a!")
         .expect("default kept");
     }
 
-    /// T7.
     #[test]
     fn matrix_result_through_load() {
         let defs = r#"M = heph.core.matrix(
@@ -1385,7 +1381,6 @@ target(name = "use", driver = "d", tool = M.default, all = [c.value for c in M.c
         assert!(err.contains("Immutable"), "{err}");
     }
 
-    /// T13.
     #[test]
     fn matrix_duplicate_names() {
         let err = eval_err(
@@ -1434,7 +1429,6 @@ heph.core.matrix(axes = {"v": ["a"]}, cell = lambda v: target(name = "tool", dri
         assert_eq!(result.targets().len(), 1);
     }
 
-    /// T14.
     #[test]
     fn matrix_limits() {
         let err = eval_err(

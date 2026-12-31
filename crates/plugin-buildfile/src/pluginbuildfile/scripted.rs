@@ -1,15 +1,14 @@
-//! The `buildfile.starlark` host: a Starlark plugin's modules parsed (never
-//! evaluated) at instantiate, its exports and their signatures. [`host`]
-//! makes it a host, as a third party would. The files come through
-//! [`PluginFiles`]: a guest's when heph runs it, anything a test makes up
-//! otherwise.
+//! The `buildfile.starlark` host. At instantiate it parses the modules of a
+//! Starlark plugin, without evaluating them, and finds the exports and their
+//! signatures. [`host`] makes it a host in the way a third party would. The
+//! files come through [`PluginFiles`]: the files of a guest when heph runs it,
+//! and made-up files in a test.
 //!
-//! What the `buildfile` plugin has beside that, for itself: it knows its own
-//! functions again among all of an engine's ([`plugins`], [`function_source`]).
-//! So the editor finds a module's file and `heph validate` evaluates all.
+//! The `buildfile` plugin can also recognize its own functions among all the
+//! functions of an engine ([`plugins`], [`function_source`]). The editor uses
+//! this to find a module's file, and `heph validate` to evaluate every plugin.
 //!
-//! The AST parsed here is the one later evaluated (I11), so no file is read
-//! twice.
+//! The AST parsed here is the one evaluated later, so no file is read twice.
 
 use super::run_file::is_exported;
 use anyhow::Context;
@@ -34,8 +33,9 @@ use std::sync::Arc;
 /// The host's name within the `buildfile` plugin: `buildfile.starlark`.
 pub const HOST_LOCAL: &str = "starlark";
 
-/// The plugin surface this host provides. Monotone: a level-N host runs every
-/// plugin of level ≤ N unchanged; a break gets a new host name instead.
+/// The plugin surface this host provides. It only grows: a level-N host runs
+/// every plugin of level ≤ N unchanged. A breaking change gets a new host name
+/// instead.
 pub const API_LEVEL: u64 = 1;
 
 /// A plugin's files, by plugin path (`<asset>[/<relpath>]`, lexically
@@ -43,17 +43,17 @@ pub const API_LEVEL: u64 = 1;
 pub trait PluginFiles {
     fn read(&self, path: &str) -> Result<String, FileError>;
 
-    /// Where the file `path` is on disk, for an editor to open (the LSP's
-    /// go-to-definition) and nothing else: a path on disk is never in a
-    /// message, a module name or a hash (I7). `None` when it has none.
+    /// Where the file `path` is on disk. Only for an editor to open (the LSP's
+    /// go-to-definition): a path on disk is never in a message, a module name
+    /// or a hash. `None` when the file is not on disk.
     fn locate(&self, _path: &str) -> Option<std::path::PathBuf> {
         None
     }
 }
 
 /// Accepts `requires` for `plugin` when it is an API level this host
-/// provides. The message of a level that it does not provide is the tail of
-/// the engine's `plugin "x" 1.4.0 (manifest <src>) …`.
+/// provides. For a level that it does not provide, the error message is the
+/// end of the engine's `plugin "x" 1.4.0 (manifest <src>) …`.
 pub fn check_requires(plugin: &str, requires: &serde_json::Value) -> Result<(), RequiresError> {
     let host = format!("buildfile.{HOST_LOCAL}");
     let Some(level) = requires.as_u64().filter(|l| *l > 0) else {
@@ -104,9 +104,9 @@ pub struct ScriptedPlugin {
     /// Every module the entry reaches, by plugin path.
     pub(crate) modules: BTreeMap<String, PluginModule>,
     pub(crate) exports: Vec<Export>,
-    /// The entry's frozen module, once the plugin's modules have evaluated:
-    /// at the first call of one of its functions, one evaluation at a time; a
-    /// failure is not kept, so the next caller evaluates again.
+    /// The entry's frozen module, once the plugin's modules have evaluated.
+    /// The first call of one of its functions evaluates them, one evaluation at
+    /// a time. A failure is not kept, so the next caller evaluates again.
     evaluated: once_cell::sync::OnceCell<starlark::environment::FrozenModule>,
     /// How many evaluations started, finished or not.
     evaluations: std::sync::atomic::AtomicUsize,
@@ -188,12 +188,12 @@ impl ScriptedPlugin {
             .map(|(_, m)| m)
     }
 
-    /// The file on disk `load(spec)` in module `current` reaches, for the
-    /// editor alone: `//` is the plugin root, `./` and `../` are relative to
-    /// `current`, exactly as at parse ([`resolve_plugin_load`]). A module
-    /// the parse reached answers from its record; one it did not (a load
-    /// being typed) is looked for in the same asset's directory as
-    /// `current`, and must exist.
+    /// The file on disk that `load(spec)` in module `current` reaches, for the
+    /// editor alone. `//` is the plugin root, and `./` and `../` are relative
+    /// to `current`, exactly as at parse ([`resolve_plugin_load`]). For a module
+    /// that the parse reached, the answer is its recorded file. Any other (a
+    /// load that the user is typing) is looked for in the directory of the
+    /// asset that holds `current`, and must exist.
     pub fn load_file(&self, current: &str, spec: &str) -> Option<std::path::PathBuf> {
         let target = resolve_plugin_load(current, spec).ok()?;
         if let Some(file) = self.module_file(&target) {
@@ -237,8 +237,8 @@ impl ScriptedPlugin {
 
 /// A Starlark plugin's exported def, as registered with the engine. BUILD
 /// evaluation recognizes it (through [`PluginFn::as_any`]) and runs the def in
-/// the calling evaluator; another plugin calling it through `FunctionCaller`
-/// gets an error (D12).
+/// the calling evaluator. Another plugin that calls it through
+/// `FunctionCaller` gets an error.
 pub(crate) struct ScriptedFn {
     pub(crate) plugin: Arc<ScriptedPlugin>,
     pub(crate) name: String,
@@ -268,8 +268,8 @@ pub(crate) fn plugin_of(rf: &RegisteredFn) -> Option<&Arc<ScriptedPlugin>> {
 }
 
 /// Where the Starlark export `name` registered as `rf` is defined, as every
-/// message names it: `@node/src/functions.star:12`, never a path on disk;
-/// `None` for a function of any other plugin.
+/// message names it: `@node/src/functions.star:12`, never a path on disk.
+/// `None` for a function that is not from a Starlark plugin.
 pub fn function_source(rf: &RegisteredFn, name: &str) -> Option<String> {
     let p = plugin_of(rf)?;
     let line = p.exports.iter().find(|e| e.name == name)?.line;
@@ -284,9 +284,9 @@ pub fn plugins(registry: &FunctionRegistry) -> impl Iterator<Item = &Arc<Scripte
 }
 
 /// The Starlark plugin module whose file on disk is `file`, with its plugin
-/// path: how the editor tells a plugin module from a workspace file. Module
-/// files are recorded canonical; `file` is canonicalized only when it does
-/// not match as given.
+/// path. The editor uses it to tell a plugin module from a workspace file.
+/// Module files are recorded with canonical paths. `file` is canonicalized only
+/// when it does not match as given.
 pub fn module_at<'r>(
     registry: &'r FunctionRegistry,
     file: &std::path::Path,
@@ -298,12 +298,13 @@ pub fn module_at<'r>(
 
 /// The name a module of plugin `plugin` is parsed under, which every span,
 /// traceback and error names: `@node/src/functions.star`, never a path on
-/// disk (I7).
+/// disk.
 pub(crate) fn module_name(plugin: &str, path: &str) -> String {
     format!("@{plugin}/{path}")
 }
 
-/// The plugin whose module a span's file name names ([`module_name`]).
+/// The plugin that has the module `file`, the file name of a span
+/// ([`module_name`]).
 pub(crate) fn plugin_named<'r>(
     registry: &'r FunctionRegistry,
     file: &str,
@@ -311,9 +312,9 @@ pub(crate) fn plugin_named<'r>(
     plugins(registry).find(|p| p.module_named(file).is_some())
 }
 
-/// Whether a span's file name is a plugin module's ([`module_name`]): a
-/// workspace file is parsed under its absolute path, which never starts
-/// with `@`.
+/// Whether a span's file name is the name of a plugin module
+/// ([`module_name`]). A workspace file is parsed under its absolute path, which
+/// never starts with `@`.
 pub(crate) fn is_module_name(file: &str) -> bool {
     file.starts_with('@') && !std::path::Path::new(file).is_absolute()
 }
@@ -418,9 +419,9 @@ impl Parser<'_> {
         Ok(())
     }
 
-    /// `message` about the load `by`: `@node/src/functions.star:12: <message>`,
-    /// with the place on disk beside it, by type. `message` alone about the
-    /// entry.
+    /// `message` about the load `by`: `@node/src/functions.star:12: <message>`.
+    /// The error also carries the place on disk, as a typed value and not in the
+    /// text. For the entry, which no load reached, `message` alone.
     fn refuse(&self, by: Option<&Reached<'_>>, message: String) -> anyhow::Error {
         let Some(Reached { at, file, .. }) = by else {
             return anyhow::anyhow!(message);
@@ -479,8 +480,9 @@ pub(crate) fn resolve_plugin_load(current: &str, spec: &str) -> anyhow::Result<S
     Ok(joined)
 }
 
-/// The exports of the entry module (D11): every public `def` directly at its
-/// top level. Of two with one name the last, which is the one a run leaves.
+/// The exports of the entry module: every public `def` directly at its top
+/// level. When two have the same name, the last one, because that is the one
+/// that an evaluation leaves.
 fn exports(ast: &AstModule) -> Vec<Export> {
     let mut out = BTreeMap::new();
     for stmt in top_level_stmts(ast.statement()) {
@@ -499,10 +501,11 @@ fn exports(ast: &AstModule) -> Vec<Export> {
     out.into_values().collect()
 }
 
-/// A def's signature from its annotations, the reverse of `param_type_to_ty`:
-/// parameters before `*` are positional, after it named; `*args` is a
-/// variadic of `Any`; `**kwargs` has no counterpart and is left out (the
-/// Starlark call still takes it). What an annotation cannot say, `Any`.
+/// A def's signature from its annotations, the reverse of `param_type_to_ty`.
+/// Parameters before `*` are positional, and those after it are named. `*args`
+/// is a variadic of `Any`. `**kwargs` has no counterpart and is left out, but
+/// the Starlark call still takes it. A type that an annotation cannot express
+/// is `Any`.
 fn signature_of(d: &DefP<AstNoPayload>) -> FnSignature {
     let mut sig = FnSignature {
         positional: Vec::new(),
@@ -573,8 +576,8 @@ fn param_type(e: &AstExpr) -> ParamType {
     }
 }
 
-/// A default written as a literal; `None` (`Null`) for one that is computed,
-/// which the def evaluates itself.
+/// A default written as a literal. `Null` for a computed default, which the def
+/// evaluates itself.
 fn default_value(e: &AstExpr) -> Value {
     match &e.node {
         Expr::Literal(AstLiteral::String(s)) => Value::String(s.node.clone()),

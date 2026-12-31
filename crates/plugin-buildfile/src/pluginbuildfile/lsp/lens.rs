@@ -2,11 +2,11 @@
 //! an open buffer, one lens each, never blocking the loop on a cold listing.
 //!
 //! The rows are the resolver's, run on the buffer's text, so a lens and
-//! `heph inspect file` agree on the same bytes (I8). A request waits at most
-//! [`Lenses`]' `wait` for them; past it, it answers with the last rows this
-//! file had (possibly none), a worker thread finishes the resolution, and the
-//! server sends `workspace/codeLens/refresh` so the client asks again and
-//! gets them from here.
+//! `heph inspect file` agree on the same bytes. A request waits at most
+//! [`Lenses`]' `wait` for them. After that it answers with the last rows this
+//! file had (possibly none), and a worker thread finishes the resolution. The
+//! server then sends `workspace/codeLens/refresh`, so the client asks again
+//! and gets the new rows.
 //!
 //! An answer is reused while the buffer's text is the same and nothing that
 //! changes a listing was saved or created since ([`Lenses::invalidate`]). A
@@ -78,10 +78,10 @@ struct State {
 /// What a batch of file changes can have changed: the targets of every file,
 /// or of the files under the directories a file changed in.
 ///
-/// It follows the engine: a change drops the package of the changed file's
-/// directory ([`LspEngine::invalidate_changed`]), and a file's owners are
-/// the packages of its directory and its ancestors, so the files whose rows
-/// can move are the ones under that directory.
+/// It follows the engine. A change drops the package of the changed file's
+/// directory ([`LspEngine::invalidate_changed`]). A file's owners are the
+/// packages of its directory and of its ancestors, so only the rows of the
+/// files under that directory can change.
 #[derive(Debug, Default)]
 pub(crate) struct Scope {
     all: bool,
@@ -138,8 +138,8 @@ struct Slot {
     owed: bool,
     /// The file was closed while a worker resolved it: the worker drops the
     /// slot once it has nothing left to resolve, unless the file is asked
-    /// about again first. Without it the slot outlives the file, and every
-    /// invalidation resolves a buffer nobody has open.
+    /// about again first. Without this flag the slot outlives the file, and
+    /// every invalidation resolves a buffer nobody has open.
     closed: bool,
 }
 
@@ -191,9 +191,9 @@ impl Lenses {
         }
     }
 
-    /// Resolve with `engine` from now on: the server rebuilt it. Every open
-    /// file's rows resolve again on it, and an answer a worker is computing
-    /// on the old one is stale when it lands.
+    /// Replace the engine, which the server rebuilt. Every open file's rows
+    /// resolve again on the new one, and an answer a worker is computing on
+    /// the old one is stale when it lands.
     pub(crate) fn set_engine(&self, engine: Arc<dyn LspEngine>) {
         {
             // Under the slots lock: a worker reads the engine and its
@@ -351,13 +351,16 @@ fn lock_engine(state: &State) -> MutexGuard<'_, Arc<dyn LspEngine>> {
 }
 
 /// One worker's claim on its file's slot, which is `running` while it lives.
-/// Dropped before it finished (its resolution panicked, or its thread never
-/// started), it releases the slot: not running, and a text it was resolving
-/// answered with no rows, as a failed resolution is. Without it the slot
-/// stayed running forever and the file never got a lens again. It also pays
-/// a refresh a request was owed, as a finished run does: the client asks
-/// again and gets the stored answer, and a newer text left queued resolves
-/// on the next request instead of waiting for an edit nobody is making.
+///
+/// A worker can be dropped before it finished: its resolution panicked, or
+/// its thread never started. The drop then releases the slot, and answers the
+/// text it was resolving with no rows, as a failed resolution does. Without
+/// this the slot stays running forever and the file never gets a lens again.
+///
+/// The drop also sends the refresh a request is owed, as a finished run does.
+/// The client asks again and gets the stored answer. That request also
+/// resolves a newer text left queued, which would otherwise wait for the next
+/// edit.
 struct Worker {
     state: Arc<State>,
     file: String,

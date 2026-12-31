@@ -1,6 +1,7 @@
-//! Evaluating a Starlark plugin's modules: from the ASTs kept at instantiate
-//! (I11), under the plugin's globals ([`plugin_globals`]) and a plugin
-//! top-level [`Extra`], so nothing at the top level reaches the host (I9).
+//! Evaluates the modules of a Starlark plugin from the ASTs kept at
+//! instantiate, so no file is read again. The modules run under the plugin's
+//! globals ([`plugin_globals`]) and a plugin top-level [`Extra`], so nothing at
+//! the top level can reach the host.
 
 use super::ScriptedPlugin;
 use crate::pluginbuildfile::run_file::{Extra, plugin_globals};
@@ -20,15 +21,15 @@ use std::sync::atomic::Ordering;
 pub type CancelCheck = Arc<dyn Fn() -> bool + Send + Sync>;
 
 /// Evaluates every Starlark plugin in `registry` that has not evaluated yet,
-/// as its first call would. Evaluation is lazy (a broken plugin fails at its
-/// first call); `heph validate` forces it here, so a plugin no BUILD file
-/// calls is checked too. One error per plugin that fails, each as a call
-/// raises it ([`PluginEvalFailed::into_error`]). A cancellation stops at the
-/// plugin it reached, which is the last error.
+/// as its first call would. Evaluation is lazy: a broken plugin fails at its
+/// first call. `heph validate` forces it here, so a plugin that no BUILD file
+/// calls is checked too. Returns one error per plugin that fails, each as a
+/// call raises it ([`PluginEvalFailed::into_error`]). A cancellation stops at
+/// the plugin it reached, which is the last error.
 ///
-/// `schemas` are the engine's drivers, as the buildfile provider's globals
-/// are built from them: the module evaluated here is the one every later
-/// call uses.
+/// `schemas` must be the schemas of the engine's drivers, which the globals of
+/// the buildfile provider are built from. Every later call uses the module
+/// evaluated here.
 pub fn evaluate_plugins(
     registry: &FunctionRegistry,
     schemas: &hplugin::driver::DriverSchemas,
@@ -51,12 +52,12 @@ pub fn evaluate_plugins(
 /// Why a plugin's modules did not evaluate.
 #[derive(Debug)]
 pub(crate) enum EvalFailure {
-    /// The evaluation was cancelled before it finished: not the plugin's
-    /// fault, and not reported as a failure of it.
+    /// The evaluation was cancelled before it finished. This is not reported as
+    /// a failure of the plugin.
     Cancelled,
-    /// The plugin's code failed: `at` is the failing statement's
-    /// `@<plugin>/<path>:<line>`, when the error has a span; `file` is the
-    /// module it failed in (`@<plugin>/<path>`), the entry's without a span.
+    /// The plugin's code failed. `at` is the `@<plugin>/<path>:<line>` of the
+    /// failing statement, when the error has a span. `file` is the module it
+    /// failed in (`@<plugin>/<path>`), or the entry when there is no span.
     Failed {
         at: Option<String>,
         file: String,
@@ -75,10 +76,10 @@ impl std::fmt::Display for EvalFailure {
     }
 }
 
-/// A plugin that failed to evaluate, as its caller reports it: the plugin's
-/// fault, never the calling BUILD file's. The root of the error
-/// [`into_error`](Self::into_error) raises, so a reader finds it on the
-/// chain by its type ([`plugin`](Self::plugin), [`module`](Self::module)).
+/// A plugin that failed to evaluate, as its caller reports it. The report blames
+/// the plugin, never the calling BUILD file. This is the root of the error that
+/// [`into_error`](Self::into_error) raises, so a reader finds it on the chain
+/// by its type ([`plugin`](Self::plugin), [`module`](Self::module)).
 #[derive(Debug)]
 pub struct PluginEvalFailed {
     pub(crate) plugin: String,
@@ -127,8 +128,8 @@ impl PluginEvalFailed {
         }
     }
 
-    /// The module the evaluation failed in (`@<plugin>/<path>`); `None` for
-    /// a cancelled evaluation, which is no failure of the plugin's.
+    /// The module the evaluation failed in (`@<plugin>/<path>`). `None` for a
+    /// cancelled evaluation, which is not a failure of the plugin.
     pub fn module(&self) -> Option<&str> {
         match &self.failure {
             EvalFailure::Cancelled => None,
@@ -153,12 +154,11 @@ impl PluginEvalFailed {
     /// The error a BUILD file's call reports.
     ///
     /// A cancellation is a [`CancelledError`](hplugin::error::CancelledError),
-    /// so the engine reads it as one. A failure is the plugin module's: it
-    /// carries the spec's message as its [`Diagnostic`] and names the module
-    /// as the file that did not evaluate ([`FileEvalFailed`]), so the calling
-    /// BUILD file is not blamed, and the engine's culprit registry records
-    /// one failure for it however many packages call the plugin in a run
-    /// (the "one deduplicated diagnostic per run").
+    /// so the engine reads it as one. A failure carries its message as a
+    /// [`Diagnostic`] and names the module as the file that did not evaluate
+    /// ([`FileEvalFailed`]), so the calling BUILD file is not blamed. The
+    /// engine's culprit registry then records one failure for the module per
+    /// run, however many packages call the plugin.
     ///
     /// [`Diagnostic`]: hplugin::diagnostic::Diagnostic
     /// [`FileEvalFailed`]: hplugin::error::FileEvalFailed
@@ -182,11 +182,11 @@ impl PluginEvalFailed {
 }
 
 impl ScriptedPlugin {
-    /// The entry's frozen module: evaluated on the first call, under
+    /// The entry's frozen module, evaluated on the first call under
     /// [`plugin_globals`] built from `registry` and `kwargs`. One evaluation
-    /// at a time; a failure is not kept, so the next caller evaluates again.
-    /// The evaluation waits on no package (I18): its top level declares
-    /// nothing and calls no other Starlark plugin.
+    /// runs at a time. A failure is not kept, so the next caller evaluates again.
+    /// The evaluation never waits for a package, so it cannot deadlock with
+    /// one: its top level declares nothing and calls no other Starlark plugin.
     pub(crate) fn evaluated(
         &self,
         registry: &FunctionRegistry,
@@ -255,8 +255,8 @@ struct Run<'a> {
     plugin: &'a ScriptedPlugin,
     globals: &'a Globals,
     cancel: &'a CancelCheck,
-    /// Each module evaluated so far, by plugin path: a module two others load
-    /// is evaluated once.
+    /// Each module evaluated so far, by plugin path, so that a module which two
+    /// others load is evaluated once.
     done: RefCell<HashMap<String, FrozenModule>>,
 }
 
@@ -293,9 +293,9 @@ impl Run<'_> {
     }
 }
 
-/// The loader of module `path`: a `load()` resolves as it did at parse
+/// The loader of module `path`. A `load()` resolves as it did at parse
 /// ([`super::resolve_plugin_load`], from the two strings alone), to a module
-/// parsed then.
+/// that was parsed then.
 struct ModuleLoader<'a> {
     run: &'a Run<'a>,
     path: &'a str,
