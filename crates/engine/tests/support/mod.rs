@@ -7,7 +7,7 @@ use hproc::process_supervisor;
 use std::io::{Read as _, Write as _};
 use std::os::fd::IntoRawFd as _;
 use std::os::unix::net::UnixStream;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
 /// A supervisor that accepts everything and does nothing, so only the engine can
@@ -63,10 +63,10 @@ pub struct Plugin {
 }
 
 impl Plugin {
-    pub fn new(library: &str) -> Self {
+    pub fn new(library: &'static str) -> Self {
         process_supervisor::init_with_sink(Box::new(Taking));
         let dir = hcore::fsutil::tempdir().expect("tempdir");
-        let built = built(library);
+        let built = hplugin_runtime::built::example("engine", library).expect("the library");
         let file = built.file_name().expect("its name");
         std::fs::copy(&built, dir.path().join(file)).expect("copy the library");
         let library = file.to_string_lossy().into_owned();
@@ -133,21 +133,4 @@ impl Plugin {
             remote_cache_writes: false,
         })
     }
-}
-
-/// The library that cargo built from the example, in
-/// `target/<profile>/examples/`. How many directories above this test binary
-/// that is depends on cargo's version.
-fn built(library: &str) -> PathBuf {
-    let name = format!(
-        "examples/{}{library}{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    );
-    std::env::current_exe()
-        .expect("this test's path")
-        .ancestors()
-        .map(|dir| dir.join(&name))
-        .find(|library| library.exists())
-        .expect("run `cargo build -p engine --examples` first, with this test's features")
 }

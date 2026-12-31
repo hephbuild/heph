@@ -134,6 +134,8 @@ hplugin-buildfile = { package = "plugin-buildfile", path = "../plugin-buildfile"
 protogen = { path = "../../tools/protogen" }
 buffa = { workspace = true }
 buffa-descriptor = { version = "=0.9.2", features = ["reflect"] }
+# `built::example`, which finds the libraries of `tests/fixture/`.
+hplugin-runtime = { package = "plugin-runtime", path = "../plugin-runtime", features = ["test-support"] }
 # What the libraries of `tests/fixture/` are written with.
 plugin-sdk = { path = "../plugin-sdk" }
 # Tells the plugin of `tests/protocol_library/` what to say of itself.
