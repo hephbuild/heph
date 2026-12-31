@@ -36,8 +36,8 @@ func TestFormatOnlyImportsCheck(t *testing.T) {
 	}
 }
 
-// What the startup check costs every heph-govet process (about 4µs on an M4
-// Pro, 106 allocations).
+// What the startup check costs every heph-govet process: about 4µs on an Apple
+// `M4` Pro, and 106 allocations.
 func BenchmarkCheckFormatOnlyImports(b *testing.B) {
 	for b.Loop() {
 		if err := checkFormatOnlyImports(); err != nil {

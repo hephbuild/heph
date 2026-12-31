@@ -229,11 +229,11 @@ func runUnit(t *testing.T, dir, importPath, src string, imports []string, files,
 	return stdout.String()
 }
 
-// The heph go_lint driver stages a vetx (facts) file only for packages heph lints
-// itself — never the standard library. x/tools ≥ v0.50 reads an import's *types*
-// from its vetx file, not its archive, so a package importing net/http failed with
-// `could not import net/http (no package vetx file for "net/http")`. heph-govet
-// must stand in a vetx file for every import that has only an archive.
+// The heph go_lint driver can stage an import with an archive and no vetx (facts)
+// file. x/tools ≥ v0.50 reads an import's *types* from its vetx file, not from its
+// archive. So heph-govet must write a vetx file for every import that has only an
+// archive. Without it, a package importing net/http fails with
+// `could not import net/http (no package vetx file for "net/http")`.
 //
 // Two units, like a real dependent: `a` (imports fmt) has its facts produced
 // here, and `b` imports both `a` (with facts) and net/http (archive only).

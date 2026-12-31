@@ -1,6 +1,6 @@
 package main
 
-// Config loading (spec A8, A10, A19, D14) and linter selection (T4, T5).
+// Config loading and linter selection.
 
 import (
 	"errors"
@@ -27,7 +27,7 @@ func loadYAML(t *testing.T, body string) (*lintConfig, error) {
 	return loadLintConfig(path, unitGoVersion, newRecLog("test"))
 }
 
-// A19: every `run:`/`issues:` key of golangci-lint's Config is classified,
+// Every `run:`/`issues:` key of golangci-lint's Config is classified,
 // so a golangci-lint bump that adds one fails until it is.
 func TestEveryRunAndIssuesKeyIsClassified(t *testing.T) {
 	fields := runIssuesFieldKeys()
@@ -56,8 +56,8 @@ func TestEveryRunAndIssuesKeyIsClassified(t *testing.T) {
 	}
 }
 
-// D14/A19: each refused key is an exit-2 refusal naming the key and its
-// config line, saying why and the way forward.
+// Each refused key exits 2, with a message that names the key and its config
+// line, and says why it is refused and what to do instead.
 func TestRefusedKeysNameTheKeyAndLine(t *testing.T) {
 	for _, c := range []struct {
 		key, yaml string
@@ -93,7 +93,7 @@ func TestRefusedKeysNameTheKeyAndLine(t *testing.T) {
 	}
 }
 
-// A8: `gomod` is read as `cfg`, without running `go env GOMOD`.
+// `gomod` is read as `cfg`, without running `go env GOMOD`.
 func TestRelativePathModeGomodIsCfg(t *testing.T) {
 	t.Setenv("PATH", "") // `go env` cannot run
 	lc, err := loadYAML(t, "version: \"2\"\nrun:\n  relative-path-mode: gomod\n")
@@ -105,10 +105,10 @@ func TestRelativePathModeGomodIsCfg(t *testing.T) {
 	}
 }
 
-// A10: a config with no `version:` (golangci-lint v1's) is refused through the
-// binary, as golangci-lint v2 refuses it: exit 2, no report, and golangci-lint
-// v2's own message, which names the version it found and links the migration
-// guide. heph-govet does not print `golangci-lint migrate` (docs/GO_LINT.md).
+// The binary refuses a config with no `version:` (golangci-lint v1's), as
+// golangci-lint v2 does: exit 2, no report, and golangci-lint v2's own message.
+// The message names the version it found and links the migration guide.
+// heph-govet does not print `golangci-lint migrate` (docs/GO_LINT.md).
 func TestConfigWithoutVersionIsRefused(t *testing.T) {
 	r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p",
 		files:  map[string]string{"p.go": "package p\n"},
@@ -127,7 +127,7 @@ func TestConfigWithoutVersionIsRefused(t *testing.T) {
 	}
 }
 
-// planLinters is the set of linters a plan runs.
+// linterNames is the set of linters a plan runs.
 func (p *plan) linterNames() []string {
 	var out []string
 	for _, g := range p.groups {
@@ -151,12 +151,12 @@ func inProcessUnit(t *testing.T) *unitchecker.Config {
 		GoVersion: unitGoVersion, ModulePath: "example.com/p"}
 }
 
-// T4 (spec I2, I4): the linters heph-govet runs for each `default:`, with
+// The linters heph-govet runs for each `default:`, with
 // `enable`/`disable` on top, are golangci-lint's GetEnabledLintersMap.
 func TestDefaultGroupsAreGolangcis(t *testing.T) {
 	unit := inProcessUnit(t)
 	defer func(v bool) { contextcheckAllowed = v }(contextcheckAllowed)
-	contextcheckAllowed = true // the selection is under test, not D8
+	contextcheckAllowed = true // the selection is under test, not the refusal of contextcheck
 	for _, group := range []string{"standard", "all", "fast", "none"} {
 		for _, extra := range []string{"", "  enable: [gosec, forbidigo]\n", "  disable: [errcheck, govet]\n"} {
 			if group == "none" && strings.Contains(extra, "disable") {
@@ -164,8 +164,8 @@ func TestDefaultGroupsAreGolangcis(t *testing.T) {
 			}
 			name := group + "/" + strings.TrimSpace(strings.SplitN(extra, ":", 2)[0])
 			// gocritic registers its checkers globally in its setter, which
-			// panics the second time in one process (T2 runs it already), so
-			// `all` is compared with gocritic disabled.
+			// panics the second time in one process. TestEveryLinterIsReachable
+			// runs it already, so `all` is compared with gocritic disabled.
 			if group == "all" {
 				if extra == "" {
 					extra = "  disable: [gocritic]\n"
@@ -212,7 +212,7 @@ func TestDefaultGroupsAreGolangcis(t *testing.T) {
 				if group == "standard" && extra == "" {
 					for _, l := range []string{"errcheck", "govet", "ineffassign", "staticcheck", "unused"} {
 						if !slices.Contains(want, l) {
-							t.Errorf("standard lacks %s (spec A10)", l)
+							t.Errorf("standard lacks %s", l)
 						}
 					}
 				}
@@ -221,7 +221,7 @@ func TestDefaultGroupsAreGolangcis(t *testing.T) {
 	}
 }
 
-// T5 (spec I4): a linter heph-govet will not run is an exit-2 error naming it.
+// A linter heph-govet will not run is an exit-2 error naming it.
 func TestUnrunnableLinterIsAnError(t *testing.T) {
 	src := map[string]string{"p.go": "package p\n"}
 	for _, c := range []struct {
@@ -255,9 +255,10 @@ func TestUnrunnableLinterIsAnError(t *testing.T) {
 	}
 }
 
-// A8: with no config, heph-govet reads none: a `.golangci.yml` in the cwd or
-// in $HOME is never searched for, nor staticcheck's own `staticcheck.conf`
-// beside the package (staticcheck's settings are golangci-lint's).
+// When heph-govet is given no config, it reads none. It never searches for a
+// `.golangci.yml` in the cwd or in $HOME, nor for staticcheck's own
+// `staticcheck.conf` beside the package (staticcheck's settings are
+// golangci-lint's).
 func TestPlantedConfigIsUnread(t *testing.T) {
 	// Each planted file is a config golangci-lint refuses (v1): read, it
 	// would fail the run.
@@ -296,8 +297,8 @@ func TestPlantedConfigIsUnread(t *testing.T) {
 	}
 }
 
-// A10: a repository with no config runs `standard`, errcheck, ineffassign
-// and unused included.
+// A repository with no config runs the `standard` linters, errcheck,
+// ineffassign and unused included.
 func TestNoConfigRunsStandard(t *testing.T) {
 	r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p", files: map[string]string{
 		"p.go": "package p\n\nimport \"os\"\n\nfunc F() {\n\tx := 1\n\tx = 2\n\t_ = x\n\tos.Remove(\"f\")\n}\n\nfunc unusedHelper() {}\n",

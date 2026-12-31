@@ -13,11 +13,13 @@ package main
 // in place, the entries of every map in a fixed order: sorted by their encoded
 // bytes. Nothing else changes: the type definitions, the type ids and every
 // length are kept, so the result is a gob stream any decoder reads as the
-// same value. Every map value's encoding is self-contained only when no
-// interface is reachable from its key or element type (an interface carries
-// its concrete type's definition inline, the first time that type is sent);
-// canonicalGob refuses a stream with one, and TestFactTypesHaveCanonicalGob
-// fails on a fact type that could produce one.
+// same value.
+//
+// A map entry can move only when its encoding is self-contained, so no interface
+// may be reachable from the map's key or element type: an interface carries its
+// concrete type's definition inline, the first time that type is sent.
+// canonicalGob refuses a stream with such a map, and
+// TestFactTypesHaveCanonicalGob fails on a fact type that could produce one.
 //
 // The format is encoding/gob's (its doc.go), read the way decoder.go and
 // decode.go read it.

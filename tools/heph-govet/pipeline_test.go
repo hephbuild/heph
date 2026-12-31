@@ -1,8 +1,7 @@
 package main
 
-// End-to-end rows of the spec's Round 2 amendments that run heph-govet as a
-// process: what it reads (T6, A8, A13), what it writes (T7, A1, A2/A16, D13)
-// and when it fails (A1, A4).
+// Tests that run heph-govet as a process: what it reads from its environment,
+// and what it writes to stdout.
 
 import (
 	"go/build"
@@ -15,8 +14,8 @@ import (
 	"testing"
 )
 
-// allConfig is `default: all` minus contextcheck, which is refused (D24). The
-// D15 toolchain linters run on the Go the harness stages.
+// allConfig is `default: all` without contextcheck, which heph-govet refuses.
+// The linters that need a Go toolchain run on the Go the harness stages.
 const allConfig = "version: \"2\"\nlinters:\n  default: all\n  disable:\n    - contextcheck\n"
 
 // glDebugAll turns on every golangci-lint debug trace (GL_DEBUG, read when the
@@ -31,10 +30,9 @@ const glDebugAll = "bin_salt,gomod_salt,config_reader,enabled_linters,exec,goenv
 // cleanSrc is a package no linter reports on under allConfig.
 const cleanSrc = "// Package p is a fixture.\npackage p\n"
 
-// T7 (spec I7) and A6's "every linter runs on a clean package": under
-// `default: all` with every debug trace on, stdout is exactly one report.
-// Exit 0 means every enabled linter's analyzers ran: the emission analyzer
-// requires them all.
+// Under `default: all` with every debug trace on, stdout is exactly one report.
+// Exit 0 means that every enabled linter's analyzers ran on a clean package:
+// the emission analyzer requires them all.
 func TestStdoutIsOnlyTheReport(t *testing.T) {
 	env := append(os.Environ(), "GL_DEBUG="+glDebugAll)
 	r := lintUnit(t, unit{
@@ -99,9 +97,9 @@ func restoreEnvAfter(t *testing.T) {
 	})
 }
 
-// A13: resetEnv starts heph-govet from an empty environment. What survives is
-// its allowlist (keptEnv) and what it sets itself: no variable a runner sets,
-// golangci-lint's knobs and ones no list ever named alike, reaches a linter.
+// resetEnv starts heph-govet from an empty environment. What is left is its
+// allowlist (keptEnv) and what it sets itself. No variable that a runner sets
+// reaches a linter, neither golangci-lint's own nor one that no list names.
 func TestResetEnvKeepsOnlyItsAllowlist(t *testing.T) {
 	restoreEnvAfter(t)
 	os.Clearenv()
@@ -128,8 +126,8 @@ func TestResetEnvKeepsOnlyItsAllowlist(t *testing.T) {
 	}
 }
 
-// A13: a variable a linter reads, which no list of heph-govet's names, does not
-// reach it. clickhouselint's chbatchclose reads CH_GO_LINTER_DEBUG when
+// A variable that a linter reads, and that no list of heph-govet's names, does
+// not reach the linter. clickhouselint's chbatchclose reads CH_GO_LINTER_DEBUG when
 // golangci-lint builds it, and then also reports every Batch that is closed
 // (a "[valid]" finding).
 func TestAnUnlistedLinterVariableNeverReachesIt(t *testing.T) {
@@ -175,16 +173,18 @@ func failingTool(t *testing.T, path, marker string) {
 	}
 }
 
-// T6 (spec I5, D4), with A13's runner case and A8's planted tools:
-// heph-govet's findings are the same with the host's environment, with an
-// empty one, and with a runner's that sets golangci-lint's knobs, another
-// GOOS/GOARCH/CGO_ENABLED, and puts on PATH a `go`, `git` and `sh` (and under
-// GOROOT a `go`) that record being run.
+// heph-govet's findings are the same with the host's environment, with an empty
+// one, and with a runner's. The runner's sets golangci-lint's own variables and
+// another GOOS/GOARCH/CGO_ENABLED. It also puts on PATH a `go`, `git` and `sh`
+// (and under GOROOT a `go`) that record being run.
 //
-// Two linters that read the Go toolchain are left out, as D15 stages it for
-// them: revive's importer finds std imports under $GOROOT/src (their export
-// data comes from the cfg, D57; a non-std one is exemption E7, spec A20), and gocritic type-checks its embedded ruleguard rules against
-// `fmt` from $GOROOT/src.
+// Two linters are left out, because they read the Go toolchain, which heph
+// stages for them:
+//   - revive's importer finds std imports under $GOROOT/src (their export data
+//     comes from the cfg). It cannot resolve a non-std import, and golangci-lint
+//     cannot either, unless the host has a legacy $GOPATH/src.
+//   - gocritic type-checks its embedded ruleguard rules against `fmt` from
+//     $GOROOT/src.
 func TestNoSubprocessNoEnv(t *testing.T) {
 	root := t.TempDir()
 	tools := t.TempDir()
@@ -242,13 +242,15 @@ func TestNoSubprocessNoEnv(t *testing.T) {
 }
 
 // gosec's version-gated rules read the unit's declared Go version, `run.go`
-// (golangci-lint's loader sets GOSECGOVERSION to it): never heph-govet's own
-// Go, which gosec falls back to when it cannot run `go list -m`, nor a
-// GOSECGOVERSION a runner sets. G601, implicit memory aliasing in a range
-// loop, applies below Go 1.22 only. A cfg with no GoVersion gets
-// golangci-lint's default, go1.22, and not go.mod's `go 1.21` through `go env`.
-// Each case runs with and without the staged toolchain (D15), which a config
-// naming a toolchain linter gets, and which would let `go env` read go.mod.
+// (golangci-lint's loader sets GOSECGOVERSION to it). They never read a
+// GOSECGOVERSION that a runner sets, nor heph-govet's own Go, which gosec falls
+// back to when it cannot run `go list -m`. `G601`, implicit memory aliasing in
+// a range loop, applies below Go 1.22 only.
+//
+// A cfg with no GoVersion gets golangci-lint's default, go1.22, and not
+// go.mod's `go 1.21` through `go env`. Each case runs with and without the
+// staged toolchain, which a config naming a toolchain linter gets, and which
+// would let `go env` read go.mod.
 func TestGosecReadsTheDeclaredGoVersion(t *testing.T) {
 	src := "package p\n\nfunc F(xs []int) []*int {\n\tvar out []*int\n\tfor _, x := range xs {\n" +
 		"\t\tout = append(out, &x)\n\t}\n\treturn out\n}\n"

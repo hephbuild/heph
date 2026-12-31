@@ -1,8 +1,8 @@
 package main
 
-// Spec A1/A4 rows for the emission path, in process: the order and shape of
-// the issues built from the collected diagnostics, the collectors under
-// concurrency, and the logs that fail a run.
+// The emission path, in process: the order and shape of the issues built from
+// the collected diagnostics, the collectors under concurrency, and the logs
+// that fail a run.
 
 import (
 	"errors"
@@ -60,11 +60,11 @@ func reportsAll(name string, diags ...analysis.Diagnostic) *analysis.Analyzer {
 	}}
 }
 
-// A1: per group, the issue reporters' issues come first, then the roots'
-// diagnostics in depth-first post-order over Requires; a diagnostic is
-// prefixed with its analyzer's name unless that is the linter's; Related
+// In each group, the issue reporters' issues come first, then the roots'
+// diagnostics in depth-first post-order over Requires. A diagnostic is
+// prefixed with its analyzer's name, unless that is the linter's. Related
 // information becomes issues of its own, at the diagnostic's position when
-// it points into another file; duplicates of (position, analyzer, message)
+// it points into another file. Duplicates of (position, analyzer, message)
 // are dropped.
 func TestIssueOrderPrefixRelatedDedupe(t *testing.T) {
 	fset, pf, qf := emitFixture(t)
@@ -123,7 +123,7 @@ func TestIssueOrderPrefixRelatedDedupe(t *testing.T) {
 	}
 }
 
-// A1: the collectors take diagnostics from analyzers running at once, and
+// The collectors take diagnostics from analyzers running at once, and
 // from several goroutines of one analyzer, and lose none. CI runs this under
 // `go test -race`.
 func TestCollectorsUnderConcurrency(t *testing.T) {
@@ -163,9 +163,9 @@ func TestCollectorsUnderConcurrency(t *testing.T) {
 	}
 }
 
-// A4: a log recorded while the analyzers run fails the emission analyzer, so
-// no report is written: an error from any linter, a warning from a
-// silent-fallback one. Another linter's warning does not fail it.
+// An error that any linter logs while the analyzers run fails the emission
+// analyzer, so no report is written. A warning does so only when it comes from
+// a silent-fallback linter.
 func TestRunLogFailsTheRun(t *testing.T) {
 	for _, c := range []struct {
 		name, linter string
@@ -197,7 +197,7 @@ func TestRunLogFailsTheRun(t *testing.T) {
 	}
 }
 
-// A4: preRun validates each linter's analyzers as golangci-lint does
+// preRun validates each linter's analyzers as golangci-lint does
 // (linter.go:184): an invalid set fails setup, before anything runs.
 func TestPreRunValidates(t *testing.T) {
 	a := &analysis.Analyzer{Name: "a", Doc: "a", Run: func(*analysis.Pass) (any, error) { return nil, nil }}

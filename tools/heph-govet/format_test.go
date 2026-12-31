@@ -141,7 +141,7 @@ func TestFormatSkipBadPathRegexFails(t *testing.T) {
 	}
 }
 
-// A v1 config is golangci-lint's loader's refusal, in format mode too.
+// golangci-lint's loader refuses a v1 config in format mode too.
 func TestFormatConfigWithoutVersionIsRefused(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, ".golangci.yml")
@@ -223,7 +223,7 @@ func TestFormatGofmtRewriteRules(t *testing.T) {
 }
 
 func TestFormatGofumpt(t *testing.T) {
-	// gofumpt removes the blank line at the start of a block — a rule beyond gofmt.
+	// gofumpt removes the blank line at the start of a block. gofmt keeps it.
 	src := "package p\n\nfunc f() {\n\n\tx := 1\n\t_ = x\n}\n"
 	if out := formatWith(t, enable("", "gofmt"), "", src); !strings.Contains(out, "{\n\n") {
 		t.Fatal("precondition: gofmt keeps the leading blank line")

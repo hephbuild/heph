@@ -1,13 +1,13 @@
 package main
 
-// T1's corpus: fixture modules crossed with configs. Left out on purpose:
-// the `_lint-facts` cases (layer 2) and contextcheck under `default: all`
-// (D24, its own case). The D15 toolchain linters run on the staged Go
-// (runHeph passes it as the heph provider does).
+// The corpus of the parity test: fixture modules crossed with configs.
+// contextcheck is left out of `default: all` on purpose and has its own cases.
+// The linters that need a Go toolchain run on the staged Go (runHeph passes it
+// as the heph provider does).
 
-// corpusModule is a module with a finding for every linter T1's configs name,
-// in plain, test and xtest files, behind //nolint, in a generated file, and
-// across packages (facts).
+// corpusModule is a module with a finding for every linter that the configs of
+// parityCases name, in plain, test and xtest files, behind //nolint, in a
+// generated file, and across packages (facts).
 var corpusModule = map[string]string{
 	"p/p.go": `// Package p is a fixture.
 package p
@@ -164,8 +164,8 @@ func B() int {
 `,
 }
 
-// layer1Disabled is what `default: all` cannot run: contextcheck, refused
-// (D24) and compared in its own case.
+// layer1Disabled disables what `default: all` cannot run: heph-govet refuses
+// contextcheck, which has its own cases.
 const layer1Disabled = "  disable:\n    - contextcheck\n"
 
 // goModModule has a go.mod finding (gomoddirectives' local replace) and three
@@ -180,7 +180,7 @@ var goModModule = map[string]string{
 
 // ruleguardModule has a gocritic ruleguard rule file whose DSL import
 // golangci-lint resolves from the module (go.mod requires it) and heph-govet
-// from its embedded copy (D36).
+// from its embedded copy.
 var ruleguardModule = map[string]string{
 	"go.mod": "module " + parityModulePath + "\n\ngo 1.24\n\nrequire github.com/quasilyte/go-ruleguard/dsl v0.3.23\n",
 	"go.sum": "github.com/quasilyte/go-ruleguard/dsl v0.3.23 h1:lxjt5B6ZCiBeeNO8/oQsegE6fLeCzuMRoVWSkXC4uvY=\n" +
@@ -189,8 +189,8 @@ var ruleguardModule = map[string]string{
 	"p/p.go":         "// Package p prints.\npackage p\n\nimport \"fmt\"\n\n// F prints twice.\nfunc F() {\n\tfmt.Println(1)\n\tfmt.Println(2)\n}\n",
 }
 
-// contextModule exercises contextcheck (D8, O18) within a package and across
-// packages: c calls d's functions, which do and do not take a context.
+// contextModule exercises contextcheck within a package and across packages:
+// c calls d's functions, which do and do not take a context.
 var contextModule = map[string]string{
 	"d/d.go": `// Package d is called from c.
 package d
@@ -348,7 +348,7 @@ func One(s string) int {
 }
 
 // unlintedFactsModule's findings all need the facts of a package heph does not
-// lint (D12): io/ioutil's deprecation (SA1019), a printf wrapper two hops deep
+// lint: io/ioutil's deprecation (SA1019), a printf wrapper two hops deep
 // in a replaced module nobody lints (outer.Logf -> inner.Logf -> fmt.Printf),
 // and that module's enum (exhaustive). inner also imports `unsafe`, which has
 // no archive and no facts-only run.
@@ -449,17 +449,15 @@ func Me() (*user.User, error) { return user.Current() }
 `,
 }
 
-// toolchainModule's `toolchain` line is golangci-lint's `run.go` (1.22.5), its
-// `go` directive the type checker's (1.21): revive skips range-val-address
-// from Go 1.22, so the finding is absent only if run.go is the toolchain's.
 // goimportsNameModule imports a package whose name ("other") is not the one
-// goimports guesses from its path ("weird"), so goimports cannot match the
-// reference other.X to the import without asking for the package's name,
-// which golangci-lint's goimports does through the go command: it names the
-// import, a finding on u/u.go. heph-govet's goimports is format-only (E6) and
-// has no finding there; one would mean it ran the import fixer (and, with no
-// go on PATH, the lint fails instead). v/v.go is unformatted, so the case has
-// a finding from both tools.
+// goimports guesses from its path ("weird"). To match the reference other.X to
+// the import, goimports has to ask for the package's name. golangci-lint's
+// goimports asks the go command and then names the import, a finding on u/u.go.
+//
+// heph-govet's goimports only formats: it never adds, removes or names an
+// import, so it has no finding there. A finding would mean that it ran the
+// import fixer (with no go on PATH, the lint fails instead). v/v.go is
+// unformatted, so the case has a finding from both tools.
 var goimportsNameModule = map[string]string{
 	"go.mod": "module " + parityModulePath + "\n\ngo 1.24\n",
 	"weird/weird.go": `// Package other lives in a directory named weird.
@@ -488,6 +486,10 @@ func G() {   }
 `,
 }
 
+// toolchainModule's `toolchain` line is golangci-lint's `run.go` (1.22.5), and
+// its `go` directive is the type checker's version (1.21). revive skips
+// range-val-address from Go 1.22, so the finding is absent only if run.go is
+// the toolchain's.
 var toolchainModule = map[string]string{
 	"go.mod": "module " + parityModulePath + "\n\ngo 1.21\n\ntoolchain go1.22.5\n",
 	"v/v.go": `// Package v takes the address of a range value.
@@ -628,25 +630,25 @@ linters:
 			config: cfgBody("version: \"2\"\nrun:\n  tests: false\nlinters:\n  enable: [unused]\n")},
 		{name: "contextcheck", module: contextModule, minFindings: 1, contextcheck: true,
 			config: cfgBody("version: \"2\"\nlinters:\n  default: none\n  enable: [contextcheck]\n")},
-		// O18 (D8), for the user: contextcheck runs only on packages whose
-		// "root" (first three path elements) is a loaded package's. golangci-lint
-		// loads only the main module, so it never analyzes example.com/lib/x and
-		// has no fact for NoCtx. heph lints lib (a linted module) with its own
-		// package as `Packages`, so the fact exists and r gets a finding.
+		// contextcheck runs only on packages whose "root" (first three path
+		// elements) is a loaded package's. golangci-lint loads only the main
+		// module, so it never analyzes example.com/lib/x and has no fact for
+		// NoCtx. heph lints lib (a linted module) with its own package as
+		// `Packages`, so the fact exists and r gets a finding.
 		{name: "replaced module", module: replaceModule, minFindings: 1, contextcheck: true,
 			factsModules: []string{"example.com/lib"},
 			exempt: []exemption{{only: "heph", linter: "contextcheck", file: "r/r.go", text: "`NoCtx`",
-				reason: "O18: facts from another linted module's root, pending the user"}},
+				reason: "heph has facts from another linted module, which golangci-lint never analyzes"}},
 			config: cfgBody("version: \"2\"\nlinters:\n  default: none\n  enable: [govet, contextcheck]\n")},
-		// D12: facts from packages heph does not lint (the standard library, a
+		// Facts from packages heph does not lint (the standard library, a
 		// replaced module) reach the linted ones, as golangci-lint's fact
 		// actions for every import do.
 		{name: "facts from unlinted dependencies", module: unlintedFactsModule, minFindings: 3,
 			config: cfgBody("version: \"2\"\nlinters:\n  default: standard\n  enable: [exhaustive]\n")},
 		{name: "facts from cgo std packages", module: cgoStdModule, minFindings: 1, cgo: true,
 			config: cfgBody("version: \"2\"\nlinters:\n  default: standard\n")},
-		// goimports has its own cases below, unstaged as a heph lint run is
-		// when no trigger linter asks for Go (D15).
+		// goimports has its own cases below. They run without a staged Go, as a
+		// heph lint run does when no enabled linter needs one.
 		{name: "formatters", module: corpusModule, minFindings: 2,
 			config: cfgBody(`version: "2"
 linters:
@@ -666,7 +668,7 @@ formatters:
 `)},
 		{name: "goimports linter package name", module: goimportsNameModule, minFindings: 1, unstaged: true,
 			exempt: []exemption{{only: "golangci", linter: "goimports", file: "u/u.go",
-				reason: "E6/D19: goimports is format-only in heph-govet, so it never names an import (other \"example.com/m/weird\")"}},
+				reason: "goimports is format-only in heph-govet, so it never names an import (other \"example.com/m/weird\")"}},
 			config: cfgBody(`version: "2"
 linters:
   default: none

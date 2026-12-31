@@ -1,7 +1,7 @@
 package main
 
-// Spec D17 row: `heph-govet -explain` names what enabled each linter, with
-// config:line, and the exclusions in effect.
+// `heph-govet -explain` names what enabled each linter, with config:line, and
+// the exclusions in effect.
 
 import (
 	"bytes"
@@ -94,10 +94,10 @@ func TestExplainNamesTheConfigLine(t *testing.T) {
 // knobs are set (usetesting, exptostd, gofumpt).
 //
 // Nothing -explain prints reads GOOS, GOARCH, CGO_ENABLED or a golangci
-// knob today, so the driver passes none of them. What the test holds is
-// run.go: golangci-lint would read it from go.mod through `go env`, and the
-// hostile `go` answers 1.18. Two things keep that out, and the test fails
-// with both removed: the `run.go` heph-govet sets before the loader runs
+// knob, so the driver passes none of them. What the test holds is run.go:
+// golangci-lint would read it from go.mod through `go env`, and the hostile
+// `go` answers 1.18. Two things keep that out, and the test fails with both
+// removed: the `run.go` heph-govet sets before the loader runs
 // (loadGolangciConfig), and resetEnv's empty PATH.
 func TestExplainIgnoresTheEnvironment(t *testing.T) {
 	root := t.TempDir()

@@ -13,11 +13,11 @@ import (
 	"github.com/securego/gosec/v2"
 )
 
-// D59: gosec resolves a call's package name through a map from import path
-// to name, taking the first path it ranges over that has the name. A file
-// importing "net" and golang.org/x/net/ipv4 gave both the name `net` (ipv4
-// ends in a "version"), so `net.Listen` resolved to either at random. With
-// the hook each path has its own name, and the name resolves to one path.
+// gosec resolves a call's package name through a map from import path to name,
+// taking the first path it ranges over that has the name. Without heph-govet's
+// version pattern, "net" and golang.org/x/net/ipv4 both get the name `net` (ipv4
+// ends in a "version"), so `net.Listen` resolves to either at random. With it,
+// each path has its own name, and the name resolves to one path.
 func TestGosecResolvesAnImportNameToOnePath(t *testing.T) {
 	ctx := &gosec.Context{Imports: gosec.NewImportTracker()}
 	ctx.Imports.TrackFile(&ast.File{Imports: []*ast.ImportSpec{
@@ -37,23 +37,23 @@ func TestGosecResolvesAnImportNameToOnePath(t *testing.T) {
 	}
 }
 
-// D59: the startup check refuses a build whose hook did not take, which a
-// renamed pattern would cause without a compile error.
+// The startup check refuses a build where gosec does not use heph-govet's
+// pattern. A gosec that renames its pattern causes that without a compile error.
 func TestGosecImportNamesCheckCatchesALostHook(t *testing.T) {
 	if err := checkGosecImportNames(); err != nil {
 		t.Fatalf("with the hook: %v", err)
 	}
 	t.Cleanup(anchorGosecVersionSegment)
 	gosecVersionSegment = regexp.MustCompile(`v[0-9]+$`) // gosec v2.29.0's own
-	if err := checkGosecImportNames(); err == nil || !strings.Contains(err.Error(), "spec D59") {
+	if err := checkGosecImportNames(); err == nil || !strings.Contains(err.Error(), "import names are not deterministic") {
 		t.Errorf("with gosec's own pattern the check passed or said something else: %v", err)
 	}
 }
 
-// D59, through heph-govet: every net.Listen on all interfaces is a G102, in a
-// file that also imports a package path ending in ipv4. Each call is one
-// draw of gosec's map order, so before the hook one run reported some of
-// them and not others.
+// heph-govet reports every net.Listen on all interfaces as a `G102`, in a file
+// that also imports a package path ending in ipv4. gosec looks the name up in
+// map order for each call, so with its own pattern one run reports some of the
+// calls and not others.
 func TestGosecReportsEveryListenBesideAnIpv4Import(t *testing.T) {
 	root := t.TempDir()
 	dep := filepath.Join(root, "dep")

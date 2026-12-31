@@ -2,25 +2,27 @@ package main
 
 // The standard library's facts in one run (`-std-facts`).
 //
-// A facts-only run (`-heph-facts-only`, D12) is one process per package, and
-// the standard library is hundreds of packages under every importer. The
+// A facts-only run (`-heph-facts-only`) is one process per package, and the
+// standard library is hundreds of packages under every importer. The
 // `-std-facts` mode writes the facts of a whole listing of the standard
 // library in one process, package by package in dependency order, so heph
 // keeps one target per toolchain and platform instead of one per package.
 //
 // Each package's file is the one the facts-only run writes for it, byte for
-// byte: the same producers (factsOnlyAnalyzers, built once), the same cfg
-// (GoVersion is heph-govet's own, run.go factsOnlyGoVersion), the same trim
-// (trimAnalyzer, which names the files `$GOROOT/...`) and the same types and
-// canonical facts sections (canonicalVetx). unitchecker reads every import's
-// types from its facts file (x/tools v0.50), so a package needs nothing but
-// its sources and its imports' files in the output directory: no compiled
-// archive.
+// byte. Both use:
+//   - the same producers (factsOnlyAnalyzers, built once);
+//   - the same cfg (GoVersion is heph-govet's own, run.go factsOnlyGoVersion);
+//   - the same trim (trimAnalyzer, which names the files `$GOROOT/...`);
+//   - the same types and canonical facts sections (canonicalVetx).
+//
+// unitchecker reads every import's types from its facts file (x/tools v0.50).
+// So a package needs only its sources and its imports' files in the output
+// directory, and no compiled archive.
 //
 // unitchecker.Run exits the process. Its per-package worker, the unexported
-// `run`, does not, so this file links to it (unitcheckerRun), which every
-// per-package run calls too (analyzeUnit, reproducible.go). The pin is
-// TestStdFactsLinknamePin.
+// `run`, does not, so this file links to it (unitcheckerRun). Every
+// per-package run calls it too (analyzeUnit, reproducible.go).
+// TestStdFactsLinknamePin pins it.
 //
 //	heph-govet -std-facts [-heph-goos=<os> -heph-goarch=<arch>
 //	    -heph-cgo-enabled=0|1 -heph-goexperiment=<list>] <listing.json> <outdir>
@@ -240,8 +242,8 @@ func stdTopoOrder(units []*stdUnit) ([]*stdUnit, error) {
 	return out, nil
 }
 
-// emptyOutdir creates dir, or checks that it is an empty directory: a file
-// left from another run would be shipped with this one's.
+// emptyOutdir creates dir, or checks that it is an empty directory. Otherwise
+// a file left from another run would be shipped with the files of this one.
 func emptyOutdir(dir string) error {
 	entries, err := os.ReadDir(dir)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -268,9 +270,9 @@ func stdFactsPath(outdir, ip string) string {
 // written, at most GOMAXPROCS at a time, and returns the units that failed
 // (not those skipped for a failed import), in import path order.
 func writeStdFacts(units []*stdUnit, outdir string) []*stdUnit {
-	// The producers are built once: silence wraps each Run in place, and
-	// contextcheck keeps the roots of the stub's packages, all of which it
-	// then analyzes, as a run over one package of them would.
+	// The producers are built once, because silence wraps each Run in place.
+	// contextcheck keeps the roots of all the stub's packages and analyzes
+	// each of them, as a run over one of these packages would.
 	stub := make([]*packages.Package, 0, len(units))
 	for _, u := range units {
 		stub = append(stub, &packages.Package{ID: u.ImportPath, PkgPath: u.ImportPath, GoFiles: u.files, CompiledGoFiles: u.files})

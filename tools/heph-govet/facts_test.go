@@ -1,8 +1,8 @@
 package main
 
-// Tests for the fixed fact-producer set (spec A15), fact registration (A5) and
-// the facts-only run (D12), one package at a time through the harness. T1's
-// facts cases (parity_facts_test.go) cover the same against golangci-lint.
+// Tests for the fixed set of fact producers, fact registration and the
+// facts-only run, one package at a time through the harness.
+// parity_facts_test.go covers the same against golangci-lint.
 
 import (
 	"bytes"
@@ -23,7 +23,7 @@ import (
 // TestFactProducerTable pins the producer set golangci-lint v2.14's builder
 // yields: each linter owning an analyzer with fact types, and those analyzers
 // (Requires first). A golangci-lint bump that adds, drops or moves a producer
-// fails here, and the change is reviewed rather than shipped silently. It also
+// fails here, so that somebody reviews the change. It also
 // checks what the silent roots rely on:
 //   - the set a facts-only run selects passes analysis.Validate (no fact type
 //     has two producers);
@@ -195,7 +195,7 @@ const (
 	standardCfg   = "version: \"2\"\nlinters:\n  default: standard\n"
 )
 
-// TestProducersRunUnderStandard (A15): dep linted under `standard` runs no
+// TestProducersRunUnderStandard: dep linted under `standard` runs no
 // exhaustive, yet its facts carry its enum, so a dependent linted under `all`
 // reports the missing case. With dep's facts stubbed the finding is gone: it
 // comes from dep's silent producer, not from the dependent's own run.
@@ -213,7 +213,7 @@ func TestProducersRunUnderStandard(t *testing.T) {
 	}
 }
 
-// TestFactTypesRegisteredEverywhere (A5): facts written under `all` decode in
+// TestFactTypesRegisteredEverywhere: facts written under `all` decode in
 // a dependent linted under `standard`, which runs none of those linters.
 func TestFactTypesRegisteredEverywhere(t *testing.T) {
 	root, export, facts := lintedDep(t, cfgBody(allConfig))
@@ -228,9 +228,9 @@ func TestFactTypesRegisteredEverywhere(t *testing.T) {
 	}
 }
 
-// TestLintFactsIgnoreDisabledLinterSettings (A15): a lint run's facts do not
-// move with the settings of a linter it does not enable. Settings of a linter
-// it enables do (E8, D20), and are not tested here.
+// TestLintFactsIgnoreDisabledLinterSettings: a lint run's facts do not change
+// with the settings of a linter it does not enable. They do change with the
+// settings of a linter it enables, which is not tested here.
 func TestLintFactsIgnoreDisabledLinterSettings(t *testing.T) {
 	base := "version: \"2\"\nlinters:\n  default: none\n  enable: [errcheck]\n"
 	_, _, plain := lintedDep(t, cfgBody(base))
@@ -242,10 +242,9 @@ func TestLintFactsIgnoreDisabledLinterSettings(t *testing.T) {
 	}
 }
 
-// TestFactsOnlyRun (D12, A15): the facts-only run ignores the config, writes
-// no report however many findings the package has, writes the same facts
-// whatever the config, and its facts give a dependent the findings a lint
-// run's do.
+// TestFactsOnlyRun: the facts-only run writes the same facts whatever the
+// config, and no report however many findings the package has. Its facts give a
+// dependent the same findings as a lint run's facts.
 func TestFactsOnlyRun(t *testing.T) {
 	root, export, facts := lintedDep(t, cfgBody(allConfig), "-heph-facts-only=1")
 	first := decodeFacts(t, facts)
@@ -272,10 +271,10 @@ func TestFactsOnlyRun(t *testing.T) {
 	}
 }
 
-// TestFactsOnlyWritesNoUnreadFacts (D60): a facts-only run over a package
+// TestFactsOnlyWritesNoUnreadFacts: a facts-only run over a package that
 // contextcheck has facts about writes none of contextcheck's or findcall's:
-// nothing heph-govet runs reads them while contextcheck is refused (D24).
-// With contextcheck allowed, its facts are written again.
+// nothing heph-govet runs reads them while it refuses contextcheck.
+// With contextcheck allowed, its facts are written.
 func TestFactsOnlyWritesNoUnreadFacts(t *testing.T) {
 	ctxUnit := func(env []string) unit {
 		return unit{importPath: "c", args: []string{"-heph-facts-only=1"}, env: env, files: map[string]string{
@@ -308,7 +307,7 @@ func TestFactsOnlyWritesNoUnreadFacts(t *testing.T) {
 	}
 }
 
-// TestFactsOnlyUnsafe (D12): a facts-only run over a package importing
+// TestFactsOnlyUnsafe: a facts-only run over a package importing
 // `unsafe` (no archive, no facts of its own) succeeds.
 func TestFactsOnlyUnsafe(t *testing.T) {
 	res := lintUnit(t, unit{importPath: "u", args: []string{"-heph-facts-only=1"}, files: map[string]string{
@@ -321,7 +320,7 @@ func TestFactsOnlyUnsafe(t *testing.T) {
 	}
 }
 
-// TestFactsOnlyDeterministicBytes (A15, reproducible.go): facts-only and lint
+// TestFactsOnlyDeterministicBytes (reproducible.go): facts-only and lint
 // runs over the same package write the same bytes, three times in one
 // workspace and once in another. The package declares enums: exhaustive's
 // enum fact holds maps, which gob writes in map iteration order, and the

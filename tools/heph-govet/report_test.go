@@ -1,7 +1,6 @@
 package main
 
-// Spec A1, A2/A16, A4 and D13 rows about the report heph-govet writes, and
-// when it writes none.
+// What the report that heph-govet writes holds, and when it writes none.
 
 import (
 	"bytes"
@@ -23,8 +22,8 @@ func linterConfig(extra string, linters ...string) *string {
 	return cfgBody("version: \"2\"\nlinters:\n  default: none\n  enable: [" + strings.Join(linters, ", ") + "]\n" + extra)
 }
 
-// A1: golangci-lint's linter order (GetOptimizedLinters): one metalinter,
-// its linters by name with nolintlint last; typecheck is always there.
+// golangci-lint's linter order (GetOptimizedLinters): one metalinter, its
+// linters by name with nolintlint last. typecheck is always there.
 func TestLinterOrderIsGolangcis(t *testing.T) {
 	unit := inProcessUnit(t)
 	lc, err := loadYAML(t, *linterConfig("", "unused", "nolintlint", "whitespace", "govet", "dupl", "errcheck", "gosec"))
@@ -49,9 +48,9 @@ func TestLinterOrderIsGolangcis(t *testing.T) {
 	}
 }
 
-// A1: an issue reporter's issue comes before an analyzer's, whatever their
-// names, so on a line both report, uniq_by_line keeps the reporter's:
-// unconvert (a reporter) over ineffassign (an analyzer).
+// An issue reporter's issue comes before an analyzer's, whatever their names.
+// So on a line that both report, uniq_by_line keeps the reporter's: unconvert
+// (a reporter) over ineffassign (an analyzer).
 func TestReportersComeFirstOnALine(t *testing.T) {
 	src := "package p\n\nfunc F(x int) int {\n\ty := x\n\ty = int(y)\n\treturn x\n}\n"
 	lint := func(issues string) []string {
@@ -73,12 +72,12 @@ func TestReportersComeFirstOnALine(t *testing.T) {
 	}
 }
 
-// D58: golangci-lint's revive runs its rules in map order, so on a line two
+// golangci-lint's revive runs its rules in map order, so on a line that two
 // rules report, uniq_by_line keeps one at random. heph-govet orders revive's
 // issues before the processors (compareUnordered), so every run keeps the same
 // one: the earliest position, then the "rule: message" text that sorts first.
 // Here `max` is both unused and a built-in's name, both reported at its
-// position; 20 runs kept each of the two before the order.
+// position. Without the order, 20 runs are enough to see each of the two kept.
 func TestRevivesTieOnALineIsDeterministic(t *testing.T) {
 	src := "package p\n\n// F returns x.\nfunc F(x, max int) int {\n\treturn x\n}\n"
 	cfg := cfgBody("version: \"2\"\nlinters:\n  default: none\n  enable: [revive]\n  settings:\n    revive:\n" +
@@ -99,10 +98,10 @@ func TestRevivesTieOnALineIsDeterministic(t *testing.T) {
 	}
 }
 
-// D58: gosec registers its rules and its SSA analyzers by ranging over maps,
-// so its issues reach golangci-lint in a different order from run to run.
-// heph-govet's report lists them by position every run: G706 and G115 (SSA
-// analyzers, whose order swapped between runs before) and G404 (a rule).
+// gosec registers its rules and its SSA analyzers by ranging over maps, so its
+// issues reach golangci-lint in a different order from run to run. heph-govet's
+// report lists them by position every run: `G706` and `G115` (SSA analyzers,
+// whose order gosec swaps between runs) and `G404` (a rule).
 func TestGosecsOrderIsDeterministic(t *testing.T) {
 	src := "package p\n\nimport (\n\t\"log\"\n\t\"math/rand\"\n\t\"os\"\n)\n\n" +
 		"func F(n int64) int32 {\n\tlog.Print(os.Args[1])\n\tx := int32(n)\n\tlog.Print(x, rand.Int())\n\treturn x\n}\n"
@@ -125,9 +124,9 @@ func TestGosecsOrderIsDeterministic(t *testing.T) {
 	}
 }
 
-// A1 (the decided reading): an analyzer that fails fails the run, as
-// golangci-lint's does. heph-govet exits 1 and writes no report, so nothing
-// partial is cached. asmdecl fails reading an assembly file that is gone.
+// An analyzer that fails makes the run fail, as in golangci-lint. heph-govet
+// exits 1 and writes no report, so nothing partial is cached. Here asmdecl fails
+// to read an assembly file that does not exist.
 func TestAnalyzerErrorWritesNoReport(t *testing.T) {
 	r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p",
 		files: map[string]string{"p.go": "package p\n"}, nonGo: []string{"gone_amd64.s"},
@@ -144,8 +143,9 @@ func TestAnalyzerErrorWritesNoReport(t *testing.T) {
 	}
 }
 
-// A4: a silent-fallback linter's warning logged while it runs fails the run:
-// gomoddirectives cannot run `go list -m` with a staged GOROOT that has no go.
+// The linters of silentFallbackLinters log a warning and then report nothing.
+// Such a warning, logged while the linter runs, fails the run. Here
+// gomoddirectives cannot run `go list -m`, because the staged GOROOT has no go.
 func TestRunWarningFromAFallbackLinterFails(t *testing.T) {
 	root := t.TempDir()
 	r := lintUnitIn(t, root, unit{importPath: "example.com/p", module: "example.com/p",
@@ -162,9 +162,10 @@ func TestRunWarningFromAFallbackLinterFails(t *testing.T) {
 	}
 }
 
-// A4: an Errorf at setup exits 2 naming the linter and the message.
-// A silent fallback's setup Warnf is TestSilentFallbackWarningIsFatal; no
-// other linter of v2.14.0 warns through its context log at setup.
+// An Errorf at setup exits 2 and names the linter and the message.
+// TestSilentFallbackWarningIsFatal covers a Warnf at setup from a linter that
+// falls back silently. No other linter of v2.14.0 warns through its context log
+// at setup.
 func TestSetupErrorIsFatal(t *testing.T) {
 	r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p", files: map[string]string{"p.go": "package p\n"},
 		config: linterConfig("  settings:\n    importas:\n      alias:\n        - pkg: \"\"\n          alias: x\n", "importas"),
@@ -174,8 +175,8 @@ func TestSetupErrorIsFatal(t *testing.T) {
 	}
 }
 
-// A4/D22: a warning logged while a linter that is not a silent fallback runs
-// goes to stderr, and the report is written: gosec with an unknown severity.
+// A warning from a running linter that does not fall back silently goes to
+// stderr, and the report is written. Here it is gosec with an unknown severity.
 func TestRunWarningGoesToStderr(t *testing.T) {
 	r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p",
 		files:  map[string]string{"p.go": "package p\n\nimport \"os\"\n\nfunc F() error { return os.Chmod(\"f\", 0o777) }\n"},
@@ -189,7 +190,7 @@ func TestRunWarningGoesToStderr(t *testing.T) {
 	}
 }
 
-// A4: settings a linter's analyzers do not have fail setup with
+// Settings that a linter's analyzers do not have fail setup with
 // golangci-lint's own message (goanalysis linter.go:171).
 func TestUnknownSettingsKeyIsGolangcis(t *testing.T) {
 	src := map[string]string{"p.go": "package p\n"}
@@ -217,7 +218,7 @@ func (l *listFlag) Set(s string) error {
 	return nil
 }
 
-// A4: a setting reaches its analyzer's flag through configureLinter and
+// A setting reaches its analyzer's flag through configureLinter and
 // valueToString, in each shape a YAML value decodes to: bool, int, string, a
 // list (viper's []any) and a []string. The flag's value is what golangci-lint's
 // configure sets.
@@ -252,8 +253,8 @@ func TestSettingsSetAnalyzerFlags(t *testing.T) {
 	}
 }
 
-// A1: dupl reports at column 0 with a line range; the report keeps both, and
-// the position has no `:0`.
+// dupl reports at column 0 with a line range. The report keeps both, and the
+// position has no `:0`.
 func TestColumnZeroSurvivesTheReport(t *testing.T) {
 	fn := func(name string) string {
 		return "func " + name + "(xs []int) int {\n\tn := 0\n\tfor _, x := range xs {\n\t\tif x > 2 {\n\t\t\tn += x * 3\n\t\t}\n\t}\n\treturn n\n}\n\n"
@@ -303,7 +304,7 @@ func TestDuplPathInMessageIsWorkspaceRelative(t *testing.T) {
 	}
 }
 
-// A1: an issue on go.mod (gomoddirectives', gomodguard's) passes the kept
+// An issue on go.mod (gomoddirectives', gomodguard's) passes the kept
 // processors and the report with its file and position.
 func TestGoModPositionSurvivesTheReport(t *testing.T) {
 	unit := inProcessUnit(t)
@@ -331,8 +332,8 @@ func TestGoModPositionSurvivesTheReport(t *testing.T) {
 	}
 }
 
-// A2/A16: `heph:meta` is written with zero findings, and carries the caps
-// (D13); with -heph-root no path in the report is absolute.
+// `heph:meta` is written with zero findings, and carries the caps. With
+// -heph-root no path in the report is absolute.
 func TestReportMetaAndPaths(t *testing.T) {
 	r := lintUnit(t, unit{importPath: "example.com/p", module: "example.com/p",
 		files: map[string]string{"p.go": cleanSrc}, config: linterConfig("", "govet"),
@@ -366,7 +367,7 @@ func TestReportMetaAndPaths(t *testing.T) {
 	}
 }
 
-// D26: golangci-lint keeps one gofmt finding per file (max_per_file_from_linter)
+// golangci-lint keeps one gofmt finding per file (max_per_file_from_linter)
 // unless it fixes. The report has every one of a file's hunks, all but the
 // first marked fix_only, each with its edit: the gate reports the first, the
 // fixer applies them all.
@@ -399,7 +400,7 @@ func TestPerFileFormatterCapIsFixOnly(t *testing.T) {
 	}
 }
 
-// D13: the report is uncapped. golangci-lint would show 3 of five identical
+// The report is uncapped. golangci-lint would show 3 of five identical
 // errcheck findings (max-same-issues) and 2 of them under
 // max-issues-per-linter: 2; the report has all five and carries the caps for
 // the gate's human message.

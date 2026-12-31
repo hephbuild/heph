@@ -3,19 +3,18 @@ package main
 // Synthesized vetx files for imports heph has no facts for.
 //
 // unitchecker (x/tools ≥ v0.50) reads each direct import's *types* from its
-// PackageVetx file, the same file that carries its analysis facts; the cfg's
-// PackageFile (compiled archive) map is no longer read. heph produces a vetx file
-// only for the packages it lints itself, so the standard library, and any
-// dependency in a module that does not opt into linting, has an archive but no
-// vetx file. unitchecker then fails outright:
+// PackageVetx file, the same file that carries its analysis facts. It does not
+// read the cfg's PackageFile (compiled archive) map. heph gives some imports an
+// archive but no vetx file: the test library of a package in a module without a
+// golangci-lint config, which an external test imports. unitchecker fails on an
+// import without a vetx file:
 //
 //	could not import net/http (no package vetx file for "net/http")
 //
 // Before unitchecker runs, heph-govet writes a vetx file for each such direct
-// import: its types are read from the archive, and its facts are empty, which is
-// the "no facts for this dependency" that unitchecker treated a missing entry as
-// before. The run gets the cfg with those entries added; the file heph wrote is
-// left as is.
+// import. Its types are read from the archive, and its facts are empty, which
+// means "no facts for this dependency". The run gets the cfg with those entries
+// added. The cfg file that heph wrote is left as is.
 
 import (
 	"bytes"

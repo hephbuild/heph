@@ -24,8 +24,8 @@ func stagingUnit(config *string, src string) unit {
 		files: map[string]string{"p.go": src}, extra: map[string]string{"go.mod": stagingGoMod}}
 }
 
-// D15: a linter that reads the toolchain or go.mod, run without them, is a
-// refusal naming it (exit 2), not a run that quietly loses its input.
+// A linter that reads the toolchain or go.mod, run without them, is refused by
+// name (exit 2). Without the refusal it would run and silently lose its input.
 func TestToolchainLintersNeedTheStagedToolchain(t *testing.T) {
 	for _, name := range toolchainLinters {
 		t.Run(name, func(t *testing.T) {
@@ -42,9 +42,10 @@ func TestToolchainLintersNeedTheStagedToolchain(t *testing.T) {
 	}
 }
 
-// D15/D34: the staged go runs in the pinned environment whatever the runner's:
-// GOFLAGS, GOWORK, GOTOOLCHAIN and GOENV from outside would each fail
-// gomoddirectives' `go list -m`, and it reports the local replace.
+// The staged go runs in the pinned environment, whatever the runner's holds.
+// The GOFLAGS, GOWORK, GOTOOLCHAIN and GOENV set here would each fail the
+// `go list -m` of gomoddirectives. Its report of the local replace shows that
+// none got through.
 func TestStagedToolchainEnvironmentIsPinned(t *testing.T) {
 	u := stagingUnit(linterConfig("", "gomoddirectives"), "package p\n")
 	u.extra["go.mod"] = stagingGoMod + "\nrequire example.com/x v0.0.0\n\nreplace example.com/x => ./x\n"
@@ -61,11 +62,11 @@ func TestStagedToolchainEnvironmentIsPinned(t *testing.T) {
 	}
 }
 
-// D34: the staged go that gomoddirectives runs (`go list -m -json`) reaches
-// neither the runner's proxy nor the go/env file at GOENV's default location.
-// Each case fails with its pin removed from pinToolchainEnv: GOPROXY=off
-// (the proxy is asked for `master`) and GOENV=off (the pinned GOFLAGS is
-// empty, so go falls through to the file's -mod=vendor and `go list` fails).
+// The staged go that gomoddirectives runs (`go list -m -json`) reaches neither
+// the runner's proxy nor the go/env file at GOENV's default location. Each
+// case fails when its pin is removed from pinToolchainEnv. Without GOPROXY=off,
+// go asks the proxy for `master`. Without GOENV=off, go reads -mod=vendor from
+// the file, because the pinned GOFLAGS is empty, and `go list` fails.
 func TestStagedToolchainReadsNoProxyNorGoEnvFile(t *testing.T) {
 	var hits atomic.Int64
 	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -117,8 +118,8 @@ func TestStagedToolchainReadsNoProxyNorGoEnvFile(t *testing.T) {
 	})
 }
 
-// D15: the staged go that gomoddirectives runs writes nothing under the
-// runner's home. The go command keeps telemetry counters under
+// The staged go that gomoddirectives runs writes nothing under the runner's
+// home. The go command keeps telemetry counters under
 // os.UserConfigDir (HOME's Library/Application Support on macOS,
 // XDG_CONFIG_HOME on Linux); heph-govet gives it a home under -heph-gotmp.
 func TestStagedToolchainWritesNothingUnderTheRunnersHome(t *testing.T) {
@@ -145,13 +146,13 @@ func TestStagedToolchainWritesNothingUnderTheRunnersHome(t *testing.T) {
 	}
 }
 
-// D15: the staged go keeps no telemetry. Every staged run runs it at least
-// once (gci's constructor asks `go env -json GOMOD`), and in a fresh home
-// telemetry's default mode, local, makes it write counters and start a
-// detached sidecar (`go "** telemetry **"`, its own session, working in the
-// telemetry dir's local/) that outlives the run and keeps writing under
-// -heph-gotmp while heph removes it. The sidecar only starts once local/
-// exists, so a telemetry dir holding nothing but its mode file also means no
+// The staged go keeps no telemetry. Every staged run starts go at least once:
+// gci's constructor asks `go env -json GOMOD`. In a fresh home the default
+// telemetry mode is local, which makes go write counters and start a detached
+// sidecar (`go "** telemetry **"`). The sidecar has its own session and works
+// in local/ of the telemetry dir. It outlives the run and keeps writing under
+// -heph-gotmp while heph removes that directory. It starts only once local/
+// exists, so a telemetry dir that holds only its mode file also proves that no
 // process was left behind.
 func TestStagedToolchainKeepsNoTelemetry(t *testing.T) {
 	goroot, log := loggingGoroot(t)
@@ -179,7 +180,7 @@ func TestStagedToolchainKeepsNoTelemetry(t *testing.T) {
 	}
 }
 
-// D15: gomodguard runs `go env -json` with GOPROXY=off and reads the staged
+// gomodguard runs `go env -json` with GOPROXY=off and reads the staged
 // go.mod: an import of a blocked module is reported.
 func TestGomodguardRunsOffline(t *testing.T) {
 	root := t.TempDir()
@@ -210,8 +211,8 @@ func TestGomodguardRunsOffline(t *testing.T) {
 	}
 }
 
-// D16/A19: each year token is refused, naming it and the way forward; a
-// template with a fixed year, or a YEAR the config defines, runs.
+// Each year token is refused, and the message names the token and what to use
+// instead. A template with a fixed year, or a YEAR the config defines, runs.
 func TestGoheaderYearTokensAreRefused(t *testing.T) {
 	cfg := func(settings string) *string {
 		return linterConfig("  settings:\n    goheader:\n"+settings, "goheader")
@@ -259,10 +260,10 @@ func TestGoheaderYearTokensAreRefused(t *testing.T) {
 	}
 }
 
-// D18: a relative goheader template-path resolves against the module root,
-// where golangci-lint runs, though heph runs heph-govet in the package's
-// directory and stages no toolchain for a goheader-only config (goheader is
-// not a D15 trigger): -heph-module-dir alone makes it the working directory.
+// A relative goheader template-path resolves against the module root, where
+// golangci-lint runs. heph runs heph-govet in the package's directory, and
+// stages no toolchain for a config with only goheader, which does not read
+// one. So -heph-module-dir alone makes the module root the working directory.
 func TestGoheaderTemplatePathIsRelativeToTheModuleRoot(t *testing.T) {
 	u := stagingUnit(linterConfig("  settings:\n    goheader:\n      template-path: header.txt\n", "goheader"),
 		"// Copyright 2023 Other\n\npackage p\n")
@@ -309,8 +310,8 @@ func ruleguardUnit(rules string, files map[string]string) unit {
 const ruleFile = "//go:build ruleguard\n\npackage gorules\n\nimport \"github.com/quasilyte/go-ruleguard/dsl\"\n\n" +
 	"func noPrintln(m dsl.Matcher) {\n\tm.Match(`fmt.Println($*_)`).Report(`no Println`)\n}\n"
 
-// D36: the embedded DSL is, file for file, the module heph-govet's own graph
-// selects, so a go-ruleguard bump that moves the DSL fails here until the
+// The embedded DSL is, file for file, the module that heph-govet's own module
+// graph selects. A go-ruleguard bump that changes the DSL fails here until the
 // copy is refreshed.
 func TestEmbeddedRuleguardDSLIsPinned(t *testing.T) {
 	out, err := exec.Command("go", "list", "-m", "-f", "{{.Dir}} {{.Version}}", ruleguardDSLPath).Output()
@@ -353,7 +354,7 @@ func TestEmbeddedRuleguardDSLIsPinned(t *testing.T) {
 	}
 }
 
-// D36: a rule file's DSL import resolves in the sandbox (no proxy, an empty
+// A rule file's DSL import resolves in the sandbox (no proxy, an empty
 // module cache), from the copy heph-govet embeds, and its rule reports. The
 // module's go.mod requiring the DSL, as a real one does, changes nothing.
 func TestRuleguardRuleReports(t *testing.T) {
@@ -372,9 +373,9 @@ func TestRuleguardRuleReports(t *testing.T) {
 	}
 }
 
-// A14: a rule file runs against the staged GOROOT, a rule file ruleguard
-// cannot load fails the run instead of being skipped (failOn: all, whatever
-// the config says), and a rule bundle import is refused.
+// A rule file runs against the staged GOROOT. A rule file that ruleguard
+// cannot load fails the run instead of being skipped, because heph-govet sets
+// `failOn: all` whatever the config says. A rule bundle import is refused.
 func TestRuleguardFailsClosed(t *testing.T) {
 	// An import error only: `failOn: dsl` would skip the file and lint
 	// without it; heph-govet's `all` fails the run.
@@ -398,7 +399,7 @@ func TestRuleguardFailsClosed(t *testing.T) {
 	}
 }
 
-// D18: a file the config names outside the workspace is refused, whether
+// A file the config names outside the workspace is refused, whether
 // named by an absolute path, by `..` or through a symlink.
 func TestNamedFilesOutsideTheWorkspaceAreRefused(t *testing.T) {
 	outside := t.TempDir()
@@ -452,7 +453,7 @@ func TestNamedFilesOutsideTheWorkspaceAreRefused(t *testing.T) {
 	})
 }
 
-// D15: gocritic type-checks its embedded rules against the staged GOROOT's
+// gocritic type-checks its embedded rules against the staged GOROOT's
 // `fmt`, and reports.
 func TestGocriticRunsOnTheStagedGoroot(t *testing.T) {
 	r := lintUnit(t, stagingUnit(linterConfig("", "gocritic"),
@@ -463,7 +464,7 @@ func TestGocriticRunsOnTheStagedGoroot(t *testing.T) {
 	}
 }
 
-// A14: whatever the config's `failOn`, ruleguard's becomes `all`.
+// Whatever the config's `failOn`, ruleguard's becomes `all`.
 func TestRuleguardFailOnIsForced(t *testing.T) {
 	lc, err := loadYAML(t, "version: \"2\"\nlinters:\n  settings:\n    gocritic:\n      settings:\n"+
 		"        ruleguard:\n          rules: r.go\n          failOn: dsl\n          failOnError: false\n")
@@ -483,9 +484,9 @@ func TestRuleguardFailOnIsForced(t *testing.T) {
 	}
 }
 
-// D15: heph-govet built as CI builds it (package.sh, -trimpath) carries
-// no path of the build host: not its module directory, not its GOROOT, which
-// is why the toolchain comes from -heph-goroot.
+// heph-govet built as CI builds it (package.sh, -trimpath) carries no path of
+// the build host: not its module directory, and not its GOROOT. That is why
+// the toolchain comes from -heph-goroot.
 func TestTrimpathBuildHasNoHostPath(t *testing.T) {
 	if testing.Short() {
 		t.Skip("builds heph-govet")
@@ -545,13 +546,13 @@ func loggingGoroot(t *testing.T) (goroot, log string) {
 	return goroot, log
 }
 
-// D57: no analyze unit runs `go list -export`. revive type-checks the package
-// with go/importer's gc importer, and ruleguard falls back to it; since Go
-// 1.20 that importer asks `go list -export` for a std package's export data,
-// which compiled the package into the unit's empty GOCACHE on every run
-// (about 30 calls, seconds each, for x/net/http2). heph-govet answers it from
-// the cfg's PackageFile instead (stdexport.go). revive's time-naming needs
-// time.Duration's type, so its finding shows the importer still answers.
+// No analyze unit runs `go list -export`. revive type-checks the package with
+// go/importer's gc importer, and ruleguard falls back to it. Since Go 1.20 that
+// importer asks `go list -export` for the export data of a std package. Each
+// call would compile the package into the unit's empty GOCACHE: about 30 calls
+// of several seconds for x/net/http2. heph-govet answers from the cfg's
+// PackageFile instead (stdexport.go). revive's time-naming needs the type of
+// time.Duration, so its finding shows that the importer still answers.
 func TestAnalyzeUnitRunsNoGoListExport(t *testing.T) {
 	goroot, log := loggingGoroot(t)
 	root := t.TempDir()

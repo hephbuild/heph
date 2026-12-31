@@ -17,8 +17,8 @@
 //
 // Null and Type share one *types.Interface, which expr's export data holds
 // once. Written under Null, it says `isType` is expr's. Whoever imports expr
-// then has a types.Type that *types.Struct does not implement, and heph lint
-// refused valid code: "impossible type assertion: ... (unexported method
+// then has a types.Type that *types.Struct does not implement, and the lint
+// refuses valid code: "impossible type assertion: ... (unexported method
 // isType)". golangci-lint does not write its types with this exporter, so it
 // has no such failure.
 //
@@ -28,8 +28,8 @@
 // untyped ones are wrong.
 //
 // x/tools fixed both by v0.53.0, with the same hunks. heph-govet cannot take
-// that version: its x/tools is golangci-lint's own pin (spec D10), because
-// another one runs other analyzers and gives other findings. So every types
+// that version: its x/tools is golangci-lint's own pin, because another one
+// runs other analyzers and gives other findings. So every types
 // section heph-govet writes comes from this copy instead of x/tools
 // (encodeVetx in vetx.go).
 //
@@ -43,8 +43,8 @@
 // back. What heph-govet does not use is left out: bundles, shallow export data,
 // older format versions, tracing and telemetry.
 //
-// Two upstream limits are left, both rare and both loud (the importer's
-// analysis fails, no finding is wrong or missing):
+// Two upstream limits are left. Both are rare, and both make the importer's
+// analysis fail, so no finding is wrong or missing:
 //
 //   - This format rounds an untyped float constant to 512 bits. An importer
 //     whose constant expression cancels to an exact integer only without that
@@ -459,7 +459,7 @@ func (w *exportWriter) pkg(pkg *types.Package) {
 		// [exportWriter.typ] accepts a nil pkg only for types
 		// of constants, which cannot contain named objects
 		// such as fields or methods and thus should never
-		// reach this method (#76222).
+		// reach this method (golang/go#76222).
 		panic("nil package")
 	}
 	// Ensure any referenced packages are declared in the main index.

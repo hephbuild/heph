@@ -1,6 +1,6 @@
 package main
 
-// The lint report, version 2 (spec A2/A16). One JSON document on stdout:
+// The lint report, version 2. One JSON document on stdout:
 //
 //	{
 //	  "heph:meta": {"report": 2, "variant": "plain", "run_tests": true,
@@ -22,7 +22,7 @@ package main
 // -heph-root when it is given. `posn` is golangci-lint's `file:line:col`, or
 // `file:line` when the column is 0; `start`/`end` are byte offsets. A finding
 // with `"fix_only": true` is one golangci-lint's per-file formatter cap drops:
-// only the fixer reads it (spec D26). "heph:meta".suppressed lists the
+// only the fixer reads it. "heph:meta".suppressed lists the
 // findings golangci-lint's processors dropped, by reason (suppress.go).
 
 import (
@@ -50,13 +50,13 @@ type reportMeta struct {
 	Variant string `json:"variant"`
 	// RunTests is `run.tests`: whether golangci-lint would lint test files,
 	// and so whether the gate keeps the test variant's report over the plain
-	// one (spec A3).
+	// one.
 	RunTests           bool `json:"run_tests"`
 	MaxIssuesPerLinter int  `json:"max_issues_per_linter"`
 	MaxSameIssues      int  `json:"max_same_issues"`
 	// Suppressed is the findings golangci-lint's processors dropped, by
-	// reason (suppress.go). Additive: a reader that does not know it ignores
-	// it, so it is no version bump (A16).
+	// reason (suppress.go). A reader that does not know the field ignores it,
+	// so adding it needs no version bump.
 	Suppressed map[string]*suppressedKind `json:"suppressed,omitempty"`
 }
 
@@ -72,7 +72,7 @@ type reportFinding struct {
 	// FixOnly marks a finding golangci-lint's `max_per_file_from_linter`
 	// drops (one finding per file from each formatter linter). The gate does
 	// not report it; the fixer applies it, as `golangci-lint run --fix` lifts
-	// that cap (spec D26).
+	// that cap.
 	FixOnly bool `json:"fix_only,omitempty"`
 }
 
@@ -173,9 +173,9 @@ func (p *plan) workspaceRel(path string) (string, bool) {
 // outsideWorkspace is the error for a finding in a file outside -heph-root
 // that golangci-lint keeps: a `//line` directive naming a Go file elsewhere,
 // or a linter reporting a position in another package (GOROOT). golangci-lint
-// prints it with a `../` path; a report path that leaves the workspace would
-// have the gate and the fixer read or write outside it, so heph-govet fails
-// the analysis naming it instead of dropping it silently.
+// prints it with a `../` path. With such a path in the report, the gate and the
+// fixer would read or write outside the workspace. So heph-govet fails the
+// analysis and names the finding, instead of dropping it silently.
 func outsideWorkspace(is *result.Issue, root string) error {
 	return fmt.Errorf("%s reported %s:%d (%s), outside the workspace %s: a lint report cannot name it",
 		is.FromLinter, is.FilePath(), is.Pos.Line, is.Text, root)

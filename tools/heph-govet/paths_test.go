@@ -2,8 +2,8 @@ package main
 
 // Findings whose file is not the package's own source file: `//line`
 // directives and cgo's output. golangci-lint handles them in its
-// path_absoluter, cgo, filename_unadjuster and invalid_issue processors; the
-// report must still name only workspace paths (spec A16).
+// path_absoluter, cgo, filename_unadjuster and invalid_issue processors. The
+// report must still name only workspace paths.
 
 import (
 	"fmt"
@@ -118,8 +118,8 @@ func TestCgoOutputIsGolangcis(t *testing.T) {
 }
 
 // golangci-lint's cgo processor drops what is in GOCACHE. heph-govet drops
-// what is in a compiled file outside the workspace, and reads no GOCACHE (I5).
-// It is the last guard: a GOCACHE name has no `.go` suffix (invalid_issue
+// what is in a compiled file outside the workspace, and reads no GOCACHE.
+// This is the last guard: a GOCACHE name has no `.go` suffix (invalid_issue
 // drops it) and cgo's files are generated (generated_file_filter drops them,
 // unless `generated: disable`). No linter reports in cgo's files unprompted,
 // so the issue here is synthetic.

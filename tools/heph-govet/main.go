@@ -48,7 +48,8 @@ import (
 )
 
 // redirectStdout points file descriptor 1 at stderr and returns the original
-// stdout, so nothing a linter prints can reach the report (spec I7).
+// stdout. heph caches what is on stdout as the report, so nothing that a
+// linter prints may reach it.
 func redirectStdout() (*os.File, error) {
 	saved, err := unix.Dup(1)
 	if err != nil {
@@ -74,9 +75,9 @@ type hephOptions struct {
 	cgoEnabled   string // -heph-cgo-enabled: 0 | 1
 	goexperiment string // -heph-goexperiment
 	runGo        string // -heph-run-go: go.mod's `toolchain` (e.g. go1.24.3); `run.go` over the cfg's GoVersion
-	factsOnly    bool   // -heph-facts-only=1: write facts, no report, no config (D12, facts.go)
+	factsOnly    bool   // -heph-facts-only=1: write facts, no report, no config (facts.go)
 	moduleDir    string // -heph-module-dir: the module root, the working directory (staging.go's enterModule)
-	goroot       string // -heph-goroot: the staged Go toolchain (D15, staging.go)
+	goroot       string // -heph-goroot: the staged Go toolchain (staging.go)
 	gomod        string // -heph-gomod: the module's staged go.mod; its directory is -heph-module-dir's
 	gotmp        string // -heph-gotmp: a sandbox directory for the toolchain's caches
 	module       string // -heph-module: the module path, for -explain (a lint run reads the cfg's)
@@ -161,25 +162,29 @@ func parseHephArgs(args []string) (hephOptions, []string, error) {
 }
 
 // keptEnv are the variables resetEnv keeps from the environment heph-govet was
-// started with; it unsets every other one (spec A13). Each is heph-govet's
-// own, never a linter's:
+// started with; it unsets every other one. Each is heph-govet's own, never a
+// linter's:
 //   - HEPH_GOVET_GOLANGCI_CONFIG is the config's path, read after the reset.
 //   - TMPDIR is where os.MkdirTemp makes the directory of the go.mod that
 //     golangci-lint's linters are built in (inModuleDir); it shapes no finding.
 var keptEnv = []string{configEnvVar, "TMPDIR"}
 
-// resetEnv makes a runner's environment unable to reach the lint (spec A13).
-// It clears the environment but for keptEnv, so a variable a linter reads
-// (golangci-lint's GL_DEBUG, gofumpt's GO_VERSION_TEST, a runner's GOFLAGS or
-// HOME) cannot get through whether or not anyone listed it. PATH is set empty,
-// so no subprocess can find a tool, not even one that falls back to a default
-// PATH when the variable is unset. The target's GOOS/GOARCH/CGO_ENABLED/
-// GOEXPERIMENT come from the flags heph passes from the def. go/build read
-// these before main, so build.Default is updated too. A runner's GOCACHE goes
-// with the rest: golangci-lint's cgo processor drops issues under it (it asks
-// `go env`, heph-govet's goutil.Env only the environment), and it must not
-// shape findings (I5); compiled files outside -heph-root stand in for it
-// (newPlan).
+// resetEnv keeps a runner's environment away from the lint. It clears every
+// variable except keptEnv, so no variable that a linter reads gets through,
+// listed or not (golangci-lint's GL_DEBUG, gofumpt's GO_VERSION_TEST, a
+// runner's GOFLAGS or HOME).
+//
+// PATH is set empty, so no subprocess can find a tool, not even one that falls
+// back to a default PATH when the variable is unset.
+//
+// The target's GOOS/GOARCH/CGO_ENABLED/GOEXPERIMENT come from the flags heph
+// passes from the def. go/build reads these before main, so build.Default is
+// updated too.
+//
+// A runner's GOCACHE is cleared too, because it must not change the findings:
+// golangci-lint's cgo processor drops the issues under it. That processor asks
+// `go env`; heph-govet's goutil.Env reads only the environment. Compiled files
+// outside -heph-root stand in for GOCACHE (newPlan).
 func resetEnv(opts hephOptions) {
 	kept := make(map[string]string, len(keptEnv))
 	for _, k := range keptEnv {
@@ -219,8 +224,8 @@ func resetEnv(opts hephOptions) {
 
 func main() {
 	// Every mode formats through goimports or reports its findings, and none
-	// may add, remove or name an import (E6): refuse to run if the hook that
-	// guarantees it did not take (format.go).
+	// may add, remove or name an import. Refuse to run if the hook that
+	// guarantees this is not in effect (format.go).
 	if err := checkFormatOnlyImports(); err != nil {
 		fatal(err.Error())
 	}
@@ -241,9 +246,9 @@ func main() {
 		runExplain(os.Args[2:])
 		return
 	}
-	// gosec resolves a name shared by two imports in map order: refuse to
-	// run if the hook that gives each import its own name did not take
-	// (D59, gosec_imports.go).
+	// gosec resolves a name shared by two imports in map order. Refuse to run
+	// if the hook that gives each import its own name is not in effect
+	// (gosec_imports.go).
 	if err := checkGosecImportNames(); err != nil {
 		fatal(err.Error())
 	}
@@ -263,7 +268,7 @@ func main() {
 		}
 	}
 
-	// Only the report reaches stdout (spec I7): stdout now points at stderr,
+	// Only the report may reach stdout. From here on stdout points at stderr,
 	// and only the report is written to the saved descriptor.
 	out, err := redirectStdout()
 	if err != nil {
@@ -284,7 +289,7 @@ func main() {
 		fatal(err.Error())
 	}
 	if opts.goroot != "" {
-		// go/importer reads std export data from the cfg, not `go list` (D57).
+		// go/importer reads std export data from the cfg, not `go list`.
 		if err := serveStdExports(opts.goroot, opts.gotmp, unit.PackageFile); err != nil {
 			fatal(err.Error())
 		}
@@ -298,13 +303,15 @@ func main() {
 	// golangci-lint's `run.go` is go.mod's `toolchain` line when there is one,
 	// else its `go` directive (config.detectGoVersionFromGoMod). The cfg's
 	// GoVersion stays the type checker's language version, as in `go vet`.
+	//
 	// A cfg with no GoVersion gets golangci-lint's own default (go1.22, as
-	// the provider gives a go.mod with no `go` directive): left empty, the
-	// loader would run `go env` for it, and read the staged toolchain's
-	// go.mod only when a toolchain linter staged one. `run.go` is also what
-	// the loader sets GOSECGOVERSION to, the version gosec's version-gated
-	// rules read instead of running `go list -m` or taking heph-govet's own
-	// Go version.
+	// the provider gives a go.mod with no `go` directive). If it were empty,
+	// the loader would run `go env` for it, and would read the staged
+	// toolchain's go.mod only when a toolchain linter staged one.
+	//
+	// The loader also sets GOSECGOVERSION to `run.go`. gosec's version-gated
+	// rules read that variable instead of running `go list -m` or taking
+	// heph-govet's own Go version.
 	runGo := cmpOr(opts.runGo, cmpOr(unit.GoVersion, formatGoVersion))
 	lc, err := loadLintConfig(os.Getenv(configEnvVar), runGo, cfgLog)
 	if err != nil {
@@ -339,9 +346,10 @@ func main() {
 // loader never runs `go env`.
 const factsOnlyGoVersion = "go1.22"
 
-// runFactsOnly is the `_lint-facts` run (D12): golangci-lint's default config,
-// no `.golangci.yml` read, the fact producers alone, facts to cfg.VetxOutput
-// and nothing on stdout. It returns the exit code.
+// runFactsOnly is the `_lint-facts` run, for a package that heph does not lint
+// but a linted one imports. It uses golangci-lint's default config, reads no
+// `.golangci.yml` and runs the fact producers alone. It writes the facts to
+// cfg.VetxOutput and nothing to stdout. It returns the exit code.
 func runFactsOnly(unit *unitchecker.Config, opts hephOptions, cfgPath string) int {
 	runGo := cmpOr(opts.runGo, cmpOr(unit.GoVersion, factsOnlyGoVersion))
 	files := unit.GoFiles
