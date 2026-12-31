@@ -70,11 +70,13 @@ Query language (-e / --expr):
     heph run -e '//app/... && !label(slow)' --dangerously-allow-all
     heph run -e '//... && !//vendor/...' --dangerously-allow-all
     heph run -e '(//a/... || //b/...) && tree_output(gen)'
+    heph run --frozen -e 'codegen(in_place) && //app/...' --dangerously-allow-all
 
   `run` refuses an expression that takes whole packages unless
   --dangerously-allow-all is passed: one bounded only by package paths or a
   negation, like //pkg, //pkg/... or !label(slow). An address, label(),
-  driver() or tree_output() joined with && bounds it. The flag is dangerous
+  driver() or tree_output() joined with && bounds it. codegen() does not, with
+  or without --frozen: it takes every such target there is. The flag is dangerous
   and should be used very carefully: it runs every target the expression
   matches, whatever each one does, which is probably not what was intended:
   //... runs every package's build-format, which rewrites its BUILD files.
@@ -188,7 +190,9 @@ pub struct RunArgs {
     /// Restrict --cat-out/--list-out/--copy-out, and `--json`'s `outputs`, to these output names (repeatable)
     #[arg(long = "output", id = "output_names", value_name = "NAME")]
     pub output: Vec<String>,
-    /// Fail if generated output differs from the tree (CI check)
+    /// Fail if an `in_place` output differs from the tree, and leave the tree's file alone (CI check)
+    ///
+    /// Checks every target the run reaches, dependencies too. `copy` outputs are written as in any run.
     #[arg(long = "frozen")]
     pub frozen: bool,
     /// Trailing process-log lines in a failing target's box, at most 256 KiB; the full log is in `log.txt`

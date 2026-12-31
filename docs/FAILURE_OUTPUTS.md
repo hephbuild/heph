@@ -736,7 +736,7 @@ When nothing was written, the box says why:
   fixes not written: exit 137 (128+, treated as a signal); nothing was written, re-run
   fixes not written: an in_place source changed while the target ran; nothing was written, re-run
   fixes not written: it would write a file that another target built
-  fixes not written: --frozen checks the tree, it never writes it
+  fixes not written: --frozen checks in_place files, it never writes them
   fixes not written: the write failed: the error says why
 ```
 

@@ -12,6 +12,7 @@ in detail what its flags do, and why they work as they do:
 | `run --raw`, entrypoint `ARGS`, `--shell` on an entrypoint | [ENTRYPOINTS.md](ENTRYPOINTS.md) |
 | `tool build-lsp --explain` | [LSP.md](LSP.md) |
 | `tool plugin list\|pack\|add\|check`, `tool resolve-plugins --force` | [PLUGINS.md](PLUGINS.md) |
+| `run --frozen` | [CODEGEN.md](CODEGEN.md#checking-committed-files-in-ci---frozen) |
 | `-e`, `--dangerously-allow-all` | the query-language reference at the end of `heph run --help` |
 
 The flags with no feature doc of their own are below.

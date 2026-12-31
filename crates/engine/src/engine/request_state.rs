@@ -1051,9 +1051,10 @@ pub struct RequestStateData {
     ///
     /// [`emit`]: RequestState::emit
     pub hooks: Vec<Arc<dyn crate::engine::hook::Hook>>,
-    /// `--frozen`: this run verifies the codegen tree instead of writing it.
+    /// `--frozen`: this run compares `in_place` outputs with the tree instead of
+    /// writing them. `copy` outputs are written as in any run.
     ///
-    /// Request-scoped, not per-call, because the `copy` write-back also runs on
+    /// Request-scoped, not per-call, because the write-back also runs on
     /// dependency frames, and those resolve with `ResultOptions::default()`. The
     /// flag on `ResultOptions` reaches only the frame the user's options were
     /// built for, the top-level one. That frame sets this before it resolves any

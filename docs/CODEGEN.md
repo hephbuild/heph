@@ -28,6 +28,34 @@ This document is about `copy`. It explains:
 - how every reader keeps those files out of its inputs;
 - what happens to a file when its target changes or no longer exists.
 
+## Checking committed files in CI: `--frozen`
+
+`heph run --frozen` fails when an `in_place` output differs from the file in
+the tree. It shows the diff and leaves the file alone. It checks every target
+that the run reaches, dependencies too. So you can add `--frozen` to the `heph
+run` steps that CI already has. A test whose dependency would rewrite a
+committed file then fails.
+
+`copy` outputs are written as in any run, and never compared. git ignores
+them, so a fresh checkout has nothing to compare them with. If you commit a
+`copy` output, `--frozen` does not check it, and overwrites a stale one. Make
+such an output `in_place`, or run `git diff --exit-code` after the run. An
+`in_place` output that is a symlink is not checked either.
+
+A target the run does not reach is not checked. To check a whole tree, select
+its `in_place` targets:
+
+```bash
+heph run --frozen -e 'codegen(in_place) && //app/...' --dangerously-allow-all
+```
+
+`codegen(in_place)` selects formatters, lint fixers and snapshot updaters as
+well as generators, and `in_place_on_success` targets too. Go's
+[`test_gen`](GO_TEST_GEN.md) is one of them, and it runs tests. All of them run,
+so the command needs `--dangerously-allow-all`, with or without `--frozen`. For the
+generators alone, give them a label and add `&& label(<name>)`. Then the flag is
+not needed.
+
 ## Two records: the section and the index
 
 **The managed `.gitignore` section says which paths are generated. The codegen
@@ -242,8 +270,8 @@ from its `copy` outputs, whether or not a file exists at the path.
 The write-back of an `in_place` target skips a generated path that another
 target recorded. If the *same* target recorded the path, because it changed
 from `copy` to `in_place`, heph refuses it. The error names
-`heph tool codegen keep`: keep the file first, then build. `--frozen` skips the
-same paths and writes nothing.
+`heph tool codegen keep`: keep the file first, then build. `--frozen` skips and
+refuses the same paths, and never writes an `in_place` file.
 
 **A built file is refused.** An `in_place` target updates the files it reads
 from the tree. If one of its outputs also collects a file that another target
@@ -571,6 +599,12 @@ unsupported.
 
 ## Release notes
 
+- **`heph run --frozen` no longer checks `copy` outputs.** It writes them as
+  any run does, and compares the `in_place` ones only. A CI step that relied on
+  it to catch a stale *committed* `copy` file now exits 0 and overwrites that
+  file. Make such an output `in_place`, or run `git diff --exit-code` after the
+  run. The reason in "fixes not written" changed with it, to "--frozen checks
+  in_place files, it never writes them".
 - **`heph tool gen-gitignore` is removed**, with no alias. Use
   `heph tool codegen gitignore`, and `heph tool codegen gitignore --check` for
   the up-to-date test. The old name exits 1 with a message that names the new

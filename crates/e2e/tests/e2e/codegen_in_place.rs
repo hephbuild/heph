@@ -749,6 +749,93 @@ target(
     Ok(())
 }
 
+/// A frozen run stops an `in_place` *dependency* from rewriting a committed
+/// file: the run fails, names it, and leaves the file.
+#[tokio::test]
+async fn frozen_checks_an_in_place_dependency() -> anyhow::Result<()> {
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "fix",
+        &format!(
+            r#"{}
+target(
+    name = "test",
+    driver = "bash",
+    deps = [":upper"],
+    out = "ok",
+    run = "echo ok > $OUT",
+)
+"#,
+            build_file("true")
+        ),
+    );
+    ws.write_file("fix/src.txt", "hello");
+    let opts = ResultOptions {
+        frozen: true,
+        ..ResultOptions::default()
+    };
+    // Twice: a CI re-run that finds the target cached fails as well.
+    for engine in [&ws.engine, &ws.reopen()?] {
+        let failed = resolve_failing(engine, "//fix:test", &opts).await?;
+        let record = &failed.of("//fix:upper").record;
+        assert!(record.frozen_diff.is_some(), "{}", failed.error);
+        assert_eq!(read(&ws, "fix/src.txt"), "hello");
+    }
+
+    // A normal run fixes the file, and then the frozen one passes.
+    ws.run("//fix:test").await?;
+    assert_eq!(read(&ws, "fix/src.txt"), "HELLO");
+    run_with(&ws.reopen()?, "//fix:test", &opts).await?;
+    Ok(())
+}
+
+/// `codegen(…)` selects by what a target does to the tree, on its own and
+/// inside an expression, whichever failure policy an `in_place` one has.
+#[tokio::test]
+async fn codegen_selects_by_kind() -> anyhow::Result<()> {
+    use futures::TryStreamExt as _;
+
+    let ws = Workspace::new();
+    let plain = "target(name = \"plain\", driver = \"bash\", out = \"o\", run = \"echo > $OUT\")\n";
+    let on_success = build_file("true")
+        .replace("\"upper\"", "\"on_success\"")
+        .replace("\"in_place\"", "\"in_place_on_success\"");
+    let all = [
+        &build_file("true"),
+        &on_success,
+        plain,
+        &copy_target("gen", "g", "x"),
+    ]
+    .map(|s| s.to_owned());
+    ws.write_build_file("fix", &all.concat());
+    ws.write_build_file("other", &build_file("true"));
+    for (expr, want) in [
+        (
+            "codegen(in_place) && //fix/... && driver(bash)",
+            vec!["//fix:on_success", "//fix:upper"],
+        ),
+        ("codegen(copy)", vec!["//fix:gen"]),
+        (
+            "//fix && driver(bash) && !codegen(in_place)",
+            vec!["//fix:gen", "//fix:plain"],
+        ),
+    ] {
+        let matcher = heph::htquery::parse(expr, &heph::htpkg::PkgBuf::from(""))?;
+        let addrs: Vec<heph::htaddr::Addr> = Arc::clone(&ws.engine)
+            .query(
+                ws.engine.new_state(),
+                &matcher,
+                heph::engine::Discovery::Complete,
+            )
+            .try_collect()
+            .await?;
+        let mut got: Vec<String> = addrs.iter().map(heph::htaddr::Addr::format).collect();
+        got.sort();
+        assert_eq!(got, want, "{expr}");
+    }
+    Ok(())
+}
+
 /// `--frozen` verifies the tree and never writes it.
 #[tokio::test]
 async fn frozen_writes_nothing_on_failure() -> anyhow::Result<()> {
@@ -1352,23 +1439,24 @@ async fn in_place_leaves_a_copy_targets_file_to_it() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The same on a checkout with no codegen index, as in CI: a `--frozen` run
-/// records nothing in it, so only the declaration says whose the file is.
+/// The same for a `--frozen` run of a fresh checkout, as in CI. It writes the
+/// `copy` file that the checkout lacks, and does not compare it with what
+/// `//p:upper` made of it.
 #[tokio::test]
-async fn frozen_leaves_a_copy_targets_file_to_it_without_an_index() -> anyhow::Result<()> {
-    let ws = built_file_workspace(
-        r#"codegen = "copy","#,
-        GEN_AND_OWN,
-        "printf built > data/built.txt",
-    );
+async fn frozen_leaves_a_copy_targets_file_to_it_on_a_fresh_checkout() -> anyhow::Result<()> {
+    let ws = built_file_workspace(r#"codegen = "copy","#, GEN_AND_OWN, "true");
     ws.write_file("p/data/src.txt", "HELLO");
-    ws.write_file("p/data/built.txt", "built");
     write_section(&ws, &["/p/data/built.txt"]);
     let opts = ResultOptions {
         frozen: true,
         ..ResultOptions::default()
     };
-    run_with(&ws.engine, "//p:upper", &opts).await
+    for engine in [&ws.engine, &ws.reopen()?] {
+        run_with(engine, "//p:upper", &opts).await?;
+        assert_eq!(read(&ws, "p/data/built.txt"), "built");
+        assert_eq!(read(&ws, "p/data/src.txt"), "HELLO");
+    }
+    Ok(())
 }
 
 /// The gqlgen case. A target reads hand-edited resolvers through a glob, updates

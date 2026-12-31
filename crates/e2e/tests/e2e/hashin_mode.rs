@@ -1037,8 +1037,8 @@ async fn a_copy_write_back_does_not_realize() -> anyhow::Result<()> {
 }
 
 /// An `in_place` write-back runs the `"inputs"` target only when it would change
-/// a file. A frozen run runs the target before it reports a difference, also for
-/// a `copy` output.
+/// a file. A frozen run runs the target before it reports a difference. A `copy`
+/// output is written without running it, on a frozen run too.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_in_place_write_back_realizes_before_a_change() -> anyhow::Result<()> {
     let fleet = Fleet::new()?;
@@ -1055,12 +1055,14 @@ async fn an_in_place_write_back_realizes_before_a_change() -> anyhow::Result<()>
         frozen: true,
         ..Default::default()
     };
-    for (src, addr) in [("abc", "//pkg:upper"), ("x", "//pkg:copied")] {
-        let cold = fleet.cold(src, &[addr]).await?;
-        let res = request(&cold.engine, addr, OutputMatcher::None, frozen()).await?;
-        assert_eq!(res, Err(vec![addr.to_owned()]), "a frozen difference");
-        assert_eq!(cold.runs(), 1, "{addr}");
-    }
+    let cold = fleet.cold("abc", &["//pkg:upper"]).await?;
+    let res = request(&cold.engine, "//pkg:upper", OutputMatcher::None, frozen()).await?;
+    assert_eq!(res, Err(vec!["//pkg:upper".to_owned()]), "a difference");
+    assert_eq!((cold.runs(), cold.tree("src.txt")?), (1, "abc".to_owned()));
+    let cold = fleet.cold("x", &["//pkg:copied"]).await?;
+    let res = request(&cold.engine, "//pkg:copied", OutputMatcher::None, frozen()).await?;
+    assert_eq!((res, cold.runs()), (Ok(()), 0));
+    assert_eq!(cold.tree("gen.txt")?, "generated\n");
     let cold = fleet.cold("ABC", &["//pkg:upper"]).await?;
     let res = request(&cold.engine, "//pkg:upper", OutputMatcher::None, frozen()).await?;
     assert_eq!((res, cold.runs()), (Ok(()), 0));

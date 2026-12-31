@@ -2579,7 +2579,7 @@ fn after_exit_lines_of_frozen_and_signal() {
     use hcore::events::FixesData;
     for (reason, cause) in [
         (
-            "--frozen checks the tree, it never writes it",
+            "--frozen checks in_place files, it never writes them",
             NotWrittenCause::Frozen,
         ),
         (
