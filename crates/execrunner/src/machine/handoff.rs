@@ -77,18 +77,34 @@ impl Drop for Files {
     }
 }
 
-/// Put back the variables that heph replaced, and write the answer. The agent
-/// calls this before it opens `socket`. Without a file from heph this does
-/// nothing.
+/// The answer that the agent still has to write, once its environment is the one
+/// that targets get.
+#[derive(Debug)]
+pub(crate) struct Answer(PathBuf);
+
+impl Answer {
+    pub(crate) fn write(self) -> anyhow::Result<()> {
+        // heph finds out which of these name CAs.
+        let mine: Vec<Entry> = std::env::vars_os()
+            .filter(|(_, v)| Path::new(v).is_absolute())
+            .map(|(k, v)| (k, Some(v)))
+            .collect();
+        write(&self.0, &mine)
+    }
+}
+
+/// Put back the variables that heph replaced. The agent calls this before it
+/// opens `socket`, and then writes the answer. Without a file from heph this
+/// does nothing.
 ///
 /// # Safety
 ///
 /// No other thread may exist: this changes the process's environment.
-pub(crate) unsafe fn take_over(socket: &Path) -> anyhow::Result<()> {
+pub(crate) unsafe fn take_over(socket: &Path) -> anyhow::Result<Option<Answer>> {
     // A drop would delete the answer. heph deletes it, once it has read it.
     let files = std::mem::ManuallyDrop::new(Files::beside(socket));
     if !files.handoff.exists() {
-        return Ok(());
+        return Ok(None);
     }
     let mut entries = read(&files.handoff)?.into_iter();
     _ = std::fs::remove_file(&files.handoff);
@@ -108,15 +124,9 @@ pub(crate) unsafe fn take_over(socket: &Path) -> anyhow::Result<()> {
     // If the agent cannot see the bundle at its path, neither can a target. The
     // same is true for heph's home and a later bundle. A missing answer tells
     // heph this.
-    if !Path::new(&bundle).exists() {
-        return Ok(());
-    }
-    // heph finds out which of these name CAs.
-    let mine: Vec<Entry> = std::env::vars_os()
-        .filter(|(_, v)| Path::new(v).is_absolute())
-        .map(|(k, v)| (k, Some(v)))
-        .collect();
-    write(&files.answer, &mine)
+    Ok(Path::new(&bundle)
+        .exists()
+        .then(|| Answer(files.answer.clone())))
 }
 
 /// Whether a variable still has the value that heph gave it. If not, the launch
@@ -207,7 +217,9 @@ mod tests {
             };
             files.hand_over(&handoff).expect("hand over");
             // SAFETY: the handoff has no variable, so the environment stays as it is.
-            unsafe { take_over(&socket) }.expect("take over");
+            if let Some(answer) = unsafe { take_over(&socket) }.expect("take over") {
+                answer.write().expect("answer");
+            }
             assert_eq!(files.answer().is_ok(), answers);
         }
     }

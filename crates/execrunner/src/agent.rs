@@ -646,7 +646,14 @@ pub fn agent_main(socket: PathBuf) -> ! {
     // as soon as it can connect.
     // SAFETY: no other thread exists. `main` starts none before it calls this,
     // and the threads below start later.
-    if let Err(e) = unsafe { crate::machine::handoff::take_over(&socket) } {
+    let handoff = unsafe { crate::machine::handoff::take_over(&socket) };
+    // SAFETY: as above.
+    if let Err(e) = unsafe { crate::opened::take_over(&socket) } {
+        eprintln!("heph {AGENT_SUBCOMMAND}: {e:#}");
+        std::process::exit(1);
+    }
+    let answered = handoff.and_then(|answer| answer.map_or(Ok(()), |answer| answer.write()));
+    if let Err(e) = answered {
         // The agent serves all the same, and heph warns that there is no answer.
         // heph shows this line only if the launch fails.
         eprintln!("heph {AGENT_SUBCOMMAND}: take over the CA variables: {e:#}");
@@ -880,6 +887,7 @@ fn teardown(socket: &Path, in_flight: &InFlight) {
 fn remove_files(socket: &Path) {
     _ = std::fs::remove_file(socket);
     drop(crate::machine::handoff::Files::beside(socket));
+    drop(crate::opened::Files::beside(socket));
 }
 
 fn raise_fd_limit() {
@@ -909,7 +917,8 @@ async fn handle_conn(conn: UnixStream, fds: [OwnedFd; 3], in_flight: Arc<InFligh
 /// `env_clear` + the runner's environment + the target's.
 ///
 /// The runner's half is this process's own `environ`: the environment the
-/// launch command (`devenv shell --`, `docker run …`) put the agent in. The
+/// launch command (`devenv shell --`, `docker run …`) put the agent in, after
+/// [`crate::opened`] checked and changed it as the session config asks. The
 /// launch itself starts from `env_clear` plus the session config's hashed
 /// `launch_env` ([`crate::session`]), so heph's own environment is no part of
 /// it. The target's half is `request`, which is the client's `environ` and
@@ -1126,7 +1135,14 @@ mod tests {
     #[test]
     fn a_teardown_leaves_no_file_of_the_session() {
         let dir = tempfile::tempdir().expect("tempdir");
-        for name in ["s.sock", "s.env", "s.cas", "other.env"] {
+        for name in [
+            "s.sock",
+            "s.env",
+            "s.cas",
+            "s.plan",
+            "s.refusal",
+            "other.env",
+        ] {
             std::fs::write(dir.path().join(name), "").expect("write");
         }
         remove_files(&dir.path().join("s.sock"));

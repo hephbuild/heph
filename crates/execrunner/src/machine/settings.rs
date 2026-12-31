@@ -337,7 +337,7 @@ impl Machine {
     /// After a failure the command gets no variable, but the agent still has to
     /// answer. A later look at this machine can succeed, and the session's
     /// targets then get its CAs. `None` if there is nothing to add.
-    pub(crate) async fn launch(&self, declared: &BTreeMap<String, String>) -> Option<Handoff> {
+    pub(crate) async fn launch(&self, declared: &BTreeMap<OsString, OsString>) -> Option<Handoff> {
         match self.launch_bundle(declared).await {
             Ok(handoff) => Some(handoff),
             Err(Nothing::Failed(_)) => Some(Handoff {
@@ -348,19 +348,27 @@ impl Machine {
         }
     }
 
-    async fn launch_bundle(&self, declared: &BTreeMap<String, String>) -> Result<Handoff, Nothing> {
+    async fn launch_bundle(
+        &self,
+        declared: &BTreeMap<OsString, OsString>,
+    ) -> Result<Handoff, Nothing> {
         self.check().await?;
-        let own = declared.iter().map(|(k, v)| (k.into(), v.into()));
+        let own = declared.iter().map(|(k, v)| (k.clone(), v.clone()));
         let runner = self.of_runner(own.collect()).await.map_err(|e| {
             warn_no_settings(&e);
             Nothing::Failed(format!("{e:#}").into())
         })?;
         let bundle = self.bundle(&runner.cas).await?;
-        let was = |name: &str| (name.into(), declared.get(name).map(OsString::from));
+        let was = |name: &str| (name.into(), declared.get(OsStr::new(name)).cloned());
         Ok(Handoff {
             was: self.vars.iter().map(was).collect(),
             bundle,
         })
+    }
+
+    /// The variables that can name the bundle.
+    pub fn vars(&self) -> &CaVars {
+        &self.vars
     }
 
     /// The folder of the bundles.
@@ -711,8 +719,8 @@ mod tests {
         let runner = dir.path().join("runner.pem").display().to_string();
         let world = world(store(&[1], &[]), &[]);
         let declared = BTreeMap::from([
-            ("PATH".to_string(), "/bin".to_string()),
-            (SSL.to_string(), runner.clone()),
+            ("PATH".into(), "/bin".into()),
+            (SSL.into(), runner.clone().into()),
         ]);
         let got = world.machine.launch(&declared).await.expect("a handoff");
         let was: [(OsString, Option<OsString>); 2] =
@@ -724,8 +732,8 @@ mod tests {
     #[tokio::test]
     async fn a_launch_with_nothing_to_add_gets_nothing() {
         let dir = files(&[("runner.pem", pem(&der(5)))]);
-        let runner = dir.path().join("runner.pem").display().to_string();
-        let declared = BTreeMap::from([(SSL.to_string(), runner)]);
+        let runner = dir.path().join("runner.pem");
+        let declared = BTreeMap::from([(SSL.into(), runner.into())]);
         let world = world(store(&[], &[]), &[]);
         assert_eq!(world.machine.launch(&declared).await, None);
     }
