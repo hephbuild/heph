@@ -2,7 +2,8 @@
 
 ## Tagging a release
 
-Tag current commit (annotated) so `.github/workflows/version.sh` sees it:
+Put an annotated tag on the current commit, so that `.github/workflows/version.sh`
+finds it:
 
 ```bash
 git tag -a v1.0.0 -m "v1.0.0"
