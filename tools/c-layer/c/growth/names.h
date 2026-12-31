@@ -4,7 +4,7 @@
 #define NAMES_PASTE(a, b) NAMES_PASTE_(a, b)
 #define NAMED(name) NAMES_PASTE(SIDE, name)
 
-/* The header's. */
+/* Names from the header. */
 #define heph_msg NAMED(heph_msg)
 #define heph_waker NAMED(heph_waker)
 #define heph_waker_vt NAMED(heph_waker_vt)
@@ -18,7 +18,7 @@
 #define side_variant NAMED(side_variant)
 #define side_host NAMED(side_host)
 
-/* Its own. */
+/* The internal names of `side.c`. */
 #define ECHO NAMED(ECHO)
 #define TWICE NAMED(TWICE)
 #define READ NAMED(READ)

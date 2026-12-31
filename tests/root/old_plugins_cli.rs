@@ -1,5 +1,5 @@
-//! A workspace that pins plugins released before heph's plugin protocol, as
-//! its user meets it and gets out of it: through the built `heph` binary.
+//! A workspace that pins plugins released before heph's plugin protocol: what
+//! the built `heph` binary tells its user, and how the user replaces them.
 
 use std::collections::{BTreeSet, HashMap};
 use std::io::{BufRead as _, BufReader, Write as _};
@@ -302,12 +302,12 @@ fn list_has_a_row_for_each_old_plugin_beside_the_good_ones() {
     assert!(shown.contains("  function   heph.node.app"), "{shown}");
 }
 
-/// Nobody answers at the url, and there is no file at the path: `list` says so
-/// of each beside the good one, without what the url has that is secret.
+/// Nobody answers at the url, and there is no file at the path. `list` says so
+/// for each, beside the good plugin, and leaves out the secret part of the url.
 #[test]
 fn list_has_a_row_for_each_plugin_whose_manifest_cannot_be_read() {
     let ws = Ws::new();
-    // Bound and let go of again, so nobody listens there.
+    // Bound and released again, so nobody listens there.
     let port = TcpListener::bind("127.0.0.1:0").expect("bind");
     let host = port.local_addr().expect("addr");
     drop(port);
@@ -334,7 +334,7 @@ fn list_has_a_row_for_each_plugin_whose_manifest_cannot_be_read() {
         assert_eq!(row["manifest"], manifest);
         assert_eq!([&row["version"], &row["refused"]], [&Value::Null; 2]);
         assert_eq!(row["drivers"], json!([]));
-        // The object of `plugin check`.
+        // The same object as in `plugin check`.
         let error = row["error"]["message"].as_str().expect("why");
         assert_eq!(
             row["error"],
@@ -372,8 +372,8 @@ fn list_has_a_row_for_each_plugin_whose_manifest_cannot_be_read() {
     assert!(said.contains("missing/plugin.json"), "{said}");
 }
 
-/// A plugin by path that runs on a host of an old plugin's is refused for that,
-/// and does not keep the old one from being replaced.
+/// A plugin by path whose host comes from an old plugin is refused for that
+/// reason, and `add` can still replace the old plugin.
 #[test]
 fn a_plugin_on_an_old_plugins_host_is_told_so_and_add_works() {
     let ws = Ws::new();
@@ -413,8 +413,9 @@ fn a_plugin_on_an_old_plugins_host_is_told_so_and_add_works() {
     assert_eq!(ws.configs()[0], with_guest(ws.config("/v2", "/v2")));
 }
 
-/// The whole way out, as the text says it: one `add` per plugin, in whatever
-/// files its entry is, and everything else in them stays.
+/// `check` takes the name of a configured plugin. Then the user follows the
+/// text of the refusal: one `add` per plugin replaces its entry in every file
+/// that has it, and everything else in those files stays.
 #[test]
 fn check_takes_a_configured_plugin_by_name() {
     let ws = Ws::new();
@@ -500,8 +501,8 @@ fn one_add_per_old_plugin_and_run_works() {
     }
 }
 
-/// A profile that is not in use keeps the old entry: `add` says so, and the
-/// same command under it ends that too.
+/// A profile that is not in use keeps the old entry. `add` says so, and the
+/// same command under that profile replaces the entry there.
 #[test]
 fn add_names_the_profile_that_still_has_the_old_release() {
     let ws = Ws::new();
@@ -525,8 +526,9 @@ fn add_names_the_profile_that_still_has_the_old_release() {
     stdout(&ws.heph_as("ci", &["run", "//:a"]));
 }
 
-/// `.hephconfig` as hephs from before the protocol took it: no entry of `gcp`
-/// and `azure`, at `urls`, has a checksum, unless it is in `sums`.
+/// A `.hephconfig` in the form that a heph from before the protocol accepts:
+/// the entries of `gcp` and `azure`, at `urls`, have only the checksums in
+/// `sums`.
 fn without_checksums(urls: [&str; 2], sums: [Option<&str>; 2]) -> String {
     let [gcp_sum, azure_sum] =
         sums.map(|sum| sum.map_or_else(String::new, |sum| format!("    checksum: {sum}\n")));
@@ -550,8 +552,8 @@ fn command_for(out: &Output, url: &str) -> Vec<String> {
     command.split(' ').map(str::to_owned).collect()
 }
 
-/// Two entries with no checksum: each build names the command that mends the
-/// next, `list` works all along, and nothing else in the file changes.
+/// Two entries with no checksum: each build names the command that fixes the
+/// next one. `list` works the whole time, and nothing else in the file changes.
 #[test]
 fn entries_without_checksum_are_mended_one_by_one() {
     let ws = Ws::new();
@@ -604,8 +606,8 @@ fn entries_without_checksum_are_mended_one_by_one() {
     }
 }
 
-/// The entry's plugin was built for the old interface: the command says so and
-/// changes nothing, and `add` of a new release replaces the entry.
+/// The entry's plugin was built before the protocol. The command in the refusal
+/// says so and changes nothing, and `add` of a new release replaces the entry.
 #[test]
 fn an_entry_without_checksum_of_an_old_plugin_is_replaced() {
     let ws = Ws::new();
@@ -636,8 +638,8 @@ fn an_entry_without_checksum_of_an_old_plugin_is_replaced() {
     stdout(&ws.heph(&["run", "//:a"]));
 }
 
-/// Only the builds under the profile are refused; `add` without it names the
-/// entry, and the command it gives mends it.
+/// Only the builds under the profile are refused. `add` without the profile
+/// names the entry, and the command that it gives fixes the entry.
 #[test]
 fn an_entry_without_checksum_in_a_profile_is_mended_there() {
     let ws = Ws::new();
@@ -668,7 +670,8 @@ fn an_entry_without_checksum_in_a_profile_is_mended_there() {
     stdout(&ws.heph_as("ci", &["run", "//:a"]));
 }
 
-/// What else is wrong with the config is what every command says.
+/// A config with another error: every command reports that error, and not the
+/// missing checksum.
 #[test]
 fn a_config_broken_in_another_way_says_so() {
     let ws = Ws::new();
@@ -741,8 +744,9 @@ fn check_says_that_a_plugin_is_from_before_the_protocol() {
     }
 }
 
-/// Without its plugin a target looks like nobody's, so `gc` does not start, and
-/// `resolve-plugins --force` removes no plugin that it could not load again.
+/// Without its plugin, a target looks as if nothing declares it. So `gc` does
+/// not start while a plugin is refused. `resolve-plugins --force` removes no
+/// plugin that it could not load again.
 #[test]
 fn gc_and_resolve_plugins_remove_nothing_beside_an_old_plugin() {
     let ws = Ws::new();

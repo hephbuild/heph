@@ -86,8 +86,8 @@ fn findings_print_the_record_and_exit_1() {
     );
 }
 
-/// A failure exits 1, as findings do (U15): what tells them apart under
-/// `--json` is the empty stdout (CODEGEN.md).
+/// A failure exits 1, as findings do. Under `--json`, the empty stdout tells
+/// them apart. See also `docs/CODEGEN.md`.
 #[test]
 fn tool_codegen_json_failure_empty_stdout() {
     let ws = workspace();

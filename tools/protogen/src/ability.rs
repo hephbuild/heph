@@ -16,9 +16,9 @@ use std::fmt::Write as _;
 /// One ability of a component.
 pub(crate) struct Ability<'a> {
     pub(crate) feature: &'a Feature,
-    /// Its place among the component's, sorted by name: that of its slot.
+    /// Its place among the component's abilities, sorted by name. Its slot has the same place.
     pub(crate) at: usize,
-    /// The ops of it that the newest number still has. Without any it cannot be implemented any more.
+    /// Its ops that the newest number still has. An ability with none cannot be implemented.
     pub(crate) ops: Vec<&'a Op>,
 }
 
@@ -34,7 +34,7 @@ impl Ability<'_> {
     }
 }
 
-/// Those of a component, sorted by name; nothing for an object that is none.
+/// The abilities of a component, sorted by name. Empty for an object that is not a component.
 pub(crate) fn of<'a>(protocol: &'a Protocol, object: &Object) -> Vec<Ability<'a>> {
     if !object.component {
         return Vec::new();
@@ -191,7 +191,7 @@ pub(crate) fn entry(out: &mut String, protocol: &Protocol, object: &Object, abil
     }
     let mut arms = String::new();
     for ability in live() {
-        // Those of older numbers, too: `route` knows at which ones each of them is.
+        // The ops of older numbers too: `route` knows which numbers have each of them.
         let line = ability.ops.iter().flat_map(|op| protocol.line(op));
         let ids: Vec<String> = line.map(|op| op.id.to_string()).collect();
         let _ = write!(

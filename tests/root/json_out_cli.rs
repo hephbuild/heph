@@ -1,7 +1,7 @@
-//! `heph run --json-out PATH` at the process boundary: the document `--json`
-//! prints, written to a file instead, with stdout and the display left as
-//! they are without it. For a build, the same records `--json` pipes; for an
-//! entrypoint, whose program owns stdout, the only JSON form it has: a
+//! `heph run --json-out PATH` at the process boundary. It writes the document
+//! that `--json` prints to a file, and leaves stdout and the display as they
+//! are without it. For a build, the file has the records that `--json` pipes.
+//! For an entrypoint, whose program owns stdout, it is the only JSON form: a
 //! failing dependency's culprit record, then the entrypoint's own, last.
 //!
 //! Drives the built `heph` binary: the flag, the file and the exit codes are
@@ -163,11 +163,11 @@ fn json_out_build_is_the_json_document() {
     assert_eq!(keys, ["addr", "outcome"], "{what}");
 }
 
-/// An entrypoint under `--json-out`: its program's stdout stays on stdout
-/// (with `--raw` too), the file gets its own record, `ran` with exit 0, or
-/// `failed` with the program's exit code and its end as `error`. A failing
-/// dependency is a culprit record, `selected: false`, before the
-/// entrypoint's `skipped` record naming it.
+/// An entrypoint under `--json-out`: its program's stdout stays on stdout,
+/// with `--raw` too. The file gets the entrypoint's own record: `ran` with exit
+/// 0, or `failed` with the program's exit code and its end as `error`. A
+/// failing dependency has a culprit record, `selected: false`, before the
+/// entrypoint's `skipped` record that names it.
 #[test]
 fn json_out_entrypoint_records() {
     let ws = workspace();
@@ -434,9 +434,9 @@ fn prepare_json_out() {
     );
 }
 
-/// A child heph stopped when the test ends, a failed assert included, so its
-/// `sleep 30` never outlives the test: TERM first, which heph relays to its
-/// program, then KILL if it has not ended within 10s.
+/// A child heph that is stopped when the test ends, also on a failed assert, so
+/// that its `sleep 30` never outlives the test. It gets TERM first, which heph
+/// relays to its program, then KILL if it has not ended within 10s.
 struct KillOnDrop(std::process::Child);
 
 impl Drop for KillOnDrop {
@@ -458,9 +458,9 @@ impl Drop for KillOnDrop {
     }
 }
 
-/// A second run with an `--invocation` ID a live run holds: exit 1, and its
-/// file has a `failed` record carrying the `fresh_invocation_id` hint, the
-/// kind a client retries on with a fresh ID.
+/// A second run with an `--invocation` ID that a live run holds exits 1. Its
+/// file has a `failed` record with the `fresh_invocation_id` hint, which tells
+/// a client to retry with a fresh ID.
 #[test]
 fn json_out_invocation_in_use() {
     let ws = workspace();

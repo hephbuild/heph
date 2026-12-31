@@ -391,8 +391,8 @@ fn declarations(out: &mut String, ops: &[Call], gone: &[Call]) {
     out.push_str("    }\n");
 }
 
-/// The traits of the side that serves, each with its `route`. An op that is `gone` is answered by
-/// the object's own, even one of an ability: no implementation has a part in it.
+/// The traits of the side that serves, each with its `route`. The `route` of the object's own trait
+/// answers every op that is `gone`, even one of an ability: no implementation has a part in it.
 fn traits(out: &mut String, object: &Object, ops: &[Call], gone: &[Call], abilities: &[Ability]) {
     let name = camel(&object.name);
     out.push('\n');

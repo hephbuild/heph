@@ -1,12 +1,12 @@
 //! End-to-end coverage for `heph tool build-fmt`: the stdin (`-`) mode, the
 //! read-only `--check` mode (non-zero exit when unformatted), and in-place
-//! rewriting (idempotent — a second run is clean).
+//! rewriting (idempotent: a second run is clean).
 //!
-//! These drive the built `heph` binary against a temp workspace, so they need
-//! the compiled binary and a valid config — heavier than a unit test. They are
-//! `#[ignore]`d by default (the formatter's behavior is covered env-free by the
-//! `xstarlark-fmt` golden tests and the `plugin-buildfile` unit tests); run them
-//! explicitly with `cargo test -p heph --test root build_fmt_cli:: -- --ignored`.
+//! These tests run the built `heph` binary in a temp workspace, so they are
+//! heavier than a unit test and `#[ignore]`d by default. The `xstarlark-fmt`
+//! golden tests and the `plugin-buildfile` unit tests cover the formatter's
+//! behavior. Run these with
+//! `cargo test -p heph --test root build_fmt_cli:: -- --ignored`.
 
 use std::io::Write;
 use std::path::PathBuf;

@@ -75,19 +75,19 @@ type gate struct {
 	// cwd is the directory the command starts in: the session's.
 	cwd string
 	// unlinted says why HEAD of the checkout at dir should not be pushed yet,
-	// or "" when `lint` passed there on exactly HEAD's tree. Called only for a
-	// command that pushes, with the checkout it pushes from (workdir.go), and
-	// elsewhere set when that is not cwd; nil allows every push.
+	// or "" when `lint` passed there on exactly HEAD's tree. It is called only
+	// for a command that pushes. dir is the checkout the command pushes from
+	// (workdir.go), and elsewhere is true when that is not cwd. A nil unlinted
+	// allows every push.
 	unlinted func(dir string, elsewhere bool) string
 	// checkoutUnknown is set once the command line may have pointed git at a
 	// repository the gate cannot name, or redefined a command the gate reads
-	// (a function named `git` or `cd`; workdir.go). Unlike a directory, no
-	// later `cd` or `-C` clears it: a push after it is refused wherever it
-	// runs.
+	// (a function named `git` or `cd`; workdir.go). No later `cd` or `-C`
+	// clears it, unlike an unknown directory. Every push after it is refused.
 	checkoutUnknown bool
 	// env is the environment a nested command line inherits from the command
-	// that runs it (`bash -c`, `eval`): its opt-ins hold inside. nil at the
-	// top.
+	// that runs it (`bash -c`, `eval`). The opt-ins in it also hold for the
+	// nested command line. It is nil at the top.
 	env map[string]string
 }
 
@@ -105,10 +105,10 @@ func commandEnv(g gate, assigns []*syntax.Assign) map[string]string {
 }
 
 // nested is the gate, and the directory it starts in, for a command line run
-// from dir by a command whose environment is env: it sees env's opt-ins, a
-// repository variable in env holds for all of it, and it starts in an
-// unknown directory when that variable is set or the command was moved
-// (chdir: `env -C`).
+// from dir by a command whose environment is env. The command line sees env's
+// opt-ins, and a repository variable in env holds for all of it. It starts in
+// an unknown directory when that variable is set, or when the command was
+// moved (chdir: `env -C`).
 func (g gate) nested(env map[string]string, chdir bool, dir wd) (gate, wd) {
 	g.env = env
 	repo := namesRepo(env)
@@ -142,9 +142,9 @@ func check(cmd string, g gate) string {
 func checkIn(cmd string, dir wd, g gate) string {
 	file, err := parse(cmd)
 	if err != nil {
-		// Nothing in it can be followed. A push in it would go unchecked, so
-		// text that mentions one is refused; the rest is let through, as the
-		// gate cannot say what it runs.
+		// The gate cannot tell what this command runs. A push in it would go
+		// unchecked, so text that mentions one is refused. The rest is let
+		// through.
 		if g.unlinted != nil && mentionsPush(cmd) && !strings.Contains(cmd, unlintedOptIn+"=1") && g.env[unlintedOptIn] != "1" {
 			return fmt.Sprintf(unreadablePushReason, fmt.Sprintf("this command — the bash parser cannot parse it (%v)", err))
 		}
@@ -155,8 +155,8 @@ func checkIn(cmd string, dir wd, g gate) string {
 	return w.reason
 }
 
-// checkCall checks one command. Its Stmt's redirections come with it: that is
-// where a `python3 - <<'PY'` script lives.
+// checkCall checks one command. redirs are the redirections of its Stmt, which
+// hold a `python3 - <<'PY'` script.
 func checkCall(call *syntax.CallExpr, redirs []*syntax.Redirect, dir wd, g gate) string {
 	// The command's environment: what it inherited, its prefix assignments,
 	// then env's.
@@ -172,8 +172,8 @@ func checkCall(call *syntax.CallExpr, redirs []*syntax.Redirect, dir wd, g gate)
 			return tstReason
 		}
 	case "cargo":
-		// `tst` spelled out: its body run by hand is the same full suite, and
-		// must not be the way around the opt-in.
+		// The body of `tst`, run by hand, is the same full suite. It must not
+		// avoid the opt-in.
 		if wholeWorkspaceTest(args) && env[optIn] != "1" {
 			return cargoTestReason
 		}
@@ -206,8 +206,8 @@ func checkCall(call *syntax.CallExpr, redirs []*syntax.Redirect, dir wd, g gate)
 			return editReason
 		}
 	case "bash", "sh", "zsh":
-		// `bash -c '<script>'` runs the script: check it as a command line,
-		// run with this command's environment and from where it runs.
+		// `bash -c '<script>'` runs the script. Check the script as a command
+		// line, with this command's environment and directory.
 		for i, a := range args[:len(args)-1] {
 			if a == "-c" || (strings.HasPrefix(a, "-") && strings.HasSuffix(a, "c") && !strings.HasPrefix(a, "--")) {
 				ng, start := g.nested(env, chdir, dir)
@@ -219,9 +219,9 @@ func checkCall(call *syntax.CallExpr, redirs []*syntax.Redirect, dir wd, g gate)
 }
 
 // pushes reports whether a git or gh command line pushes commits: `git push`
-// (not a branch or tag deletion) and `gh stack submit`. `gh stack sync` is
-// left alone — it rebases onto a fresh trunk and pushes in one step, so no
-// lint could have seen its tree.
+// (not a branch or tag deletion, nor `--tags`) and `gh stack submit`.
+// `gh stack sync` does not count. It rebases onto a fresh trunk and pushes in
+// one step, so no lint can have seen its tree.
 func pushes(args []string) bool {
 	switch args[0] {
 	case "git":
@@ -245,15 +245,14 @@ func pushes(args []string) bool {
 var cargoValueFlags = map[string]bool{"--color": true, "--config": true, "-C": true, "-Z": true}
 
 // wholeWorkspaceTest reports whether a cargo command line runs the tests of the
-// whole workspace (`--workspace`, or its old spelling `--all`) — what `tst`
-// runs — through `cargo test`, its alias `cargo t`, or `cargo nextest run`.
-// `cargo test -p <crate>` is the ordinary narrow loop and passes, and so does
-// `--no-run`, which compiles and runs nothing.
+// whole workspace (`--workspace`, or its old spelling `--all`), which is what
+// `tst` runs. It knows `cargo test`, its alias `cargo t`, and `cargo nextest
+// run`. `cargo test -p <crate>` is the ordinary narrow run and does not count.
+// Nor does `--no-run`, which compiles the tests and runs none.
 func wholeWorkspaceTest(args []string) bool {
 	i := 1
-	// `cargo +nightly test`, `cargo --locked test`, `cargo -C dir test`: skip
-	// the toolchain and the global options, and the value of those that take
-	// one.
+	// Skip the toolchain and the global options, with their values:
+	// `cargo +nightly test`, `cargo --locked test`, `cargo -C dir test`.
 	for i < len(args) && (strings.HasPrefix(args[i], "+") || strings.HasPrefix(args[i], "-")) {
 		if cargoValueFlags[args[i]] {
 			i++
@@ -286,10 +285,10 @@ func wholeWorkspaceTest(args []string) bool {
 	return workspace
 }
 
-// unwrap strips wrappers that still run the command after them — `timeout
-// 600 tst`, `env X=1 tst`, `devenv shell -- e2e` — collecting the assignments
-// given to env into env (when it is not nil) on the way. chdir is set when
-// env may run the command elsewhere: `env -C <dir>`, or `env -S <string>`,
+// unwrap strips wrappers that still run the command after them: `timeout
+// 600 tst`, `env X=1 tst`, `devenv shell -- e2e`. It adds the assignments given
+// to the `env` command to the env map, when that is not nil. chdir is set when
+// `env` may run the command elsewhere: `env -C <dir>`, or `env -S <string>`,
 // whose string can hold a -C of its own.
 func unwrap(args []string, env map[string]string) (rest []string, chdir bool) {
 	for len(args) > 0 {
@@ -347,9 +346,9 @@ func unwrap(args []string, env map[string]string) (rest []string, chdir bool) {
 // envCluster reads a cluster of env's short options: `-i`, `-iC <dir>`,
 // `-iC<dir>`, `-u X`. The first option that takes a value takes the rest of
 // the cluster, or the next argument when nothing is left (next). elsewhere is
-// set when the cluster holds a C or an S anywhere — `-C`, or `-S`, whose
-// string can hold a -C — as the gate does not tell an option from a value
-// inside one (`-uC` unsets C, and is still read as a move).
+// set when the cluster holds a C or an S anywhere: `-C`, or `-S`, whose string
+// can hold a -C. The gate does not tell an option from a value inside a
+// cluster, so `-uC`, which unsets C, also counts as a move.
 func envCluster(opt string) (next, elsewhere bool) {
 	elsewhere = strings.ContainsAny(opt[1:], "CS")
 	for i := 1; i < len(opt); i++ {
@@ -360,8 +359,8 @@ func envCluster(opt string) (next, elsewhere bool) {
 	return false, elsewhere
 }
 
-// literal returns a word's value when it is fixed text — bare, 'single' or
-// "double" quoted without expansions — and "" when it depends on expansion.
+// literal returns a word's value when it is fixed text (bare, 'single' quoted,
+// or "double" quoted without expansions), and "" when it depends on expansion.
 func literal(w *syntax.Word) string {
 	if w == nil {
 		return ""

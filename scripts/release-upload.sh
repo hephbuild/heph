@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Uploads files to the release VERSION of REPO: `scripts/release-upload.sh [--complete] FILE...`.
-# With `--complete` they are its last, and the release is marked as complete.
+# With `--complete` they are its last files, and the script marks the release as complete.
 #
-# A complete release never changes: others have the hashes of its files (a plugin's manifest,
-# `crates/bin-e2e/fixtures/plugins.lock`), and a build that runs again has other bytes. So a job that
-# is re-run uploads nothing then, and passes. Into a partial release it uploads again, over what the
-# failed attempt left.
+# A complete release never changes. A plugin's manifest and `crates/bin-e2e/fixtures/plugins.lock`
+# hold the hashes of its files, and a build that runs again gives other bytes. So a job that is
+# re-run after the release is complete uploads nothing, and passes. If the release is partial, the
+# job uploads again and replaces what the failed attempt left.
 #
-# The mark is looked up here, right before the upload, and not once per run: re-running one job
-# doesn't run the job that creates the release.
+# The script looks for the mark right before each upload. The job that creates the release can't do
+# it once for the whole run, because re-running one job doesn't run that job again.
 set -euo pipefail
 
 COMPLETE="Status: complete."

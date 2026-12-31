@@ -107,8 +107,8 @@ fn earlier_install(dest: &Path) -> Files {
     files
 }
 
-/// Installs `served` over an earlier install and where there is none: it fails
-/// with `said`, the one stays as it was and the other stays empty.
+/// Installs `served` over an earlier install, and where there is none. Both fail
+/// with `said`: the earlier install stays as it was, the other place stays empty.
 fn assert_refused(served: &Files, said: &str) {
     let (over, fresh) = (tempfile::tempdir(), tempfile::tempdir());
     let (over, fresh) = (over.expect("tempdir"), fresh.expect("tempdir"));
@@ -167,8 +167,8 @@ fn installs_this_machines_variant() {
     assert_eq!(installed(dest.path()), want);
 }
 
-/// One wrong asset is enough, though the others are right, and so is a manifest
-/// that is not the published one.
+/// One wrong asset is enough to refuse the install, though the others are right.
+/// So is a manifest that is not the published one.
 #[test]
 fn a_checksum_mismatch_writes_nothing() {
     let assets = json!({

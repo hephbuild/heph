@@ -1,8 +1,8 @@
 //! The BUILD-file language server (`heph tool build-lsp`) must terminate when the
-//! editor ends the session — both on the LSP `exit` notification and on a plain
-//! stdin close (disconnect). Regression test for a hang where the server blocked
-//! on `io_threads.join()` (its stdin reader never ending), so the editor SIGKILLed
-//! it and "restart language server" failed.
+//! editor ends the session, both on the LSP `exit` notification and on a plain
+//! stdin close (disconnect). A server that waits on `io_threads.join()` hangs,
+//! because its stdin reader does not end while the editor keeps stdin open. The
+//! editor then SIGKILLs it, and "restart language server" fails.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -30,13 +30,11 @@ fn frame(msg: &str) -> Vec<u8> {
 
 /// How long to allow for the server to go away.
 ///
-/// Deliberately generous rather than tight. The bug guarded here is a *permanent*
-/// deadlock — a server stuck on `io_threads.join()` never exits at all — so a long
-/// budget costs nothing in detection power, while a tight one turns the assertion
-/// into a race against wall-clock. What has to fit inside it is a process spawn
-/// plus a full engine bootstrap (config, plugin registries, sqlite), and `tst` runs
-/// this alongside suites that saturate the machine; 15s was enough locally (~1.3s
-/// per test) and was observed timing out on a loaded `linux/amd64` CI runner.
+/// Long on purpose. The bug to catch is a *permanent* deadlock, so a long budget
+/// still catches it, while a short one fails on a slow machine. A process spawn
+/// and a full engine bootstrap (config, plugin registries, sqlite) have to fit
+/// in it, beside other suites that load the machine. A test takes about 1.3s
+/// locally, but 15s is too short on a loaded `linux/amd64` CI runner.
 const EXIT_BUDGET: Duration = Duration::from_secs(60);
 
 /// Wait up to `timeout` for the child to exit; return whether it did.
@@ -96,8 +94,8 @@ fn build_lsp_exits_on_exit_notification() {
             .write_all(&frame(r#"{"jsonrpc":"2.0","method":"exit","params":null}"#))
             .unwrap();
         stdin.flush().unwrap();
-        // stdin stays open (dropped at scope end) — the server must exit on the
-        // `exit` notification alone, not because stdin closed.
+        // The server must exit on the `exit` notification alone, not because
+        // stdin closed.
     }
 
     assert!(

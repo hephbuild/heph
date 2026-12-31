@@ -5,9 +5,9 @@
 //!   1. Tracked process-groups are reaped when the parent's socket end closes.
 //!   2. Untracked groups are *not* killed on EOF.
 //!   3. Grandchildren are reaped via the process-group kill (setsid → killpg).
-//!   4. A child registered through a `SupervisorSink` — the path a dlopen'd
-//!      cdylib plugin takes, since its own copy of the tracker static was never
-//!      initialised — reaches the same sidecar and is reaped too.
+//!   4. A child registered through a `SupervisorSink` reaches the same sidecar
+//!      and is reaped too. A dlopen'd cdylib plugin uses this path, because
+//!      nothing initialises its own copy of the tracker static.
 //!
 //! Tests use `tempfile::TempDir` for any filesystem state and unique pids
 //! everywhere so concurrent runs cannot collide.
@@ -26,17 +26,17 @@ use std::time::{Duration, Instant};
 
 /// Serializes every `Command::spawn` in this test binary.
 ///
-/// The four tests run as threads in a single process under plain `cargo test`.
-/// Spawning a child is fork+exec, and a fork snapshots the entire fd table.
-/// While one thread has a socketpair fd with `CLOEXEC` temporarily cleared —
-/// on macOS `socketpair` + `fcntl` is not atomic, and we deliberately clear it
-/// on the supervisor end so it survives `exec` — a concurrent fork on another
-/// thread inherits that fd. If the leaked fd is the *parent* end of a
-/// supervisor socket, that supervisor never observes EOF when its owning test
-/// drops the parent: it blocks in `read` forever and the tracked child is
-/// never reaped (15s timeout). Holding this gate across each spawn's fd-setup
-/// window guarantees no fork ever overlaps another thread's cleared-`CLOEXEC`
-/// window, so no socket end can leak between tests.
+/// Under plain `cargo test`, the tests run as threads of one process. A spawn is
+/// fork+exec, and a fork copies the whole fd table. For a short time, a
+/// socketpair fd of one thread has no `CLOEXEC`: on macOS `socketpair` + `fcntl`
+/// is not atomic, and the test clears the flag on the supervisor end so that it
+/// survives `exec`. A fork on another thread during that time inherits the fd.
+///
+/// If that fd is the *parent* end of a supervisor socket, the supervisor never
+/// sees EOF when its test drops the parent. It blocks in `read`, and the tracked
+/// child is not reaped before the timeout. Each spawn holds this gate while it
+/// sets up its fds, so no fork overlaps that time and no socket end leaks
+/// between tests.
 static SPAWN_GATE: Mutex<()> = Mutex::new(());
 
 fn spawn_gate() -> MutexGuard<'static, ()> {
@@ -46,10 +46,9 @@ fn spawn_gate() -> MutexGuard<'static, ()> {
 }
 
 /// How long to wait for the supervisor subprocess to observe socket EOF and
-/// SIGKILL its tracked targets. Generous because under a loaded CI runner
-/// (`cargo nextest` spawns one process per test, saturating cores) the
-/// supervisor can take seconds just to get scheduled. Locally this is hit in
-/// milliseconds — the headroom only matters under contention.
+/// SIGKILL its tracked targets. It normally takes milliseconds. On a loaded CI
+/// runner, where `cargo nextest` runs one process per test on every core, the
+/// supervisor can wait seconds before it is scheduled.
 const REAP_TIMEOUT: Duration = Duration::from_secs(15);
 
 fn heph_bin() -> PathBuf {
@@ -104,9 +103,9 @@ fn spawn_sleep_session_leader(secs: u64) -> std::process::Child {
 /// parent's end and the supervisor's `Child` handle. The parent end has
 /// CLOEXEC set; the supervisor's end has CLOEXEC cleared.
 fn spawn_supervisor() -> (UnixStream, std::process::Child) {
-    // Hold the gate across the whole fd-setup window: socketpair creation, the
-    // CLOEXEC toggles, the supervisor fork, and closing our copy of the child
-    // end. No other thread may fork while any of these fds is CLOEXEC-cleared.
+    // Hold the gate for the whole fd setup: socketpair creation, the CLOEXEC
+    // changes, the supervisor fork, and the close of our copy of the child end.
+    // No other thread may fork while one of these fds has no CLOEXEC.
     let _gate = spawn_gate();
     let (parent, child) = UnixStream::pair().expect("socketpair");
     set_cloexec(parent.as_raw_fd(), true);
@@ -147,8 +146,8 @@ fn spawn_supervisor() -> (UnixStream, std::process::Child) {
 }
 
 /// Poll up to `timeout` for the child to exit (reaping it). Returns true on
-/// success. Uses `try_wait` so the test reaps the zombie itself — relying on
-/// `kill(pid, 0)` would falsely report a zombie as "still alive".
+/// success. Uses `try_wait` so that the test reaps the zombie itself:
+/// `kill(pid, 0)` reports a zombie as still alive.
 fn await_child_exit(child: &mut std::process::Child, timeout: Duration) -> bool {
     let deadline = Instant::now() + timeout;
     loop {
@@ -165,8 +164,8 @@ fn await_child_exit(child: &mut std::process::Child, timeout: Duration) -> bool 
     }
 }
 
-/// True iff the given pid is gone *and* it is not our child (or has been
-/// reaped). Useful when the pid is a grandchild we never parented.
+/// True if no process has the given pid. Use it for a grandchild. An unreaped
+/// child of this process still counts as present.
 fn pid_gone(pid: u32) -> bool {
     // SAFETY: kill(pid, 0) is a probe with no side effects.
     let r = unsafe { libc::kill(pid as i32, 0) };
@@ -198,7 +197,7 @@ fn supervisor_reaps_tracked_pgid_on_eof() {
     writeln!(parent, "TRACK {sleep_pid}").expect("write TRACK");
     parent.flush().expect("flush");
 
-    // Give the supervisor a beat to read the line before we close.
+    // Give the supervisor time to read the line before we close.
     std::thread::sleep(Duration::from_millis(100));
 
     // Close our end of the socket → supervisor reads EOF → kills the pgid.
@@ -212,9 +211,9 @@ fn supervisor_reaps_tracked_pgid_on_eof() {
     drop(supervisor.wait());
 }
 
-/// The host end of the plugin seam: a sink whose `track`/`untrack` write the wire
-/// protocol on the supervisor socket, exactly as the host's socket-owning tracker
-/// does. A cdylib plugin's tracker forwards into one of these across the ABI.
+/// The host's end of the plugin interface: a sink whose `track`/`untrack` write
+/// the wire protocol on the supervisor socket, exactly as the host's own tracker
+/// does. The tracker of a cdylib plugin forwards to such a sink.
 #[derive(Debug)]
 struct SocketSink(Mutex<UnixStream>);
 
@@ -246,9 +245,9 @@ impl heph::process_supervisor::SupervisorSink for SocketSink {
 
 #[test]
 fn sink_backed_tracker_registers_child_with_supervisor() {
-    // A plugin cdylib links its own `proc`, so its `TRACKER` static is never
-    // filled by the host's `init` — it gets a sink-backed tracker instead. A child
-    // registered through it must still be reaped by the host's sidecar.
+    // A plugin cdylib links its own `proc`, so the host's `init` never fills its
+    // `TRACKER` static. It gets a sink-backed tracker instead. The host's sidecar
+    // must still reap a child registered through that tracker.
     let mut sleep_child = spawn_sleep_session_leader(120);
     let sleep_pid = sleep_child.id();
     let (parent, mut supervisor) = spawn_supervisor();
@@ -275,9 +274,9 @@ fn sink_backed_tracker_registers_child_with_supervisor() {
 
 #[test]
 fn sink_backed_tracker_untracks_on_guard_drop() {
-    // `TrackGuard` must release the pgid through the sink too — otherwise a
-    // plugin's finished children stay tracked and get SIGKILLed at host exit
-    // even though they were already reaped.
+    // `TrackGuard` must release the pgid through the sink too. Otherwise a
+    // plugin's finished children stay tracked, and the supervisor sends SIGKILL
+    // to their pgids at host exit although they were already reaped.
     let mut sleep_child = spawn_sleep_session_leader(120);
     let sleep_pid = sleep_child.id();
     let (parent, mut supervisor) = spawn_supervisor();
@@ -314,8 +313,8 @@ fn supervisor_does_not_kill_untracked_pgid_on_eof() {
     // Close immediately without sending any TRACK lines.
     drop(parent);
 
-    // Give the supervisor a beat to read EOF and exit. If it were going to
-    // kill untracked groups it would happen now.
+    // Give the supervisor time to read EOF and exit. If it kills untracked
+    // groups, it does so in this time.
     std::thread::sleep(Duration::from_millis(500));
     assert!(
         sleep_child.try_wait().expect("try_wait").is_none(),
@@ -362,10 +361,9 @@ fn supervisor_reaps_grandchildren_via_pgid_kill() {
     // Spawn an sh that itself forks another sleep, all in one session.
     // Killing the pgid must reap both the sh and the inner sleep.
     //
-    // The backgrounded sleep inherits all of sh's open fds, so we cannot use
-    // a pipe to ferry the grandchild pid back (read would block until the
-    // backgrounded sleep also closed its inherited end, i.e. for 120s). A
-    // tempfile dodges this.
+    // The grandchild pid comes back in a file, not through a pipe. The
+    // background sleep inherits all of sh's open fds, so a read from a pipe
+    // would block until that sleep exits, after 120s.
     let dir = tempfile::tempdir().expect("tempdir");
     let pid_file = dir.path().join("gc.pid");
     let script = format!("sleep 120 & echo $! > '{}'; wait", pid_file.display());
@@ -415,14 +413,14 @@ fn supervisor_reaps_grandchildren_via_pgid_kill() {
     std::thread::sleep(Duration::from_millis(100));
     drop(parent);
 
-    // sh is our direct child; reap it via try_wait so we don't trip on the
-    // zombie still being present in the kernel process table.
+    // sh is our direct child. Reap it with try_wait, because a zombie is still
+    // in the kernel's process table.
     assert!(
         await_child_exit(&mut sh, REAP_TIMEOUT),
         "sh leader {sh_pid} must die"
     );
-    // The grandchild was re-parented to init when the bash leader exited;
-    // it's not our child, so kill-probe semantics work cleanly.
+    // init became the parent of the grandchild when sh exited, and init reaps
+    // it. So `kill(pid, 0)` tells whether it is gone.
     assert!(
         await_pid_gone(gc_pid, REAP_TIMEOUT),
         "grandchild {gc_pid} must die"
@@ -433,17 +431,19 @@ fn supervisor_reaps_grandchildren_via_pgid_kill() {
 /// Env var that turns this test binary into the "heph" process of
 /// [`lazy_supervisor_reaps_children_spawned_at_startup_on_sigkill`].
 const LAZY_CHILD_ENV: &str = "HEPH_TEST_LAZY_SUPERVISOR_CHILD";
-/// How many children the child process spawns at once, racing the start.
+/// How many children the child process spawns at once, while the supervisor
+/// starts.
 const LAZY_CHILDREN: usize = 4;
 
-/// The child half of the test below; a no-op under a normal test run.
+/// The child process of
+/// [`lazy_supervisor_reaps_children_spawned_at_startup_on_sigkill`]. It does
+/// nothing in a normal test run.
 ///
-/// Behaves like heph does at startup, with the supervisor now lazy: `init`
-/// (no supervisor process yet — it reports that), then several threads spawn a
-/// session-leader `sleep` through `proc_exec` at the same instant, so they race
-/// each other into the supervisor's start. It prints every pid and SIGKILLs
-/// itself the moment the spawns return — no clean exit, no destructor, no
-/// chance for anything but the supervisor to reap them.
+/// It behaves like heph at startup. It calls `init` and reports that there is no
+/// supervisor process yet. Then several threads spawn a session-leader `sleep`
+/// through `proc_exec` at the same time, so they race to start the supervisor.
+/// It prints every pid and SIGKILLs itself as soon as the spawns return. No
+/// destructor runs, so only the supervisor can reap the children.
 #[test]
 fn lazy_supervisor_child_process() {
     if std::env::var_os(LAZY_CHILD_ENV).is_none() {
@@ -502,12 +502,11 @@ fn lazy_supervisor_child_process() {
 /// [`failed_supervisor_start_spawns_nothing_and_a_later_spawn_retries`].
 const RETRY_CHILD_ENV: &str = "HEPH_TEST_SUPERVISOR_RETRY_CHILD";
 
-/// A spec that, if it ever ran, would leave `marker` behind.
-/// The runtime a test child process spawns its children under. heph always
+/// The runtime under which a test child process spawns its children. heph always
 /// calls `proc_exec::spawn` on a runtime worker, and on Linux it must: the
 /// child is a `tokio::process::Child`, whose reaper registers with the current
-/// runtime and panics without one. Keep it alive until the process is killed —
-/// the returned handles are bound to it.
+/// runtime and panics without one. Keep the runtime alive until the process is
+/// killed, because the returned handles are bound to it.
 fn child_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(1)
@@ -516,6 +515,7 @@ fn child_runtime() -> tokio::runtime::Runtime {
         .expect("build tokio runtime")
 }
 
+/// A command that creates `marker`, so that a test can see whether it ran.
 fn touch_spec(marker: &std::path::Path) -> heph::proc_exec::Spec {
     heph::proc_exec::Spec {
         program: PathBuf::from("/bin/sh"),
@@ -530,13 +530,16 @@ fn touch_spec(marker: &std::path::Path) -> heph::proc_exec::Spec {
     }
 }
 
-/// The child half of the test below; a no-op under a normal test run.
+/// The child process of
+/// [`failed_supervisor_start_spawns_nothing_and_a_later_spawn_retries`]. It does
+/// nothing in a normal test run.
 ///
-/// `init` points at a binary that does not exist yet — the replaced-binary
-/// case: the supervisor is executed at the first child, not at startup. The
-/// first spawn must fail without running its command. Then the binary appears,
-/// and a later spawn (once the backoff has passed) must start the supervisor
-/// and spawn. Prints what it saw and SIGKILLs itself with that child alive.
+/// `init` gets the path of a binary that does not exist yet. This happens when
+/// the heph binary is replaced, because the supervisor starts at the first
+/// child and not at startup. The first spawn must fail without running its
+/// command. Then the binary appears, and a later spawn (after the backoff) must
+/// start the supervisor and its command. The process prints what it saw and
+/// SIGKILLs itself while that child is alive.
 #[test]
 fn supervisor_retry_child_process() {
     let Some(dir) = std::env::var_os(RETRY_CHILD_ENV).map(PathBuf::from) else {
@@ -559,7 +562,7 @@ fn supervisor_retry_child_process() {
         "FIRST_ERR_IS_NOT_NOTFOUND {}",
         u8::from(err.kind() != std::io::ErrorKind::NotFound)
     );
-    // Long enough for a `touch` that did run to have landed.
+    // Long enough for a `touch` that did run to create the file.
     std::thread::sleep(Duration::from_millis(300));
     println!("MARKER_PRESENT {}", u8::from(marker.exists()));
     println!(
@@ -576,7 +579,8 @@ fn supervisor_retry_child_process() {
             ..touch_spec(&marker)
         }) {
             Ok(h) => break h,
-            // Inside the backoff window: the latched error, no new attempt.
+            // During the backoff, a spawn returns the stored error and does not
+            // try again.
             Err(e) if Instant::now() < deadline => {
                 drop(e);
                 std::thread::sleep(Duration::from_millis(25));
@@ -597,10 +601,10 @@ fn supervisor_retry_child_process() {
     }
 }
 
-/// A failed supervisor start is not sticky. The first spawn fails — with a
-/// hint, and without running its command — and once the binary is there a
-/// later spawn starts the supervisor over the same socket: the child it spawns
-/// is reaped when the process is SIGKILLed.
+/// A failed supervisor start is not permanent. The first spawn fails with a
+/// hint, and does not run its command. Once the binary is there, a later spawn
+/// starts the supervisor over the same socket. The child of that spawn is reaped
+/// when the process is SIGKILLed.
 #[test]
 fn failed_supervisor_start_spawns_nothing_and_a_later_spawn_retries() {
     let dir = tempfile::tempdir().expect("tempdir");
@@ -669,11 +673,11 @@ fn failed_supervisor_start_spawns_nothing_and_a_later_spawn_retries() {
     );
 }
 
-/// The supervisor starts lazily, but every child still dies with heph — the
-/// race the deferral could have opened. The child process reports no
-/// supervisor after `init` (a command that spawns nothing never starts one),
-/// then spawns several children concurrently, racing the start, and is
-/// SIGKILLed as soon as they exist. Every one must be reaped.
+/// The supervisor starts lazily, but every child must still die with heph, also
+/// a child that is spawned while the supervisor starts. The child process
+/// reports no supervisor after `init`, because a command that spawns nothing
+/// never starts one. Then it spawns several children at once and is SIGKILLed as
+/// soon as they exist. Every one must be reaped.
 #[test]
 fn lazy_supervisor_reaps_children_spawned_at_startup_on_sigkill() {
     let exe = std::env::current_exe().expect("current_exe");
@@ -707,8 +711,8 @@ fn lazy_supervisor_reaps_children_spawned_at_startup_on_sigkill() {
         );
     }
 
-    // Token pairs, not line prefixes: the harness prints the test name on the
-    // same line as the first `println!`.
+    // Read token pairs and not line prefixes, because the harness prints the
+    // test name on the same line as the first `println!`.
     let tokens: Vec<&str> = out.split_whitespace().collect();
     let field = |key: &str| -> Vec<i64> {
         tokens

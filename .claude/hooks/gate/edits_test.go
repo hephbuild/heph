@@ -2,9 +2,9 @@ package main
 
 import "testing"
 
-// The forms the 2026 sessions actually used, and the reads that must pass:
-// `sed -n` range reads and transcript-analysis scripts are what CLAUDE.md asks
-// for, so a gate that fires on them teaches the agent to route around it.
+// The blocked forms come from real agent sessions. The reads must pass: CLAUDE.md
+// asks for `sed -n` range reads and for scripts that analyse a transcript. A gate
+// that refuses them teaches the agent to avoid the gate.
 
 func TestBlocksScriptedEdits(t *testing.T) {
 	for _, cmd := range []string{

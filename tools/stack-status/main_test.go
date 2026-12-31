@@ -13,7 +13,7 @@ import (
 )
 
 // fakeGitHub serves GETs from fixtures keyed by path (plus `head` for the PR
-// list), records each status posted, and answers 404 to anything else — so a
+// list), records each status posted, and answers 404 to anything else. So a
 // case also proves what the mirror does *not* ask.
 type fakeGitHub struct {
 	t        *testing.T
@@ -223,7 +223,7 @@ func TestJobsArePaged(t *testing.T) {
 }
 
 // Each case where the run vouches for nothing posts nothing and succeeds: a
-// red mirror job on every PR run would bury the real ones.
+// red mirror job on every PR run would hide the real failures.
 func TestARunThatVouchesForNothingPostsNothing(t *testing.T) {
 	cases := []struct {
 		what  string

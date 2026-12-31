@@ -75,11 +75,11 @@ var thirdPartyDeps = []ThirdPartyDep{
 	// --- small, focused libraries ---
 	{ImportPath: "github.com/google/uuid", Symbol: `uuid.New()`},
 	{ImportPath: "github.com/zeebo/xxh3", Symbol: `xxh3.HashString("x")`},
-	// method value – avoids calling a zero-receiver method, returns func() error
+	// A method value, so that nothing is called on the nil receiver.
 	{ImportPath: "golang.org/x/sync/errgroup", Symbol: `(*errgroup.Group)(nil).Wait`},
 	{ImportPath: "github.com/spf13/pflag", Symbol: `pflag.String`},
 	{ImportPath: "golang.org/x/text/unicode/norm", Symbol: `norm.NFC.String("x")`},
-	// function value – avoids multi-return without calling the function
+	// A function value, because a call returns more than one value.
 	{ImportPath: "github.com/pkg/xattr", Symbol: `xattr.List`},
 	// --- k8s.io/apimachinery sub-packages ---
 	{ImportPath: "k8s.io/apimachinery/pkg/types", Symbol: `types.UID("x")`},
@@ -241,7 +241,8 @@ type resolvedImport struct {
 // generated package, resolves any identifier collisions, and returns the
 // final import entries and usage statements.
 func resolveImports(tpDeps []ThirdPartyDep, intPkgs []Package) (tpResolved, intResolved []resolvedImport) {
-	// Collect all (wantedIdent, importPath) pairs – third-party first, then internal.
+	// Third-party slots come first, then internal ones: the loop at the end tells
+	// them apart by index.
 	type slot struct {
 		defaultIdent  string
 		explicitAlias string // non-empty = caller wants this specific name
@@ -278,7 +279,6 @@ func resolveImports(tpDeps []ThirdPartyDep, intPkgs []Package) (tpResolved, intR
 		}
 	}
 
-	// Count how many slots want each identifier.
 	count := map[string]int{}
 	for _, d := range desired {
 		count[d]++
@@ -298,7 +298,6 @@ func resolveImports(tpDeps []ThirdPartyDep, intPkgs []Package) (tpResolved, intR
 		}
 	}
 
-	// Build resolved slices.
 	nTP := len(tpDeps)
 	for i, s := range slots {
 		alias := final[i]
@@ -485,7 +484,7 @@ func capitalize(s string) string {
 	return strings.ToUpper(s[:1]) + s[1:]
 }
 
-// resolvedToImportEntries converts []resolvedImport → importEntry slice + usages slice.
+// resolvedToEntries splits resolved imports into import entries and usage statements.
 func resolvedToEntries(rs []resolvedImport) (entries []importEntry, usages []string) {
 	for _, r := range rs {
 		entries = append(entries, importEntry{Alias: r.alias, Path: r.path})
@@ -497,16 +496,13 @@ func resolvedToEntries(rs []resolvedImport) (entries []importEntry, usages []str
 func generatePackage(outRoot string, pkg Package, allPkgs []Package) error {
 	dir := filepath.Join(outRoot, pkg.RelDir)
 
-	// Resolve internal dep packages.
 	intPkgs := make([]Package, len(pkg.InternalDeps))
 	for i, idx := range pkg.InternalDeps {
 		intPkgs[i] = allPkgs[idx]
 	}
 
-	// Resolve third-party + internal imports with collision-free aliases.
 	tpResolved, intResolved := resolveImports(pkg.ThirdPartyDeps, intPkgs)
 
-	// Build the merged import + usage lists for the source file.
 	var allImports []importEntry
 	var allUsages []string
 	embedImport := pkg.EmbedFiles
@@ -520,7 +516,6 @@ func generatePackage(outRoot string, pkg Package, allPkgs []Package) error {
 	allUsages = append(allUsages, tpUsages...)
 	allUsages = append(allUsages, intUsages...)
 
-	// Generate embedded asset files.
 	if pkg.EmbedFiles {
 		assetsDir := filepath.Join(dir, "assets")
 		if err := os.MkdirAll(assetsDir, 0o755); err != nil {
@@ -539,7 +534,6 @@ func generatePackage(outRoot string, pkg Package, allPkgs []Package) error {
 		}
 	}
 
-	// Write main source file.
 	if err := writeFile(filepath.Join(dir, pkg.Name+".go"), tmplSrc, srcData{
 		PkgName:     pkg.Name,
 		Imports:     allImports,

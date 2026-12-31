@@ -2,8 +2,8 @@
 //!
 //! The coreutils crate's own tests run applets in-process and can only see
 //! their effect on the filesystem: an applet owns the process's stdout. These
-//! spawn the built `heph`, through a shim symlink named after the applet —
-//! the `argv[0]` dispatch a target's `PATH` actually reaches.
+//! spawn the built `heph` through a shim symlink named after the applet, which
+//! is the `argv[0]` dispatch that a target's `PATH` reaches.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
@@ -95,8 +95,8 @@ fn which_answers_for_the_path_it_was_given() {
     let ws = tempfile::tempdir().expect("ws");
     let got = stdout(&run(bin.path(), ws.path(), "which", &["ls"]));
     assert_eq!(got, format!("{}\n", bin.path().join("ls").display()));
-    // The host's directories are not on this PATH, so the host's tools are
-    // not found — `which` reports the target's view, not the machine's.
+    // The host's directories are not on this PATH, so `which` does not find
+    // the host's tools: it reports what the target sees, not the machine.
     let out = run(bin.path(), ws.path(), "which", &["ls", "git"]);
     assert_eq!(out.status.code(), Some(1));
 }
@@ -178,7 +178,7 @@ fn identity_applets_agree_with_the_process() {
     let bin = shims(&["id", "whoami", "groups"]);
     let ws = tempfile::tempdir().expect("ws");
     // A file this test creates is owned by the effective uid, which is what
-    // `id -u` reports — no libc call needed to know the right answer.
+    // `id -u` reports. So the test needs no libc call.
     let probe = ws.path().join("probe");
     std::fs::write(&probe, "").expect("write");
     let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata(&probe).expect("stat"));

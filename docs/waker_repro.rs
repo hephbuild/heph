@@ -1,23 +1,24 @@
 //! Isolated stress reproducer for docs/RCA_MACOS_WAKER.md.
 //!
 //! Hypothesis under test: tokio's cross-thread waker (mio::Waker =
-//! kqueue EVFILT_USER on macOS) can drop wake-ups under heavy load, stranding
-//! any task awaiting a wake that originates off-runtime.
+//! kqueue EVFILT_USER on macOS) can drop wake-ups under heavy load. A task that
+//! awaits a wake from outside the runtime then waits forever.
 //!
-//! Exercises the RCA's confirmed-affected primitives concurrently:
-//!   A. `spawn_blocking` JoinHandle awaits (storm of short jobs)
+//! Runs these primitives concurrently. That document confirms A and B as
+//! affected, and calls C "possibly affected":
+//!   A. `spawn_blocking` JoinHandle awaits (many short jobs)
 //!   B. `oneshot::Receiver::await` with the sender fired from std threads
-//!   C. `tokio::process::Child` waits (SIGCHLD reaper path, "possibly affected")
-//!   D. task-spawn churn (many short-lived tasks), mirroring the field load
+//!   C. `tokio::process::Child` waits (SIGCHLD reaper path)
+//!   D. many short-lived tasks, like the load on which the bug was seen
 //!
-//! Every loop stamps a per-slot watermark after each completed await. A std
-//! watchdog thread (kernel wakes only — no tokio involvement) flags any slot
-//! whose watermark stalls past STALL_SECS while the process is otherwise live,
+//! Every loop records a timestamp in its slot after each completed await. A std
+//! watchdog thread, which needs only kernel wakes and no tokio, flags any slot
+//! whose timestamp is older than STALL_SECS while the process is otherwise live,
 //! then exits 2. Clean completion of the full run exits 0.
 //!
-//! A stall here = repro. No stall proves nothing (the RCA never had an isolated
-//! reproducer either) but is evidence the current tokio + current macOS does
-//! not exhibit the failure under this shape and duration.
+//! A stall here reproduces the bug. No stall does not prove its absence. It is
+//! only evidence that this tokio on this macOS does not show the failure under
+//! this load and duration.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -60,8 +61,8 @@ fn main() {
         .and_then(|s| s.parse().ok())
         .unwrap_or(540);
     let ncpu = std::thread::available_parallelism().unwrap().get();
-    // Mirror the field shape: workers = ncpu, and also run a second config in
-    // the writeup with few workers (CI shape). Controlled via env.
+    // The default is one worker per CPU, as on the machines that showed the bug.
+    // Set `WORKERS` to a small number to test the shape of a CI runner.
     let workers: usize = std::env::var("WORKERS")
         .ok()
         .and_then(|s| s.parse().ok())
@@ -150,7 +151,7 @@ fn main() {
     rt.block_on(async {
         let mut handles = Vec::new();
 
-        // A: spawn_blocking storm — 4x workers loops of short blocking jobs.
+        // A: spawn_blocking. 4x workers loops of short blocking jobs.
         for i in 0..workers * 4 {
             let s = Slot::new("spawn_blocking", i);
             slots.push(Arc::clone(&s));
@@ -168,7 +169,7 @@ fn main() {
             }));
         }
 
-        // B: cross-thread oneshot — sender fired from dedicated std threads.
+        // B: cross-thread oneshot. The sender fires from dedicated std threads.
         for i in 0..workers * 2 {
             let s = Slot::new("std_oneshot", i);
             slots.push(Arc::clone(&s));
@@ -183,7 +184,7 @@ fn main() {
             }));
         }
 
-        // C: subprocess churn — SIGCHLD reaper path.
+        // C: many short subprocesses, which use the SIGCHLD reaper path.
         for i in 0..8 {
             let s = Slot::new("child_wait", i);
             slots.push(Arc::clone(&s));
@@ -199,8 +200,8 @@ fn main() {
             }));
         }
 
-        // D: task churn — constant spawn of short-lived tasks, plus tokio::fs
-        // traffic (routes through spawn_blocking internally).
+        // D: constant spawn of short-lived tasks, plus tokio::fs calls, which
+        // use spawn_blocking internally.
         for i in 0..workers {
             let s = Slot::new("churn", i);
             slots.push(Arc::clone(&s));

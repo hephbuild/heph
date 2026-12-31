@@ -8,12 +8,12 @@ import (
 )
 
 // scriptedEdit reports whether a sed, perl or python command line rewrites a
-// file in place. args are the command's literal arguments, redirs the
-// redirections of its statement (a heredoc script lives there).
+// file in place. args are the command's literal arguments. redirs are the
+// redirections of its statement, which hold a heredoc script.
 //
-// Only the in-place forms count: `sed -n 'A,Bp'` is the narrow read CLAUDE.md
-// asks for, and a python script that reads a transcript and prints numbers is
-// analysis, not an edit.
+// Only the in-place forms count. `sed -n 'A,Bp'` is the narrow read that
+// CLAUDE.md asks for. A python script that reads a transcript and prints
+// numbers is analysis, not an edit.
 func scriptedEdit(args []string, redirs []*syntax.Redirect) bool {
 	switch args[0] {
 	case "sed":
@@ -25,9 +25,10 @@ func scriptedEdit(args []string, redirs []*syntax.Redirect) bool {
 	}
 }
 
-// sedInPlace: `-i`, `-i.bak`, `--in-place[=SUF]`, or a short cluster holding
-// i (`-Ei`, `-ni`). Short options that take a value (-e, -f, -l) are separate
-// words here, and a script never starts with a dash.
+// sedInPlace looks for `-i`, `-i.bak`, `--in-place[=SUF]`, or a short cluster
+// that holds i (`-Ei`, `-ni`). It assumes that a short option with a value (-e,
+// -f, -l) is a separate word from its value, and that no script starts with a
+// dash.
 func sedInPlace(args []string) bool {
 	for _, a := range args {
 		switch {
@@ -43,9 +44,9 @@ func sedInPlace(args []string) bool {
 	return false
 }
 
-// perlInPlace: an `i` in a switch cluster before any switch that consumes the
-// rest of the word as its value (`-pi`, `-0777 -pi`, `-i.bak`, but not
-// `-Mlib=include` or `-e 'print "i"'`).
+// perlInPlace looks for an `i` in a switch cluster, before any switch that
+// takes the rest of the word as its value. `-pi`, `-0777 -pi` and `-i.bak`
+// match. `-Mlib=include` and `-e 'print "i"'` do not.
 func perlInPlace(args []string) bool {
 	for _, a := range args {
 		if a == "--" || !strings.HasPrefix(a, "-") || strings.HasPrefix(a, "--") {
@@ -57,7 +58,8 @@ func perlInPlace(args []string) bool {
 			case c == 'i':
 				return true
 			case c == '0' || c == 'l':
-				// -0[octal], -l[octal]: the digits are the value, switches may follow.
+				// -0[octal], -l[octal]: the digits are the value, and more switches
+				// may follow.
 				for j+1 < len(a) && a[j+1] >= '0' && a[j+1] <= '9' {
 					j++
 				}
@@ -92,14 +94,15 @@ var (
 	pyWrites   = regexp.MustCompile(`\.write\(|\.write_text\(|\.writelines\(`)
 )
 
-// pythonRewrites: the read-replace-write shape of an edit. Each part alone is
-// ordinary — reading a file, string surgery on output, writing a report.
+// pythonRewrites reports whether a script reads, replaces and writes, as an
+// edit does. Each part alone is ordinary: a script may read a file, replace
+// text in its output, or write a report.
 func pythonRewrites(script string) bool {
 	return pyReads.MatchString(script) && pyReplaces.MatchString(script) && pyWrites.MatchString(script)
 }
 
-// rawText is a word's literal text with its expansions left out — enough to
-// read a heredoc script whose delimiter was not quoted.
+// rawText is a word's literal text without its expansions. That is enough to
+// read a heredoc script whose delimiter is not quoted.
 func rawText(w *syntax.Word) string {
 	if w == nil {
 		return ""

@@ -5,8 +5,8 @@
 //! function for each direction of the request and of the reply, and the payload is an enum with one
 //! message for each op of the line.
 //!
-//! And for an op that went away with nothing in its place: an older peer still calls it, and the one
-//! function that the converter file has for it answers.
+//! It also has code for an op that went away with nothing in its place. An older peer still calls
+//! that op, and the one function that the converter file has for it answers.
 
 #![allow(
     clippy::let_underscore_must_use,
@@ -60,7 +60,7 @@ impl Part {
 }
 
 /// The function that takes this part of `old` up to `new`, or down from it. A request comes *in*
-/// from an older peer as `old`'s, and goes *out* to it as `new`'s; its reply goes the other way.
+/// from an older peer as `old`'s, and goes *out* to it as `new`'s. Its reply goes the other way.
 fn converter(old: &Op, new: &Op, part: Part, is_up: bool) -> String {
     let (way, op) = if is_up == (part == Part::Request) {
         ("inbound", old)
@@ -241,8 +241,8 @@ pub(crate) fn carried(out: &mut String, protocol: &Protocol, op: &Op, part: Part
         variant = camel(&op.name),
     );
 
-    // Each op's own message is at the older number while the two functions run: they come last on
-    // the way up, and first on the way down.
+    // Each op's own message is at the older number while the two converter functions run. So these
+    // functions come last on the way up, and first on the way down.
     let _ = write!(out, "\nimpl Reshaped for {way} {{\n");
     for is_up in [true, false] {
         let name = if is_up { "up" } else { "down" };

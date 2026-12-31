@@ -7,8 +7,9 @@ publish = false
 [lints]
 workspace = true
 
-# No crate of heph: `gen` builds this one to write code that they are made of, so a fresh clone, or a
-# tree whose generated code does not compile, could never get it. `tests/generated.rs` holds that.
+# No crate of heph may be here. `gen` builds this crate to write code that heph's crates need. With
+# such a dependency, a fresh clone, or a tree whose generated code does not compile, could never get
+# that code. `tests/generated.rs` checks this.
 [dependencies]
 anyhow = "1.0.104"
 buffa = { workspace = true }

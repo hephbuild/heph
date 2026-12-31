@@ -2,16 +2,15 @@
 //!
 //! `crates/e2e` and the root package link their integration tests into one
 //! binary each (`tests/e2e/main.rs`, `tests/root/main.rs`), because every
-//! `tests/*.rs` binary linked all of `heph` again. The cost of that layout is a
-//! silent hole: a `.rs` file dropped into the aggregated directory and never
-//! named by a `mod` line is not compiled, and its tests never run — nothing
-//! goes red. And a new top-level `tests/*.rs` brings back a whole link of
-//! `heph` without anyone deciding it should.
+//! `tests/*.rs` binary links all of `heph` again. That layout has a trap: a
+//! `.rs` file in the aggregated directory that no `mod` line names is not
+//! compiled. Its tests never run, and nothing fails. In the other direction, a
+//! new top-level `tests/*.rs` adds a whole link of `heph`.
 //!
-//! So both directions are asserted: every file in an aggregated directory is
+//! So this test checks both directions. Every file in an aggregated directory is
 //! declared, and every top-level test file is on the list of deliberate
-//! separate binaries (each of which touches process-global state; see the
-//! `main.rs` docs for why each one is there).
+//! separate binaries. Each of those touches process-global state. The `main.rs`
+//! docs say why each one is there.
 
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};

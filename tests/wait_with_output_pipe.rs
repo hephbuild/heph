@@ -1,8 +1,6 @@
-//! Regression test for the pipe-drain deadlock that the previous polling
-//! implementation suffered from: joining wait and stdout/stderr reads on
-//! the same task blocked the IO drains when the wait parked the worker
-//! synchronously. The replacement `proc_exec::output` drains on dedicated
-//! `std::thread`s, which decouples the wait from the IO completely.
+//! `proc_exec::output` must read stdout and stderr while it waits for the
+//! child. If the wait blocks those reads, a child that fills the 64 KiB pipe
+//! buffer never exits, and the call hangs.
 
 #![cfg(unix)]
 
@@ -14,7 +12,7 @@ use std::time::Duration;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn output_drains_large_stdout() {
-    // 1 MiB of stdout — far exceeds the 64 KiB pipe buffer.
+    // 1 MiB of stdout is far more than the 64 KiB pipe buffer.
     let spec = proc_exec::Spec {
         program: PathBuf::from("sh"),
         args: vec![

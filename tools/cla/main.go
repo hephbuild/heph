@@ -3,8 +3,9 @@
 // "CLA", which the `master` ruleset requires.
 //
 // Who must accept: the PR's author, and the author of each of its commits.
-// Accounts in CLA_EXEMPT need not: those are heph's maintainers. A commit authored by a tool (a bot account, or one in
-// CLA_TOOLS) is the PR author's to answer for.
+// Accounts in CLA_EXEMPT need not: those are heph's maintainers. For a commit
+// authored by a tool (a bot account, or one in CLA_TOOLS), the PR's author
+// answers.
 //
 // How: the PR's author ticks the box of .github/pull_request_template.md, or
 // comments `phrase` on the PR. Anyone else with a commit in it comments
@@ -218,7 +219,7 @@ func visible(body string) string {
 	return out.String()
 }
 
-// github is the slice of the REST API this needs.
+// github is the part of the REST API that this program needs.
 type github struct {
 	api, repo, token string
 	client           *http.Client

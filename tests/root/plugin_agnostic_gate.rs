@@ -1,21 +1,21 @@
-//! U27, structurally: the engine knows no plugin.
+//! Guards that the engine knows no plugin.
 //!
 //! `crates/engine`, `crates/core` and `crates/plugin` handle what providers
-//! and drivers report; none of them may know a particular plugin's files,
+//! and drivers report. None of them may know a particular plugin's files,
 //! language or name. A culprit file is "a source file a provider reported",
 //! never "a BUILD file", and wording that needs a plugin's vocabulary comes
 //! from the plugin. A branch on `.bzl`, an identifier named after Starlark,
-//! or a message that says "BUILD" is the engine growing knowledge of the
-//! buildfile plugin, and nothing else in the tree would notice: every test
-//! runs that plugin, so the coupling always holds there.
+//! or a message that says "BUILD" ties the engine to the buildfile plugin. No
+//! other test fails on that, because every test runs with that plugin.
 //!
 //! What it scans: the non-test code of those crates' `src/`. Comments may use
 //! the buildfile plugin as an example, and tests may use `d/BUILD` as a
-//! fixture path; code and string literals may not name it. Test code is a
+//! fixture path. Code and string literals may not name it. Test code is a
 //! `tests.rs` file, anything under a `tests/` directory, and any item
 //! annotated with a `#[cfg(...)]` that mentions `test`.
 //!
-//! Cheap on purpose: a directory walk and a small lexer, no build.
+//! The scan is a directory walk and a small lexer, without a build, so that it
+//! stays cheap.
 
 use super::execrunner_gate::{repo_root, rust_files};
 
@@ -276,8 +276,8 @@ fn is_test_file(rel: &std::path::Path) -> bool {
 }
 
 /// The files a `#[cfg(test)]` module of `rel` names with `#[path = ".."]`
-/// on the next line: test code, though the lexer never sees the attribute (it
-/// skips a test item whole). The path is relative to `rel`'s directory.
+/// on the next line. They are test code, but the lexer never sees the attribute
+/// because it skips a whole test item. The path is relative to `rel`'s directory.
 fn path_test_mods(rel: &std::path::Path, text: &str, out: &mut Vec<std::path::PathBuf>) {
     let dir = rel.parent().unwrap_or(std::path::Path::new(""));
     let mut lines = text.lines().map(str::trim);
@@ -362,7 +362,7 @@ fn agnostic_crates_name_no_plugin() {
     );
     assert!(
         offenders.is_empty(),
-        "the engine, core and plugin crates must know no plugin (U27, \
+        "the engine, core and plugin crates must know no plugin (see \
          .claude/architecture.md). These name the buildfile plugin's files, \
          language or name in code:\n  {}\n\nSay \"source file\" and quote the \
          path a provider reported; wording that needs a plugin's vocabulary \
@@ -371,7 +371,6 @@ fn agnostic_crates_name_no_plugin() {
     );
 }
 
-/// The lexer itself: what it must skip, and what it must still see.
 #[test]
 fn scan_skips_comments_and_test_items() {
     let src = r####"

@@ -31,7 +31,7 @@ pub fn build(root: &Path, dir: &Path) -> anyhow::Result<Vec<u8>> {
 }
 
 /// [`build`] of `schema`, a protocol of its own, with the annotations of the checkout at `root`.
-/// It gets a buf workspace of its own too: the checkout's has nothing but `proto`.
+/// It gets a buf workspace of its own too, because the checkout's holds only `proto`.
 pub fn build_toy(root: &Path, schema: &str) -> anyhow::Result<Vec<u8>> {
     let dir = tempfile::tempdir().context("creating a directory for the toy protocol")?;
     let proto = dir.path().join("proto");

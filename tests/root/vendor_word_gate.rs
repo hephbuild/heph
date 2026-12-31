@@ -1,14 +1,13 @@
-//! The generic crates name no vendor, structurally.
+//! Guards that the generic crates name no vendor.
 //!
 //! A vendor's knowledge lives in its plugin: plugin-aws knows AWS, plugin-gh
 //! knows git and GitHub. The engine, the SDK, the ABI, the config, the
 //! builtins and the binary talk to registered components (a
 //! `CredentialSource`, a `CredentialPresenter`, a material kind) and know
 //! none of them by name. A branch on `aws`, a literal `AWS_CONFIG_FILE`, or a
-//! vendor preset in a builtin plugin is a generic crate growing knowledge of
-//! one vendor again, and nothing else in the tree would notice: every
-//! credential test runs with the vendor plugins registered, so the coupling
-//! always holds there.
+//! vendor preset in a builtin plugin ties a generic crate to one vendor. No
+//! other test fails on that, because every credential test runs with the vendor
+//! plugins registered.
 //!
 //! What it scans: every line of [`GENERIC`], comments, doc comments, test
 //! code and snapshots included, and its non-test code once more with the
@@ -27,11 +26,10 @@
 //!     spelled in the source;
 //!   - no line of a [`GENERIC`] crate (`.rs` and `.snap` files; the root
 //!     package's `src/` only), its comments, test names, fixtures and
-//!     snapshots included, names a vendor
-//!     ([`generic_crates_name_no_vendor_anywhere`]): not even as an example,
-//!     since an example is where a vendor's knowledge starts to leak back in.
-//!     Only [`STANDARDS`] pass anywhere, and a word [`ALLOWED`] lets a file's
-//!     code name passes in that file's comments too;
+//!     snapshots included, names a vendor, not even as an example
+//!     ([`generic_crates_name_no_vendor_anywhere`]). Only [`STANDARDS`] pass
+//!     anywhere, and a word that [`ALLOWED`] permits in a file's code passes in
+//!     that file's comments too;
 //!   - no dependency table or `[features]` of a [`GENERIC`] crate's
 //!     `Cargo.toml` names a vendor crate or feature
 //!     ([`generic_crates_depend_on_no_vendor`]);
@@ -46,13 +44,13 @@
 //! never inside a longer one (`s3cr3t`, `gitignore`, `digital` pass).
 //!
 //! The generic kinds `env`, `file`, `exec` and `passthrough` are not in
-//! [`WORDS`]: they are ordinary words all over the tree. `oidc` and `netrc`
-//! are: they are standards rather than vendors, but the engine dispatches on
-//! no kind, so outside the auth plugin and the seam that carries them each
-//! occurrence needs its reason.
+//! [`WORDS`], because they are ordinary words all over the tree. `oidc` and
+//! `netrc` are in it, although they are standards and not vendors. The engine
+//! dispatches on no kind, so each occurrence outside the auth plugin and the
+//! interface that carries them needs its reason.
 //!
-//! Cheap on purpose: a directory walk and a small lexer, no build (the
-//! surface check builds the auth plugin's tables in-process).
+//! The scan is a directory walk and a small lexer, without a build, so that it
+//! stays cheap. The surface check builds the auth plugin's tables in-process.
 
 use super::plugin_agnostic_gate::{non_test_sources, scan};
 
@@ -121,12 +119,12 @@ const WORDS: &[&str] = &[
     "vault",
 ];
 
-/// Vendor names that hide inside one identifier segment (compared in lower
-/// case, as substrings of code and literals).
+/// Vendor names that span several identifier segments (compared in lower case,
+/// as substrings of code and literals).
 const PHRASES: &[&str] = &["github_actions", "actions_id_token"];
 
-/// `netrc` is a generic HTTP credential file format the auth plugin renders
-/// and the driver seam mounts (G6).
+/// `netrc` is a generic HTTP credential file format. The auth plugin renders it
+/// and the driver interface mounts it.
 const NETRC: &str = "netrc: generic format";
 /// `git` the version control system: `${git:branch}`, the `.git` walk skip,
 /// the codegen `.gitignore`.
@@ -139,12 +137,12 @@ const OIDC: &str = "OIDC: a standard, the auth plugin's generic source";
 ///
 /// `mentions` pins how many times the file names the word (each identifier
 /// segment, each word of a literal, each phrase; see [`mentions`]), so one
-/// reviewed mention does not exempt every later one in the file. More is a
-/// new mention nobody reviewed; fewer is a stale pin. Either fails, with the
-/// count found.
+/// reviewed mention does not exempt every later one in the file. A higher count
+/// is a new mention that nobody reviewed, and a lower count is a stale pin. Both
+/// fail and print the count found.
 const ALLOWED: &[(&str, &str, usize, &str)] = &[
-    // netrc: the auth plugin renders it, the seam carries the merged file to
-    // the driver, which exports `NETRC`.
+    // netrc: the auth plugin renders it, and the driver receives the merged file
+    // and exports `NETRC`.
     ("crates/engine/src/engine/credential.rs", "netrc", 6, NETRC),
     (
         "crates/engine/src/engine/credential_presenter.rs",
@@ -152,15 +150,15 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         3,
         NETRC,
     ),
-    // One is in `HEPH_FILE_NAMES`, the names that heph's builtins had when
-    // plugins were first built for good. Nothing may be added to that list, so
-    // it brings no further word here.
+    // One is in `HEPH_FILE_NAMES`, the names that heph's builtins had when the
+    // plugin protocol became permanent. Nothing may be added to that list, so it
+    // adds no further word here.
     ("crates/plugin/src/credential.rs", "netrc", 7, NETRC),
     ("crates/plugin/src/credential/kit.rs", "netrc", 12, NETRC),
     ("crates/plugin/src/credential/declare.rs", "netrc", 1, NETRC),
     ("crates/plugin/src/driver.rs", "netrc", 4, NETRC),
-    // The same field of a run's mount and of what a presenter renders, as the
-    // schema calls it.
+    // The schema has this field in a run's mount and in what a presenter
+    // renders.
     ("crates/plugin-abi/src/convert/run.rs", "netrc", 8, NETRC),
     (
         "crates/plugin-abi/src/convert/credential/present.rs",
@@ -168,7 +166,7 @@ const ALLOWED: &[(&str, &str, usize, &str)] = &[
         4,
         NETRC,
     ),
-    // Two fields of the plugin protocol: the same file, on its way to a plugin.
+    // Two fields of the plugin protocol, which carry the same file.
     (
         "crates/plugin-abi/src/protocol/generated/pb.rs",
         "netrc",
@@ -532,8 +530,8 @@ fn generic_crates_name_no_vendor() {
          vocabulary come from its plugin.",
         offenders.join("\n  ")
     );
-    // The allowlists must not rot into lists of things that merely used to
-    // be there, nor grow mentions nobody reviewed.
+    // An allowlist must not keep entries that the code no longer has, and must
+    // not cover mentions that nobody reviewed.
     let pins = pin_mismatches(ALLOWED, &used_words);
     assert!(
         pins.is_empty(),
@@ -549,9 +547,9 @@ fn generic_crates_name_no_vendor() {
     }
 }
 
-/// The pin counts every mention: twice on one line is two, a longer word or
-/// a comment is none, another file's mention is not this file's; and a pin
-/// off by one either way fails, saying which way.
+/// The pin counts every mention in its own file. Two on one line count as two,
+/// and a longer word or a comment counts as none. A pin that is too high or too
+/// low by one fails, and the message says which.
 #[test]
 fn allowlist_pins_count_every_mention() {
     // Mentions of one word in one text.
@@ -620,8 +618,8 @@ const ALLOWED_SURFACE: &[(&str, &str, &str)] = &[
 
 /// What the auth plugin registers, by name: its functions and their
 /// parameters, its presenters and the material kinds they define, its
-/// sources. The source text spells a name however it likes (a constant, a
-/// `format!`); this reads the registered tables.
+/// sources. The source text can build a name in any way (a constant, a
+/// `format!`), so this reads the registered tables.
 #[test]
 fn auth_surface_names_no_vendor() {
     use hbuiltins::plugincredential::{functions, presenters, sources};
@@ -713,10 +711,10 @@ fn generic_files(root: &std::path::Path) -> Vec<std::path::PathBuf> {
     files
 }
 
-/// The generated code of the plugin protocol and of the toy one, and what
-/// protobuf's own format puts in front of every message's name
-/// (`Any.type_url`): `buffa` writes it once and again per message, and it names
-/// no vendor heph knows. That text passes in those folders and nowhere else.
+/// The generated code of the plugin protocol and of the toy protocol. Only in
+/// these folders does [`TYPE_URL`] pass. Protobuf's own format puts that text in
+/// front of every message's name (`Any.type_url`), and `buffa` writes it for
+/// each message. It does not mean that heph knows a vendor.
 const GENERATED: [&str; 2] = [
     "crates/plugin-abi/src/protocol/generated/",
     "crates/plugin-abi/tests/toy/generated/",
@@ -752,12 +750,11 @@ fn lines_naming_a_vendor(rel: &str, text: &str) -> Vec<String> {
     out
 }
 
-/// The generic crates are generic all the way down: a vendor is a plugin
-/// that registers a source, a presenter or a backend with them. Their
-/// comments, doc comments, tests and snapshots say "a CI provider", "a cloud
-/// CLI" or `fixture.registry` rather than name one, so nothing there reads
-/// as a vendor they know. A word [`ALLOWED`] lets a file's code name, its
-/// comments may name too; a fixture [`ALLOWED_FIXTURES`] pins stays.
+/// A vendor is a plugin that registers a source, a presenter or a backend with
+/// the generic crates. The comments, doc comments, tests and snapshots of those
+/// crates say "a CI provider", "a cloud CLI" or `fixture.registry` and name no
+/// vendor. A word that [`ALLOWED`] permits in a file's code may also be in its
+/// comments, and a fixture that [`ALLOWED_FIXTURES`] pins may stay.
 #[test]
 fn generic_crates_name_no_vendor_anywhere() {
     let root = super::execrunner_gate::repo_root();
@@ -818,8 +815,8 @@ fn every_line_check_reads_comments_and_honours_allowances() {
     );
     // `src/log.rs` may name `oci` in its code, so in its comments too.
     assert!(lines_naming_a_vendor("src/log.rs", "// oci_client=error\n").is_empty());
-    // Protobuf's type URL passes in the protocols' generated code, not beside
-    // it, and it lets no other mention through.
+    // Protobuf's type URL passes only in the protocols' generated code, and no
+    // other mention passes with it.
     let url = "const TYPE_URL: &str = \"type.googleapis.com/heph.toy.Addr\";\n";
     let host = "// storage.googleapis.com\n";
     for dir in GENERATED {
@@ -897,7 +894,7 @@ fn vendor_dependency_lines(manifest: &str) -> (usize, Vec<(usize, String, &'stat
     (lines_read, hits)
 }
 
-/// G10: a generic crate's own dependencies and features name no vendor
+/// A generic crate's own dependencies and features name no vendor
 /// crate or feature: no `plugin-aws`, no `aws-sdk-*`, `google-cloud-*` or
 /// `azure_*`, no `object_store/aws`. A generic crate that links a vendor's
 /// code knows that vendor, whatever its source text says. Its tests count
@@ -958,10 +955,10 @@ fn schema_descriptions(v: &serde_json::Value, at: &str, out: &mut Vec<(String, S
     }
 }
 
-/// G10: the `.hephconfig` schema `heph tool config-schema` prints (the one an
-/// editor completes from) names no vendor in its text. A key a vendor's
-/// plugin reads (`endpoint`, `region`) is described by what it is for, and
-/// the plugin's page says what its own backend makes of it.
+/// The `.hephconfig` schema that `heph tool config-schema` prints, which editors
+/// use for completion, names no vendor in its text. It describes a key that a
+/// vendor's plugin reads (`endpoint`, `region`) by its purpose. The plugin's own
+/// page says how its backend uses the key.
 #[test]
 fn config_schema_names_no_vendor() {
     let schema = heph::engine::config_yaml::config_json_schema();
@@ -1014,7 +1011,6 @@ const ALLOWED_SCHEMA: &[(&str, &str, &str)] = &[
     ),
 ];
 
-/// The matching itself: what it must find, and what it must leave alone.
 #[test]
 fn vendor_words_and_imports_are_found() {
     assert_eq!(named_words("MaterialKind::Aws"), ["aws"]);

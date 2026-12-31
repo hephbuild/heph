@@ -1,34 +1,36 @@
 // Command gate is the PreToolUse(Bash) hook that refuses the commands
-// CLAUDE.md says an agent should not run reflexively:
+// CLAUDE.md says an agent should not run by habit:
 //
-//   - tst, e2e: CI runs both on every push. Across ten recent sessions they
-//     ran 30 and 132 times locally anyway — e2e is a full release build each
-//     time. Prefixing HEPH_FULL_SUITE=1 is the opt-in for the exceptions
-//     CLAUDE.md allows ("Workflow", "e2e").
-//   - sleep >= 30s in the foreground: polling CI burned ~5h of wall-clock over
-//     the same sessions. gh run watch in the background wakes the session.
+//   - tst, e2e: CI runs both on every push, and e2e is a full release build
+//     each time. Without the gate, ten sessions ran them 30 and 132 times
+//     locally. HEPH_FULL_SUITE=1 is the opt-in for the exceptions CLAUDE.md
+//     allows ("Workflow", "e2e").
+//   - sleep >= 30s in the foreground: in the same ten sessions, polling CI
+//     took ~5h. gh run watch in the background wakes the session instead.
 //   - git push / gh stack submit of a tree `lint` has not passed on: a red
-//     Lint job is a whole CI round-trip to learn what `lint` says locally.
+//     Lint job costs a whole CI run to learn what `lint` says locally.
 //     HEPH_PUSH_UNLINTED=1 is the opt-out. See lintstamp.go for how a
 //     passing `lint` is recorded.
-//   - sed -i, perl -i, a python read-replace-write: the prose rule "use Edit"
-//     was broken 390 times in one session, and line-number `sed -i` chains
-//     edited the wrong lines in another. HEPH_SCRIPTED_EDIT=1 is the opt-in
-//     for the compiler-verified exception (edits.go).
+//   - sed -i, perl -i, a python read-replace-write: the written rule "use
+//     Edit" is not enough, since one session broke it 390 times. Repeated
+//     `sed -i` edits by line number also hit the wrong lines.
+//     HEPH_SCRIPTED_EDIT=1 is the opt-in for the compiler-verified exception
+//     (edits.go).
 //
-// It also allows every command while telling the model, once per 100k step
-// above 300k, how large its context has grown (context.go): on 2026-10-04
-// two sessions made 209 calls above 300k, with the rule already in CLAUDE.md.
+// It also tells the model how large its context is, once at 300k and once per
+// 100k above that (context.go). This refuses nothing. The written rule in
+// CLAUDE.md is not enough here either: with it, two sessions made 209 calls
+// above 300k.
 //
 // The command is parsed with mvdan.cc/sh (shfmt's parser), so quoting,
 // heredocs, command substitution and `bash -c` are read the way the shell
 // reads them: `git commit -m "tst"` runs git, `echo $(tst)` runs tst.
 //
-// The decision goes out as PreToolUse JSON on stdout, never as an exit code:
-// `go run` folds every non-zero exit into 1, which Claude Code treats as a
-// non-blocking error. Anything this cannot read — bad JSON, a command the
-// parser rejects (zsh-only syntax) — is allowed: a gate that misfires on a
-// legitimate command costs more than one that occasionally lets a suite run.
+// The decision goes out as PreToolUse JSON on stdout, never as an exit code.
+// `go run` turns every non-zero exit into 1, which Claude Code treats as a
+// non-blocking error. What the gate cannot read is allowed: bad JSON, or a
+// command the parser rejects (zsh-only syntax) that does not mention a push. To
+// refuse a legitimate command costs more than to let a suite run now and then.
 //
 // `gate lint <dir> [args...]` is the other mode: the wrapper a rewritten
 // `lint` runs through (runLint).
@@ -71,8 +73,8 @@ func main() {
 		return
 	}
 
-	// No permissionDecision below: the command still goes through the normal
-	// permission flow, exactly as the original would have.
+	// The output below sets no permissionDecision, so the command still goes
+	// through the normal permission flow.
 	out := map[string]any{}
 	if notice := contextNotice(in.TranscriptPath, in.SessionID, in.AgentID, os.TempDir()); notice != "" {
 		out["additionalContext"] = notice

@@ -1,6 +1,6 @@
-//! `heph run <addr> --invocation <ID> --prepare` at the process boundary
-//! (ED14): the `PrepareEntry` record under `--json`, a `key: value` block
-//! without it, progress on stderr, `run`'s exit codes, and each refusal.
+//! `heph run <addr> --invocation <ID> --prepare` at the process boundary: the
+//! `PrepareEntry` record under `--json`, a `key: value` block without it,
+//! progress on stderr, `run`'s exit codes, and each refusal.
 //!
 //! Drives the built `heph` binary: the flag checks, the record and the
 //! printing live in the command. The engine's side (what it builds, that it
@@ -86,12 +86,15 @@ fn str_at<'a>(v: &'a serde_json::Value, ptr: &str) -> &'a str {
         .unwrap_or_else(|| panic!("{ptr} is no string in {v}"))
 }
 
-/// The record: its keys, the endpoints sorted by name with their bound
-/// addresses, the two `source_map` entries in order (`relative` from "",
-/// `invocation` from the sandbox, both to the workspace root), and
-/// `program`: the staged path of `:bin` inside the sandbox, null for the
-/// endpoint that names none. It invokes nothing: the tool never prints, and
-/// no invocation sandbox is left behind.
+/// The record holds:
+/// - the endpoints, sorted by name, with their bound addresses;
+/// - the two `source_map` entries in order: `relative` from "", `invocation`
+///   from the sandbox, both to the workspace root;
+/// - `program`: the staged path of `:bin` inside the sandbox, or null for the
+///   endpoint that names none.
+///
+/// `--prepare` invokes nothing: the tool never prints, and no invocation
+/// sandbox is left behind.
 #[test]
 fn prepare_json() {
     let ws = workspace();

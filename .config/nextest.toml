@@ -3,12 +3,12 @@
 
 # The profile CI selects with `NEXTEST_PROFILE=ci`.
 #
-# A test still running after 120s is reported as slow, and killed after five
-# periods (10 min) with nextest's TIMEOUT status — a hung test becomes a named
-# failure instead of a job that runs into its `timeout-minutes` with no clue
-# which test it was waiting on.
+# A test still running after 120s is reported as slow. It is killed after five
+# periods (10 min) with nextest's TIMEOUT status, so a hung test is a failure with
+# a name. Without the kill, the job would reach its `timeout-minutes` and not say
+# which test it was waiting for.
 #
-# No retries, on purpose: a flake must show up as a failure, not be absorbed.
+# There are no retries, on purpose: a flake must show up as a failure.
 [profile.ci]
 slow-timeout = { period = "120s", terminate-after = 5 }
 retries = 0
@@ -17,47 +17,49 @@ fail-fast = false
 # so the cause is at the bottom of a long CI log.
 failure-output = "immediate-final"
 
-# Tests whose honest cost is near the 10-minute kill.
+# A test whose real cost is near the 10-minute kill.
 # `link_is_byte_identical_across_sandbox_roots` builds the hermetic SDK's std
-# from source twice, once per home, because the two homes are what give it two
-# sandbox roots: 525s when it passed, killed at 600s on a slower runner (the
-# same code). Sharing a cache between the homes would make the second std a hit,
-# so the test would no longer prove the compile outputs are root-independent.
-# It gets 20 minutes; its `go_e2e` shard job allows 45. It starts first in its
-# shard (`priority`): started late, its 15 minutes would run past every other
-# test and set the shard's length alone.
+# from source twice, once per home, because the two homes give it two sandbox
+# roots. That takes 525s on one runner and more than 600s on a slower one. The
+# homes cannot share a cache: the second std would be a hit, and the test would
+# not prove that the compile outputs are root-independent.
+#
+# The test gets 20 minutes, and its `go_e2e` shard job allows 45. `priority`
+# starts it first in its shard. If it started late, its 15 minutes would run past
+# every other test and set the shard's length alone.
 [[profile.ci.overrides]]
 filter = 'package(plugingo-e2e) & binary(build) & test(=link_is_byte_identical_across_sandbox_roots)'
 slow-timeout = { period = "120s", terminate-after = 10 }
 priority = 100
 
 # The `ci` profile for the `Test` jobs that do not run all of `plugingo-e2e`
-# (darwin/arm64, linux/arm64): their scope keeps the crate, and this filter
-# keeps only its Go smoke tests, which prove the Go toolchain resolves and
-# runs on that host. `staged_toolchain` is one because how `go` finds its
-# GOROOT differs by OS (Linux resolves symlinks in its own path, macOS does
-# not). `split_export`'s link smoke is one because a split `-linkobj` archive
-# carries the object code's `cgo_import_dynamic` (`golang.org/x/sys/unix` on
-# darwin) and asm members, which only a link on each OS and arch reads. The
-# rest of the crate checks heph's own Go logic, the same on every platform,
-# and runs sharded in `go_e2e` on linux/amd64.
+# (darwin/arm64, linux/arm64). Their scope keeps the crate, and this filter
+# keeps only its Go smoke tests, which prove that the Go toolchain resolves and
+# runs on that host.
 #
-# One pass instead of a second `cargo nextest run -p plugingo-e2e` after it:
-# that invocation resolved features differently from the workspace pass and so
-# rebuilt most of the workspace (3 min on the macOS runner), then ran its two
-# multi-minute tests with nothing beside them.
+# `staged_toolchain` is one because the way `go` finds its GOROOT differs by OS:
+# Linux resolves symlinks in its own path, macOS does not. The link test of
+# `split_export` is one because a split `-linkobj` archive carries the object
+# code's `cgo_import_dynamic` (`golang.org/x/sys/unix` on darwin) and asm
+# members, which only a link on each OS and arch reads. The rest of the crate
+# checks heph's own Go logic, which is the same on every platform, and runs
+# sharded in `go_e2e` on linux/amd64.
+#
+# The smoke tests run in the same pass as the workspace. A second `cargo nextest
+# run -p plugingo-e2e` would resolve features differently and so rebuild most of
+# the workspace (3 min on the macOS runner). It would then run two multi-minute
+# tests with nothing beside them.
 [profile.ci-go-smoke]
 inherits = "ci"
 default-filter = 'not package(plugingo-e2e) | binary_id(plugingo-e2e::testmain) | binary_id(plugingo-e2e::devenv_host_toolchain) | binary_id(plugingo-e2e::staged_toolchain) | (binary_id(plugingo-e2e::split_export) & test(=split_binary_with_asm_and_x_sys_links))'
 
 # Tests that measure the process or the machine and must not share it.
 # `failure_memory_slope_bounded` reads peak RSS (`ru_maxrss`) at two points
-# and bounds the slope between them. Under the full suite's parallel load on
-# the macOS runner, the points moved by tens of KiB per failure, either way
-# (`55.3 KiB (1 MiB) vs 27.4 KiB (4 MiB)`), while linux and a local run
-# passed: noise from its neighbours, not a leak. So it runs alone: its group
-# admits one test at a time, and it takes every test thread, so nothing else
-# runs beside it. The bound is not widened.
+# and bounds the slope between them. When other tests run beside it on the macOS
+# runner, the points move by tens of KiB per failure, either way
+# (`55.3 KiB (1 MiB) vs 27.4 KiB (4 MiB)`). That is noise from the other tests,
+# not a leak. So the test runs alone, and its bound stays tight: its group admits
+# one test at a time, and it takes every test thread.
 [test-groups]
 alone = { max-threads = 1 }
 

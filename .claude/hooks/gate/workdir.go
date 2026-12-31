@@ -1,22 +1,26 @@
 package main
 
-// Which checkout a command operates in. The hook is told the session's cwd,
-// but a command can run elsewhere — `cd <worktree> && gh stack submit`,
-// `git -C <worktree> push` — and the lint stamp that matters is the one in the
-// checkout being pushed, not the session's. Reading the session's refused a
-// push from a worktree `lint` had just passed in, and would have let an
-// unlinted worktree through on the session checkout's stamp.
+// This file works out which checkout a command operates in. The hook is told the
+// session's cwd, but a command can run elsewhere: `cd <worktree> && gh stack
+// submit`, `git -C <worktree> push`. The lint stamp to read is the one in the
+// checkout being pushed, not the session's. With the session's stamp, the gate
+// would refuse a push from a worktree where `lint` passed, and would allow one
+// from an unlinted worktree when the session's checkout is linted.
 //
-// The command is followed the way the shell runs it: `cd` (and zsh's `chdir`)
-// moves the steps after it, a `{ …; }` block or an `if` passes its directory
-// on, and a subshell, a command substitution or a background job keeps its
-// own. Each step starts from wherever the step before it ended, failed or
-// not, with one assumption: a `cd` whose failure nothing branches on is taken
-// to succeed (`cd x; git push` runs in x). Where the command does branch on
-// it (`&&`, `||`, `if`, `!`), both outcomes are followed. A command line run
-// by another — `bash -c '…'`, `eval '…'` — is followed from where that command
-// runs, with its environment: an opt-in given to it holds inside, and an
-// `env -C` or a repository variable given to it leaves its directory unknown.
+// The command is followed the way the shell runs it:
+//   - `cd` (and zsh's `chdir`) moves the steps after it;
+//   - a `{ …; }` block or an `if` passes its directory on;
+//   - a subshell, a command substitution or a background job keeps its own.
+//
+// Each step starts from wherever the step before it ended, failed or not. There
+// is one assumption: a `cd` whose failure nothing branches on is taken to
+// succeed (`cd x; git push` runs in x). Where the command does branch on it
+// (`&&`, `||`, `if`, `!`), both outcomes are followed.
+//
+// A command line run by another (`bash -c '…'`, `eval '…'`) is followed from
+// where that command runs, with its environment. An opt-in given to that command
+// holds inside. An `env -C` or a repository variable given to it leaves the
+// directory unknown.
 //
 // The directory is unknown where the outcomes disagree, and wherever the gate
 // cannot follow the shell:
@@ -24,34 +28,36 @@ package main
 //   - `pushd`/`popd`, `eval`, `source`/`.`, `env -C` (in any option
 //     cluster, `-iC`), `env -S`, whose string can hold a `-C`;
 //   - `GIT_DIR` or `GIT_WORK_TREE`, assigned, exported or given to the push,
-//     and a `source` or `eval`: each holds for every push after it, and no
-//     later `cd` or `-C` makes the checkout known again (one in a subshell
-//     stays there);
+//     and a `source` or `eval`. Each holds for every push after it, and no
+//     later `cd` or `-C` makes the checkout known again. One in a subshell
+//     affects only that subshell;
 //   - a `cd` inside a loop, a `case` or a function: everything after it;
-//   - the last command of a pipe that moves, which zsh — the session's
-//     shell — runs in the current shell, and bash in a subshell;
+//   - the last command of a pipe, when it moves. zsh, the session's shell,
+//     runs it in the current shell, and bash runs it in a subshell;
 //   - a function body, which runs wherever it is called;
-//   - everything after a function named after a command the gate reads —
-//     `git`, `gh`, `cd`, `chdir`, `pushd`, `popd`, `builtin`, `command`,
-//     `eval`, `source`, `.`, a shell, or a wrapper (`env`, `nice`,
-//     `timeout`, …) — since that name now runs the function.
+//   - everything after a function named after a command the gate reads, since
+//     that name then runs the function: `git`, `gh`, `cd`, `chdir`, `pushd`,
+//     `popd`, `builtin`, `command`, `eval`, `source`, `.`, a shell, or a
+//     wrapper (`env`, `nice`, `timeout`, …).
 //
-// A push from an unknown directory is refused rather than read from the
-// session's cwd: failing open there is the hole this file closes. So is a
+// A push from an unknown directory is refused. To check the session's cwd
+// instead could let an unlinted checkout through. Two more pushes are refused: a
 // command the parser rejects, when its text mentions a push (gate.go), and a
 // push no path reaches, after an `exit` or `return` (its refusal says so).
 //
 // The gate follows what it parses. A push it cannot see is not checked at
 // all: one built by an expansion (`$CMD`, `bash -c "$S"`, `eval "$S"` without
 // the word `push` in it), or run by a script, an alias or a function defined
-// elsewhere. Nor are these, which it does not read:
+// elsewhere. The gate does not read these either:
 //   - a name behind a backslash (`\git push`, `\cd /wt`): neither the push
 //     nor the move is seen;
 //   - a `trap` handler;
 //   - a script fed to a shell on its stdin (`bash <<EOF`, `… | sh`);
 //   - `xargs`, and the command in `env -S`'s string;
-//   - `chdir` inside `bash -c`, read as a move although bash has no
-//     `chdir`, so `bash -c 'chdir /wt; git push'` is read as a push from /wt.
+//
+// One command is read wrongly: `chdir` inside `bash -c` counts as a move,
+// although bash has no `chdir`. So `bash -c 'chdir /wt; git push'` is read as a
+// push from /wt.
 
 import (
 	"fmt"
@@ -74,7 +80,7 @@ const (
 	known wdState = iota
 	// unknownDir: the gate cannot say which directory this is.
 	unknownDir
-	// dead: no step runs here — the shell exited before it.
+	// dead: no step runs here, because the shell exited before it.
 	dead
 )
 
@@ -85,7 +91,8 @@ var (
 	deadWD    = wd{state: dead}
 )
 
-// merge is the directory after one of two paths, not knowing which ran.
+// merge is the directory after one of two paths, when the gate does not know
+// which one ran.
 func merge(a, b wd) wd {
 	switch {
 	case a.state == dead:
@@ -97,8 +104,8 @@ func merge(a, b wd) wd {
 }
 
 // cd is d moved by `cd target` (or git's `-C target`). target is "" when it
-// depends on expansion; it cannot be read either when it is a flag, `-`, or
-// starts with `~`.
+// depends on expansion. The gate cannot read it then, nor when it is a flag or
+// `-`, or starts with `~`.
 func (d wd) cd(target string) wd {
 	switch {
 	case d.state == dead:
@@ -116,10 +123,10 @@ func (d wd) cd(target string) wd {
 // out is where a step leaves the shell, by how it ended.
 type out struct {
 	ok, fail wd
-	// cdFail is where a failure that can only be a `cd`'s own leaves it: the
-	// directory the cd did not move from. The next statement does not start
-	// there — `cd /wt; git push` is read as a push from /wt — but `||`, `if`
-	// and `!`, which branch on the failure, follow it as any other.
+	// cdFail is where a failure that can only be a `cd`'s own leaves the shell:
+	// the directory the cd did not move from. The next statement does not start
+	// there, so `cd /wt; git push` is read as a push from /wt. But `||`, `if`
+	// and `!` branch on the failure, and follow it like any other.
 	cdFail wd
 }
 
@@ -134,7 +141,7 @@ func (o out) failed() wd { return merge(o.fail, o.cdFail) }
 // a failed cd.
 func (o out) next() wd { return merge(o.ok, o.fail) }
 
-// either is the outcome of a or b, not knowing which ran.
+// either is the outcome of a or b, when the gate does not know which one ran.
 func either(a, b out) out {
 	return out{ok: merge(a.ok, b.ok), fail: merge(a.fail, b.fail), cdFail: merge(a.cdFail, b.cdFail)}
 }
@@ -172,7 +179,7 @@ func (w *walker) stmt(s *syntax.Stmt, in wd) out {
 	}
 	o := w.cmd(s, in)
 	if s.Negated {
-		// `!` branches on the outcome: a failed cd is as real as any other.
+		// `!` branches on the outcome, so a failed cd counts as any failure.
 		return out{ok: o.failed(), fail: o.ok, cdFail: deadWD}
 	}
 	return o
@@ -195,10 +202,10 @@ func (w *walker) cmd(s *syntax.Stmt, in wd) out {
 			y := w.stmt(c.Y, x.failed())
 			return out{ok: merge(x.ok, y.ok), fail: y.fail, cdFail: y.cdFail}
 		}
-		// A pipe. Every command but the last runs in a subshell. The last does
-		// in bash, but in zsh — the session's shell — it runs in the current
-		// one: a cd there leaves the directory unknown. Pipes nest to the left,
-		// so c.Y is the last command.
+		// A pipe. Every command but the last runs in a subshell. The last one
+		// runs in a subshell in bash, but in the current shell in zsh, the
+		// session's shell. So a cd there leaves the directory unknown. Pipes nest
+		// to the left, so c.Y is the last command.
 		w.subshell(func() { w.stmt(c.X, in) })
 		w.stmt(c.Y, in)
 		if movesDir(c.Y) {
@@ -219,7 +226,7 @@ func (w *walker) cmd(s *syntax.Stmt, in wd) out {
 		return w.stmt(c.Stmt, in)
 	case *syntax.FuncDecl:
 		// The body runs wherever the function is called, which the gate does
-		// not follow; and calling one that moves moves the caller.
+		// not follow. A function that moves also moves its caller.
 		w.nested(c.Body, unknownWD)
 		if c.Name != nil && followed[c.Name.Value] {
 			// From here on that name runs the function: `git() { command git
@@ -232,10 +239,10 @@ func (w *walker) cmd(s *syntax.Stmt, in wd) out {
 		}
 		return same(in)
 	}
-	// Loops, case, `[[ ]]`, declarations: their statements are checked, but
-	// a cd among them leaves every directory in and after them unknown, and
-	// a repository named among them holds for all of them, as a loop can
-	// come round to the first after the last.
+	// Loops, case, `[[ ]]`, declarations: their statements are checked. A cd
+	// among them leaves every directory in and after them unknown. A repository
+	// named among them holds for all of them, because a loop can run the first
+	// statement again after the last.
 	if movesDir(s.Cmd) {
 		in = unknownWD
 	}
@@ -246,8 +253,8 @@ func (w *walker) cmd(s *syntax.Stmt, in wd) out {
 	return same(in)
 }
 
-// subshell walks f as a subshell: a repository it names, or a function it
-// defines, is its own, and does not reach the commands after it.
+// subshell runs f as a subshell: a repository it names, or a function it
+// defines, does not reach the commands after it.
 func (w *walker) subshell(f func()) {
 	saved := w.g.checkoutUnknown
 	f()
@@ -260,7 +267,8 @@ func (w *walker) ifClause(c *syntax.IfClause, in wd) out {
 	}
 	cond := w.list(c.Cond, in)
 	then := w.list(c.Then, cond.ok)
-	// No branch taken: the if succeeds where its condition failed.
+	// When no branch is taken, the `if` succeeds in the directory where its
+	// condition failed.
 	els := out{ok: cond.failed(), fail: deadWD, cdFail: deadWD}
 	if c.Else != nil {
 		els = w.ifClause(c.Else, cond.failed())
@@ -271,8 +279,8 @@ func (w *walker) ifClause(c *syntax.IfClause, in wd) out {
 func (w *walker) call(c *syntax.CallExpr, redirs []*syntax.Redirect, in wd) out {
 	w.substs(in, c.Assigns, c.Args)
 	if len(c.Args) == 0 {
-		// A bare assignment: one naming git's repository holds for every
-		// command after it, wherever it runs.
+		// A bare assignment. One that names git's repository holds for every
+		// command after it, wherever that command runs.
 		if assignsRepo(c.Assigns) {
 			w.g.checkoutUnknown = true
 		}
@@ -306,9 +314,9 @@ func (w *walker) call(c *syntax.CallExpr, redirs []*syntax.Redirect, in wd) out 
 	return same(in)
 }
 
-// eval checks the command line `eval` runs, words joined, started from in
-// with eval's environment. When a word depends on expansion the line cannot
-// be read, and one that mentions a push is refused.
+// eval checks the command line that `eval` runs: its words joined, started from
+// in, with eval's environment. When a word depends on expansion the line cannot
+// be read, and it is refused if it mentions a push.
 func (w *walker) eval(c *syntax.CallExpr, words []*syntax.Word, in wd) {
 	if w.reason != "" {
 		return
@@ -371,7 +379,7 @@ func (w *walker) nested(node syntax.Node, in wd) {
 }
 
 // builtinArgs is a command line as the shell's builtins see it: `builtin cd x`
-// and `command cd x` are `cd x`. Only these two keep running in the shell —
+// and `command cd x` are `cd x`. Only these two keep running in the shell:
 // `env cd x` runs an external cd that moves nothing.
 func builtinArgs(args []string) []string {
 	if len(args) > 1 && (args[0] == "builtin" || args[0] == "command") {
@@ -381,9 +389,9 @@ func builtinArgs(args []string) []string {
 }
 
 // followed are the commands the gate reads to work out which checkout a push
-// runs in: git and gh, what moves the shell, what runs a command line or
-// another command (wrappers). A function named after one of them changes
-// what that name does, so the gate can no longer say.
+// runs in: git and gh, what moves the shell, and what runs a command line or
+// another command (wrappers). A function named after one of them changes what
+// that name does, so after it the gate cannot tell the checkout.
 var followed = func() map[string]bool {
 	m := map[string]bool{
 		"git": true, "gh": true, "builtin": true, "command": true,
@@ -396,16 +404,16 @@ var followed = func() map[string]bool {
 	return m
 }()
 
-// shellMoves are the commands that can leave the shell they run in in
-// another directory.
+// shellMoves are the commands that can change the directory of the shell they
+// run in.
 var shellMoves = map[string]bool{
 	"cd": true, "chdir": true, "pushd": true, "popd": true,
 	"eval": true, "source": true, ".": true,
 }
 
 // movesDir reports whether a command under node can leave the shell in
-// another directory. A subshell — `( )`, `$( )`, `<( )` — moves only itself,
-// and is not looked into.
+// another directory. It does not look into a subshell (`( )`, `$( )`, `<( )`),
+// which moves only itself.
 func movesDir(node syntax.Node) bool {
 	return inShell(node, func(n syntax.Node) bool {
 		c, ok := n.(*syntax.CallExpr)
@@ -419,8 +427,8 @@ func movesDir(node syntax.Node) bool {
 
 // setsRepo reports whether a command under node can point git at another
 // repository for the commands after it: GIT_DIR or GIT_WORK_TREE assigned or
-// declared, or a `source` or `eval`, which can do either. A subshell is not
-// looked into.
+// declared, or a `source` or `eval`, which can do either. It does not look into
+// a subshell.
 func setsRepo(node syntax.Node) bool {
 	return inShell(node, func(n syntax.Node) bool {
 		switch n := n.(type) {
@@ -467,10 +475,10 @@ func assignsRepo(assigns []*syntax.Assign) bool {
 }
 
 // declaresRepo reports whether a declaration's arguments (`export`,
-// `declare`, `local`, …) can set one of gitRepoVars: by name, by a word that
-// spells the assignment in quotes (`export "GIT_DIR=x"`, which the parser
-// leaves a plain word), or by a word whose name cannot be read at all
-// (`export "$V"`).
+// `declare`, `local`, …) can set one of gitRepoVars. There are three ways: by
+// name, by a word that holds the assignment in quotes (`export "GIT_DIR=x"`,
+// which the parser keeps as a plain word), or by a word whose name cannot be
+// read at all (`export "$V"`).
 func declaresRepo(args []*syntax.Assign) bool {
 	for _, a := range args {
 		if a.Name != nil {

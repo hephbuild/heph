@@ -1,6 +1,7 @@
-/* Loads two sides and lets the first be heph to the second:
+/* Loads two sides. The first acts as heph, the second as the plugin:
  *   runner <heph's library> <variant> <the plugin's library> <variant>
- * A process of its own, so that a side which dies is a result. Exits with what `side_host` returned. */
+ * This is a separate process, so that the caller can see a side that crashes. It exits with what `side_host`
+ * returned. */
 #include <dlfcn.h>
 #include <stdio.h>
 #include <stdlib.h>

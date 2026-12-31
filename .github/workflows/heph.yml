@@ -3,67 +3,61 @@ name: CI
 on:
   push:
     branches: ["master"]
-  # Every pull request, whatever it targets. Deliberately unfiltered *here*: a
-  # `branches:` filter matches the PR's *base*, and a workflow that never
-  # triggers publishes no checks at all — a stacked PR would show an empty
-  # check list, which reads like a pass and cannot be overridden with a label.
-  # The stacked-PR decision is made by the `gate` job below instead, where it
-  # is visible, explainable, and opt-outable.
+  # Every pull request, whatever it targets. There is no `branches:` filter on
+  # purpose. The filter matches the base of the PR, and a workflow that does not
+  # trigger publishes no checks. A stacked PR would show an empty check list,
+  # which looks like a pass and which no label can override. The `gate` job
+  # below decides about stacked PRs instead, and reports its reason.
   #
-  # Naming `types:` replaces the default set, so the three default events are
-  # spelled out and three more are added. All three exist for the gate:
+  # `types:` replaces the default set, so the list names the three default
+  # events and three more. The gate needs these three:
   #
-  #   - `labeled`, so adding `ci/force-ci` starts a run by itself rather than
-  #     needing a push to notice the label. (It also makes `ci/perf-test`
-  #     self-triggering, which it previously was not.)
-  #   - `unlabeled`, so removing `ci/force-ci` from a middle layer *stops* its
-  #     build. The new run lands in the same concurrency group, cancels the
-  #     forced run in flight, and the gate then skips. Without it the forced
-  #     run went on to completion: a whole run of ~29 jobs held against the
-  #     account's concurrent-job limit for nothing.
-  #   - `edited`, so the base-branch change GitHub performs *itself* when a
-  #     stack's base merges — retargeting the child at master — starts a run.
-  #     Nothing else reports that: a retarget fires no `synchronize`, so
-  #     without this the child would sit at `master` still carrying the
-  #     `skipped` checks from its stacked days, which branch protection reads
-  #     as success. That is code reaching master with nothing ever built.
+  #   - `labeled`: adding `ci/force-ci` or `ci/perf-test` starts a run without a
+  #     push.
+  #   - `unlabeled`: removing `ci/force-ci` from a middle layer stops its build.
+  #     The new run is in the same concurrency group, so it cancels the forced
+  #     run, and the gate then skips. Without this event the forced run
+  #     continues to the end: ~29 jobs that count against the account's limit
+  #     of concurrent jobs.
+  #   - `edited`: when the base of a stack merges, GitHub itself changes the
+  #     base of the child to master. No `synchronize` event reports that.
+  #     Without `edited`, the child targets `master` and still has its `skipped`
+  #     checks, which branch protection reads as success. Code that no run
+  #     built could then reach master.
   #
-  # All three fire on things that are not code changes — any label added or
-  # removed, any title or body edit — and the gate cannot suppress those
-  # without concluding "skip" on a master-targeting PR, which would replace its
-  # green required checks with skipped ones. Re-running is the safe direction,
-  # so the cost is real and taken deliberately: **adding or removing a label,
-  # or editing the body, on a master-targeting PR runs CI again, and because
-  # this workflow cancels in-progress PR runs, doing it mid-run kills that run
-  # and restarts it from zero.** So `ci/force-ci` is never added to or removed
-  # from a master-targeting PR: it does nothing there. In practice the
-  # dominant case is `gh stack submit`, which pushes and rewrites PR bodies
-  # seconds apart — same concurrency group, so those collapse into one run.
+  # All three also fire without a code change: for any label, and for any edit
+  # of the title or the body. The gate cannot skip those runs, because on a PR
+  # that targets master a skip would replace its green required checks with
+  # skipped ones. So **adding or removing a label, or editing the body, on a PR
+  # that targets master runs CI again. This workflow cancels a PR's run in
+  # progress, so that run is lost and CI starts from zero.** Never add
+  # `ci/force-ci` to a PR that targets master, or remove it: it does nothing
+  # there. The most common case is `gh stack submit`, which pushes and rewrites
+  # the PR bodies seconds apart. Those runs share a concurrency group, so only
+  # one of them continues.
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled, edited]
 
-# PR: cancel superseded runs so a new push doesn't leave the old run burning
-# runners (and showing up as a noisy "cancelled"). master: every commit gets
-# its own group (keyed by sha) so pushes run fully concurrently rather than
-# queuing behind each other — the `release` job below is what serializes to
-# "latest commit wins".
+# On a PR, a new push cancels the run of the older push, so that it stops using
+# runners. On master, each commit has its own group (keyed by sha), so pushes
+# run concurrently and do not queue. The `release` job below serializes them, so
+# that the latest commit wins.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
-# kache config shared by every compiling job. RUSTC_WRAPPER=kache-rustc is set by the
-# devenv shell; the storage backend (R2, or local disk on fork PRs) and the
-# daemon that talks to it are wired up by the setup-nix action. Incremental
-# compilation is off because kache caches whole artifacts rather than
-# incremental units, and fresh runners have no warm incremental dir to reuse.
+# The kache config of every job that compiles. The devenv shell sets
+# RUSTC_WRAPPER=kache-rustc. The setup-nix action sets up the storage backend
+# (R2, or local disk on fork PRs) and the daemon that talks to it. Incremental
+# compilation is off, because kache caches whole artifacts and a fresh runner
+# has no incremental directory to reuse.
 #
-# KACHE_MAX_SIZE bounds the runner's local store. Well under kache's own 50GiB
-# default, which is sized for a workstation: a runner only needs this build's
-# artifacts, and on Linux (ext4, no reflink) kache *copies* rather than
-# hardlinks the mutable outputs — bin, dylib, cdylib, proc-macro — so those
-# cost their bytes twice, once in the store and once in target/. macOS (APFS)
-# reflinks them for free. Overshooting here is a disk-full test failure, which
-# this repo has hit before, not a slow build.
+# KACHE_MAX_SIZE limits the local store of the runner. kache's own default,
+# 50GiB, is meant for a workstation; a runner needs only the artifacts of this
+# build. On Linux (ext4, no reflink) kache copies the mutable outputs (bin,
+# dylib, cdylib, proc-macro) and does not hardlink them. They use their size
+# twice: in the store and in target/. macOS (APFS) reflinks them at no cost. A
+# limit that is too high fills the disk, and tests then fail.
 #
 # NEXTEST_PROFILE selects the `ci` profile of `.config/nextest.toml` for every
 # nextest run here (`tst` and the go_e2e shards): a per-test slow-timeout that
@@ -108,59 +102,55 @@ env:
 jobs:
   # Which pull requests get a build.
   #
-  # A stacked PR — one whose base is another PR's branch rather than master —
-  # is not the change that is about to land. Everything under it has to merge
-  # first, and `master` is squash-only, so the layer above always gets rebased
-  # (`gh stack sync`) once its base lands; that force-push is a `synchronize`
-  # event on a PR whose base is now master, and *that* run is the one whose
-  # result anyone acts on. Building every layer on every push multiplied a
-  # deep stack's CI cost by its depth to produce results that were, at best,
-  # about a tree nobody would ever merge.
+  # A stacked PR has the branch of another PR as its base, not master. It cannot
+  # land before every layer under it, and `master` is squash-only. So once its
+  # base lands, the PR is rebased (`gh stack sync`). That force-push is a
+  # `synchronize` event on a PR that then targets master, and the result of that
+  # run is the one that matters.
   #
-  # So: a push builds, a PR targeting the default branch builds, and so does
-  # the **top of a stack** — a stacked PR with no open PR based on its head
-  # branch. Only the middle layers skip. The `ci/force-ci` label builds a
-  # middle layer anyway; it is rarely the right call.
+  # These build: a push, a PR that targets the default branch, and the **top of
+  # a stack**, which is a stacked PR with no open PR based on its head branch.
+  # Only the middle layers skip. The `ci/force-ci` label builds a middle layer
+  # anyway; it is rarely the right choice.
   #
-  # Why skip the middle at all: Actions concurrency is limited. One run is
+  # The middle layers skip because Actions concurrency is limited. One run is
   # ~29 jobs, more than the account can run at once, so a second run queues
-  # behind the first. A `gh stack sync` pushes every layer at once, and
-  # building each of them would put the stack's depth in runs in that queue.
-  # The top layer's tree contains every layer below it, so one run there tests
-  # the whole stack. A stack therefore costs two runs per push, whatever its
-  # depth: the bottom (required, it targets master) and the top.
+  # behind the first. `gh stack sync` pushes every layer at once, and building
+  # each layer would queue one run per layer. The tree of the top contains every
+  # layer below it, so one run there tests the whole stack. A stack costs two
+  # runs per push, whatever its depth: the bottom (required, because it targets
+  # master) and the top.
   #
-  # The top is found by asking, at run time, which open PRs are based on this
-  # PR's head branch. That answer can go stale with no event on this PR: a new
-  # layer opened on top leaves this layer's run going, and closing the top
-  # leaves the layer below it unbuilt until its next push or edit. Both cost
-  # time, not correctness — nothing here is a required check.
+  # The gate finds the top at run time: it asks which open PRs are based on the
+  # head branch of its PR. That answer can become wrong without an event on that
+  # PR. A new layer on top does not stop the run of the layer below, and closing
+  # the top leaves the layer below unbuilt until its next push or edit. Both
+  # cost time but not correctness, because no check is required on these PRs.
   #
-  # This does not let untested code reach master. Required status checks live
-  # in the `master` repository ruleset, whose condition is `~DEFAULT_BRANCH` —
-  # it applies to exactly the PRs whose base is master, and the gate builds
-  # every one of those, unconditionally. Merged one layer at a time, bottom-up,
-  # a stacked PR merges with skipped checks because GitHub asks nothing of a PR
-  # that does not target a protected branch. Merged atomically (`gh stack
-  # merge`), every layer is held to the ruleset, and a middle layer has no
-  # result of its own: `stack-status.yml` posts the top's required checks onto
-  # each middle layer whose head is in the tree the top's run built.
+  # Code that no run tested cannot reach master. The required status checks are
+  # in the `master` repository ruleset, whose condition is `~DEFAULT_BRANCH`. It
+  # applies to exactly the PRs whose base is master, and the gate builds all of
+  # those. When the layers merge one at a time from the bottom, a stacked PR
+  # merges with skipped checks, because GitHub requires nothing of a PR that
+  # does not target a protected branch. When they merge atomically (`gh stack
+  # merge`), the ruleset applies to every layer, and a middle layer has no
+  # result of its own. `stack-status.yml` posts the required checks of the top
+  # onto each middle layer whose head is in the tree that the top's run built.
   #
-  # That argument has one seam, and it is the reason `edited` is in the
-  # trigger list above. A skipped job's check run concludes `skipped`, which
-  # branch protection treats as a pass — so a child PR that *became*
-  # master-targeting without a new run would be mergeable carrying skipped
-  # checks over content nothing ever built. Two independent things close it:
-  # GitHub's own retarget is an `edited` event with `changes.base`, which
-  # triggers a run whose base is now master; and `gh stack sync` — required
-  # anyway, since `master` is squash-only and the child still carries its
-  # base's commits — force-pushes, which is a `synchronize`. Either one alone
-  # is sufficient; neither is trusted alone.
+  # One case remains, and it is why the trigger list above has `edited`. A
+  # skipped job has the conclusion `skipped`, which branch protection reads as a
+  # pass. A child PR whose base changes to master without a new run could merge
+  # with skipped checks. Two separate events prevent that, and each is enough:
+  #   - GitHub's change of the base is an `edited` event with `changes.base`,
+  #     which starts a run whose base is master.
+  #   - `gh stack sync` force-pushes, which is a `synchronize` event. The sync
+  #     is necessary in any case, because `master` is squash-only and the child
+  #     still has the commits of its base.
   gate:
     name: Gate
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    # Exhaustive for this job: it lists the PRs stacked on this one
+    # All that this job needs: it lists the PRs stacked on its PR
     # (`pull-requests`), reads what the run changed (`contents`), and writes
     # nothing.
     permissions:
@@ -195,9 +185,10 @@ jobs:
           elif [ "$FORCED" = "true" ]; then
             run=true
             why="this PR carries the 'ci/force-ci' label."
-          # Asked only here, so a master-targeting PR's verdict never waits on
-          # (or fails with) the API. A failed lookup builds: a wasted run is
-          # recoverable, a top of stack nobody built is not.
+          # The API is asked only here, so the answer for a PR that targets
+          # master never waits for the API or fails with it. A failed lookup
+          # builds: that wastes a run at most, but a skip could leave the top of
+          # a stack unbuilt.
           elif ! children=$(gh pr list --base "$HEAD" --state open --json number --jq 'map("#\(.number)") | join(" ")'); then
             run=true
             why="this PR targets '$BASE', and listing the PRs stacked on it failed, so it builds rather than risk skipping the top of the stack."
@@ -211,16 +202,13 @@ jobs:
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "reason=$why" >> "$GITHUB_OUTPUT"
 
-          # Stdout and an annotation, deliberately not a step summary. The
-          # run-page summary belongs to the `summary` job, which already
-          # reports the verdict there and would otherwise be preceded by a
-          # near-duplicate of itself. These two surfaces are the ones a
-          # non-browser reader can reach: stdout lands in `gh run view --log`,
-          # and the annotation is in the check-run API, so it survives into
-          # `gh run view` and the PR's checks page. That matters because
-          # someone — or something — reading `gh pr checks` sees eleven
-          # `skipping` rows and an exit code of 0, and needs the reason to be
-          # reachable without opening a tab.
+          # The reason goes to stdout and to an annotation. It does not go to a
+          # step summary, because the `summary` job already reports it on the
+          # run page. A reader without a browser can reach both: stdout is in
+          # `gh run view --log`, and the annotation is in the check-run API, so
+          # `gh run view` and the checks page of the PR show it. That reader
+          # needs the reason, because `gh pr checks` shows only `skipping` rows
+          # and exits 0.
           if [ "$run" = "true" ]; then
             echo "Running CI: $why"
             echo "::notice title=CI running::$why"
@@ -240,7 +228,7 @@ jobs:
       # A fork's PR always gets GitHub's free runner, whatever its labels.
       #
       # An unset variable falls back to MACOS_RUNNER with a warning. MACOS_RUNNER
-      # itself has no fallback: unset it and the macOS jobs fail to start. The
+      # itself has no fallback: if it is unset, the macOS jobs do not start. The
       # step never fails: a failed gate skips every job below it, and branch
       # protection reads a skipped required check as a pass.
       - name: Pick the macOS runners
@@ -248,7 +236,7 @@ jobs:
         env:
           EVENT: ${{ github.event_name }}
           REF: ${{ github.ref }}
-          # False when the fork was deleted too: `head.repo` is then null.
+          # Also false when the fork was deleted: `head.repo` is then null.
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
           PREMIUM_BUILD: ${{ contains(github.event.pull_request.labels.*.name, 'ci/premium-mac-runner-build') }}
           PREMIUM_TEST: ${{ contains(github.event.pull_request.labels.*.name, 'ci/premium-mac-runner-test') }}
@@ -291,11 +279,12 @@ jobs:
           persist-credentials: false
 
       # Which of the checks below have something to check. Their jobs always run,
-      # and each of their steps asks the answer here.
+      # and each of their steps reads the answer from here.
       #
-      # A PR is compared with master, and a push to master with what was there
-      # before it. With a token the action would take the PR's own base, which
-      # hides the layers of a stack below. It fetches the base itself.
+      # A PR is compared with master, and a push to master with the commit before
+      # it. With a token, the action would compare a PR with its own base, which
+      # hides the changes of the lower layers of a stack. The action fetches the
+      # base itself.
       - name: What changed
         id: changed
         if: steps.decide.outputs.run == 'true'
@@ -381,8 +370,9 @@ jobs:
         shell: devenv shell bash -- -e {0}
         run: gen
 
-      # The tree every other job compiles, so with the ignored files that `gen`
-      # wrote; `target/` is what it left from compiling `protogen`.
+      # The tree that every other job compiles, so it includes the ignored files
+      # that `gen` wrote. `target/` is left out: it holds only the build of
+      # `protogen`.
       - name: Upload repo
         id: upload_repo
         uses: actions/upload-artifact@v7
@@ -394,18 +384,19 @@ jobs:
             !target/
           include-hidden-files: true
 
-  # `heph-govet` — the go/analysis unitchecker + formatter binary the go plugin's
-  # lint/format targets exec. It is heph's own tool, not the user's: a workspace
-  # consuming the plugin has no `tools/heph-govet` to build it from, so it ships
-  # in the plugin's own package, as the asset `govet`, which `manifests` packs.
+  # `heph-govet` is the binary that the lint and format targets of the go plugin
+  # run: a go/analysis unitchecker and a formatter. A workspace that uses the
+  # plugin has no `tools/heph-govet` to build it from. So the binary ships in the
+  # package of the plugin, as the asset `govet`, which `manifests` packs.
   #
-  # Pure Go, so one runner cross-compiles every supported platform in ~a minute.
-  # It needs no codegen and no devenv of its own (just the Go sources), and only
+  # It is pure Go, so one runner cross-compiles every supported platform in about
+  # a minute. It needs no codegen and no devenv, only the Go sources, and only
   # `manifests` waits for it.
   govet:
     name: Build heph-govet
     runs-on: ubuntu-latest
-    # 13 to 15 without a Go cache; a run was cancelled at the 15 this used to be.
+    # Without a Go cache the job takes 13 to 15 minutes, so a limit of 15 would
+    # cancel some runs.
     timeout-minutes: 25
     needs: gate
     if: needs.gate.outputs.run == 'true'
@@ -416,15 +407,15 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: tools/heph-govet/go.mod
-          # Its key is go.sum alone: an entry is never saved again, so the
-          # results of a changed test were never kept, and a changed go.sum
-          # started from nothing. The step below replaces it.
+          # The key of this action's cache is go.sum alone, and an entry is never
+          # saved again. It would not keep the results of a changed test, and a
+          # changed go.sum would start from nothing. The step below replaces it.
           cache: false
 
       # Go's build cache, which holds test results too, and the module cache.
-      # The key covers all that decides what this job compiles and tests, so a
-      # change to any of it saves a new entry, and starts from the closest older
-      # one. About 1 GB each.
+      # The key covers everything that decides what this job compiles and tests.
+      # A change to any of it saves a new entry and starts from the closest older
+      # one. An entry is about 1 GB.
       - uses: actions/cache@v6
         with:
           path: |
@@ -435,19 +426,18 @@ jobs:
             govet-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/heph-govet/go.sum') }}-
             govet-go-${{ runner.os }}-${{ runner.arch }}-
 
-      # So that `go test` can reuse the results in that cache.
+      # Without this, `go test` cannot reuse the results in that cache.
       - name: Set mtimes from content
         run: .github/workflows/content-mtimes.sh tools/heph-govet
 
       # The tests and the cross-compiles are independent, so they run as parallel
       # steps (`background: true` + `wait-all`), each with its own log.
       #
-      # Under `-race`, unlike the cross-builds below: the suppressor these tests
-      # cover is shared by every analyzer and written from all of them at once
-      # (unitchecker runs analyzers concurrently). That raced, and an
-      # unsynchronized map write is a `fatal error`, not a failed check — it
-      # kills the lint run outright. `-race` needs cgo, hence the override; the
-      # published binaries are still built CGO_ENABLED=0.
+      # The tests run with `-race`. unitchecker runs the analyzers concurrently,
+      # and they all write to one suppressor. An unsynchronized map write there
+      # is a `fatal error` that ends the whole lint run. `-race` needs cgo, so
+      # this step turns it on; the published binaries are built with
+      # CGO_ENABLED=0.
       - name: Test
         working-directory: tools/heph-govet
         env:
@@ -456,14 +446,15 @@ jobs:
         run: go test -race ./...
         background: true
 
-      # T1 and D12's facts control lint whole import closures, standard library
-      # included, and TestStdFactsWholeStd writes facts for all of std.
-      # Race-instrumented, T1 alone outran go test's 10-minute timeout, so all
-      # three skip under -race (`skipUnderRace`) and run here, without it
-      # (`tests/root/ci_gate.rs` fails on one missing from `-run`). cgo stays
-      # on: T1 has a cgo case. The timeout leaves room for this step's compile
-      # inside the job's 25 minutes, so a hang ends in go test's goroutine dump
-      # rather than a cancelled job.
+      # TestParityWithGolangciLint and TestFactsFromUnlintedDependencies lint
+      # whole import closures, the standard library included, and
+      # TestStdFactsWholeStd writes facts for all of std. With `-race`, the parity
+      # test alone takes longer than go test's 10-minute timeout. So all three
+      # skip under `-race` (`skipUnderRace`) and run here without it.
+      # `tests/root/ci_gate.rs` fails if `-run` misses one of them. cgo stays on,
+      # because the parity test has a cgo case. The timeout leaves time for this
+      # step's compile inside the job's 25 minutes, so a hang ends with go test's
+      # goroutine dump and not with a cancelled job.
       - name: Test parity
         working-directory: tools/heph-govet
         env:
@@ -472,9 +463,9 @@ jobs:
         run: go test -run '^(TestParityWithGolangciLint|TestFactsFromUnlintedDependencies|TestStdFactsWholeStd)$' -timeout 10m .
         background: true
 
-      # `tools/stack-status` runs from `stack-status.yml`, after this workflow,
-      # where a broken one only shows as a stack that will not merge. Its tests
-      # run here instead: same toolchain, no build of its own.
+      # `tools/stack-status` runs from `stack-status.yml`, after this workflow. If
+      # it breaks there, the only sign is a stack that does not merge. So its
+      # tests run here, where the Go toolchain is already set up.
       - name: Test stack-status
         working-directory: tools/stack-status
         env:
@@ -493,8 +484,8 @@ jobs:
         run: go test -race ./...
         background: true
 
-      # Every platform heph supports, as `crates/plugin-go-cdylib/plugin.json`
-      # lists them: the binary runs natively on whichever host lints.
+      # Every platform that heph supports, as `crates/plugin-go-cdylib/plugin.json`
+      # lists them. The binary runs natively on the host that lints.
       - name: Package linux/amd64
         run: tools/heph-govet/package.sh dist linux amd64
         background: true
@@ -507,7 +498,7 @@ jobs:
         run: tools/heph-govet/package.sh dist darwin arm64
         background: true
 
-      # Barrier: every build (and the test run) must land before the upload.
+      # Every build and every test run must finish before the upload.
       - wait-all:
 
       - name: Upload artifacts
@@ -517,28 +508,28 @@ jobs:
           path: dist
           if-no-files-found: error
 
-  # Artifacts publish as they land. This job creates the run's pre-release in
-  # `hephbuild/heph-artifacts-v1` up front; each `build` leg uploads its own
-  # files the moment its build and smoke test pass; `manifests` adds the
-  # plugins and `heph-govet` once every build is done, and marks the
-  # release complete. No test, lint or bin-e2e result delays any of it — only
-  # `release` waits for those, and only `release` promotes to mainline.
-  # `tests/root/ci_gate.rs` checks both halves.
+  # Each artifact is published as soon as it is ready. This job first creates the
+  # run's pre-release in `hephbuild/heph-artifacts-v1`. Each `build` leg uploads
+  # its own files once its build and smoke test pass. `manifests` adds the
+  # plugins and `heph-govet` when every build is done, and marks the release
+  # complete. No test, lint or bin-e2e result delays any of this: only `release`
+  # waits for those, and only `release` promotes to mainline.
+  # `tests/root/ci_gate.rs` checks both rules.
   #
-  # Until `manifests` runs, the pre-release is partial, and a failed build
-  # leaves it partial for good (accepted exemption E5). It is still marked
-  # pre-release and its body says so. Nothing reads pre-releases: self-upgrade,
-  # `scripts/install-release-plugins.py` and a `url:` plugin's assets
-  # all address one exact version, and fail closed on a missing asset; the
-  # website reads `releases/latest`, which never returns a pre-release.
+  # Until `manifests` runs, the pre-release is partial, and after a failed build
+  # it stays partial. That is accepted: it is still marked pre-release, its body
+  # says so, and nothing looks for pre-releases. Self-upgrade,
+  # `scripts/install-release-plugins.py` and the assets of a `url:` plugin each
+  # address one exact version, and fail on a missing asset. The website reads
+  # `releases/latest`, which never returns a pre-release.
   #
-  # Without the upload secret — a fork PR gets none — `publish` is false and
-  # every upload step skips. Builds, smoke tests and bin-e2e still run and
-  # still gate.
+  # Without the upload secret, which a fork PR does not get, `publish` is false
+  # and every upload step skips. Builds, smoke tests and bin-e2e still run, and
+  # their failures still count.
   #
-  # Create only if absent: on "Re-run all jobs" of a master run whose release
-  # was already promoted, recreating or editing its flags would flip it back to
-  # a pre-release.
+  # The release is created only if it is absent. "Re-run all jobs" can run on
+  # master after the release was promoted. Creating it again, or editing its
+  # flags, would then turn it back into a pre-release.
   prerelease_create:
     name: Create pre-release
     runs-on: ubuntu-latest
@@ -574,15 +565,15 @@ jobs:
   build:
     name: Build ${{ matrix.os }}/${{ matrix.arch }}
     runs-on: ${{ matrix.runs-on }}
-    # A backstop for a hung job, not a budget: a cold cache (a PR whose
-    # `kache-pr/v3` objects expired) took 18-19 min on linux and over 30 on
-    # darwin, and that has to fit with room to spare.
+    # This limit only ends a hung job. With a cold cache (a PR whose
+    # `kache-pr/v3` objects expired) the job takes 18 to 19 minutes on linux and
+    # over 30 on darwin, and that must fit easily.
     timeout-minutes: 90
     needs: [gate, gen, prerelease_create]
-    # heph-bench's only consumer on a PR is `perfbench`, which runs only with
-    # the `ci/perf-test` label, so an unlabelled PR skips one of the build's
-    # six release-LTO leaves. Every push to master builds and publishes it:
-    # N-1 baselines are downloaded from master's releases.
+    # On a PR, only `perfbench` uses heph-bench, and it runs only with the
+    # `ci/perf-test` label. So a PR without the label skips this binary and its
+    # release LTO. Every push to master builds and publishes it, because the
+    # baselines (N-1) are downloaded from master's releases.
     env:
       BUILD_BENCH: ${{ github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'ci/perf-test') }}
     strategy:
@@ -602,7 +593,7 @@ jobs:
             target: aarch64-unknown-linux-gnu
 
           # macOS AMD64 (Intel natively runs on macos-13)
-          # This costs money...
+          # Off, because this runner costs money.
 #          - os: darwin
 #            arch: amd64
 #            runs-on: macos-latest-large
@@ -639,56 +630,56 @@ jobs:
           plugin_name() { echo "plugin-$1_${{ matrix.os }}_${{ matrix.arch }}.$ext"; }
           plugin_lib() { echo "$OUT/libplugin_$1_cdylib.$ext"; }
           # A test fixture for `bin_e2e` (an entrypoint driver behind a real
-          # dlopen), NEVER a release asset. Named `test-*`, not `heph-*`, so
-          # `upload_artifacts`' `heph*` and `plugins_*` download patterns (everything it
-          # publishes) and perf.yml's never match it; only `bin_e2e` downloads it.
+          # dlopen), NEVER a release asset. Its name starts with `test-`, so the
+          # download patterns `heph*` and `plugins_*` of the publishing jobs, and
+          # those of perf.yml, do not match it. Only `bin_e2e` downloads it.
           TEST_ENTRYPOINT_NAME="test-entrypoint-plugin_${{ matrix.os }}_${{ matrix.arch }}.$ext"
-          # heph-bench: the perf-regression harness (`perfbench` job). Publishing
-          # it as a release asset alongside `heph` itself means that job never
-          # builds anything to compare a PR against its baseline — both the
-          # binary under test AND the tool measuring it come from a release, for
-          # N (this build) and N-1 (a past release) alike.
+          # heph-bench is the perf-regression harness (`perfbench` job). It is
+          # published as a release asset beside `heph`, so that job compiles
+          # nothing to compare a PR with its baseline. The binary under test and
+          # the tool that measures it are both prebuilt, for N (this build) and
+          # for N-1 (a past release).
           BENCH_BIN_NAME="heph-bench_${{ matrix.os }}_${{ matrix.arch }}"
-          # `heph`'s two release flavours, from the ONE compile below: `$OUT/heph`
-          # keeps the profile's DWARF line tables (published, flavour-stamped, as
-          # $DEBUG_BIN_NAME), and $BIN_NAME (the default "std" flavour, what
-          # `versionFlavour: debug` in `.hephconfig` opts out of) is a `strip`-ped,
-          # flavour-stamped copy of it. No second compile — see the comment on
-          # `[profile.release]` in the root Cargo.toml for why.
+          # The two release flavours of `heph` come from the ONE compile below.
+          # `$OUT/heph` keeps the DWARF line tables of the profile and is
+          # published as $DEBUG_BIN_NAME. $BIN_NAME is a stripped copy of it: the
+          # default "std" flavour, which `versionFlavour: debug` in `.hephconfig`
+          # opts out of. Each is stamped with its flavour. The comment on
+          # `[profile.release]` in the root Cargo.toml says why there is no
+          # second compile.
           DEBUG_BIN_NAME="heph_debug_${{ matrix.os }}_${{ matrix.arch }}"
           echo "bin_name=$BIN_NAME" >> $GITHUB_OUTPUT
           echo "test_entrypoint_name=$TEST_ENTRYPOINT_NAME" >> $GITHUB_OUTPUT
           echo "bench_bin_name=$BENCH_BIN_NAME" >> $GITHUB_OUTPUT
           echo "debug_bin_name=$DEBUG_BIN_NAME" >> $GITHUB_OUTPUT
           OUT="target/${{ matrix.target }}/release"
-          # FUSE (default feature) on Linux is pure-Rust (no libfuse link), so
-          # zigbuild cross-compiles cleanly. On macOS it links libfuse via the
-          # devenv macfuse-stubs; zig mangles the nix `-L` path under its SDK
-          # syslibroot and fails to find `-lfuse`, so the (native arm64) macOS
-          # runner uses plain `cargo build` — no cross needed there.
+          # On Linux, FUSE (a default feature) is pure Rust and links no libfuse,
+          # so zigbuild can cross-compile it. On macOS it links libfuse through
+          # the macfuse-stubs of devenv. zig puts the nix `-L` path under its
+          # SDK syslibroot and then does not find `-lfuse`. The macOS runner is
+          # native arm64 and needs no cross-compile, so it uses `cargo build`.
           #
-          # Both Linux targets go through zigbuild even though amd64 runs on a
-          # native runner (and arm64 could now, since the test job uses
-          # ubuntu-24.04-arm). This is about the glibc floor, not the host arch:
-          # zigbuild pins it independent of the runner image — the shipped
-          # binaries need at most GLIBC_2.30 — where a native build on
-          # ubuntu-24.04 would link 2.39 and stop running on RHEL 9 (2.34),
-          # Debian 12 (2.36), Ubuntu 22.04 (2.35) and Amazon Linux 2023 (2.34).
-          # Do not "simplify" this to a native cargo build.
+          # Both Linux targets use zigbuild, although a native runner exists for
+          # each. The reason is the oldest glibc that the binaries run on:
+          # zigbuild sets it whatever the runner image is, and the shipped
+          # binaries need at most GLIBC_2.30. A native build on ubuntu-24.04
+          # would link 2.39 and not run on RHEL 9 (2.34), Debian 12 (2.36),
+          # Ubuntu 22.04 (2.35) and Amazon Linux 2023 (2.34). Do not "simplify"
+          # this to a native cargo build.
           #
-          # The heph bin and the plugin cdylibs build in ONE invocation. They
-          # share nearly the whole workspace dep graph, and under the release
-          # profile (thin-LTO + opt-level=3) each artifact's final codegen/LTO pass
-          # is heavy — splitting into separate `cargo build` calls serializes those
-          # three passes and pays cargo startup + freshness re-resolution each time.
-          # A single invocation lets cargo's jobserver overlap them (one artifact's
-          # link tail filling cores while the next codegens). `--bin heph` selects
-          # the binary; `--lib` adds every selected package's lib target — i.e. both
-          # cdylibs (heph's own lib is already built as the bin's dependency, so it
-          # costs nothing extra). `heph-bench` links the same `heph` lib crate, so
-          # adding it here is marginal — the expensive part (engine + deps) is
-          # already being compiled for `heph` itself — but its thin-LTO link is
-          # not, so it is built only when something will use it (BUILD_BENCH,
+          # The heph binary and the plugin cdylibs build in ONE invocation. They
+          # share nearly all their dependencies, and with the release profile
+          # (thin LTO, opt-level=3) the last codegen and LTO pass of each
+          # artifact is heavy. Separate `cargo build` calls would run those
+          # passes one after the other, and each call would start cargo and
+          # check freshness again. In one invocation, the jobserver of cargo
+          # overlaps them.
+          #
+          # `--bin heph` selects the binary. `--lib` adds the lib target of every
+          # selected package, so all the cdylibs. The lib of heph itself costs
+          # nothing extra, because the binary depends on it. `heph-bench` links
+          # that lib too, so it adds little compile time, but its thin-LTO link
+          # is not free. It is built only when something uses it (BUILD_BENCH,
           # set on the job).
           TARGETS="--bin heph --lib -p heph"
           for p in $CDYLIB_PLUGINS; do TARGETS="$TARGETS -p plugin-$p-cdylib"; done
@@ -699,9 +690,10 @@ jobs:
           test_entrypoint_lib="$OUT/libplugin_entrypoint_test_cdylib.$ext"
           if [ "${{ matrix.os }}" = "darwin" ]; then
             cargo build --release --locked --target ${{ matrix.target }} $TARGETS
-            # The nix toolchain hard-links libiconv against its /nix/store path,
-            # which is absent on user machines (dyld aborts at launch). Rewrite
-            # those load commands to the OS /usr/lib copies — for every artifact.
+            # The nix toolchain links libiconv by its /nix/store path. User
+            # machines do not have that path, and dyld aborts at launch. So
+            # rewrite those load commands to the /usr/lib copies of the OS, in
+            # every artifact.
             bash scripts/macos-portable.sh "$OUT/heph"
             if [ "$BUILD_BENCH" = "true" ]; then bash scripts/macos-portable.sh "$OUT/heph-bench"; fi
             for p in $CDYLIB_PLUGINS; do bash scripts/macos-portable.sh "$(plugin_lib "$p")"; done
@@ -721,73 +713,64 @@ jobs:
           fi
           cp "$test_entrypoint_lib" $TEST_ENTRYPOINT_NAME
 
-          # The build version, stamped into every artifact below rather than
-          # compiled in. Deliberately a plain shell variable and NOT exported:
-          # it must not be visible to rustc. kache keys a compile on the
-          # `option_env!` values rustc reports, and this string folds in
-          # `git describe` and the run number — so exporting it and reading it
-          # back at compile time is what used to invalidate `core`, and with it
-          # every first-party crate and link above it, on every single push.
+          # The build version, stamped into every artifact below and not compiled
+          # in. It is a plain shell variable and must NOT be exported, so that
+          # rustc does not see it. kache keys a compile on the `option_env!`
+          # values that rustc reports, and this string contains `git describe`
+          # and the run number. If `core` read it at compile time, every push
+          # would recompile `core` and every first-party crate and link above it.
           # See `VERSION_SLOT_LEN` in crates/core/src/version.rs.
           VERSION='${{needs.gen.outputs.version}}'
 
-          # Every shipped artifact gets the version, not just `heph`: they all
-          # link `hcore`, so they all carry the slot, and an unstamped one
-          # reports `v0.0.0-dev` — which self-upgrade reads as "this is a dev
-          # build, never upgrade".
+          # Every shipped artifact gets the version, not only `heph`. They all
+          # link `hcore`, so they all have the slot. An unstamped one reports
+          # `v0.0.0-dev`, which self-upgrade reads as a dev build that it must
+          # never upgrade.
           for artifact in $stamped
           do
             bash scripts/patch-slot.sh "$artifact" "version=$VERSION"
           done
 
-          # `heph` diverges into its two flavours from here — each stamped by
-          # `patch-slot.sh` with which one it is (`heph version` / self-upgrade
-          # read that back via `hcore::version::flavour()`), since nothing at
-          # compile time can tell them apart (see the comment above `OUT/heph`).
-          # Both slots in one call so macOS is re-signed once, after the last
-          # write, rather than once per slot.
+          # The two flavours of `heph` are made here. Both come from one compile,
+          # so `patch-slot.sh` stamps each with its flavour. `heph version` and
+          # self-upgrade read it back through `hcore::version::flavour()`. One
+          # call writes both slots, so macOS signs the file once, after the last
+          # write.
           cp "$OUT/heph" $DEBUG_BIN_NAME
           bash scripts/patch-slot.sh $DEBUG_BIN_NAME "version=$VERSION" flavour=debug
 
-          # "std" flavour: strip a copy of the same compiled `heph` — no second
-          # compile. `rust-strip` (cargo-binutils' wrapper around the
-          # `llvm-tools` component's llvm-objcopy, added in devenv.nix) rather
-          # than host `strip`/binutils: it's LLVM-based and target-agnostic,
-          # so it handles the Linux arm64 leg's cross-compiled output from an
-          # amd64 runner (see the zigbuild comment above) where a native
-          # `strip` typically can't touch a foreign-arch ELF. `zig objcopy`
-          # was tried first — already in this shell for zigbuild — but its
-          # `--strip-all` hit an unimplemented code path on real release
-          # output (verified in CI, not just locally).
+          # The "std" flavour is a stripped copy of the same compiled `heph`.
+          # `rust-strip` is the wrapper of cargo-binutils around the llvm-objcopy
+          # of the `llvm-tools` component, which devenv.nix adds. It is based on
+          # LLVM and handles every target, so it can strip the arm64 binary that
+          # the amd64 runner cross-compiles. The `strip` of the host usually
+          # cannot handle an ELF of another arch. `zig objcopy --strip-all` does
+          # not work either: it reaches unimplemented code on the release binary.
           #
-          # Stamped *after* stripping, not before: `rust-strip` rewrites the
-          # file, and the slots are ordinary `.rodata` that survive it — but
-          # patching first would mean re-signing first, and stripping would then
-          # invalidate that signature again on darwin.
+          # Stamp *after* the strip. The slots are ordinary `.rodata` and survive
+          # it, but `patch-slot.sh` also signs the file on darwin, and
+          # `rust-strip` rewrites the file, which makes that signature invalid.
           cp "$OUT/heph" $BIN_NAME
           rust-strip --strip-all $BIN_NAME
           bash scripts/patch-slot.sh $BIN_NAME "version=$VERSION" flavour=
 
-      # Runs wherever this runner can actually execute what it just built: the
-      # darwin leg and the linux/amd64 leg both build for the runner's own
-      # arch. linux/arm64 cross-compiles on an amd64 runner (see the zigbuild
-      # comment above) — nothing here can execute that binary; the `bin_e2e`
-      # job launches it for real on a native arm64 runner instead. On darwin
-      # specifically this also proves the weak-linked libfuse binary still
-      # launches without macFUSE installed (dyld would abort here if it were
-      # hard-linked).
+      # Runs on each leg whose runner can execute what it built: darwin and
+      # linux/amd64. The linux/arm64 binary is cross-compiled on an amd64 runner,
+      # which cannot execute it, so the `bin_e2e` job launches it on a native
+      # arm64 runner. On darwin this step also proves that the binary launches
+      # without macFUSE: libfuse is weak-linked, and dyld would abort here on a
+      # hard link.
       - name: Smoke test launch
         if: matrix.os == 'darwin' || matrix.arch == 'amd64'
         run: |
           ./$BIN_NAME version
           if [ "$BUILD_BENCH" = "true" ]; then ./$BENCH_BIN_NAME --help; fi
-          # Both flavours launch, and each reports the flavour patch-slot.sh
-          # actually stamped — not just that the binary runs at all. The
-          # baked-in version already carries its own build metadata (a commit
-          # hash), so check for the debug flavour marker specifically, not
-          # "any build metadata at all" (`hcore::version::reported` joins the
-          # flavour onto the existing metadata with a `.`, or a bare `+` if
-          # there wasn't any — either way it ends in `.debug` or `+debug`).
+          # Both flavours must launch, and each must report the flavour that
+          # patch-slot.sh stamped. The version always has build metadata (a
+          # commit hash), so look for the debug marker and not for any metadata.
+          # `hcore::version::reported` adds the flavour to the metadata after a
+          # `.`, or after a `+` when there is none, so the version ends in
+          # `.debug` or `+debug`.
           std_version="$(./$BIN_NAME version)"
           debug_version="$(./$DEBUG_BIN_NAME version)"
           echo "std: $std_version"
@@ -795,13 +778,12 @@ jobs:
           case "$std_version" in *+debug|*.debug) echo "std flavour must not report the debug flavour: $std_version" >&2; exit 1 ;; esac
           case "$debug_version" in *+debug|*.debug) ;; *) echo "debug flavour did not report itself: $debug_version" >&2; exit 1 ;; esac
 
-          # The version slot actually took. This is the failure the slot
-          # mechanism introduces and nothing else would catch: the version is no
-          # longer compiled in, so if `patch-slot.sh` were dropped, silently
-          # matched nothing, or ran before a step that rewrites the file, every
-          # artifact would still build, still launch, still pass every other
-          # check — and ship reporting `v0.0.0-dev`, which self-upgrade treats as
-          # a dev build and never upgrades. Assert the real version instead.
+          # The version slot must hold the real version. Only this check finds a
+          # missing stamp: `patch-slot.sh` removed, matching nothing, or running
+          # before a step that rewrites the file. Every artifact would still
+          # build, launch and pass every other check, and would ship with
+          # `v0.0.0-dev`. Self-upgrade reads that as a dev build and never
+          # upgrades it.
           for reported in "$std_version" "$debug_version"; do
             case "$reported" in
               *v0.0.0-dev*)
@@ -819,19 +801,19 @@ jobs:
           DEBUG_BIN_NAME: "heph_debug_${{ matrix.os }}_${{ matrix.arch }}"
           EXPECTED_VERSION: "${{needs.gen.outputs.version}}"
 
-      # A zstd copy of both flavours, `<asset>.zst`, published beside the plain
-      # one rather than in place of it: self-upgrade fetches the `.zst` and
-      # decodes it in-process (falling back to the plain asset on a 404, for
-      # releases from before this step), and install.sh uses it only where a
-      # `zstd` binary is on PATH. The plain asset stays for every client that
-      # has no decoder. The plugin libraries are compressed when `manifests`
-      # packs them.
+      # A zstd copy of both flavours, `<asset>.zst`, is published beside the plain
+      # asset. Self-upgrade fetches the `.zst` and decodes it in-process. On a 404
+      # it uses the plain asset, because older releases have no `.zst`.
+      # install.sh uses the `.zst` only where a `zstd` binary is on PATH. The
+      # plain asset stays for every client without a decoder. `manifests`
+      # compresses the plugin libraries when it packs them.
       #
-      # Compressed after stamping, stripping and signing, so the decoded bytes
-      # are exactly the plain asset's.
-      # Level 19 took a 78 MB heph to 20 MB in 18s on 10 cores; the debug
-      # flavour (~480 MB, rarely fetched) gets 15, about 5x faster for ~6% more.
-      # `--long=27` is the largest window the decoders accept by default.
+      # The copy is made after stamping, stripping and signing, so the decoded
+      # bytes are exactly those of the plain asset.
+      # Level 19 compresses a 78 MB heph to 20 MB in 18s on 10 cores. The debug
+      # flavour (~480 MB, rarely fetched) gets level 15, which is about 5x faster
+      # and ~6% larger. `--long=27` is the largest window that the decoders accept
+      # by default.
       - name: Compress release assets
         shell: devenv shell bash -- -e {0}
         env:
@@ -842,19 +824,17 @@ jobs:
           compress() {
             level="$1"; f="$2"
             zstd "-$level" --long=27 -T0 -q -f "$f" -o "$f.zst"
-            # Round trip: what a client decodes must be byte-identical.
+            # What a client decodes must be identical to the plain asset.
             zstd -dc --long=27 "$f.zst" | cmp - "$f"
             echo "$f: $(wc -c <"$f") -> $(wc -c <"$f.zst") bytes"
           }
           compress 19 "heph_${OS}_${ARCH}"
           compress 15 "heph_debug_${OS}_${ARCH}"
 
-      # Independent uploads of files already sitting on disk: none reads
-      # another's result, so they go up concurrently rather than one after the
-      # other. `parallel:` rather than `background: true` on each, because it
-      # waits at the end of the block — which is what keeps the drain step below
-      # genuinely last (see its comment). Backgrounded uploads would be free to
-      # still be running underneath it.
+      # These uploads do not depend on each other, so they run concurrently. The
+      # block uses `parallel:` because it waits for all of them at its end, which
+      # keeps the drain step below last. Uploads with `background: true` could
+      # still run during that step.
       - parallel:
           - name: Upload artifact
             uses: actions/upload-artifact@v7
@@ -884,7 +864,8 @@ jobs:
               if-no-files-found: error
               path: plugin-*_${{ matrix.os }}_${{ matrix.arch }}.*
 
-          # bin_e2e's fixture; `test-*`, so the Pre-release never sees it.
+          # The fixture of bin_e2e. Its name starts with `test-`, so it never
+          # gets into the pre-release.
           - name: Upload entrypoint test plugin artifact
             uses: actions/upload-artifact@v7
             with:
@@ -892,13 +873,16 @@ jobs:
               path: ${{steps.build.outputs.test_entrypoint_name}}
               retention-days: 1
 
-      # This platform's release assets, the moment they are built and (where
-      # this runner can execute them) smoke-tested — see `prerelease_create`.
-      # The token is in this step's env only. It shares a job with the build,
-      # whose build scripts could in principle tamper with later steps; that
-      # risk is accepted at the level of the R2 write secret this job already
-      # holds (accepted exemption E4). A re-run replaces the files of a partial
-      # release, and never those of a complete one.
+      # Uploads this platform's release assets as soon as they are built and, where
+      # this runner can execute them, smoke-tested. See `prerelease_create`.
+      #
+      # The token is in this step's env only. But the build runs in the same job,
+      # and its build scripts could tamper with later steps. That risk is
+      # accepted: the job already holds the R2 write secret, which has the same
+      # exposure.
+      #
+      # A re-run replaces the files of a partial release, and never those of a
+      # complete one.
       - name: Publish to the pre-release
         if: needs.prerelease_create.outputs.publish == 'true'
         env:
@@ -917,50 +901,46 @@ jobs:
           if [ "$BUILD_BENCH" = "true" ]; then files+=("heph-bench_${OS}_${ARCH}"); fi
           bash scripts/release-upload.sh "${files[@]}"
 
-      # Last, deliberately. This is the only job with steps after its compile,
-      # and the drain must not sit in front of them: it would still be correct
-      # today (nothing after `Build` compiles) but only by accident, and a
-      # compiling step appended later would silently stop being published.
+      # This step must stay last. It stops the kache daemon, so nothing that a
+      # later step compiles would be published to the cache, and no error would
+      # say so.
       - name: kache stats + drain uploads
         if: always()
         shell: devenv shell bash -- -e {0}
         run: |
           kache stats
 
-          # Per-crate hits and misses, each with its cache key, so a low hit
-          # rate can be traced to the crates behind it — and two attempts of
-          # one commit compared key by key. Uploaded by the next step.
+          # The hits and misses of each crate, with its cache key. They show which
+          # crates cause a low hit rate, and two attempts of one commit can be
+          # compared key by key. The next step uploads the file.
           kache report --format json -o kache-report.json || true
           echo "::group::kache report (top misses)"
           kache report --top 30 || true
           echo "::endgroup::"
 
-          # Resolve the log path from the daemon itself rather than hardcoding
-          # it. Both OSes run this same step and they do not agree: Linux puts
-          # it at `~/.cache/kache/kache.log`, macOS at
-          # `~/Library/Logs/kache/kache.log` — note *Logs*, not the `Caches`
-          # directory the upstream docs name, which is where hardcoding it
-          # would have silently produced nothing on the darwin legs. The status
-          # prints a `Logs` row with the path `~`-abbreviated; `kache daemon log`
-          # only streams, which would hang the step.
+          # Ask the daemon for the path of its log, because it differs by OS:
+          # `~/.cache/kache/kache.log` on Linux and
+          # `~/Library/Logs/kache/kache.log` on macOS. The upstream docs name
+          # `Caches` for macOS, not *Logs*, and that path would give no output and
+          # no error. The status prints a `Logs` row whose path starts with `~`.
+          # `kache daemon log` only streams, so it would hang the step.
           log=$(kache daemon 2>/dev/null | awk '$1 == "Logs" {print $2; exit}') || true
           log=${log/#\~/$HOME}
 
-          # Waits (up to 35s) for the daemon to drain its upload queue and
-          # exit. Failing means it was still uploading, and what is left dies
-          # with the runner. Stopping a daemon that is not running succeeds;
-          # on fork PRs (no `KACHE_CONFIG`, no remote) any failure is not
-          # worth a word, since there is nothing to upload.
+          # Waits up to 35s for the daemon to drain its upload queue and exit. If
+          # it fails, the daemon was still uploading, and the remaining uploads
+          # are lost with the runner. Stopping a daemon that is not running
+          # succeeds. On a fork PR (no `KACHE_CONFIG`, no remote) there is
+          # nothing to upload, so a failure prints no warning.
           kache daemon stop || {
             [ -z "${KACHE_CONFIG:-}" ] ||
               echo "::warning title=kache::daemon did not stop cleanly — uploads still queued are lost"
           }
 
-          # Upload outcomes exist *only* in this log. `kache stats` reports what
-          # was read, never what was published, so without this the difference
-          # between "uploaded" and "still queued when the 30s drain cap fired"
-          # is invisible — which is precisely the question a low hit rate on a
-          # re-run raises, and which cost a round trip to answer once already.
+          # Only this log has the result of each upload. `kache stats` reports what
+          # was read, not what was published. So without the log, a low hit rate
+          # on a re-run has no explanation: nothing shows whether an artifact was
+          # uploaded or still queued when the 30s limit of the drain ended.
           if [ -n "${log:-}" ] && [ -f "$log" ]; then
             echo "::group::kache daemon log (tail)"
             tail -n 200 "$log"
@@ -978,9 +958,10 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # The rest of the pre-release: the plugins (a manifest needs the library of
-  # every platform, and the go plugin its `heph-govet`), then the release body flips from
-  # "partial" to "complete". Runs only when every build succeeded.
+  # Publishes the rest of the pre-release: the plugins. A manifest needs the
+  # library of every platform, and the go plugin needs its `heph-govet`. Then it
+  # changes the release body from "partial" to "complete". It runs only when every
+  # build succeeded.
   manifests:
     name: Plugin manifests
     needs: [gen, govet, prerelease_create, build]
@@ -1003,18 +984,20 @@ jobs:
           path: libs
           merge-multiple: true
 
-      # `govet_<os>_<arch>`, the go plugin's asset, beside the manifest that names it.
+      # `govet_<os>_<arch>`, the asset of the go plugin, goes beside the manifest
+      # that names it.
       - name: Download heph-govet
         uses: actions/download-artifact@v8
         with:
           name: heph-govet
           path: crates/plugin-go-cdylib
 
-      # Every plugin with a `plugin.json`, all into `dist/plugins`: the name of
+      # Packs every plugin with a `plugin.json` into `dist/plugins`. The name of
       # each file starts with `plugin-<p>`. A library goes beside the manifest
-      # that names it; a missing one fails its plugin. Each plugin has its own
-      # log, because four are packed at once. An artifact loses the modes of its
-      # files, and a program that is packed without its own cannot run.
+      # that names it, and a missing library fails its plugin. Each plugin has its
+      # own log, because four are packed at once. The `chmod` is necessary because
+      # a workflow artifact loses the modes of its files, and a program that is
+      # packed without its executable mode cannot run.
       - name: Pack the plugins
         env:
           HEPH_DISABLE_TELEMETRY: "1"
@@ -1050,7 +1033,8 @@ jobs:
             echo "::endgroup::"
           done
 
-      # `dist/plugins` has all of every plugin, or the step before has failed.
+      # `dist/plugins` is complete here: if a plugin cannot be packed, the step
+      # before fails.
       - name: Publish the plugins
         if: needs.prerelease_create.outputs.publish == 'true'
         env:
@@ -1059,10 +1043,11 @@ jobs:
           REPO: hephbuild/heph-artifacts-v1
         run: bash scripts/release-upload.sh --complete dist/plugins/*
 
-  # The plugin interface's C programs under the sanitizers (`tools/c-layer/run.sh`),
-  # natively on every platform: the same source meets three C libraries and two
-  # memory models. No devenv shell, so this takes seconds on a macOS runner, which
-  # are scarce; with nothing to check it takes none.
+  # Runs the C programs of the plugin interface under the sanitizers
+  # (`tools/c-layer/run.sh`), natively on every platform, because the same source
+  # meets three C libraries and two memory models. macOS runners are scarce. So
+  # the job has no devenv shell and takes only seconds on one, and it takes no
+  # macOS runner when there is nothing to check.
   c_layer:
     name: C layer ${{ matrix.os }}/${{ matrix.arch }}
     needs: gate
@@ -1111,8 +1096,8 @@ jobs:
         if: needs.gate.outputs.c_layer != 'false'
         run: tools/c-layer/run.sh c-asan c-tsan
 
-  # The C layer's Rust tests under Miri and the thread checker, on one platform:
-  # Miri interprets the code, so the host hardly matters to it.
+  # Runs the Rust tests of the C layer under Miri and the thread checker. One
+  # platform is enough: Miri interprets the code, so the host hardly matters.
   c_layer_miri:
     name: C layer Miri
     needs: gate
@@ -1146,10 +1131,10 @@ jobs:
         shell: devenv shell bash -- -e {0}
         run: tools/c-layer/run.sh miri rust-tsan
 
-  # Fails a PR that changes what is merged of the plugin protocol:
-  # `scripts/protocol-frozen.sh`, which says what that is. On master itself only
-  # the script's tests can fail. It compiles for less than a minute, so without
-  # the shared cache.
+  # Fails a PR that changes a merged part of the plugin protocol.
+  # `scripts/protocol-frozen.sh` says what those parts are. On master itself, only
+  # the script's tests can fail. The job compiles for less than a minute, so it
+  # does not use the shared cache.
   protocol_frozen:
     name: Protocol frozen
     needs: gate
@@ -1167,8 +1152,8 @@ jobs:
         if: needs.gate.outputs.protocol != 'false'
         uses: actions/checkout@v7
         with:
-          # All of it: the merge base with master says what is merged, and the
-          # script refuses a shallow clone.
+          # The full history: the merge base with master says what is merged, and
+          # the script refuses a shallow clone.
           fetch-depth: 0
           persist-credentials: false
 
@@ -1176,13 +1161,14 @@ jobs:
         if: needs.gate.outputs.protocol != 'false'
         uses: ./.github/actions/setup-nix
 
-      # Cargo does not load the workspace without what it writes.
+      # Cargo cannot load the workspace without the files that this step writes.
       - name: Gen
         if: needs.gate.outputs.protocol != 'false'
         shell: devenv shell bash -- -e {0}
         run: gen
 
-      # Never with `github.base_ref`: the top of a stack answers for every layer.
+      # Do not compare with `github.base_ref`: the run of the top of a stack must
+      # check every layer.
       - name: Compare with master
         if: needs.gate.outputs.protocol != 'false'
         shell: devenv shell bash -- -e {0}
@@ -1193,66 +1179,55 @@ jobs:
         shell: devenv shell bash -- -e {0}
         run: scripts/protocol-frozen.test.sh
 
-  # The gate check-builds every workspace member's libs *and* test targets,
-  # three times (default features, --all-features, --no-default-features),
-  # where it used to build the root package alone in ~1m35s. A fork PR gets no
-  # R2 credentials and runs every pass stone cold, so the headroom is sized for
-  # that case. Under sccache this job was uncacheable on top of that — it did
-  # not cache `clippy-driver` at all, which is why these legs used to report
-  # ~200 "non-cacheable calls". kache does: cargo runs workspace members as
+  # `lint` checks the libs *and* the test targets of every workspace member three
+  # times: with default features, --all-features and --no-default-features. kache
+  # caches this too. cargo runs workspace members as
   # `$RUSTC_WRAPPER $RUSTC_WORKSPACE_WRAPPER $RUSTC`, so the wrapper sees the
-  # clippy invocation and keys it on clippy-driver's own compiler identity,
-  # separately from the equivalent `cargo build` unit. Measured on a workspace
-  # member: `cargo clean -p <crate>` then `cargo clippy -p <crate>
-  # --all-targets` restores from cache rather than re-linting.
+  # clippy invocation. It keys it on the compiler identity of clippy-driver,
+  # separately from the same unit of `cargo build`. A fork PR gets no R2
+  # credentials and runs every pass without a cache, and the timeout has room for
+  # that. A timeout looks the same as a real lint failure in the check list.
   #
-  # A timeout renders as a red lint leg indistinguishable from a real lint
-  # failure, so the 30min headroom is deliberate.
+  # Every run lints every supported platform, because clippy checks the code
+  # behind a platform `cfg` nowhere else. For macOS that is the Mach
+  # `sweep_threads` block in `src/diag.rs` (the largest unsafe region in the
+  # tree), `crates/proc/src/proc_exec/imp_macos.rs` and
+  # `process_watcher/kqueue_macos.rs`. `Test darwin/arm64` compiles them without
+  # `-D warnings`, so `undocumented_unsafe_blocks`,
+  # `multiple_unsafe_ops_per_block`, `indexing_slicing` and `unwrap_used` are
+  # checked only here. `clippy --all-targets` also type-checks every crate, tests
+  # included, on each platform.
   #
-  # Every supported platform is linted on every run, because platform-gated
-  # code is clippy-linted nowhere else: `Test darwin/arm64` used to compile the
-  # Mach `sweep_threads` block in `src/diag.rs` — the largest unsafe region in
-  # the tree — plus `crates/proc/src/proc_exec/imp_macos.rs` and
-  # `process_watcher/kqueue_macos.rs` without `-D warnings`, so they had never
-  # been through `undocumented_unsafe_blocks`, `multiple_unsafe_ops_per_block`,
-  # `indexing_slicing` or `unwrap_used`. And `clippy --all-targets` is what
-  # type-checks every crate, tests included, on each platform.
+  # Each platform is a job of its own, so lint runs beside the tests and not
+  # before them. As a part of `Test darwin/arm64`, a lint of ~7 minutes with a
+  # warm cache makes that job take 28 minutes and the whole run 30, when every
+  # other check is done after 19.
   #
-  # One leg per platform, each its own job, so lint runs alongside the tests
-  # rather than ahead of them. Folding it into the darwin Test leg (to save a
-  # macOS slot) put a warm ~7 min lint on the critical path: `Test
-  # darwin/arm64` took 28 min, the run 30 min, with every other check done at
-  # 19 min.
+  # No leg runs on a macOS runner. Those are scarce, and clippy never links, so
+  # `lint` checks aarch64-apple-darwin from Linux. `HEPH_LINT_TARGET` names the
+  # target. Without it the darwin leg would lint Linux again and pass, so
+  # `tests/root/lint_gate.rs` checks that it is there.
   #
-  # No leg runs on a macOS runner: those are scarce, and clippy never links, so
-  # `lint` checks aarch64-apple-darwin from Linux. `HEPH_LINT_TARGET` tells it
-  # which target; without it the darwin leg would lint Linux a second time and
-  # go green, so `tests/root/lint_gate.rs` checks it is there.
+  # Every leg runs the *same* `lint` script, which is also the one a developer
+  # runs. With a variant per OS, `lint` on a Mac could disagree with CI. An
+  # unfulfilled `#[expect]` is an error, so a lint that fires on only one OS
+  # fails on the other.
   #
-  # Every leg runs the *same* `lint` script — no per-OS variant. The failure
-  # being closed is a Mac developer's local `lint` disagreeing with CI in either
-  # direction (`#[expect]` is fulfilled-or-error, so a lint that fires on one OS
-  # and not the other is a hard error on the other), and that only stays closed
-  # if every leg runs the same command as the developer does.
+  # The matrix names each check `Lint <os>/<arch>`, and `tests/root/lint_gate.rs`
+  # reads the platform of every lint leg from the same `matrix.include` entries.
   #
-  # A matrix, so each check renders as `Lint <os>/<arch>`, and
-  # `tests/root/lint_gate.rs` reads every lint leg's platform from the same
-  # `matrix.include` coordinates.
+  # A job that needs `lint` waits for *every* leg and is skipped if one fails, so
+  # no job has to collect the results.
   #
-  # `needs: lint` elsewhere in this file waits for *every* leg and is skipped if
-  # any of them fails. Downstream gating therefore needs no aggregator job.
-  #
-  # No `continue-on-error:` and no `if:` on the Lint step, ever. Either one lets
-  # a leg conclude `success` with clippy never having run, which makes the leg's
-  # own check green — and, because `needs` treats a successful job as satisfied,
-  # lets `release` proceed over a platform that was not linted. It is the one
-  # remaining way to reach a silent pass here, and it is invisible in the check
-  # list. `tests/root/lint_gate.rs` asserts their absence, here and in
-  # `test`.
+  # Never put `continue-on-error:` or `if:` on the Lint step. With either, a leg
+  # can end in `success` although clippy did not run. Its check is then green,
+  # and `release` proceeds, because `needs` accepts a successful job. Nothing in
+  # the check list shows that a platform was not linted.
+  # `tests/root/lint_gate.rs` checks that both are absent, here and in `test`.
   lint:
     name: Lint ${{ matrix.os }}/${{ matrix.arch }}
     runs-on: ${{ matrix.runs-on }}
-    # A backstop for a hung job, not a budget: cold, darwin took 15 min.
+    # This limit only ends a hung job: without a cache, darwin takes 15 minutes.
     timeout-minutes: 45
     needs: [gate, gen]
     strategy:
@@ -1284,10 +1259,10 @@ jobs:
         uses: ./.github/actions/setup-nix
         with:
           cargo-target: ${{ matrix.target }}
-          # Distinct from the build and test jobs, which use the same target
-          # triples: actions/cache skips the save when the exact key already
-          # exists, so two jobs sharing a key means whichever saves first
-          # freezes the entry and the other's crate downloads never persist.
+          # The build and test jobs use the same target triples, so this job needs
+          # a key of its own. actions/cache does not save when the exact key
+          # exists. If two jobs share a key, the first one to save fixes the entry,
+          # and the crate downloads of the other are never saved.
           cache-suffix: "-lint"
           r2-secret: ${{ secrets.CF_SSCACHE }}
 
@@ -1297,57 +1272,52 @@ jobs:
           HEPH_LINT_TARGET: ${{ matrix.target }}
         run: lint
 
-      # Also the upload barrier, which is why it is `always()` and why every
-      # compiling job needs one. The daemon uploads to R2 in the background so
-      # no rustc invocation waits on the network — but an ephemeral runner is
-      # torn down the moment the job ends, taking any queued upload with it.
-      # `daemon stop` drains the queue (up to 30s) before returning, so what
-      # this job compiled is actually published. Without it the cache still
-      # reads correctly, it just never fills.
+      # Every job that compiles needs this step, with `always()`. The daemon
+      # uploads to R2 in the background, so that no rustc waits for the network.
+      # The runner is deleted when the job ends, and queued uploads are lost with
+      # it. `daemon stop` first drains the queue (up to 30s), so what this job
+      # compiled is published. Without it, reads from the cache still work, but
+      # the cache never fills.
       #
-      # Every daemon call tolerates failure: fork PRs run with no remote and
-      # therefore no daemon (see setup-nix), and this must not turn a green
-      # build red on the way out.
+      # Every call to the daemon tolerates a failure, because this step must not
+      # fail a job that passed.
       - name: kache stats + drain uploads
         if: always()
         shell: devenv shell bash -- -e {0}
         run: |
           kache stats
 
-          # Per-crate hits and misses, each with its cache key, so a low hit
-          # rate can be traced to the crates behind it — and two attempts of
-          # one commit compared key by key. Uploaded by the next step.
+          # The hits and misses of each crate, with its cache key. They show which
+          # crates cause a low hit rate, and two attempts of one commit can be
+          # compared key by key. The next step uploads the file.
           kache report --format json -o kache-report.json || true
           echo "::group::kache report (top misses)"
           kache report --top 30 || true
           echo "::endgroup::"
 
-          # Resolve the log path from the daemon itself rather than hardcoding
-          # it. Both OSes run this same step and they do not agree: Linux puts
-          # it at `~/.cache/kache/kache.log`, macOS at
-          # `~/Library/Logs/kache/kache.log` — note *Logs*, not the `Caches`
-          # directory the upstream docs name, which is where hardcoding it
-          # would have silently produced nothing on the darwin legs. The status
-          # prints a `Logs` row with the path `~`-abbreviated; `kache daemon log`
-          # only streams, which would hang the step.
+          # Ask the daemon for the path of its log, because it differs by OS:
+          # `~/.cache/kache/kache.log` on Linux and
+          # `~/Library/Logs/kache/kache.log` on macOS. The upstream docs name
+          # `Caches` for macOS, not *Logs*, and that path would give no output and
+          # no error. The status prints a `Logs` row whose path starts with `~`.
+          # `kache daemon log` only streams, so it would hang the step.
           log=$(kache daemon 2>/dev/null | awk '$1 == "Logs" {print $2; exit}') || true
           log=${log/#\~/$HOME}
 
-          # Waits (up to 35s) for the daemon to drain its upload queue and
-          # exit. Failing means it was still uploading, and what is left dies
-          # with the runner. Stopping a daemon that is not running succeeds;
-          # on fork PRs (no `KACHE_CONFIG`, no remote) any failure is not
-          # worth a word, since there is nothing to upload.
+          # Waits up to 35s for the daemon to drain its upload queue and exit. If
+          # it fails, the daemon was still uploading, and the remaining uploads
+          # are lost with the runner. Stopping a daemon that is not running
+          # succeeds. On a fork PR (no `KACHE_CONFIG`, no remote) there is
+          # nothing to upload, so a failure prints no warning.
           kache daemon stop || {
             [ -z "${KACHE_CONFIG:-}" ] ||
               echo "::warning title=kache::daemon did not stop cleanly — uploads still queued are lost"
           }
 
-          # Upload outcomes exist *only* in this log. `kache stats` reports what
-          # was read, never what was published, so without this the difference
-          # between "uploaded" and "still queued when the 30s drain cap fired"
-          # is invisible — which is precisely the question a low hit rate on a
-          # re-run raises, and which cost a round trip to answer once already.
+          # Only this log has the result of each upload. `kache stats` reports what
+          # was read, not what was published. So without the log, a low hit rate
+          # on a re-run has no explanation: nothing shows whether an artifact was
+          # uploaded or still queued when the 30s limit of the drain ended.
           if [ -n "${log:-}" ] && [ -f "$log" ]; then
             echo "::group::kache daemon log (tail)"
             tail -n 200 "$log"
@@ -1365,47 +1335,46 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # The workspace on every platform, on every run — minus `bin-e2e` (its own
-  # job, against the shipped artifacts) and `plugingo-e2e` (sharded across the
-  # `go_e2e` jobs below, on linux/amd64). This is where "every test runs on
-  # every master-targeting run" is kept; `tests/root/ci_gate.rs` checks that
-  # this scope plus `go_e2e` is the workspace minus `bin-e2e`.
+  # Tests the workspace on every platform, in every run, except two crates.
+  # `bin-e2e` has its own job, which tests the shipped artifacts. `plugingo-e2e`
+  # runs in the shards of `go_e2e` below, on linux/amd64. This job and `go_e2e`
+  # together must run every other test on every run that targets master:
+  # `tests/root/ci_gate.rs` checks that their scopes add up to the workspace
+  # minus `bin-e2e`.
   #
-  # Every platform, not a subset. Selecting only the crates with
-  # platform-conditional code for darwin and linux/arm64 was tried and bought
-  # little: those crates hold most of the tests (23 of 47 packages, 3,363 of
-  # 4,061 tests), so darwin ran nearly the whole suite anyway, and every other
-  # crate went untested there.
+  # Every platform runs the whole scope. A selection of only the crates with
+  # platform-conditional code would save little on darwin and linux/arm64,
+  # because those crates hold most of the tests (23 of 47 packages, 3,363 of
+  # 4,061 tests). Every other crate would be untested there.
   #
-  # darwin/arm64 and linux/arm64 also run the Go smoke tests, since the rest of
-  # `plugingo-e2e` does not run there: their scope keeps `plugingo-e2e`, and
-  # the `ci-go-smoke` nextest profile filters it down to those
-  # (`.config/nextest.toml`). Inside the one `tst` pass rather than a step of
-  # their own, whose `-p plugingo-e2e` resolved features differently and so
-  # rebuilt most of the workspace before running them alone (~7 min on the
-  # macOS runner). Lint is the `lint` job's, one leg per platform.
+  # darwin/arm64 and linux/arm64 also run the Go smoke tests, because the rest of
+  # `plugingo-e2e` does not run there. Their scope keeps `plugingo-e2e`, and the
+  # `ci-go-smoke` nextest profile (`.config/nextest.toml`) filters it to those
+  # tests. They run in the one `tst` pass. A step of their own would use
+  # `-p plugingo-e2e`, which resolves features differently and so rebuilds most
+  # of the workspace first (~7 minutes on the macOS runner).
   #
-  # No macFUSE on the darwin runner: the macOS binaries weak-link libfuse, so
-  # they launch with the dylib absent. `support_check` finds no macfuse.fs and
-  # reports Unavailable, so FUSE mount tests skip. Linux exercises the real
-  # pure-Rust FUSE path.
+  # The darwin runner has no macFUSE. The macOS binaries weak-link libfuse, so
+  # they launch without the dylib. `support_check` finds no macfuse.fs and
+  # reports Unavailable, so the FUSE mount tests skip there. Linux tests the real
+  # FUSE path, which is pure Rust.
   test:
     name: Test ${{ matrix.os }}/${{ matrix.arch }}
     runs-on: ${{ matrix.runs-on }}
-    # darwin is the slow one: a runner that runs the engine unit tests ~10x
-    # slower than linux/amd64. It takes 47 to 54 minutes, and 60 cut a run
-    # with no failure whose change recompiled most crates (run 51050587420).
-    # With a cold cache, building alone took 41 minutes, and 75 cut the tests
-    # after 29 of them, again with no failure (run 52529396435).
+    # The darwin runner is slow: it runs the engine unit tests ~10x slower than
+    # linux/amd64. The job usually takes 47 to 54 minutes there. A limit of 60
+    # cancels a passing run whose change recompiles most crates. With a cold
+    # cache the build alone takes 41 minutes, and a limit of 75 cancels the tests
+    # 29 minutes after they start, although none failed.
     timeout-minutes: ${{ matrix.os == 'darwin' && 110 || 45 }}
     needs: [gate, gen]
     strategy:
       fail-fast: false
       matrix:
         include:
-          # `tst-scope`, `nextest-profile` and `go-smoke`: linux/amd64 runs
-          # all of `plugingo-e2e` in `go_e2e`, so it drops the crate; the other
-          # two keep it and filter it to its two Go smoke tests.
+          # `tst-scope`, `nextest-profile` and `go-smoke`: linux/amd64 runs all of
+          # `plugingo-e2e` in `go_e2e`, so it leaves the crate out here. The
+          # other two keep it and filter it to its Go smoke tests.
           - os: linux
             arch: amd64
             runs-on: ubuntu-latest
@@ -1414,10 +1383,10 @@ jobs:
             nextest-profile: ci
             go-smoke: ""
 
-          # Linux ARM64 (Native). ubuntu-24.04-arm is free for public repos and
-          # is the only place aarch64-linux code runs before release — the
-          # build job cross-compiles it. Pairs with darwin/arm64 to give the
-          # arch axis coverage on both OSes rather than only on macOS.
+          # Linux ARM64 (native). ubuntu-24.04-arm is free for public repos. The
+          # build job cross-compiles for this target, so its code runs only on
+          # these runners before a release. With darwin/arm64, aarch64 is tested
+          # on both OSes.
           - os: linux
             arch: arm64
             runs-on: ubuntu-24.04-arm
@@ -1451,15 +1420,15 @@ jobs:
       - name: Test
         id: test
         shell: devenv shell bash -- -e {0}
-        # `HEPH_E2E_DEVENV_GO_SMOKE` opts `devenv_host_toolchain` in, and
-        # nothing else: `HEPH_E2E_DEVENV` would also start `crates/e2e`'s
-        # devenv suite, which CI does not run.
+        # `HEPH_E2E_DEVENV_GO_SMOKE` turns on only `devenv_host_toolchain`.
+        # `HEPH_E2E_DEVENV` would also start the devenv suite of `crates/e2e`,
+        # which CI does not run.
         #
-        # `RUST_LIB_BACKTRACE=0`: a panic prints its backtrace, but an
-        # `anyhow::Error` does not record one. `RUST_BACKTRACE` alone makes
-        # every error created walk the stack, in passing tests too, and on macOS
-        # that walk is slow: a typical e2e test took 0.5s instead of 0.07s, and
-        # a 500-deep chain 1.5s instead of 0.1s (up to 113s on the runner).
+        # With `RUST_LIB_BACKTRACE=0`, a panic prints its backtrace, but an
+        # `anyhow::Error` does not record one. With `RUST_BACKTRACE` alone, every
+        # new error walks the stack, in passing tests too, and that walk is slow
+        # on macOS. A typical e2e test then takes 0.5s and not 0.07s, and a chain
+        # of 500 targets 1.5s and not 0.1s (up to 113s on the runner).
         env:
           RUST_BACKTRACE: "1"
           RUST_LIB_BACKTRACE: "0"
@@ -1483,57 +1452,52 @@ jobs:
             echo "| tests | $(mark "$TESTS") |"
           } >> "$GITHUB_STEP_SUMMARY"
 
-      # Also the upload barrier, which is why it is `always()` and why every
-      # compiling job needs one. The daemon uploads to R2 in the background so
-      # no rustc invocation waits on the network — but an ephemeral runner is
-      # torn down the moment the job ends, taking any queued upload with it.
-      # `daemon stop` drains the queue (up to 30s) before returning, so what
-      # this job compiled is actually published. Without it the cache still
-      # reads correctly, it just never fills.
+      # Every job that compiles needs this step, with `always()`. The daemon
+      # uploads to R2 in the background, so that no rustc waits for the network.
+      # The runner is deleted when the job ends, and queued uploads are lost with
+      # it. `daemon stop` first drains the queue (up to 30s), so what this job
+      # compiled is published. Without it, reads from the cache still work, but
+      # the cache never fills.
       #
-      # Every daemon call tolerates failure: fork PRs run with no remote and
-      # therefore no daemon (see setup-nix), and this must not turn a green
-      # build red on the way out.
+      # Every call to the daemon tolerates a failure, because this step must not
+      # fail a job that passed.
       - name: kache stats + drain uploads
         if: always()
         shell: devenv shell bash -- -e {0}
         run: |
           kache stats
 
-          # Per-crate hits and misses, each with its cache key, so a low hit
-          # rate can be traced to the crates behind it — and two attempts of
-          # one commit compared key by key. Uploaded by the next step.
+          # The hits and misses of each crate, with its cache key. They show which
+          # crates cause a low hit rate, and two attempts of one commit can be
+          # compared key by key. The next step uploads the file.
           kache report --format json -o kache-report.json || true
           echo "::group::kache report (top misses)"
           kache report --top 30 || true
           echo "::endgroup::"
 
-          # Resolve the log path from the daemon itself rather than hardcoding
-          # it. Both OSes run this same step and they do not agree: Linux puts
-          # it at `~/.cache/kache/kache.log`, macOS at
-          # `~/Library/Logs/kache/kache.log` — note *Logs*, not the `Caches`
-          # directory the upstream docs name, which is where hardcoding it
-          # would have silently produced nothing on the darwin legs. The status
-          # prints a `Logs` row with the path `~`-abbreviated; `kache daemon log`
-          # only streams, which would hang the step.
+          # Ask the daemon for the path of its log, because it differs by OS:
+          # `~/.cache/kache/kache.log` on Linux and
+          # `~/Library/Logs/kache/kache.log` on macOS. The upstream docs name
+          # `Caches` for macOS, not *Logs*, and that path would give no output and
+          # no error. The status prints a `Logs` row whose path starts with `~`.
+          # `kache daemon log` only streams, so it would hang the step.
           log=$(kache daemon 2>/dev/null | awk '$1 == "Logs" {print $2; exit}') || true
           log=${log/#\~/$HOME}
 
-          # Waits (up to 35s) for the daemon to drain its upload queue and
-          # exit. Failing means it was still uploading, and what is left dies
-          # with the runner. Stopping a daemon that is not running succeeds;
-          # on fork PRs (no `KACHE_CONFIG`, no remote) any failure is not
-          # worth a word, since there is nothing to upload.
+          # Waits up to 35s for the daemon to drain its upload queue and exit. If
+          # it fails, the daemon was still uploading, and the remaining uploads
+          # are lost with the runner. Stopping a daemon that is not running
+          # succeeds. On a fork PR (no `KACHE_CONFIG`, no remote) there is
+          # nothing to upload, so a failure prints no warning.
           kache daemon stop || {
             [ -z "${KACHE_CONFIG:-}" ] ||
               echo "::warning title=kache::daemon did not stop cleanly — uploads still queued are lost"
           }
 
-          # Upload outcomes exist *only* in this log. `kache stats` reports what
-          # was read, never what was published, so without this the difference
-          # between "uploaded" and "still queued when the drain cap fired" is
-          # invisible — which is precisely the question a low hit rate on a
-          # re-run raises, and which cost a round trip to answer once already.
+          # Only this log has the result of each upload. `kache stats` reports what
+          # was read, not what was published. So without the log, a low hit rate
+          # on a re-run has no explanation: nothing shows whether an artifact was
+          # uploaded or still queued when the 30s limit of the drain ended.
           if [ -n "${log:-}" ] && [ -f "$log" ]; then
             echo "::group::kache daemon log (tail)"
             tail -n 200 "$log"
@@ -1553,15 +1517,15 @@ jobs:
 
   # `plugingo-e2e`, compiled once and run in shards, on linux/amd64 only.
   #
-  # It was 15–19 min of every Test leg: its tests build real Go programs, one
-  # after another inside a few binaries. `go_e2e_build` compiles the test
-  # binaries into a nextest archive; the `go_e2e` matrix runs that archive in
-  # shards on separate runners (a public repo gets 20 concurrent Linux jobs, so
-  # the shards cost no wall-clock time against each other); `go_e2e_count`
-  # checks the shards between them ran every test the archive lists.
+  # The tests build real Go programs, so in a `Test` leg they would add 15 to 19
+  # minutes. `go_e2e_build` compiles the test binaries into a nextest archive.
+  # The `go_e2e` matrix runs that archive in shards on separate runners. A public
+  # repo gets 20 concurrent Linux jobs, so the shards do not wait for each other.
+  # `go_e2e_count` checks that the shards together ran every test that the
+  # archive lists.
   #
-  # On darwin and linux/arm64, `test` runs the two Go smoke tests
-  # instead (accepted exemption E2).
+  # darwin and linux/arm64 do not run the whole crate. That is accepted: `test`
+  # runs its Go smoke tests there.
   go_e2e_build:
     name: Go E2E build
     runs-on: ubuntu-latest
@@ -1583,8 +1547,9 @@ jobs:
           cache-suffix: "-go-e2e"
           r2-secret: ${{ secrets.CF_SSCACHE }}
 
-      # Budget: 2 GB. The archive is every plugingo-e2e test binary plus the
-      # std dylib; with line-tables-only debuginfo it was ~240 MB on darwin.
+      # The archive may have at most 2 GB. It holds every plugingo-e2e test binary
+      # and the std dylib. With line-tables-only debuginfo it is ~240 MB on
+      # darwin.
       - name: Archive plugingo-e2e
         shell: devenv shell bash -- -e {0}
         run: |
@@ -1598,8 +1563,8 @@ jobs:
             echo "::warning title=go-e2e archive::the plugingo-e2e nextest archive is $human, over its 2 GB budget"
           fi
 
-      # The number of tests a full run of the archive would run, for
-      # `go_e2e_count` to compare the shards' total against.
+      # The number of tests that a full run of the archive would run.
+      # `go_e2e_count` compares the total of the shards with it.
       - name: List archive
         id: list
         shell: devenv shell bash -- -e {0}
@@ -1610,12 +1575,13 @@ jobs:
           echo "plugingo-e2e: $total tests"
           echo "total=$total" >> "$GITHUB_OUTPUT"
 
-      # The tree's heph-govet, built once for every shard: the suite's lint
-      # tests run it (`HEPH_E2E_TREE_GOVET`, `crates/plugingo-e2e/tests/common`),
-      # and it links golangci-lint, whose cold build in every test process
-      # that lints cost each shard minutes. Same command as the suite's own
-      # build, under the same devenv Go the shards test with. It rides in the
-      # archive's artifact, whose name no `heph*` release pattern matches.
+      # Builds the heph-govet of the tree once for every shard. The lint tests of
+      # the suite run it (`HEPH_E2E_TREE_GOVET`,
+      # `crates/plugingo-e2e/tests/common`). It links golangci-lint, and a cold
+      # build in every test process that lints costs each shard minutes. The
+      # command is the one that the suite itself uses, with the same devenv Go as
+      # the shards. The binary is uploaded in the artifact of the archive, whose
+      # name no `heph*` release pattern matches.
       - name: Build heph-govet for the shards
         shell: devenv shell bash -- -e {0}
         working-directory: tools/heph-govet
@@ -1634,28 +1600,28 @@ jobs:
           # Already zstd-compressed.
           compression-level: 0
 
-      # Also the upload barrier, which is why it is `always()` and why every
-      # compiling job needs one; see the same step in `test`.
+      # Every job that compiles needs this step, with `always()`. The same step in
+      # `test` says why.
       - name: kache stats + drain uploads
         if: always()
         shell: devenv shell bash -- -e {0}
         run: |
           kache stats
 
-          # Per-crate hits and misses, each with its cache key, so a low hit
-          # rate can be traced to the crates behind it — and two attempts of
-          # one commit compared key by key. Uploaded by the next step.
+          # The hits and misses of each crate, with its cache key. They show which
+          # crates cause a low hit rate, and two attempts of one commit can be
+          # compared key by key. The next step uploads the file.
           kache report --format json -o kache-report.json || true
           echo "::group::kache report (top misses)"
           kache report --top 30 || true
           echo "::endgroup::"
           log=$(kache daemon 2>/dev/null | awk '$1 == "Logs" {print $2; exit}') || true
           log=${log/#\~/$HOME}
-          # Waits (up to 35s) for the daemon to drain its upload queue and
-          # exit. Failing means it was still uploading, and what is left dies
-          # with the runner. Stopping a daemon that is not running succeeds;
-          # on fork PRs (no `KACHE_CONFIG`, no remote) any failure is not
-          # worth a word, since there is nothing to upload.
+          # Waits up to 35s for the daemon to drain its upload queue and exit. If
+          # it fails, the daemon was still uploading, and the remaining uploads
+          # are lost with the runner. Stopping a daemon that is not running
+          # succeeds. On a fork PR (no `KACHE_CONFIG`, no remote) there is
+          # nothing to upload, so a failure prints no warning.
           kache daemon stop || {
             [ -z "${KACHE_CONFIG:-}" ] ||
               echo "::warning title=kache::daemon did not stop cleanly — uploads still queued are lost"
@@ -1677,28 +1643,32 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # Each shard runs whole test binaries, chosen by test time: nextest's
-  # partitions weigh every test the same, and one test here takes 15 minutes
-  # while most take one or two. `slice:k/3` dealt the tests round-robin, so the
-  # shards ran 76, 79 and 102 CPU-minutes (run 50488472820). By binary, from
-  # run 51038963486: lint 11, toolchain 15, race 14, toolchain_remote 12 and
-  # codegen 13 make 65; build is 81; the rest is 75, attached 36 of it.
-  # The last shard runs every binary the others do not name,
-  # so a new binary always runs somewhere (and lengthens that shard), and
-  # `go_e2e_count` checks the shards between them ran the whole archive. Retune
-  # from the shards' test times (each `PASS [ Ns]` line) when one nears the
-  # timeout. The matrix list, the filters and the `/N` must agree, which
-  # `tests/root/ci_gate.rs` checks. The master ruleset requires each shard's
-  # check by name, so another shard needs the ruleset changed with it.
+  # Each shard runs whole test binaries, chosen by their test time. The
+  # partitions of nextest give every test the same weight, but one test here
+  # takes 15 minutes and most take one or two. With `slice:k/3` the shards run 76,
+  # 79 and 102 CPU-minutes. The CPU-minutes of each binary:
+  #   shard 1: lint 11, toolchain 15, race 14, toolchain_remote 12, codegen 13;
+  #            65 in all
+  #   shard 2: build 81
+  #   shard 3: the rest 75, of which attached is 36
+  # The last shard runs every binary that the others do not name. So a new binary
+  # always runs, and makes that shard longer. `go_e2e_count` checks that the
+  # shards together ran the whole archive. When a shard gets close to the
+  # timeout, choose again from the test times (each `PASS [ Ns]` line).
   #
-  # Each shard enters the same devenv as the build job: the archived test
-  # binaries' ELF interpreter is a nix store path, and the tests need its Go.
+  # The matrix list, the filters and the `/N` must agree, which
+  # `tests/root/ci_gate.rs` checks. The master ruleset requires the check of each
+  # shard by name, so a change of the number of shards needs a change of the
+  # ruleset.
+  #
+  # Each shard enters the same devenv as the build job. The ELF interpreter of
+  # the archived test binaries is a nix store path, and the tests need its Go.
   go_e2e:
     name: Go E2E ${{ matrix.shard }}/3
     runs-on: ubuntu-latest
-    # About 22 minutes on a usual runner. One runner took 1.7 times another's
-    # time for the same tests, so 30 cut shards that were passing. A hung test
-    # is killed by nextest's own timeout, long before this.
+    # A shard takes about 22 minutes on a usual runner. A slow runner can take 1.7
+    # times as long for the same tests, so a limit of 30 cancels passing shards.
+    # The timeout of nextest kills a hung test long before this limit.
     timeout-minutes: 45
     needs: [gen, go_e2e_build]
     strategy:
@@ -1738,13 +1708,13 @@ jobs:
           FILTER: ${{ matrix.filter }}
         run: |
           set -euo pipefail
-          # Built by `go_e2e_build`; an artifact keeps no file mode.
+          # `go_e2e_build` built it, but an artifact does not keep file modes.
           chmod +x go-e2e-govet
           export HEPH_E2E_TREE_GOVET="$PWD/go-e2e-govet"
           echo "plugingo-e2e shard $SHARD/3: $FILTER"
           cargo nextest run --archive-file go-e2e.tar.zst --workspace-remap . \
             -E "$FILTER" --no-fail-fast --no-tests=fail --color never 2>&1 | tee nextest.log
-          # nextest's summary line: `N tests run: N passed, M skipped`.
+          # The summary line of nextest is `N tests run: N passed, M skipped`.
           ran=$(grep -oE '[0-9]+ tests? run:' nextest.log | tail -n 1 | grep -oE '^[0-9]+' || true)
           if [ -z "$ran" ]; then
             echo "::error title=go_e2e shard $SHARD::no nextest summary line in the output, so this shard's test count is unknown"
@@ -1769,9 +1739,9 @@ jobs:
           path: go-e2e-count/
           retention-days: 1
 
-  # The shards' run counts must add up to what the archive lists. A shard that
-  # silently ran nothing (a partition bug, a changed summary format) would
-  # otherwise look exactly like a shard whose tests passed.
+  # The run counts of the shards must add up to what the archive lists. Without
+  # this, a shard that ran too few tests (a wrong filter, a changed summary
+  # format) looks the same as a shard whose tests passed.
   go_e2e_count:
     name: Go E2E count
     runs-on: ubuntu-latest
@@ -1810,29 +1780,28 @@ jobs:
             exit 1
           fi
 
-  # Compile `bin_e2e`'s test binaries ahead of the job that runs them. `tst`
-  # excludes the crate (it needs staged artifacts to run) and nothing else in
-  # the workspace depends on it, so its private dependencies — portable-pty,
-  # vt100 — and the three test binaries are all `bin_e2e` has to compile after
-  # downloading the artifacts, on the critical path to `release`.
+  # Compiles the test binaries of `bin_e2e` before the job that runs them. `tst`
+  # excludes the crate, because it needs staged artifacts to run, and nothing
+  # else in the workspace depends on it. So no other job compiles its private
+  # dependencies (portable-pty, vt100) or its test binaries. Without this job,
+  # `bin_e2e` would compile them after `build`, and `release` would wait for that.
   #
-  # This job needs only `gen`, so it runs concurrently with `build` and `test`
-  # and is long finished before `bin_e2e` starts. The kache store is shared
-  # across jobs through R2, and the registry cache key is the same `-bin-e2e`
-  # suffix, so
-  # `bin_e2e` restores both and starts running tests instead of compiling.
+  # This job needs only `gen`, so it runs beside `build` and `test` and ends long
+  # before `bin_e2e` starts. All jobs share the kache store through R2, and the
+  # key of the registry cache has the same `-bin-e2e` suffix. So `bin_e2e`
+  # restores both and does not have to compile.
   #
-  # Its own job rather than a step in `test`: both compile the test profile, so
-  # sharing a runner would mean sharing `target/debug`'s cargo lock and running
-  # one after the other anyway.
+  # It is not a step of `test`, because both compile the test profile. On one
+  # runner they would share the cargo lock of `target/debug` and run one after
+  # the other.
   #
-  # --no-run because the tests hard-fail without a dist. A compile error here is
-  # a real failure — `bin_e2e` would hit the same one 20 minutes later.
+  # It uses --no-run because the tests fail without a dist. A compile error here
+  # is a real failure: `bin_e2e` would fail with the same one 20 minutes later.
   #
-  # Linux only. macOS runners are scarce, and a run already uses three (Build,
-  # Test and Binary E2E darwin/arm64). A darwin warm job would be a fourth;
-  # `Binary E2E darwin/arm64` compiles its own test binaries instead,
-  # which with the kache restore is a minute or two.
+  # Linux only, because macOS runners are scarce, and a run already uses at least
+  # three (Build, Test and Binary E2E darwin/arm64). `Binary E2E darwin/arm64`
+  # compiles its own test binaries, which takes a minute or two with the kache
+  # restore.
   bin_e2e_warm:
     name: Warm Binary E2E ${{ matrix.os }}/${{ matrix.arch }}
     runs-on: ${{ matrix.runs-on }}
@@ -1868,57 +1837,52 @@ jobs:
         shell: devenv shell bash -- -e {0}
         run: cargo test --locked -p bin-e2e --no-run
 
-      # Also the upload barrier, which is why it is `always()` and why every
-      # compiling job needs one. The daemon uploads to R2 in the background so
-      # no rustc invocation waits on the network — but an ephemeral runner is
-      # torn down the moment the job ends, taking any queued upload with it.
-      # `daemon stop` drains the queue (up to 30s) before returning, so what
-      # this job compiled is actually published. Without it the cache still
-      # reads correctly, it just never fills.
+      # Every job that compiles needs this step, with `always()`. The daemon
+      # uploads to R2 in the background, so that no rustc waits for the network.
+      # The runner is deleted when the job ends, and queued uploads are lost with
+      # it. `daemon stop` first drains the queue (up to 30s), so what this job
+      # compiled is published. Without it, reads from the cache still work, but
+      # the cache never fills.
       #
-      # Every daemon call tolerates failure: fork PRs run with no remote and
-      # therefore no daemon (see setup-nix), and this must not turn a green
-      # build red on the way out.
+      # Every call to the daemon tolerates a failure, because this step must not
+      # fail a job that passed.
       - name: kache stats + drain uploads
         if: always()
         shell: devenv shell bash -- -e {0}
         run: |
           kache stats
 
-          # Per-crate hits and misses, each with its cache key, so a low hit
-          # rate can be traced to the crates behind it — and two attempts of
-          # one commit compared key by key. Uploaded by the next step.
+          # The hits and misses of each crate, with its cache key. They show which
+          # crates cause a low hit rate, and two attempts of one commit can be
+          # compared key by key. The next step uploads the file.
           kache report --format json -o kache-report.json || true
           echo "::group::kache report (top misses)"
           kache report --top 30 || true
           echo "::endgroup::"
 
-          # Resolve the log path from the daemon itself rather than hardcoding
-          # it. Both OSes run this same step and they do not agree: Linux puts
-          # it at `~/.cache/kache/kache.log`, macOS at
-          # `~/Library/Logs/kache/kache.log` — note *Logs*, not the `Caches`
-          # directory the upstream docs name, which is where hardcoding it
-          # would have silently produced nothing on the darwin legs. The status
-          # prints a `Logs` row with the path `~`-abbreviated; `kache daemon log`
-          # only streams, which would hang the step.
+          # Ask the daemon for the path of its log, because it differs by OS:
+          # `~/.cache/kache/kache.log` on Linux and
+          # `~/Library/Logs/kache/kache.log` on macOS. The upstream docs name
+          # `Caches` for macOS, not *Logs*, and that path would give no output and
+          # no error. The status prints a `Logs` row whose path starts with `~`.
+          # `kache daemon log` only streams, so it would hang the step.
           log=$(kache daemon 2>/dev/null | awk '$1 == "Logs" {print $2; exit}') || true
           log=${log/#\~/$HOME}
 
-          # Waits (up to 35s) for the daemon to drain its upload queue and
-          # exit. Failing means it was still uploading, and what is left dies
-          # with the runner. Stopping a daemon that is not running succeeds;
-          # on fork PRs (no `KACHE_CONFIG`, no remote) any failure is not
-          # worth a word, since there is nothing to upload.
+          # Waits up to 35s for the daemon to drain its upload queue and exit. If
+          # it fails, the daemon was still uploading, and the remaining uploads
+          # are lost with the runner. Stopping a daemon that is not running
+          # succeeds. On a fork PR (no `KACHE_CONFIG`, no remote) there is
+          # nothing to upload, so a failure prints no warning.
           kache daemon stop || {
             [ -z "${KACHE_CONFIG:-}" ] ||
               echo "::warning title=kache::daemon did not stop cleanly — uploads still queued are lost"
           }
 
-          # Upload outcomes exist *only* in this log. `kache stats` reports what
-          # was read, never what was published, so without this the difference
-          # between "uploaded" and "still queued when the 30s drain cap fired"
-          # is invisible — which is precisely the question a low hit rate on a
-          # re-run raises, and which cost a round trip to answer once already.
+          # Only this log has the result of each upload. `kache stats` reports what
+          # was read, not what was published. So without the log, a low hit rate
+          # on a re-run has no explanation: nothing shows whether an artifact was
+          # uploaded or still queued when the 30s limit of the drain ended.
           if [ -n "${log:-}" ] && [ -f "$log" ]; then
             echo "::group::kache daemon log (tail)"
             tail -n 200 "$log"
@@ -1936,30 +1900,28 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # Black-box tests against the artifacts the `build` job just produced — the
-  # exact bytes that get published. Covers only what `test` structurally cannot:
-  # dlopen of the shipped plugin cdylibs, the TUI under a real PTY, and process
-  # exit status. Runs `e2e`, the same script used locally; the only CI-specific
-  # part is HEPH_E2E_FROM pointing at the downloaded artifacts.
+  # Runs black-box tests against the artifacts of the `build` job, which are the
+  # exact bytes that get published. It covers only what `test` cannot: dlopen of
+  # the shipped plugin cdylibs, the TUI under a real PTY, and the exit status of
+  # the process. It runs `e2e`, the same script as a developer. The only
+  # difference in CI is HEPH_E2E_FROM, which names the downloaded artifacts.
   #
-  # linux/arm64 matters most here: the build job cross-compiles it, so this is
-  # the only place the shipped aarch64-linux binary is ever executed.
+  # The linux/arm64 leg matters most: the build job cross-compiles that binary,
+  # and no other job executes it.
   #
-  # It gates only `release` (promotion to mainline), never publishing: the
-  # pre-release gets each platform's artifacts as soon as they are built.
-  # The darwin leg has no warm job and compiles its test binaries itself (see
-  # `bin_e2e_warm`).
+  # Only `release` (the promotion to mainline) waits for this job. Publishing does
+  # not: the pre-release gets the artifacts of each platform as soon as they are
+  # built. The darwin leg has no warm job and compiles its test binaries itself
+  # (see `bin_e2e_warm`).
   bin_e2e:
     name: Binary E2E ${{ matrix.os }}/${{ matrix.arch }}
     runs-on: ${{ matrix.runs-on }}
     timeout-minutes: 30
-    # bin_e2e_warm is a hard dependency, not just an optimisation running
-    # nearby: both jobs pay the same nix-store restore before compiling
-    # anything, so on a run where `build` is mostly cache hits it can finish
-    # first and this job would start while the warm is still going — compiling
-    # the same crates concurrently, with neither seeing the other's objects.
-    # Waiting makes the cache hit deterministic. The warm needs only `gen`, so
-    # it is finished well before `build` on any run where `build` does work.
+    # This job must wait for bin_e2e_warm. When `build` has mostly cache hits, it
+    # can finish first. This job would then compile the same crates at the same
+    # time as the warm job, and neither would get the objects of the other. The
+    # wait makes the cache hit certain. It usually costs nothing: the warm job
+    # needs only `gen`, so it ends well before a `build` that compiles.
     needs: [gen, build, bin_e2e_warm]
     strategy:
       fail-fast: false
@@ -1984,12 +1946,13 @@ jobs:
           name: repo
           path: .
 
-      # Only this platform's artifacts: the std-flavour `heph_<os>_<arch>` (what
-      # the `e2e` script stages as `dist/heph`), the debug-flavour
-      # `heph_debug_<os>_<arch>` (downloaded too since it matches the glob, but
-      # unused — the `e2e` script only picks up the exact std name), and the
-      # `plugin-*_<os>_<arch>.{so,dylib}` cdylibs. `heph-govet` carries no os/arch
-      # suffix, so the pattern leaves it out.
+      # Only the artifacts of this platform:
+      #   - `heph_<os>_<arch>`, the std flavour, which the `e2e` script stages as
+      #     `dist/heph`;
+      #   - `heph_debug_<os>_<arch>`, which also matches the glob, but which the
+      #     script does not use;
+      #   - the cdylibs `plugin-*_<os>_<arch>.{so,dylib}`.
+      # The name `heph-govet` has no os and arch, so the pattern leaves it out.
       - name: Download artifacts under test
         uses: actions/download-artifact@v8
         with:
@@ -1997,8 +1960,8 @@ jobs:
           path: dist
           merge-multiple: true
 
-      # The test-only cdylibs (`test-*-plugin_<os>_<arch>.{so,dylib}`): built and
-      # uploaded by `build` for this job alone, never published.
+      # The test-only cdylibs (`test-*-plugin_<os>_<arch>.{so,dylib}`). `build`
+      # uploads them for this job alone, and nothing publishes them.
       - name: Download test fixtures
         uses: actions/download-artifact@v8
         with:
@@ -2020,57 +1983,52 @@ jobs:
           HEPH_E2E_FROM: dist
         run: e2e
 
-      # Also the upload barrier, which is why it is `always()` and why every
-      # compiling job needs one. The daemon uploads to R2 in the background so
-      # no rustc invocation waits on the network — but an ephemeral runner is
-      # torn down the moment the job ends, taking any queued upload with it.
-      # `daemon stop` drains the queue (up to 30s) before returning, so what
-      # this job compiled is actually published. Without it the cache still
-      # reads correctly, it just never fills.
+      # Every job that compiles needs this step, with `always()`. The daemon
+      # uploads to R2 in the background, so that no rustc waits for the network.
+      # The runner is deleted when the job ends, and queued uploads are lost with
+      # it. `daemon stop` first drains the queue (up to 30s), so what this job
+      # compiled is published. Without it, reads from the cache still work, but
+      # the cache never fills.
       #
-      # Every daemon call tolerates failure: fork PRs run with no remote and
-      # therefore no daemon (see setup-nix), and this must not turn a green
-      # build red on the way out.
+      # Every call to the daemon tolerates a failure, because this step must not
+      # fail a job that passed.
       - name: kache stats + drain uploads
         if: always()
         shell: devenv shell bash -- -e {0}
         run: |
           kache stats
 
-          # Per-crate hits and misses, each with its cache key, so a low hit
-          # rate can be traced to the crates behind it — and two attempts of
-          # one commit compared key by key. Uploaded by the next step.
+          # The hits and misses of each crate, with its cache key. They show which
+          # crates cause a low hit rate, and two attempts of one commit can be
+          # compared key by key. The next step uploads the file.
           kache report --format json -o kache-report.json || true
           echo "::group::kache report (top misses)"
           kache report --top 30 || true
           echo "::endgroup::"
 
-          # Resolve the log path from the daemon itself rather than hardcoding
-          # it. Both OSes run this same step and they do not agree: Linux puts
-          # it at `~/.cache/kache/kache.log`, macOS at
-          # `~/Library/Logs/kache/kache.log` — note *Logs*, not the `Caches`
-          # directory the upstream docs name, which is where hardcoding it
-          # would have silently produced nothing on the darwin legs. The status
-          # prints a `Logs` row with the path `~`-abbreviated; `kache daemon log`
-          # only streams, which would hang the step.
+          # Ask the daemon for the path of its log, because it differs by OS:
+          # `~/.cache/kache/kache.log` on Linux and
+          # `~/Library/Logs/kache/kache.log` on macOS. The upstream docs name
+          # `Caches` for macOS, not *Logs*, and that path would give no output and
+          # no error. The status prints a `Logs` row whose path starts with `~`.
+          # `kache daemon log` only streams, so it would hang the step.
           log=$(kache daemon 2>/dev/null | awk '$1 == "Logs" {print $2; exit}') || true
           log=${log/#\~/$HOME}
 
-          # Waits (up to 35s) for the daemon to drain its upload queue and
-          # exit. Failing means it was still uploading, and what is left dies
-          # with the runner. Stopping a daemon that is not running succeeds;
-          # on fork PRs (no `KACHE_CONFIG`, no remote) any failure is not
-          # worth a word, since there is nothing to upload.
+          # Waits up to 35s for the daemon to drain its upload queue and exit. If
+          # it fails, the daemon was still uploading, and the remaining uploads
+          # are lost with the runner. Stopping a daemon that is not running
+          # succeeds. On a fork PR (no `KACHE_CONFIG`, no remote) there is
+          # nothing to upload, so a failure prints no warning.
           kache daemon stop || {
             [ -z "${KACHE_CONFIG:-}" ] ||
               echo "::warning title=kache::daemon did not stop cleanly — uploads still queued are lost"
           }
 
-          # Upload outcomes exist *only* in this log. `kache stats` reports what
-          # was read, never what was published, so without this the difference
-          # between "uploaded" and "still queued when the 30s drain cap fired"
-          # is invisible — which is precisely the question a low hit rate on a
-          # re-run raises, and which cost a round trip to answer once already.
+          # Only this log has the result of each upload. `kache stats` reports what
+          # was read, not what was published. So without the log, a low hit rate
+          # on a re-run has no explanation: nothing shows whether an artifact was
+          # uploaded or still queued when the 30s limit of the drain ended.
           if [ -n "${log:-}" ] && [ -f "$log" ]; then
             echo "::group::kache daemon log (tail)"
             tail -n 200 "$log"
@@ -2088,32 +2046,24 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  # Perf-regression check (own workflow: .github/workflows/perf.yml) —
-  # generates one synthetic corpus, times a fixed scenario set against N and
-  # N-1, and reports a regression verdict. Two triggers, two roles:
-  #   - `pull_request`, labeled `ci/perf-test`: this is the GATE — a real
-  #     regression fails the check for real. Opt-in while the harness and its
-  #     thresholds are still being proven out; an unlabeled PR skips this job
-  #     entirely rather than running it just to fail on the missing label —
-  #     cheaper, and the `if:` below is the single source of truth for
-  #     whether perf runs at all. Labelling an already-open PR does start a
-  #     run on its own — `labeled` is in this workflow's `pull_request` types
-  #     (added for the gate's `ci/force-ci`), so no push or manual re-run is
-  #     needed. On a *middle* layer of a stack it still gets nothing: this
-  #     job needs `build`, which the gate skipped there. On the top of a
-  #     stack, which the gate builds, it runs.
-  #   - `push` to `master`: nothing is blocked at this point (the merge
-  #     already happened) — this is continuous monitoring, and a regression
-  #     instead files a GitHub issue.
-  # Split into its own workflow file because its cost (real runners, a
-  # generated corpus, real timing) and its release-fetching/issue-filing
-  # logic are large enough to read on their own, separate from the
-  # compile/lint/test jobs here. Called only when needed — skipped entirely
-  # outside those two triggers, rather than queued and no-op'd — and only
-  # after `build` has published this run's `heph`/`heph-bench`/go-plugin
-  # artifacts, which the called workflow downloads by pattern from this same
-  # run. See perf.yml for the full design (tiers, baseline resolution,
-  # concurrency policy, PostHog, issue filing).
+  # The perf-regression check. It generates one synthetic corpus, times a fixed
+  # set of scenarios with N and with N-1, and reports whether N is slower. It has
+  # two triggers:
+  #   - A `pull_request` with the label `ci/perf-test`: a regression fails the
+  #     check. The label is optional while the harness and its thresholds are not
+  #     yet proven. Without it the job is skipped, and only the `if:` below
+  #     decides that. Adding the label to an open PR starts a run, because
+  #     `labeled` is in the `pull_request` types of this workflow. On a *middle*
+  #     layer of a stack nothing runs: the job needs `build`, which the gate skips
+  #     there. On the top of a stack it runs.
+  #   - A `push` to `master`: the merge is already done, so nothing is blocked. A
+  #     regression files a GitHub issue.
+  #
+  # perf.yml is a file of its own, because its code for the corpus, the timing,
+  # the releases and the issues is long. The job waits for `build`, because the
+  # called workflow downloads the `heph`, `heph-bench` and go plugin artifacts of
+  # this same run by pattern. perf.yml describes the whole design (tiers,
+  # baseline, concurrency, PostHog, issues).
   perfbench:
     name: Perf
     if: |
@@ -2123,21 +2073,20 @@ jobs:
     uses: ./.github/workflows/perf.yml
     secrets: inherit
 
-  # The one job that promotes a pre-release to mainline (`prerelease: false`,
-  # `make_latest`) and deploys the site, and the one job that waits for every
-  # check: the complete pre-release (`manifests`, hence every build), lint on
-  # all three platforms, both test tiers, every go_e2e shard and their count,
-  # bin-e2e on all three platforms, and the plugin interface's checks. `tests/root/ci_gate.rs`
-  # holds it to that, and holds every other job to never promoting.
+  # Only this job promotes a pre-release to mainline (`prerelease: false`,
+  # `make_latest`) and deploys the site. It waits for every check: the complete
+  # pre-release (`manifests`, and so every build), lint and tests on all three
+  # platforms, every go_e2e shard and their count, bin-e2e on all three platforms,
+  # and the checks of the plugin interface. `tests/root/ci_gate.rs` fails if it
+  # does not wait for one of them, or if another job promotes.
   release:
     name: Release
     needs: [gen, manifests, lint, test, go_e2e, go_e2e_count, bin_e2e, c_layer, c_layer_miri, protocol_frozen]
     if: github.ref == 'refs/heads/master'
-    # Build/test run concurrently for every master commit (see top-level
-    # concurrency), but only the latest landed commit should ever mark a
-    # release as production. Shared group + cancel-in-progress means an older
-    # commit's release job is cancelled the moment a newer commit's reaches
-    # this point, so the newest always wins.
+    # Builds and tests run concurrently for every master commit (see the top-level
+    # concurrency), but only the latest commit may mark a release as production.
+    # All commits share this group, so the release job of a newer commit cancels
+    # that of an older one.
     concurrency:
       group: release-master
       cancel-in-progress: true
@@ -2168,10 +2117,9 @@ jobs:
               },
             });
 
-  # `always()`, so this is the one job that still speaks when the gate skipped
-  # everything — a run whose every check is "skipped" and whose summary is
-  # empty is indistinguishable from a broken workflow. It restates the gate's
-  # reason instead.
+  # With `always()`, this job runs even when the gate skipped everything, and it
+  # then repeats the reason of the gate. Without it, every check would be
+  # "skipped" and the summary empty, which looks the same as a broken workflow.
   summary:
     name: Summary
     needs: [gate, gen, prerelease_create, manifests]
@@ -2180,11 +2128,10 @@ jobs:
     timeout-minutes: 5
     steps:
       - name: Generate summary
-        # The gate's reason carries a branch name, so it arrives through `env:`
-        # rather than a `${{ }}` spliced into the script. Ref names may contain
-        # `$`, `"` and backticks, and this one is only trusted because a PR's
-        # base is always a branch of *this* repo — one `env:` is cheaper than
-        # relying on that staying true.
+        # The reason of the gate contains a branch name, which can contain `$`,
+        # `"` and backticks. So it comes through `env:` and not through a `${{ }}`
+        # in the script, where it could run as code. The base of a PR is always a
+        # branch of *this* repo, but the script does not depend on that.
         env:
           GATE_RUN: ${{ needs.gate.outputs.run }}
           GATE_REASON: ${{ needs.gate.outputs.reason }}
@@ -2193,12 +2140,10 @@ jobs:
           RELEASE_URL: ${{ needs.prerelease_create.outputs.url }}
           MANIFESTS: ${{ needs.manifests.result }}
         run: |
-          # `needs.gate.result` first, and only then its outputs. `always()`
-          # means this job also runs when `gate` was cancelled or failed, and
-          # a cancelled gate has empty outputs — so branching on `run` alone
-          # would explain a broken workflow as "this PR is stacked", which is
-          # a confident, wrong, and unfalsifiable answer from the one job that
-          # exists to answer the question.
+          # Check `needs.gate.result` before the outputs of the gate. With
+          # `always()`, this job also runs when `gate` failed or was cancelled,
+          # and its outputs are then empty. A check of `run` alone would report
+          # that failure as the skip of a stacked PR.
           if [ "$GATE_RESULT" != "success" ]; then
             echo "# Build Summary" >> $GITHUB_STEP_SUMMARY
             echo "" >> $GITHUB_STEP_SUMMARY

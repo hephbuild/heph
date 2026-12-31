@@ -11,15 +11,16 @@ import (
 	"strings"
 )
 
-// Context above contextWarnAt is re-sent on every call. The notice fires once
-// on crossing it, then once per contextWarnStep above it — a nudge, not a nag.
+// Every call re-sends the whole context. The notice fires once when the context
+// crosses contextWarnAt, then once per contextWarnStep above it.
 const (
 	contextWarnAt   = 300_000
 	contextWarnStep = 100_000
-	// A subagent cannot /compact; its only way out is to hand back, which
-	// is worth doing earlier. One implementation agent ran 228 calls to 671k.
+	// A subagent cannot /compact. It can only hand back, so it is told earlier.
+	// Without the notice, one implementation agent reached 671k in 228 calls.
 	subagentWarnAt = 200_000
-	// The transcript is read from the end; the last assistant turn is near it.
+	// How many bytes to read from the end of the transcript, where the last
+	// assistant turn is.
 	transcriptTail = 1 << 20
 )
 
@@ -36,13 +37,13 @@ const subagentNoticeText = "Context is ~%dk tokens, and every call re-sends all 
 
 // contextNotice returns a reminder for the model when the session's context
 // has crossed the next threshold since the last reminder, or "". stateDir
-// holds one small file per session (and per subagent) recording the last
-// threshold reported; a /compact drops the context under it and re-arms the
-// notice.
+// holds one small file per session (and per subagent) with the last threshold
+// reported. A /compact drops the context under that threshold, so the notice
+// can fire again.
 //
-// A subagent's hook input carries the parent's transcript_path; its own
-// transcript sits beside it as <session>/subagents/agent-<id>.jsonl. When
-// that file is not there, the subagent gets no notice.
+// A subagent's hook input carries the parent's transcript_path. The subagent's
+// own transcript is beside it, at <session>/subagents/agent-<id>.jsonl. When
+// that file is missing, the subagent gets no notice.
 func contextNotice(transcriptPath, sessionID, agentID, stateDir string) string {
 	if transcriptPath == "" || sessionID == "" {
 		return ""
@@ -107,7 +108,7 @@ func lastContext(path string) int {
 				} `json:"usage"`
 			} `json:"message"`
 		}
-		// The first line of a seeked tail is usually cut short and fails here.
+		// The first line of the tail is usually cut short, so it fails to parse.
 		if json.Unmarshal(lines[i], &entry) != nil || entry.Type != "assistant" {
 			continue
 		}

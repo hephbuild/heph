@@ -1,7 +1,6 @@
-//! A missing target at the process boundary (D7): every read that names one
-//! exact address reports it the same way (GRAPH-13), `inspect deps` marks
-//! the missing dep (GRAPH-17), and a workspace with no plugins says so
-//! (CLI-08).
+//! A missing target at the process boundary: every read that names one exact
+//! address reports it the same way, `inspect deps` marks the missing dep, and
+//! a workspace with no plugins says so.
 //!
 //! Drives the built `heph` binary: each command builds its own engine, so
 //! the shared resolution and the stream it writes to have no in-process
@@ -48,10 +47,9 @@ fn describe(out: &Output) -> String {
     )
 }
 
-/// GRAPH-13: every `inspect` that takes an address, and `heph log`, give
-/// the same `error: no target …` and hints for a target that does not
-/// exist, exit 1, with nothing on stdout. They used to give five different
-/// answers, some exit 0.
+/// For a target that does not exist, every `inspect` that takes an address and
+/// `heph log` give the same `error: no target …` and the same hints. They exit
+/// 1, with nothing on stdout.
 #[test]
 fn missing_target_same_message_in_every_inspect_and_log() {
     let ws = workspace(CONFIG);
@@ -110,7 +108,7 @@ fn inspect_failure_json_null_exit_tells_missing_from_no_record() {
     assert!(out.stderr.is_empty(), "{what}");
 }
 
-/// GRAPH-17: `inspect deps` of a target with a missing dep lists its refs,
+/// `inspect deps` of a target with a missing dep lists its refs,
 /// marks the missing one, and exits 1 with that dep's error; `--json` rows
 /// carry `missing`, null for a ref that resolves.
 #[test]
@@ -156,9 +154,8 @@ fn inspect_deps_marks_the_missing_dep() {
     );
 }
 
-/// GRAPH-12 (CQ-2): the addresses an `-e` names resolve concurrently, and the
-/// error is still the first missing one in the expression's order, whichever
-/// resolves first.
+/// The addresses that an `-e` names resolve concurrently. The error still names
+/// the first missing one in the expression's order, whichever resolves first.
 #[test]
 fn e_names_the_first_missing_address_in_order() {
     let ws = workspace(CONFIG);
@@ -177,8 +174,8 @@ fn e_names_the_first_missing_address_in_order() {
     }
 }
 
-/// CLI-08: an empty `.hephconfig` loads as no plugins; the run says so
-/// rather than only that the target was not found.
+/// An empty `.hephconfig` loads as no plugins. The run says so, and not only
+/// that the target was not found.
 #[test]
 fn empty_hephconfig_warns_no_plugins() {
     let ws = workspace("");
@@ -191,7 +188,7 @@ fn empty_hephconfig_warns_no_plugins() {
         "{}",
         describe(&out)
     );
-    // It says how to fix it (PV-4).
+    // It says how to fix it.
     assert!(
         stderr.contains("add e.g. `plugins: [{builtin: buildfile}]`")
             && stderr.contains("heph tool config-schema"),

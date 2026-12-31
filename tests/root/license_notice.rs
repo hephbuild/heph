@@ -1,8 +1,8 @@
 //! `NOTICE.md` lists every directory that is not under heph's own license.
 //!
-//! The list is what decides, not the presence of a `LICENSE` file, so a
-//! vendored tree added without a line there would be claimed as heph's own, and
-//! a line whose tree is gone would promise a license nobody can find.
+//! The list decides, not the presence of a `LICENSE` file. A vendored tree
+//! without a line there would be claimed as heph's own, and a line whose tree
+//! is gone would promise a license nobody can find.
 
 use std::path::{Path, PathBuf};
 

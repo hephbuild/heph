@@ -1,9 +1,10 @@
 //! What `gen` leaves beside the generated code: a hash of each file it read and of each it wrote.
 //! `crates/plugin-abi/build.rs` compiles this file too and compares them with the checkout, so that
 //! a build after a forgotten or an interrupted `gen` says so, instead of failing somewhere inside
-//! the generated code. It compares content, since a copied checkout has other times.
+//! the generated code. It compares content, since a copied checkout has other modification times.
 //!
-//! The standard library only: `plugin-abi` would build anything more for its build script.
+//! This file uses the standard library only: `plugin-abi` would have to build any other crate for
+//! its build script.
 
 use std::collections::BTreeMap;
 use std::path::Path;

@@ -1,17 +1,17 @@
-//! What is merged never changes: compares a checkout with the tree it was branched off, which
+//! What is merged never changes. This compares a checkout with the tree it was branched off, which
 //! `scripts/protocol-frozen.sh` hands over. The ledger's own test can't tell an edit to a merged
-//! number from one to an open number, for whoever edits the schema edits the ledger too.
+//! number from one to an open number, because whoever edits the schema edits the ledger too.
 //!
-//! Held, once the other tree has a ledger:
+//! These are held, once the other tree has a ledger:
 //! - every merged number: its line in the ledger, its elements, its golden, its vectors, its
 //!   recordings, and the source of an old plugin with the defs it gives;
 //! - the first handshake and the C layer, the format of digests, and the exceptions;
 //! - the limits and heph's own hello, in the direction that breaks no plugin;
 //! - the transcripts and the pinned plugins, which only grow.
 //!
-//! A checkout that adds a number also has to pin a published build of the newest merged one.
+//! A checkout that adds a number must also pin a published build of the newest merged one.
 //!
-//! `protocol/marks.txt` is not: it may change with a review. A new `<N> break <what>` line in
+//! `protocol/marks.txt` is not held: it may change with a review. A new `<N> break <what>` line in
 //! `protocol/exceptions.txt` is the owner's decision, and lifts what number N defines and what the line
 //! names of the limits and of heph's hello; nothing lifts the rest.
 
@@ -47,9 +47,9 @@ const BY_OWNER: &str = "keep it, or have the owner decide the break and record i
 pub struct Break {
     /// Below the checkout.
     pub file: PathBuf,
-    /// From 1. Of the merged file where `gone`.
+    /// Counted from 1. Where `gone`, it is a line of the merged file.
     pub line: usize,
-    /// What stood there is not in this checkout.
+    /// What the merged file has there is not in this checkout.
     pub gone: bool,
     pub rule: String,
     pub instead: &'static str,
@@ -123,7 +123,7 @@ pub fn compare(master: &Path, here: &Path) -> anyhow::Result<Report> {
 
 struct NewExceptions {
     lines: Vec<String>,
-    /// The numbers whose golden may differ, for the tool that wrote it was wrong.
+    /// The numbers whose golden may differ, because the tool that wrote it was wrong.
     recomputed: BTreeSet<u32>,
 }
 
@@ -145,8 +145,8 @@ impl Gate<'_> {
         }
     }
 
-    /// The file on master and here. `None` when master has none, and, as a break, when this
-    /// checkout has none any more.
+    /// The file on master and here. `None` when master does not have it. Also `None`, with a break
+    /// recorded, when only this checkout does not have it.
     fn both(&mut self, file: &Path) -> anyhow::Result<Option<(String, String)>> {
         let Some(master) = optional(&self.master.join(file))? else {
             return Ok(None);
@@ -159,7 +159,7 @@ impl Gate<'_> {
         Ok(here.map(|here| (master, here)))
     }
 
-    /// Nothing changes but that lines come at the end.
+    /// The only change allowed is new lines at the end.
     fn appended(
         &mut self,
         file: &Path,
@@ -525,8 +525,9 @@ impl Gate<'_> {
         Ok(())
     }
 
-    /// Who adds a number pins a published build of the one before. It can't be pinned with its own
-    /// number, for it is not published yet, and this way no release has to be followed by a PR.
+    /// A PR that adds a number pins a published build of the number before it. The PR that adds a
+    /// number can't pin that number's own build, which is not published yet. Pinning it with the next
+    /// number means that no release needs a PR after it.
     fn pinned(&mut self, merged: u32, newest: u32) -> anyhow::Result<()> {
         if newest <= merged {
             return Ok(());
@@ -544,8 +545,8 @@ impl Gate<'_> {
     }
 }
 
-/// The elements alone. Whether they keep the other rules is `protogen check`'s to say: one that is
-/// broken must not hide what became of a merged number.
+/// Reads the elements alone. `protogen check` checks the other rules: a schema that breaks one must
+/// not hide a change to a merged number.
 fn schema(root: &Path) -> anyhow::Result<(Protocol, Places)> {
     let set = descriptor::build(root, Path::new(SCHEMA))?;
     let protocol = Protocol::read(&set, PACKAGE)?;
@@ -653,7 +654,8 @@ fn hello_may_have(line: &str) -> bool {
     word(ty) && word(name) && number.parse::<u32>().is_ok()
 }
 
-/// In a table only at its end, in any other struct never.
+/// A table may grow only at its end, and any other struct never. Outside a struct, a line may come
+/// anywhere.
 fn header_may_have(added: &Added<'_>) -> bool {
     let mut table = None;
     for line in added.before {

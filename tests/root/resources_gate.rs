@@ -3,15 +3,15 @@
 //! `resources = {...}` on a `target()` reaches the engine only through
 //! `TargetDef.resources`, which each driver's `parse` sets (from its spec's
 //! `resources` field or `Resources::from_config`). A driver that builds its
-//! def with `..Default::default()` and forgets the field keeps working and
-//! keeps passing its own tests, and every declaration on its targets is
-//! silently ignored: they all admit at one CPU.
+//! def with `..Default::default()` and forgets the field still works and
+//! passes its own tests. But the engine then ignores every declaration on its
+//! targets and admits them all at one CPU.
 //!
 //! The rule: a non-test source file that builds a `ParseResponse` with a
-//! `TargetDef { … }` names `resources` in that code. Cheap on purpose: a walk
-//! and some string work, no build. Each driver crate's own
-//! `declared_resources_reach_the_def…` test checks the value; this checks no
-//! driver was left out.
+//! `TargetDef { … }` names `resources` in that code. The scan is a directory
+//! walk and some string work, without a build, so that it stays cheap. Each
+//! driver crate's own `declared_resources_reach_the_def…` test checks the
+//! value. This gate checks that no driver is left out.
 
 use super::cache_tier_gate::non_test;
 use super::execrunner_gate::{repo_root, rust_files, workspace_members};
@@ -123,14 +123,14 @@ fn the_exemptions_are_current() {
     }
 }
 
-/// Go's runtime knobs heph must never set (U7, D7): a Go process sizes itself
-/// from the host, and a workspace that wants it tighter maps the knob itself
+/// The Go runtime variables that heph must never set. A Go process sizes itself
+/// from the host. A workspace that wants a lower limit sets the variable itself
 /// with `${resource:cpu}`.
 const GO_KNOBS: &[&str] = &["GOMAXPROCS", "GOMEMLIMIT"];
 
-/// The Go knobs `code` names as a string literal outside a comment: what a
-/// generated spec, a prelude or an in-process driver's env would need to set
-/// one. Prose in doc comments does not count.
+/// The [`GO_KNOBS`] that `code` names as a string literal outside a comment. A
+/// generated spec, a prelude or an in-process driver's env needs such a literal
+/// to set one.
 fn sets_a_go_knob(code: &str) -> Vec<&'static str> {
     GO_KNOBS
         .iter()

@@ -1,7 +1,7 @@
-//! `heph version --json`, the pilot of the output framework, end to end
-//! through the binary: the document, `--fields help` from `main`, a bad
-//! `--fields`/`--jq` at parse time, and a `--jq` runtime error's exit 2 from
-//! `exit_code_for`. Outside a workspace, as `version` must work there.
+//! `heph version --json` end to end through the binary: the document, `--fields
+//! help` from `main`, and the exit codes for a bad `--fields`, a bad `--jq` and a
+//! `--jq` runtime error. The tests run outside a workspace, because `version`
+//! must work there.
 
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -41,7 +41,7 @@ fn version_json_is_one_compact_record() {
     let doc: serde_json::Value = serde_json::from_str(&text).expect("JSON");
     assert_eq!(doc["output_contract"], 2);
     assert!(doc["version"].is_string(), "{doc}");
-    // The text output is unchanged and agrees.
+    // The text output gives the same version.
     let plain = heph(&[]);
     assert_eq!(
         stdout(&plain).trim_end(),
@@ -65,15 +65,16 @@ fn version_jq_and_fields() {
     assert!(table.contains("output_contract"), "{table}");
 }
 
-/// An unknown field is clap's usage error, 2; a filter that does not compile
-/// or fails while it runs is heph's failure, 1 (U15).
+/// An unknown field is a usage error from clap, with exit code 2. A filter that
+/// does not compile, or that fails while it runs, is heph's own failure, with
+/// exit code 1.
 #[test]
 fn version_output_errors_exit_2_or_1() {
     for (args, code) in [
         (&["--fields", "nope"][..], 2),
         (&["--jq", ".a |"], 1),
         (&["--jq", "env"], 1),
-        // A runtime error: through `exit_code_for`, not clap.
+        // A runtime error gets its exit code from `exit_code_for`, not from clap.
         (&["--jq", "error(\"boom\")"], 1),
     ] {
         let out = heph(args);

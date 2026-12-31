@@ -2,16 +2,16 @@
 //!
 //! `hcore::blocking::run` moves a job onto a pool thread, which has no scoped
 //! tracing default of its own. When the caller has one (a test capturing
-//! logs, the session recorder's thread), the job carries it along, so its
+//! logs, the session recorder's thread), the job takes it along, so its
 //! events reach the same subscriber. tracing tells a scoped default from the
-//! global one only in its `Debug` text, which nothing may depend on (U44), so
+//! global one only in its `Debug` text, and no code may depend on such text. So
 //! `hcore::blocking::{set_default, with_default}` count the scoped defaults
 //! they set, and `run` reads that count.
 //!
 //! A scoped default set through tracing's own functions is not counted. It
-//! still works on its own thread, and every job run under it silently logs to
-//! the global dispatcher instead: a capture misses those events, and nothing
-//! fails. This file refuses those calls everywhere but `crates/core/src/blocking.rs`.
+//! still works on its own thread, but every job run under it logs to the global
+//! dispatcher instead. A capture then misses those events, and nothing fails.
+//! This file refuses those calls everywhere but `crates/core/src/blocking.rs`.
 //!
 //! Scans every workspace member, tests included (a test harness is the usual
 //! place a scoped default is set), and the root package's `src/` and `tests/`.
@@ -115,8 +115,8 @@ fn every_scoped_tracing_default_is_counted() {
     );
 }
 
-/// The exemption must stay load-bearing: `blocking.rs` is allowed because it
-/// wraps tracing's function, and must keep doing so.
+/// `blocking.rs` is exempt because it wraps tracing's function. If it stops
+/// doing so, the exemption must go.
 #[test]
 fn the_exempt_file_wraps_tracings_set_default() {
     let root = repo_root();

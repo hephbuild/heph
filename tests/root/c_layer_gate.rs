@@ -15,8 +15,8 @@ mod stamp;
 
 const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
-/// What of `plugin-abi` may change without the job: what only describes or
-/// converts messages, which shares no state between threads.
+/// The files of `plugin-abi` that may change without a run of the job. They only
+/// describe or convert messages, and share no state between threads.
 const NOT_LISTED: [&str; 15] = [
     "protocol/",
     "src/ability",
@@ -63,7 +63,7 @@ fn the_filter_names_what_the_checkers_compile() {
     compiled.extend(["tools/c-layer", "Cargo.toml", "Cargo.lock"].map(String::from));
     compiled.extend(stamp::SOURCES.map(String::from));
 
-    // git's `:(glob)` reads what a filter may hold as the action does.
+    // git's `:(glob)` matches a filter's pattern as the action does.
     let mut covered = BTreeSet::new();
     for path in &filters(&parsed())["c_layer"] {
         let taken = files(&[format!(":(glob){path}")]);
@@ -134,7 +134,7 @@ fn test_names() -> Vec<String> {
     names
 }
 
-/// Each text that `pattern` takes, which holds no more than groups of
+/// Each text that `pattern` matches. `pattern` may hold only names, groups of
 /// alternatives and the anchors.
 fn spelled(pattern: &str) -> Vec<String> {
     let Some((before, rest)) = pattern.split_once('(') else {
@@ -162,9 +162,9 @@ fn spelled(pattern: &str) -> Vec<String> {
     alternatives.iter().flat_map(one).collect()
 }
 
-/// What of the `test()` predicates in `script` takes none of `names`. nextest
-/// says nothing of one that takes no test, so a renamed module would leave the
-/// checkers with fewer tests, and green.
+/// The patterns of the `test()` predicates in `script` that match none of `names`.
+/// nextest does not report a predicate that matches no test. So after a module is
+/// renamed, the checkers would run fewer tests and still pass.
 fn takes_no_test(script: &str, names: &[String]) -> Vec<String> {
     let mut spellings = Vec::new();
     for predicate in script.split("test(").skip(1) {
@@ -201,7 +201,7 @@ fn each_filter_of_a_pass_takes_a_test() {
 
 const PASSES: [&str; 4] = ["c-asan", "c-tsan", "miri", "rust-tsan"];
 
-/// Stands for clang, whose program it writes, and for nix, which runs cargo.
+/// Replaces clang, whose output program it writes, and nix, which runs cargo.
 /// `REAL`: the exit code of what isn't planted. `SILENT`: the planted error that
 /// is not reported. `EMPTY`: nextest finds no test.
 const FAKE_TOOL: &str = r#"#!/bin/sh

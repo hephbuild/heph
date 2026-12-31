@@ -114,8 +114,8 @@ fn features(protocol: &Protocol) -> String {
     out
 }
 
-/// What a relay has to do with a feature. The schema cannot say yet that one raises a limit; the
-/// first feature that does brings the annotation.
+/// What a relay has to do with a feature. The schema has no annotation for a feature that raises a
+/// limit. The first such feature has to add one.
 fn class(protocol: &Protocol, feature: &Feature) -> &'static str {
     if feature.fallback == Fallback::Marker {
         "Marker"
@@ -245,8 +245,8 @@ fn enumeration(out: &mut String, protocol: &Protocol, name: &str) {
     );
 }
 
-/// The two questions about an element of the `wire` tree that is set: is it part of the number, and
-/// is its feature on? `since` is the number of what it is in.
+/// The two checks of an element of the `wire` tree that is set: it is part of the number, and its
+/// feature is on. `since` is the number that added the message or enum that holds it.
 fn life(out: &mut String, indent: &str, at: &str, life: &Life, since: u32) {
     if life.since > since || life.until.is_some() {
         let until = life.until.map_or("u32::MAX".to_owned(), |n| n.to_string());
@@ -521,7 +521,7 @@ impl Gen<'_> {
         }
     }
 
-    /// The questions about the element itself, not about what is in it.
+    /// The checks of the element itself, not of what is in it.
     fn own(&self, out: &mut String, indent: &str, at: &str, field: &Field, form: Form) {
         if form == Form::Wire {
             life(out, indent, at, &field.life, self.message.since);
@@ -734,7 +734,7 @@ impl Gen<'_> {
     }
 }
 
-/// Whether a field is there, with `{}` for it.
+/// The expression that says whether a field is set, with `{}` in place of the field.
 fn is_set(field: &Field) -> &'static str {
     match (&field.label, field.ty.message().is_some()) {
         (Label::Repeated | Label::Map, _) => "!{}.is_empty()",

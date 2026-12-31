@@ -1,35 +1,34 @@
 name: Stack status
 
-# Lets a stack merge on its top's run.
+# Lets a stack merge on the run of its top.
 #
-# `gh stack merge` merges a stack atomically, and GitHub holds every layer in it
-# to the `master` ruleset's required status checks, not only the bottom. The
-# middle layers have none: `heph.yml`'s gate skips them, because the top's tree
-# holds every layer and one run there tests the whole stack. A skipped matrix
-# job does not even report its expanded name — `Test ${{ matrix.os }}/...`, not
-# `Test darwin/arm64` — so a middle layer's required checks are not "skipped",
-# they are missing, and the stack stays blocked until each layer is built on
-# its own: one full run per layer, queued behind each other, for results the
-# top's run already gave.
+# `gh stack merge` merges a stack atomically, and GitHub requires the status
+# checks of the `master` ruleset on every layer, not only on the bottom. The
+# middle layers have none. The gate of `heph.yml` skips them, because the tree of
+# the top holds every layer and one run there tests the whole stack. A skipped
+# matrix job does not report its expanded name: it reports
+# `Test ${{ matrix.os }}/...` and not `Test darwin/arm64`. So the required checks
+# of a middle layer are missing, not "skipped", and the stack is blocked. Without
+# this workflow, each layer would need a full run of its own, for results that
+# the run of the top already gave.
 #
-# So when a top-of-stack run completes, `tools/stack-status` posts each required
-# check's result from that run as a commit status, under the same name, on
-# every middle layer whose head commit is in the top's tree. The ruleset is
-# unchanged; what satisfies it on a middle layer is the result of a run that
-# built that layer's code, with everything above it. What it vouches for and
-# what it does not is in the program's doc comment; the one thing to know here:
-# a layer's code is tested together with the layers above it, never alone. That
-# is the premise of building only the top, and merging a prefix of a stack
-# (`gh stack merge <middle-pr>`) relies on it too.
+# When the run of a top completes, `tools/stack-status` posts the result of each
+# required check as a commit status, under the same name. It posts it on every
+# middle layer whose head commit is in the tree of the top. So a run that built
+# the code of that layer, with everything above it, satisfies the ruleset. The
+# doc comment of the program says what the status proves and what it does not.
+# The main limit: the code of a layer is tested together with the layers above
+# it, never alone. Building only the top depends on that, and so does merging a
+# part of a stack (`gh stack merge <middle-pr>`).
 #
 # `workflow_run` runs this file from the default branch with a token that can
-# write statuses, even for a run on a PR. The checkout is the default branch's
-# `tools/stack-status` — never PR code — and the run's branch names reach the
-# program only through the API. A fork's run is ignored: no layer of this
-# repository can be under it.
+# write statuses, even for a run on a PR. The checkout is `tools/stack-status` of
+# the default branch, never the code of a PR. The branch names of the run reach
+# the program only through the API. The run of a fork is ignored, because no
+# layer of this repository can be under it.
 #
-# `workflow_dispatch` re-mirrors a finished run by id, for a run that completed
-# before this workflow existed or whose mirror failed.
+# `workflow_dispatch` posts the results of a finished run again, by its id. Use
+# it when the run completed but its results were not posted.
 
 on:
   workflow_run:
@@ -50,10 +49,10 @@ permissions:
 jobs:
   mirror:
     name: Mirror
-    # A push to the default branch has no stack; a PR that targets it carries
-    # its own checks. Both are filtered here so they never take a runner.
-    # Same-repo PRs only list `pull_requests`; a fork's is empty and the
-    # program turns it away.
+    # A push to the default branch has no stack, and a PR that targets it has its
+    # own checks. This condition skips both, so they never take a runner.
+    # `pull_requests` lists only PRs from this repository. For a fork it is empty,
+    # so the condition holds, and the program itself ignores the run.
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event.workflow_run.event == 'pull_request' &&
@@ -70,7 +69,8 @@ jobs:
       - uses: actions/setup-go@v7
         with:
           go-version-file: tools/stack-status/go.mod
-          # Standard library only: no go.sum, nothing to cache.
+          # The program uses only the standard library, so there is no go.sum and
+          # nothing to cache.
           cache: false
 
       - name: Mirror the top's required checks onto the layers below it

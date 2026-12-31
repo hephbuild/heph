@@ -106,7 +106,7 @@ fn features(protocol: &Protocol, problems: &mut Problems) {
                 );
             }
         }
-        // Number 1 arrives as a whole.
+        // Number 1 is the whole first protocol, so it may add many features.
         if f.since > 1
             && let Some(other) = by_number.insert(f.since, name)
         {
@@ -214,7 +214,8 @@ fn dropped_roots(protocol: &Protocol, problems: &mut Problems) {
     }
 }
 
-/// A stated reply is of the number that added its feature, and nothing converts it yet.
+/// A `default` reply is written as the number that added its feature has it. No converter is applied
+/// to it, so no later number may retire anything in it.
 fn default_replies(protocol: &Protocol, problems: &mut Problems) {
     for op in protocol.ops.values() {
         let feature = op
@@ -275,8 +276,8 @@ fn link_features(protocol: &Protocol, problems: &mut Problems) {
     }
 }
 
-/// How an author opts into an ability: by implementing its ops, on the component itself. An ability
-/// without an op, or with one on another object, would need another way; none is generated yet.
+/// An author opts into an ability by implementing its ops, on the component itself. An ability
+/// without an op, or with one on another object, would need another way, and none is generated.
 fn abilities(protocol: &Protocol, problems: &mut Problems) {
     let is_component = |object: &str| protocol.objects.get(object).is_some_and(|o| o.component);
     for ability in protocol.features.values() {
@@ -650,8 +651,8 @@ pub fn marks(protocol: &Protocol, marks: &Marks) -> Result<(), Problems> {
     problems.into_result()
 }
 
-/// What `protocol/marks.txt` says of a field that is not there: nothing, that a run cannot tell, or that
-/// it can.
+/// Whether a run can tell that `field` is left out, by `protocol/marks.txt`. `None` when the file does
+/// not say.
 fn run_can_tell(marks: &Marks, field: &str) -> Option<bool> {
     if marks.run_sees.contains_key(field) {
         return Some(true);
@@ -704,7 +705,8 @@ fn heph_defaults(protocol: &Protocol, marks: &Marks, p: &mut Problems) {
     }
 }
 
-/// The feature that drops an element, when that is what decides about it.
+/// The feature that drops an element, with its `old_meaning`. `None` when the element has no feature,
+/// when its feature has another fallback, or when the feature is a kind of component.
 fn dropped_by<'a>(protocol: &'a Protocol, life: &Life) -> Option<(&'a str, &'a str)> {
     let feature = protocol.features.get(life.feature.as_ref()?)?;
     match &feature.fallback {
@@ -801,7 +803,7 @@ fn field_marks(
 }
 
 /// The messages whose content a key holds when it holds a `root`: `root`, and what it reaches through
-/// fields that are not marked `not_keyed`. A failed run's `Error` hangs on one that is.
+/// fields that are not marked `not_keyed`. The field that holds a failed run's `Error` is marked so.
 fn keyed_reach<'a>(protocol: &'a Protocol, marks: &Marks, root: &'a str) -> BTreeSet<&'a str> {
     let mut seen = BTreeSet::new();
     let mut todo = vec![root];
@@ -854,9 +856,12 @@ fn enum_drops(protocol: &Protocol, marks: &Marks, p: &mut Problems) {
 }
 
 /// Recomputes the digest of every number in `ledger` from the schema. A difference means that
-/// something merged was changed: an element edited or removed, one that joined a merged feature,
-/// or a new one with neither a feature nor `since`, which reads as part of number 1. An exception
-/// demands the digest it records in place of the ledger's.
+/// something merged was changed:
+/// - an element was edited or removed;
+/// - an element joined a merged feature;
+/// - a new element has neither a feature nor `since`, which reads as part of number 1.
+///
+/// An exception demands the digest it records in place of the ledger's.
 pub fn merged(
     protocol: &Protocol,
     converters: &BTreeMap<u32, [u8; 32]>,

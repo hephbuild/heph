@@ -3,26 +3,25 @@
 # Stamp fixed-width byte slots into an already-compiled artifact, in place.
 #
 # `crates/core/src/version.rs` reserves each slot as a `#[used] static`
-# initialized to a distinctive marker; this script overwrites the marker
-# post-build and the runtime reads it back via a volatile load. Two slots use
-# it, for two different reasons:
+# initialized to a distinctive marker. This script overwrites the marker after
+# the build, and the runtime reads it back with a volatile load. There are two
+# slots, each for its own reason:
 #
 #   flavour  Both release flavours ("std" and "debug") come from ONE compile
 #            (see the strip-after-build note on `[profile.release]` in the root
 #            Cargo.toml), so no compile-time value can tell them apart.
 #
-#   version  Keeping the build version OUT of the compile. As an `option_env!`
-#            constant it changed on every push (it folds in `git describe` and
-#            the CI run number) and `core` sits at the bottom of the dependency
-#            graph, so it invalidated every first-party crate and every link
-#            above them — measured at ~68% of the build job's compile time,
-#            while third-party deps sat at a 95% cache hit rate.
+#   version  The build version changes on every push: it holds `git describe`
+#            and the CI run number. Every first-party crate depends on `core`,
+#            so an `option_env!` constant there would recompile and relink all
+#            of them on each push, about two thirds of the build job's compile
+#            time.
 #
 # Usage: scripts/patch-slot.sh <artifact> <name>=<value> [<name>=<value> ...]
 #   e.g. scripts/patch-slot.sh heph_linux_amd64 version=v1.2.3+gabc flavour=debug
 #
-# Takes all slots at once rather than one per invocation so macOS is re-signed
-# exactly once, after the last write.
+# It takes all slots at once, so that on macOS it signs the artifact exactly
+# once, after the last write.
 
 set -euo pipefail
 
@@ -65,12 +64,10 @@ for assignment in assignments:
         )
     new_slot = payload.ljust(slot_len, b"\0")
 
-    # Fail loudly rather than silently patch the wrong (or no) occurrence —
-    # either the artifact wasn't built with the slot at all, or the marker
-    # collided with unrelated bytes elsewhere, and either way patching blind
-    # would be wrong. A missing version slot in particular would ship an
-    # artifact reporting `v0.0.0-dev`, which self-upgrade treats as a dev build
-    # and refuses to ever upgrade.
+    # Any other count is an error: either the artifact was built without the
+    # slot, or unrelated bytes elsewhere match the marker. Without this check, an
+    # artifact with no version slot would ship and report `v0.0.0-dev`, which
+    # self-upgrade takes for a dev build and never upgrades.
     count = data.count(marker_slot)
     if count != 1:
         sys.exit(f"patch-slot: expected exactly one {name} slot in {path}, found {count}")
@@ -82,9 +79,9 @@ with open(path, "wb") as f:
     f.write(data)
 PY
 
-# Patching bytes in place invalidates a Mach-O's ad-hoc code signature (the
-# same reason `scripts/macos-portable.sh` re-signs after `install_name_tool`)
-# — without this, Apple Silicon refuses to launch the artifact at all.
+# Patching bytes in place invalidates the ad-hoc code signature of a Mach-O, and
+# Apple Silicon refuses to launch a binary with an invalid one.
+# `scripts/macos-portable.sh` signs again for the same reason.
 if [ "$(uname -s)" = "Darwin" ]; then
   codesign --force --sign - "$bin"
   codesign --verify --strict "$bin"

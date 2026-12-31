@@ -165,9 +165,8 @@ fn workspace() -> Ws {
     ws
 }
 
-/// spec `log_cmd_stdout_is_the_log`: stdout holds the log bytes exactly,
-/// control bytes included (I13), the status line is on stderr only, and
-/// `-n 3` prints the last three lines.
+/// Stdout holds the log bytes exactly, control bytes included. The status line
+/// is on stderr only, and `-n 3` prints the last three lines.
 #[test]
 fn log_cmd_stdout_is_the_log() {
     let ws = workspace();
@@ -190,10 +189,9 @@ fn log_cmd_stdout_is_the_log() {
     );
 }
 
-/// spec `log_cmd_edges`: `-n 0`, `-n` larger than the log, a log with no
-/// trailing newline, an unknown address against a known one with no log,
-/// `| head -1` with `-f` (stops on EPIPE), `-f` on a pending target stopped
-/// by ctrl-c, `--current -f`.
+/// `-n 0`, `-n` larger than the log, a log with no trailing newline, an unknown
+/// address against a known one with no log, `| head -1` with `-f` (stops on
+/// EPIPE), `-f` on a pending target stopped by ctrl-c, `--current -f`.
 #[test]
 fn log_cmd_edges() {
     let ws = workspace();
@@ -229,7 +227,7 @@ fn log_cmd_edges() {
         err.contains("HEPH_NO_SESSION=1") && err.contains(&format!("heph run {addr}")),
         "{addr}: why there may be none, and what to do: {err}"
     );
-    // Unknown: the address resolves first, as in every `inspect` (GRAPH-13).
+    // Unknown: the address resolves first, as in every `inspect`.
     let out = ws.run(&["log", "//p:nope"]);
     assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
     assert_eq!(out.stdout, b"", "nothing on stdout");
@@ -295,8 +293,8 @@ fn log_cmd_edges() {
     let status = wait_exit(&mut run, "heph run //p:g");
     assert!(status.success(), "heph run //p:g: {status}");
 
-    // `--current -f` on a target built at its current inputs: that run's
-    // log, read through once, and said to be no run going on.
+    // `--current -f` on a target built at its current inputs prints that run's
+    // log once, and says that no run is going on.
     let out = ws.run(&["log", "--current", "-f", "//p:g"]);
     assert!(out.status.success(), "{}", describe(&out));
     assert_eq!(out.stdout, b"g-1\ng-2\ng-3\n", "{}", describe(&out));
@@ -320,10 +318,10 @@ fn follow(ws: &Ws, addr: &str) -> (Child, mpsc::Receiver<String>) {
     (f, err)
 }
 
-/// `-f` on a run in another heph: the status line names when it started
-/// (local date and time) and the session's command and pid; ctrl-c says it
-/// stopped following (exit 0, a log was found); followed to its end, the
-/// last line says how the run ended and after how long.
+/// `-f` on a run in another heph. The status line names when it started (local
+/// date and time) and the session's command and pid. After ctrl-c it says that
+/// it stopped following, and exits 0 because a log was found. When it follows
+/// the run to its end, the last line says how the run ended and after how long.
 #[test]
 fn log_cmd_follow_says_how_the_run_ended() {
     let ws = workspace();
@@ -339,10 +337,10 @@ fn log_cmd_follow_says_how_the_run_ended() {
             .expect("spawn heph run");
         let (mut stopped, stopped_err) = follow(&ws, addr);
         let (mut to_end, to_end_err) = follow(&ws, addr);
-        // A follower that comes in after the run started but before its
-        // first byte says "· no output yet · following" first, and the line
-        // naming when it started only once that byte is there: wait for
-        // that one, not the first "following".
+        // A follower that starts after the run but before the run's first byte
+        // says "· no output yet · following" first. The line that names when
+        // the run started comes only once that byte is there: wait for that
+        // line, not for the first "following".
         let status = line_with(&to_end_err, ", since ");
         assert!(
             status.contains(&format!("{addr} · running ")) && status.contains(", since 20"),
@@ -391,10 +389,10 @@ fn listed(ws: &Ws) -> usize {
     v.as_array().expect("list --json is a bare array").len()
 }
 
-/// The binary routes `HEPH_NO_SESSION=1` to the private root: while the run
-/// goes on it records under `~/.heph/private-sessions/`, `heph session list`
-/// shows nothing for it, and the directory is gone once it exits. A public
-/// run afterwards is listed, so the empty list is not a broken one.
+/// A run with `HEPH_NO_SESSION=1` records under `~/.heph/private-sessions/`
+/// while it goes on. `heph session list` shows nothing for it, and the
+/// directory is gone once it exits. A public run afterwards is listed, which
+/// proves that the list works.
 #[test]
 fn no_session_records_privately_and_removes_it_at_exit() {
     let ws = workspace();

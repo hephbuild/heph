@@ -86,9 +86,10 @@ fn are_not_in_the_digest() {
     assert_eq!(lines(&changed), lines(MARKS));
 }
 
-/// What crosses from `driver.parse` to the end of a run says of each field whether a run can tell, so
-/// that a later one cannot be left out for an older peer unseen. What carries a target's identity, or
-/// is only shown, has marks of its own.
+/// Each field that crosses from `driver.parse` to the end of a run has a mark that says whether a run
+/// can tell that it is there. Without this, a field added later could be left out for an older peer
+/// and nobody would notice. A message that carries a target's identity, or is only shown, has marks
+/// of its own.
 #[test]
 fn say_what_a_run_sees() {
     let protocol = schema();

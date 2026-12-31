@@ -1,16 +1,16 @@
 //! Guards which descriptors a child of heph is given.
 //!
-//! On macOS a child is given whatever another thread was in the middle of
-//! opening, the output pipe of a running target included, and keeps it open for
-//! as long as it lives (`crates/proc/src/descriptors.rs`). Only the child can
-//! close that gap, so every spawn has to ask for it. One that does not works,
-//! passes its own tests, and now and then makes heph wait for somebody else's
-//! process.
+//! On macOS a child inherits any descriptor that another thread is opening at
+//! that moment, such as the output pipe of a running target. The child keeps it
+//! open for as long as it lives (`crates/proc/src/descriptors.rs`). Only the
+//! child can close it, so every spawn has to ask for that. A spawn that does not
+//! ask still works and passes its own tests, but sometimes heph then waits for
+//! an unrelated process.
 //!
-//! So in each file, the commands built and the calls to
-//! `descriptors::pass_only_stdio` (or `_detached`) must be as many, but for
-//! those listed here with a reason. It counts, and does not check that a call is
-//! on the right command. Test code is left out.
+//! So each file must have as many calls to `descriptors::pass_only_stdio` (or
+//! `_detached`) as commands built, except for those listed here with a reason.
+//! The test only counts: it does not check that a call is on the right command.
+//! Test code is left out.
 
 use crate::execrunner_gate::{repo_root, rust_files, workspace_members};
 use proc_macro2::token_stream::IntoIter;
@@ -168,10 +168,10 @@ fn needs_tests(predicate: &[TokenTree]) -> bool {
 
 /// Skip what an attribute is on: an item, a statement, a field or a match arm.
 ///
-/// It ends at a `;`, at the first `{..}`, or with the group it is in, and what
-/// is no item also at a `,`. That can be too early (`A { b } => ..`,
-/// `HashMap<K, V>`), never too late: the rest of a test's code is then counted
-/// and fails the gate, where skipping too much would hide a command from it.
+/// It ends at a `;`, at the first `{..}`, or with the group it is in. Anything
+/// that is not an item also ends at a `,`. That can be too early
+/// (`A { b } => ..`, `HashMap<K, V>`), but never too late. Too early counts the
+/// rest of a test's code and fails the gate. Too late would hide a command.
 fn skip_item(tokens: &mut Peekable<IntoIter>) {
     while matches!(tokens.peek(), Some(TokenTree::Punct(p)) if p.as_char() == '#') {
         tokens.next();
@@ -306,8 +306,9 @@ fn c() {
     assert_eq!((commands(&code), marked(&code)), (2, 1), "{code}");
 }
 
-/// `#[cfg(test)]` on something that is no item hides that alone, not what comes
-/// after it. Each case has one production command, right behind the test code.
+/// `#[cfg(test)]` on something that is not an item hides only that, not what
+/// comes after it. Each case has one production command, right after the test
+/// code.
 #[test]
 fn test_code_ends_where_its_item_does() {
     for text in [

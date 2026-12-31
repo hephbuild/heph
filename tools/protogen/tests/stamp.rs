@@ -75,8 +75,8 @@ fn passes(root: &Path, why: &str) -> String {
     log
 }
 
-/// Every way to be out of step, each from a checkout that has just been built, so that cargo has to
-/// notice it too, and then through `gen` again.
+/// Every way in which the generated code can be out of date. Each case starts from a checkout that
+/// has just been built, so that cargo has to notice the change too, and ends with `gen` again.
 #[test]
 fn a_forgotten_gen_is_one_clear_error() {
     let dir = checkout();
@@ -168,8 +168,8 @@ fn a_forgotten_gen_is_one_clear_error() {
     passes(root, "after the last");
 }
 
-/// A build script that runs again takes the crate and everything above it along, so it may only for
-/// what the code is generated from.
+/// When a build script runs again, cargo rebuilds the crate and everything that depends on it. So it
+/// may run again only for a change to what the code is generated from.
 #[test]
 fn a_change_elsewhere_checks_nothing_again() {
     let dir = checkout();

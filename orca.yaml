@@ -1,37 +1,37 @@
 # Orca project defaults.
 #
 # `scripts.setup` runs in a new worktree whenever Orca creates one. It lives
-# here rather than in Orca's per-repo settings because this file is shared with
-# the team through git — the settings-pane equivalent is "local settings",
-# stored per-machine, so a teammate's worktrees would not get any of this.
+# here rather than in Orca's per-repo settings because git shares this file with
+# the team. The settings pane writes "local settings", which are stored per
+# machine, so a teammate's worktrees would not get any of this.
 #
-# Orca prompts to trust this file the first time it appears; the hook does not
+# Orca prompts to trust this file the first time it appears. The hook does not
 # run until that is accepted.
 #
 # There are deliberately no `defaultTabs`. Whatever opens a shell or an agent
-# in a new worktree has to enter the devenv shell itself — all development in
-# this repo happens inside it (see CLAUDE.md), and a process started outside it
-# gets a different, usually absent, toolchain: no `cargo`, no `buf`, no
-# `gen`/`tst`/`lint`/`e2e` scripts, no `kache`. The failure worth knowing about
-# is the quiet one — an ambient `rustc` with no `RUSTC_WRAPPER` builds fine and
-# silently bypasses the build cache. So:
+# in a new worktree has to enter the devenv shell itself, because all
+# development in this repo happens inside it (see CLAUDE.md). A process started
+# outside it gets a different toolchain, and usually none: no `cargo`, no `buf`,
+# no `gen`/`tst`/`lint`/`e2e` scripts, no `kache`. One failure is silent: a
+# `rustc` from the machine, with no `RUSTC_WRAPPER`, builds fine and bypasses
+# the build cache. So:
 #
 #     devenv shell -- claude --permission-mode auto
 #
-# The `--` matters: it ends devenv's own option parsing, so `--permission-mode`
-# reaches claude instead of being eaten as a devenv flag.
+# The `--` ends devenv's own option parsing. Without it, devenv takes
+# `--permission-mode` as its own flag, and claude does not get it.
 
 scripts:
   setup: |
     set -euo pipefail
 
     # The plugin protocol's code in `crates/plugin-abi` is generated and not
-    # committed, so a fresh worktree cannot build. This is the one step a new
-    # worktree genuinely requires (see the `gen` note in CLAUDE.md), so it is
-    # fatal if it fails.
+    # committed, so a fresh worktree cannot build. This is the only step that a
+    # new worktree requires (see the `gen` note in CLAUDE.md), so a failure
+    # here is fatal.
     #
-    # This also warms the devenv shell for the worktree, which is what puts the
-    # Rust toolchain, buf, and kache on PATH.
+    # This also builds the devenv shell for the worktree, which puts the Rust
+    # toolchain, buf, and kache on PATH.
     devenv shell bash -- -e -c gen
 
     # Code intelligence index. `.codegraph/` is per-worktree state (gitignored),
@@ -39,12 +39,11 @@ scripts:
     # missing index costs search quality, not a working checkout.
     codegraph init || echo "orca setup: codegraph init failed — run it by hand"
 
-    # kache — the RUSTC_WRAPPER, see CLAUDE.md — deliberately has no step here.
-    # Its store is one machine-global directory (`~/.cache/kache`, or
-    # `~/Library/Caches/kache` on macOS) shared by every worktree, and the
-    # wrapper binary and its env come from devenv.nix, which the `gen` line
-    # above already warmed. A new worktree therefore starts with a fully warm
-    # cache and nothing to install or initialize. Locally there is no remote
-    # and no daemon to start by hand (kache starts its own when it wants one);
-    # CI is where the R2 remote and its daemon get wired up
-    # (.github/actions/setup-nix).
+    # kache (the RUSTC_WRAPPER, see CLAUDE.md) deliberately has no step here.
+    # Every worktree on the machine shares its store (`~/.cache/kache`, or
+    # `~/Library/Caches/kache` on macOS). The wrapper binary and its env come
+    # from devenv.nix, whose shell the `gen` line above already built. So a new
+    # worktree starts with a warm cache and has nothing to install or
+    # initialize. Locally there is no remote, and no daemon to start by hand:
+    # kache starts its own when it wants one. Only CI sets up the R2 remote and
+    # its daemon (.github/actions/setup-nix).

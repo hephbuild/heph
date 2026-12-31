@@ -1,7 +1,7 @@
-//! Regression: dropping a `proc_exec::Handle` without calling `wait*` must
-//! still reap the child. Previously the kqueue watcher was only registered
-//! inside `wait*`, so an error path between spawn and wait left the pid as a
-//! permanent zombie (Drop's `kill_child` SIGKILLs but never `waitpid`s).
+//! Dropping a `proc_exec::Handle` without calling `wait*` must still reap the
+//! child. The process watcher must therefore be registered at spawn, not inside
+//! `wait*`. Otherwise an error path between spawn and wait leaves the pid as a
+//! permanent zombie, because Drop's `kill_child` SIGKILLs but never `waitpid`s.
 
 #![cfg(unix)]
 

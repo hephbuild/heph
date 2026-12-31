@@ -18,9 +18,9 @@
 //! ```
 //!
 //! What crosses between `driver.parse` and the end of a run can reach the outputs, whether or not a
-//! key covers it. A side that leaves such a field out for an older peer makes the run differ and lets
-//! it be stored under the key that a newer peer computes. So nothing outside of what is only shown is
-//! left out without one of the two marks, whichever side sends it.
+//! key covers it. A side that leaves such a field out for an older peer makes the run differ, and the
+//! result is stored under the key that a newer peer computes. So a field that is not `display_only`
+//! is left out only with a `run_sees` or `run_unseen` mark, whichever side sends it.
 
 use anyhow::{Context, bail};
 use std::collections::{BTreeMap, BTreeSet};
@@ -41,7 +41,7 @@ pub struct Marks {
 }
 
 impl Marks {
-    /// Reads the file. That what it names exists is `check::marks`' to say.
+    /// Reads the file. `check::marks` checks that what it names exists.
     pub fn parse(text: &str) -> anyhow::Result<Self> {
         let mut marks = Self::default();
         let mut before = "";

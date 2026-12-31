@@ -1,23 +1,24 @@
 //! Guards who opens a plugin's library.
 //!
-//! One crate opens it (`plugin-link-native`), one place asks that crate to
-//! (`plugin-runtime`'s `load`), and `core.native` is who has it load a plugin: it
-//! checks the manifest, takes only what the plugin store verified, and holds
-//! the store's entry for as long as the library is mapped. A library that is
-//! opened anywhere else works too, and has none of that.
+//! Only the crate `plugin-link-native` opens it, and only `plugin-runtime`'s
+//! `load` calls that crate. `core.native` calls `load`: it checks the manifest,
+//! takes only what the plugin store verified, and holds the store's entry for as
+//! long as the library is mapped. A library that is opened anywhere else also
+//! works, but without these protections.
 //!
-//! `load_stable_gate` says that only `core.native` has a plugin loaded.
+//! `load_stable_gate` checks that only `core.native` loads a plugin.
 //!
-//! It looks at the manifest and the `src/` of the root package and of each
+//! This gate reads the manifest and the `src/` of the root package and of each
 //! member. Integration tests may load what they have built.
 
 use super::execrunner_gate::{repo_root, rust_files, with_the_engine, workspace_members};
 use std::path::Path;
 
-/// Something that few may use, and the paths of those: each of a file, or of
-/// all that begins with it.
+/// Something that only a few files may use. `by` lists them: each entry is a
+/// file, or a prefix of the allowed paths.
 struct Kept {
-    /// A crate's name in a manifest, which holds under any name in the code.
+    /// The crate's name in a manifest. It stays the same when the manifest
+    /// renames the crate for the code.
     dependency: Option<&'static str>,
     uses: fn(&[&str]) -> bool,
     by: &'static [&'static str],
@@ -52,7 +53,8 @@ const KEPT: [Kept; 4] = [
     },
     Kept {
         dependency: Some("plugin-testkit"),
-        // A crate's own tests are in its `src/` too.
+        // A use in the code is not checked: a crate's own tests are in its
+        // `src/` too.
         uses: |_| false,
         by: &[TESTKIT],
         instead: "`plugin-testkit` loads plugins that nothing has checked: only \
@@ -60,7 +62,7 @@ const KEPT: [Kept; 4] = [
     },
 ];
 
-/// The names and signs of `code`, without its line comments.
+/// The names and punctuation of `code`, without its line comments.
 fn tokens(code: &str) -> Vec<&str> {
     let mut all = Vec::new();
     for line in code.lines() {
@@ -86,8 +88,8 @@ fn opens(code: &[&str]) -> bool {
     code.contains(&"libloading") || calls("dlopen") || calls("dlmopen")
 }
 
-/// Whether `code` names `item` of the crate `of`, or everything in it. The
-/// workspace has an `h` before some crates' names.
+/// Whether `code` names `item` of the crate `of`, or imports everything from it.
+/// The workspace puts an `h` before the names of some crates.
 fn takes(code: &[&str], of: &str, item: &str) -> bool {
     let taken = |name: &str| name == item || name == "*";
     (0..code.len()).any(|at| {
@@ -118,8 +120,8 @@ fn takes(code: &[&str], of: &str, item: &str) -> bool {
     })
 }
 
-/// Whether a manifest depends on `name`, under whatever name of its own, for
-/// more than its tests.
+/// Whether a manifest depends on `name`, renamed or not, for more than its
+/// tests.
 fn depends(manifest: &str, name: &str) -> bool {
     let mut for_tests = false;
     manifest.lines().any(|line| {
@@ -139,7 +141,7 @@ fn allowed(kept: &Kept, file: &str) -> bool {
     kept.by.iter().any(|by| file.starts_with(by))
 }
 
-/// Each file that may have something of it, with its text.
+/// Each file that the gate reads, with its text.
 fn files() -> Vec<(String, String)> {
     let root = repo_root();
     let manifest = std::fs::read_to_string(root.join("Cargo.toml")).expect("the root's manifest");
@@ -177,7 +179,8 @@ fn only_the_one_loader_opens_a_plugins_library() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
-/// The rules mean something only while those that they are made for are found.
+/// If the allowed files no longer matched the rules, the gate would check
+/// nothing.
 #[test]
 fn the_loader_is_where_the_rules_have_it() {
     let read = |file: &str| std::fs::read_to_string(repo_root().join(file)).expect(file);

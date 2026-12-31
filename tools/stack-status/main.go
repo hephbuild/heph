@@ -6,7 +6,7 @@
 // check's result from that run, as a commit status under the same name, on
 // every middle layer whose head commit is in the tree the run built.
 //
-// It vouches for nothing it cannot back with that run. Nothing is posted:
+// It posts only what that run proves. Nothing is posted:
 //   - for a push, a fork's run, or a run of a commit the PR has since moved on
 //     from;
 //   - for a PR that targets the default branch, or for the bottom layer of a

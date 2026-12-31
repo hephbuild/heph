@@ -1,18 +1,18 @@
-//! heph's own hosts are no exception: whoever writes a plugin host, builtin or
-//! not, writes a `host_api::Adapter`.
+//! Guards that every plugin host, builtin or not, is written as a
+//! `host_api::Adapter`.
 //!
-//! `PluginHost` is what the engine asks of any host, and is none of an
-//! author's business. A builtin that implements it would work, and no third
-//! party could do the same: it is given what a plugin's library can't have (the
+//! `PluginHost` is the engine's own interface to a host, and not for the author
+//! of a host. A builtin that implements it would work, but no third party could
+//! do the same: a `PluginHost` receives what a plugin's library cannot have (the
 //! engine's walker, its codegen index, its plugin store's paths).
 //!
-//! What it scans: the non-test code of every crate. A test may implement a
-//! host of its own there.
+//! What it scans: the non-test code of every crate. Test code may implement a
+//! host of its own.
 
 use super::execrunner_gate::repo_root;
 use super::plugin_agnostic_gate::{Scanned, non_test_sources, scan};
 
-/// Everything that is a `PluginHost`, by its file and the type that is it.
+/// Every implementation of `PluginHost`: its file and its type.
 const HOSTS: [(&str, &str); 3] = [
     // `core.native`, which opens a plugin's library.
     (

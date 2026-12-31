@@ -8,17 +8,16 @@ import (
 	"testing"
 )
 
-// The push check reads the stamp of the checkout the command pushes from. On
-// 2026-11-23 `lint` passed in a worktree, stamped that worktree, and the push
-// from it (`cd <worktree> && gh stack submit`) was refused on the session
-// checkout's stamp.
+// The push check reads the stamp of the checkout the command pushes from. If it
+// read the session checkout's stamp, it would refuse a push from a worktree where
+// `lint` passed (`cd <worktree> && gh stack submit`).
 
-// unknown is a push from a directory the gate cannot work out: it is refused
-// without reading any stamp.
+// unknown is a push from a directory the gate cannot work out. It is refused, and
+// no stamp is read.
 const unknown = "?"
 
-// never is a push no path reaches (it follows an `exit`): it is refused with
-// that reason, not as a push from an unknown directory.
+// never is a push no path reaches, because it follows an `exit`. It is refused
+// with that reason, not as a push from an unknown directory.
 const never = "never"
 
 func TestPushChecksTheCheckoutItRunsIn(t *testing.T) {
@@ -50,7 +49,7 @@ func TestPushChecksTheCheckoutItRunsIn(t *testing.T) {
 		"lint > /tmp/l.log; cd /wt && git push":      "/wt",
 		"cd /wt && lint && git -C /wt push origin b": "/wt",
 		"cd \"$X\" && cd /wt && git push":            "/wt",
-		// git's global options, the ones that take a value included.
+		// git's global options, including those that take a value.
 		"git --namespace ns -C /wt push":   "/wt",
 		"git --namespace=ns push":          "/session",
 		"git --no-pager -C /wt push":       "/wt",
@@ -72,8 +71,8 @@ func TestPushChecksTheCheckoutItRunsIn(t *testing.T) {
 		"cd /wt || exit 1; git push":                 "/wt",
 		"cd /wt || { echo no; exit 1; }; git push":   "/wt",
 		"cd /wt || { echo no; exit 1; } && git push": "/wt",
-		// Nothing the gate can read with confidence: refused, not read from the
-		// session's cwd.
+		// The gate cannot tell the directory, so it refuses the push and does not
+		// fall back to the session's cwd.
 		"cd \"$WT\" && git push":                unknown,
 		"cd ~/wt && git push":                   unknown,
 		"cd - && git push":                      unknown,
@@ -90,10 +89,10 @@ func TestPushChecksTheCheckoutItRunsIn(t *testing.T) {
 		"if cd /wt; then :; fi; git push":       unknown,
 		"for d in a; do cd /wt; git push; done": unknown,
 		"for d in a; do cd /wt; done; git push": unknown,
-		// The next statement starts from the last one's success and its
-		// failure. Only a failure that can only be the cd's own is set aside
-		// (`cd /wt; git push`): one from the step before a `cd /wt &&` reaches
-		// the push in the session checkout.
+		// The next statement starts from both the success and the failure of the
+		// one before it. The gate ignores a failure only when it can only be the
+		// cd's own (`cd /wt; git push`). A failure of the step before
+		// `&& cd /wt` reaches the push in the session checkout.
 		"[ \"$CI\" ] && cd /wt; git push":              unknown,
 		"git fetch && cd /wt; git push":                unknown,
 		"cd /wt && lint; git push":                     "/wt",
@@ -131,8 +130,8 @@ func TestPushChecksTheCheckoutItRunsIn(t *testing.T) {
 		"source ./x.sh; git push":                      unknown,
 		". ./x.sh && git push":                         unknown,
 		"for d in a; do true | cd /wt; done; git push": unknown,
-		// Pointing git at another repository holds for the rest of the command
-		// line: no later cd or -C names the checkout it pushes.
+		// Once git points at another repository, it does so for the rest of the
+		// command line. No later cd or -C names the checkout it pushes.
 		"export GIT_DIR=/wt/.git; cd /b; git push":                 unknown,
 		"export GIT_DIR=/wt/.git; git -C /b push":                  unknown,
 		"GIT_DIR=/wt/.git; cd /b && git push":                      unknown,
@@ -163,8 +162,8 @@ func TestPushChecksTheCheckoutItRunsIn(t *testing.T) {
 		"env --split-string='-C /wt' git push":           unknown,
 		"env -i git -C /wt push":                         "/wt",
 		"env -iu X git -C /wt push":                      "/wt",
-		// A function named after a command the gate follows: what that name runs
-		// from then on is the function's.
+		// A function named after a command the gate follows: from then on, that
+		// name runs the function.
 		"git() { command git -C /wt \"$@\"; }; git push": unknown,
 		"cd() { :; }; cd /wt; git push":                  unknown,
 		"function git { :; }; git -C /wt push":           unknown,
@@ -218,9 +217,9 @@ func TestPushChecksTheCheckoutItRunsIn(t *testing.T) {
 	}
 }
 
-// A command the parser rejects cannot be followed. One that mentions a push is
-// refused rather than let through unread; `git push &!` is zsh's disown, which
-// the bash parser does not know.
+// The gate cannot follow a command the parser rejects, so it refuses one that
+// mentions a push. `git push &!` is zsh's disown, which the bash parser does not
+// know.
 func TestUnparsablePushIsRefused(t *testing.T) {
 	g := gate{cwd: "/session", unlinted: func(string, bool) string { return "" }}
 	for _, cmd := range []string{
@@ -247,8 +246,8 @@ func TestUnparsablePushIsRefused(t *testing.T) {
 	}
 }
 
-// The reported case and its reverse, against real stamps: each checkout is
-// judged on its own.
+// With real stamps, the gate judges each checkout by its own stamp: a linted
+// worktree with an unlinted session checkout, and the reverse.
 func TestPushReadsTheStampOfTheCheckoutItPushes(t *testing.T) {
 	session, wt := committedRepo(t), committedRepo(t)
 	stamp(t, wt)
@@ -274,8 +273,8 @@ func TestPushReadsTheStampOfTheCheckoutItPushes(t *testing.T) {
 	}
 }
 
-// Where git cannot answer, only the session's own checkout is let through: a
-// directory the command moved to is one the agent chose, and `cd /typo; git
+// Where git cannot answer, the gate allows a push only from the session's own
+// cwd. The agent chose any directory the command moved to, and `cd /typo; git
 // push` must not pass because /typo is not a repository.
 func TestPushFromADirGitCannotReadIsRefused(t *testing.T) {
 	session, notRepo, noCommits := committedRepo(t), t.TempDir(), t.TempDir()
@@ -302,8 +301,8 @@ func TestPushFromADirGitCannotReadIsRefused(t *testing.T) {
 	}
 }
 
-// The recording side: the rewritten `lint` stamps the checkout the shell is in
-// when it runs, not the one the session started in.
+// The rewritten `lint` stamps the checkout the shell is in when it runs, not the
+// one the session started in.
 func TestLintStampsTheCheckoutItRunsIn(t *testing.T) {
 	if _, err := exec.LookPath("go"); err != nil {
 		t.Skip("go is not on PATH")

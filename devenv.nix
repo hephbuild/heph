@@ -2,33 +2,32 @@
 
 let
   # Go's own nixpkgs (see `go` under `packages`). The exact patch is asserted,
-  # not just the minor: Go 1.27.2 changed the export data format, and
-  # heph-govet must be built with a Go at least as new as the one that compiled
-  # what it reads. `devenv update nixpkgs-go` that moves Go fails here until the
-  # pins below move with it.
+  # not just the minor. A patch can change the export data format, as Go 1.27.2
+  # did, and heph-govet must be built with a Go at least as new as the one that
+  # compiled what it reads. A `devenv update nixpkgs-go` that moves Go fails
+  # here until the pins below move with it.
   goPkgs = import inputs.nixpkgs-go { system = pkgs.stdenv.system; };
   go =
     assert lib.assertMsg (goPkgs.go_1_27.version == "1.27.4")
       "nixpkgs-go has go ${goPkgs.go_1_27.version}, but heph pins 1.27.4: move DEFAULT_GO_VERSION (crates/plugin-go/src/plugingo/toolchain.rs), the hermetic checksums in crates/plugingo-e2e/tests/common/mod.rs and the repo's go.mod files with it";
     goPkgs.go_1_27;
 
-  # kache — the `RUSTC_WRAPPER` (see `env.RUSTC_WRAPPER` below). Not in nixpkgs,
-  # and the upstream flake builds it from source against a pinned toolchain,
-  # which would land in the devenv shell's critical path on every cold CI
-  # runner. The published release binaries are self-contained (static musl on
-  # Linux, signed Mach-O on darwin), so fetch those instead: ~2s and no compile.
+  # kache is the `RUSTC_WRAPPER` (see `env.RUSTC_WRAPPER` below). It is not in
+  # nixpkgs, and the upstream flake builds it from source against a pinned
+  # toolchain. Every cold CI runner would wait for that build before its shell
+  # starts. The published release binaries are self-contained (static musl on
+  # Linux, signed Mach-O on darwin), so fetch those: ~2s and no compile.
   #
-  # Bumping: change `version`, then re-derive each `hash` — upstream publishes a
-  # `<asset>.sha256` next to every asset, and
+  # To bump it, change `version`, then derive each `hash` again. Upstream
+  # publishes a `<asset>.sha256` next to every asset, and
   #   nix hash convert --hash-algo sha256 --to sri <hex>
-  # turns that hex into the SRI form below. All four are verified by Nix at
-  # fetch time, so a wrong hash fails loudly rather than silently installing
-  # something else.
+  # turns that hex into the SRI form below. Nix verifies each hash when it
+  # fetches the asset, so a wrong one is an error.
   #
-  # A bump that changes kache's cache key format also wants a new R2 prefix
-  # (`.github/actions/setup-nix`), so the old entries age out instead of
-  # sitting next to ones nothing can hit. The release notes say when it moves
-  # ("Cache keys move from version N to M"); 2.2.0 is key version 35.
+  # A bump that changes kache's cache key format also needs a new R2 prefix
+  # (`.github/actions/setup-nix`). The old entries, which nothing can hit, then
+  # age out in a prefix of their own. The release notes say when the format
+  # changes ("Cache keys move from version N to M"); 2.2.0 is key version 35.
   kacheVersion = "2.2.0";
   kacheAssets = {
     aarch64-darwin = {
@@ -60,17 +59,18 @@ let
     };
     # Files at the tarball's root, no directory to strip: `kache` (the client
     # every compile runs), `kache-engine` (the daemon and the client's local
-    # fallback), and the `kache-cl`/`kache-clang-cl` C launchers. Since 2.0 the
-    # client and engine are a pair: they must come from the same release and
-    # sit in the same directory, where the client looks for the engine.
+    # fallback), and the `kache-cl`/`kache-clang-cl` C launchers. The client and
+    # the engine must come from the same release and sit in the same directory,
+    # where the client looks for the engine.
     sourceRoot = ".";
     dontBuild = true;
     # Static musl / already-signed Mach-O. patchelf would only break the former
     # (there is no interpreter to rewrite) and invalidate the latter's signature.
     dontPatchELF = true;
     dontStrip = true;
-    # `kache-rustc` is the name `RUSTC_WRAPPER` uses — see there for why. The C
-    # launchers are left out: C is not cached here, on purpose (same place).
+    # `kache-rustc` is the name that `RUSTC_WRAPPER` uses. The C launchers are
+    # left out, because C is deliberately not cached here. The comment on
+    # `env.RUSTC_WRAPPER` gives the reasons for both.
     installPhase = ''
       install -Dm755 kache $out/bin/kache
       install -Dm755 kache-engine $out/bin/kache-engine
@@ -78,26 +78,27 @@ let
     '';
   };
 
-  # cargo-zigbuild — the cross-linking driver behind both Linux release builds
-  # (see the zigbuild comment in `.github/workflows/heph.yml`). rustc 1.99
-  # passes `-Wl,--fix-cortex-a53-843419` to the linker for
-  # aarch64-unknown-linux-gnu; cargo-zigbuild < 0.23 forwards it to zig as is,
-  # zig rejects it ("unsupported linker arg"), and the linux/arm64 cross build
-  # dies at link. 0.23 strips it. nixpkgs' cargo-zigbuild trails upstream (the
-  # rolling input ships 0.23.4 while this pins 0.24.1, whose fixes for zig 0.17
-  # — no `-Wl,-O1`, response-file quoting — the cross build wants), so take the
-  # published release binary the same way as kache, and the version moves only
-  # here: static musl on Linux, Mach-O on darwin. Unlike
-  # kache's, the tarball has a `cargo-zigbuild-<target>/` directory at the
-  # root, which the default unpack enters, so no `sourceRoot` here.
+  # cargo-zigbuild is the cross-linking driver behind both Linux release builds
+  # (see the zigbuild comment in `.github/workflows/heph.yml`).
+  #
+  # It must be 0.23 or newer. rustc 1.99 passes `-Wl,--fix-cortex-a53-843419` to
+  # the linker for aarch64-unknown-linux-gnu, and zig rejects it ("unsupported
+  # linker arg"). 0.23 strips that flag. An older version forwards it, and the
+  # linux/arm64 cross build fails at link. The cross build also needs the fixes
+  # for zig 0.17 in 0.24.1 (no `-Wl,-O1`, response-file quoting), and nixpkgs'
+  # rolling input ships 0.23.4.
+  #
+  # So take the published release binary, as for kache: static musl on Linux,
+  # Mach-O on darwin. The version then moves only here. Unlike kache's, the
+  # tarball has a `cargo-zigbuild-<target>/` directory at the root, which the
+  # default unpack enters, so there is no `sourceRoot` here.
   #
   # Only the systems that run it get the prebuilt: x86_64-linux (CI
   # cross-compiles both Linux targets on the amd64 runner) and aarch64-darwin
-  # (the local shell). Upstream ships no static musl aarch64-linux asset (only
-  # a glibc one), and that system never cross-compiles, so it — and anything
-  # else — keeps nixpkgs' package.
-  # Bumping: as for kache above (`<asset>.sha256` next to each release asset,
-  # `nix hash convert` to SRI).
+  # (the local shell). Every other system keeps nixpkgs' package. For
+  # aarch64-linux, upstream ships no static musl asset (only a glibc one), and
+  # that system never cross-compiles.
+  # Bump it as described for kache above.
   cargoZigbuildVersion = "0.24.1";
   cargoZigbuildAssets = {
     aarch64-darwin = {
@@ -133,11 +134,10 @@ let
   # `plugin-<p>-cdylib`, library `libplugin_<p>_cdylib.<ext>`, staged as
   # `plugin-<p>.<ext>`, released as the crate's `plugin.json` says. Each
   # gets an `install-<p>-plugin` script (`installPlugin` below), and `e2e`
-  # stages every one of them. The release
-  # build keeps its own copy of this list (`CDYLIB_PLUGINS` in
-  # `.github/workflows/heph.yml`); a new plugin goes in both, in the same
-  # order. `tests/root/ci_gate.rs` (`cdylib_plugins_match_devenv`) fails until
-  # the two agree.
+  # stages every one of them. The release build keeps its own copy of this list
+  # (`CDYLIB_PLUGINS` in `.github/workflows/heph.yml`). A new plugin goes in
+  # both, in the same order: `tests/root/ci_gate.rs`
+  # (`cdylib_plugins_match_devenv`) fails until the two agree.
   plugins = [
     "go"
     # The GitHub Actions reporting hook and the release-asset functions.
@@ -172,23 +172,24 @@ let
       staged = "test-entrypoint-plugin";
     }];
   # `f c` for each of `e2eCdylibs`, one line each, to interpolate into `e2e`.
-  # `sep` goes between two lines: a newline and the indentation the next line
-  # sits at in the script — Nix strips a '' block's common indentation from its
-  # own text only, never from what is interpolated into it — preceded by ` \`
-  # when the lines are the words of one shell command.
+  # `sep` goes between two lines. It is a newline and the indentation of the next
+  # line in the script, with ` \` in front when the lines are the words of one
+  # shell command. It needs the indentation because Nix strips the common
+  # indentation of a '' block from its own text only, not from what is
+  # interpolated into it.
   e2eLines = sep: f: lib.concatMapStringsSep sep f e2eCdylibs;
 
   # `install-<p>-plugin`: build plugin `p`'s cdylib and install it, with a
   # manifest, into the user-global ~/.heph dir, so an installed `heph3` can load
   # it from any workspace via
   # `plugins: - path: ~/.heph/plugins/go/plugin-go.json`.
-  # Always a release build — it's a runtime artifact. The manifest is the
-  # crate's own `plugin.json`, whose `local` variant for this machine names the
-  # library: a `local` asset is only accepted from a `path:` entry. What an
-  # older install left goes last: its files, which were named `heph-<p>-plugin*`,
-  # and the checksum of a released manifest.
-  # The go plugin's `heph-govet` is built with it, so the two always match: the
-  # first time takes minutes, then Go's build cache has it.
+  # It is always a release build, because it is a runtime artifact. The manifest
+  # is the crate's own `plugin.json`, whose `local` variant for this machine
+  # names the library: a `local` asset is only accepted from a `path:` entry.
+  # The last step removes what an older install left: its files, which were
+  # named `heph-<p>-plugin*`, and the checksum of a released manifest.
+  # The go plugin's `heph-govet` is built with it, so the two always match. The
+  # first build takes minutes; later ones use Go's build cache.
   installPlugin = p: ''
     set -e
     cargo build --release -p plugin-${p}-cdylib
@@ -303,11 +304,11 @@ let
   # The members the `fuse-sandbox`-off passes leave out: `lint`'s `cargo tree
   # -i fuser` probe and its `--no-default-features` clippy pass, and `fix`'s.
   # Each depends on the root `heph` package with default features on, and
-  # cargo unifies features across the selection, so selecting any of them
-  # switches `fuse-sandbox` back on and the pass lints the feature-on arm (see
-  # the comment above `scripts.lint`). Exactly these and nothing more:
-  # `tests/root/lint_gate.rs` derives the set from the members' manifests and
-  # fails on a missing name or an extra one.
+  # cargo unifies features across the selection. So selecting any of them
+  # switches `fuse-sandbox` back on, and the pass lints the code for the feature
+  # on (see the comment above `scripts.lint`). `tests/root/lint_gate.rs` derives
+  # the set from the members' manifests and fails on a missing name or an extra
+  # one.
   clippyExcludeNames = [
     "e2e"
     "plugingo-e2e"
@@ -351,18 +352,16 @@ in
     pkgs.zsh
     # The Go toolchain the go-plugin tests build against. Everything that calls
     # `require_go!` runs `go` from PATH (`gotool = "host"`), so without this the
-    # whole suite depends on whatever the machine happens to have — and CI's
-    # macOS runner has none, which silently skipped every Go test there: 463
-    # `plugin-go` unit tests finished in 0.55s instead of 62s, and all 33
-    # `plugingo-e2e` tests in 0.25s instead of ~10min. Pinning it here fixes
-    # that for CI and local runs at once, and `gen-go-large` gets a `go` too.
+    # suite depends on what the machine has. CI's macOS runner has no Go, and
+    # every Go test there would be skipped without a failure. `gen-go-large`
+    # uses this `go` too.
     #
     # A `gotool = "<version>"` workspace downloads its own hermetic SDK and is
     # unaffected by this; only the `host` toolchain reads it.
     #
     # Pinned to exactly 1.27.4, the same as `DEFAULT_GO_VERSION` and the repo's
-    # own go.mod files, from its own input (`nixpkgs-go` in devenv.yaml): the
-    # shell's nixpkgs had no 1.27, and bumping it re-resolves everything else.
+    # own go.mod files. It has its own input (`nixpkgs-go` in devenv.yaml),
+    # because moving the shell's nixpkgs re-resolves everything else.
     # `GOTOOLCHAIN=local` below makes a go.mod that needs a newer Go fail
     # instead of downloading one.
     go
@@ -388,22 +387,19 @@ in
     # turns a hang into a named TIMEOUT (`.config/nextest.toml`), and provides
     # the `archive` / `--partition slice:` that shard `plugingo-e2e` in CI.
     pkgs.cargo-nextest
-    # `rust-objcopy`/`rust-strip` (wraps the `llvm-tools` component's
-    # llvm-objcopy, below) — used by `scripts/patch-slot.sh`'s CI caller to
-    # derive the "std" release flavour's stripped binary. LLVM-based and
-    # target-agnostic, unlike host binutils `strip`: the Linux arm64 leg
-    # cross-compiles on an amd64 runner (see the zigbuild comment in
-    # `.github/workflows/heph.yml`), and a native `strip` typically can't
-    # touch a foreign-arch ELF. (`zig objcopy` was tried first — it's already
-    # in this shell for zigbuild — but its `--strip-all` hits unimplemented
-    # code paths on real release-profile output; cargo-binutils' llvm-objcopy
-    # is the mature tool for this.)
+    # `rust-objcopy`/`rust-strip`, which wrap the llvm-objcopy of the
+    # `llvm-tools` component (below). The CI caller of `scripts/patch-slot.sh`
+    # uses it to derive the stripped binary of the "std" release flavour. It
+    # works on any target, which the host's binutils `strip` typically does not:
+    # the Linux arm64 build cross-compiles on an amd64 runner (see the zigbuild
+    # comment in `.github/workflows/heph.yml`). `zig objcopy`, which this shell
+    # already has, does not do: its `--strip-all` reaches unimplemented code on
+    # real release-profile output.
     pkgs.cargo-binutils
     # `scripts/patch-slot.sh` stamps the version/flavour slots with it. Pinned
-    # here rather than taken from the host: CI ran it on whatever python the
-    # runner image happened to ship, and the local `e2e` path now runs the same
-    # patch (see `scripts.e2e`), where a machine without an interpreter — a Mac
-    # with no Xcode CLT, say — would otherwise fail to stage artifacts at all.
+    # here so that CI does not depend on the python of the runner image. The
+    # local `e2e` runs the same patch (see `scripts.e2e`), and a machine without
+    # an interpreter, such as a Mac with no Xcode CLT, could not stage artifacts.
     pkgs.python3
     # pkg-config + libfuse for the `fuse-sandbox` feature.
     # - Linux: `fuse3` ships headers/pc files fuser links against.
@@ -415,9 +411,9 @@ in
     pkgs.samply
     pkgs.macfuse-stubs
     # The darwin linker, `-fuse-ld=heph` (`.cargo/config.toml` explains why
-    # ld64 is not used). Xcode's ld-prime when the machine has one, since it
-    # links in half lld's time; nix's lld otherwise. ld-prime is not open
-    # source, so nix cannot pin it. `enterShell` picks which one.
+    # ld64 is not used). It is Xcode's ld-prime when the machine has one, since
+    # that links in half lld's time, and nix's lld otherwise. ld-prime is not
+    # open source, so nix cannot pin it. `enterShell` picks which one.
     #
     # It makes every link to libfuse a weak one, so that whatever reaches
     # `fuser` starts on a machine without macFUSE. A `build.rs` cannot do that
@@ -444,8 +440,8 @@ in
     # would add up to 830 MB). `zig clang` is the plain clang driver, unlike
     # `zig cc`, which knows neither `-fsyntax-only` nor these target names. It
     # finds no headers by itself: clang's own come from zig's `lib`, the C and
-    # C++ libraries from the shell's gcc and glibc, never from the host. To
-    # check code only: nothing here links with it.
+    # C++ libraries from the shell's gcc and glibc, never from the host. It only
+    # checks code: nothing here links with it.
     (pkgs.writeShellScriptBin "heph-clang" ''
       exec zig clang ${linuxClangFlags} "$@"
     '')
@@ -454,8 +450,8 @@ in
     '')
     # The aarch64-linux dev linker (`.cargo/config.toml` names it for
     # `aarch64-unknown-linux-gnu`). rustc links x86_64 Linux with its bundled
-    # lld already; aarch64 still goes through the C compiler's GNU ld, which
-    # made the linux/arm64 test job's links about twice as slow. `-B` points
+    # lld, but aarch64 goes through the C compiler's GNU ld by default, which
+    # makes the linux/arm64 test job's links about twice as slow. `-B` points
     # the compiler driver at nix's `ld.lld` rather than whatever is on PATH.
     # Release builds never see it: zigbuild sets the target's linker in the
     # environment, which wins over the config file.
@@ -477,33 +473,37 @@ in
     '')
   ];
 
-  # Route every rustc invocation through kache (local + CI, since CI runs inside
-  # this shell). Replaced sccache, which cannot cache "crates that invoke the
-  # system linker" — i.e. `bin`, `dylib`, `cdylib` and `proc-macro`. That is
-  # exactly this workspace's expensive tail: the `heph` binary, the three plugin
-  # cdylibs, every proc-macro, and every test harness. kache caches all of them.
+  # Route every rustc invocation through kache, locally and in CI, which runs
+  # inside this shell. sccache would not do: it cannot cache "crates that invoke
+  # the system linker", which are `bin`, `dylib`, `cdylib` and `proc-macro`.
+  # Those are the expensive crates of this workspace: the `heph` binary, the
+  # plugin cdylibs, every proc-macro, and every test harness. kache caches all of
+  # them.
   #
-  # Named `kache-rustc`, a symlink to `kache`, so that only rustc goes through
-  # it. The `cc` crate takes `RUSTC_WRAPPER` as its C compiler wrapper as well
-  # when its file stem is a wrapper it knows (`kache` is one), and build
-  # scripts' C (aws-lc-sys, zstd-sys, onig_sys: ~490 objects) would then be
-  # cached too. Measured on CI, that is a loss: each object is ~1s to fetch from
-  # R2 against ~0.1s to compile, the fetches barely overlap, and they queue
-  # ahead of the Rust hits for the daemon's download slots. A warm run went from
-  # 30 to 37 minutes. kache only cares that argv[0] is not a compiler name.
+  # The name is `kache-rustc`, a symlink to `kache`, so that only rustc goes
+  # through it. The `cc` crate also takes `RUSTC_WRAPPER` as its C compiler
+  # wrapper when its file stem is a wrapper it knows, and `kache` is one. The C
+  # of build scripts (aws-lc-sys, zstd-sys, onig_sys: ~490 objects) would then
+  # be cached too, which is slower on CI: a warm run takes 37 minutes instead of
+  # 30. Each object takes ~1s to fetch from R2 against ~0.1s to compile, the
+  # fetches barely overlap, and they queue ahead of the Rust hits for the
+  # daemon's download slots. kache only cares that argv[0] is not a compiler
+  # name.
   #
-  # No remote is configured here, so a local shell is a local-disk cache. Since
-  # kache 2 the daemon (`kache-engine daemon run`) coordinates local compiles
-  # too: the first rustc through the wrapper starts one for the store if none
-  # is running — even cargo's `rustc -vV` probe, so `cargo tree` will do — and
-  # it outlives the shell (idle shutdown is off by default) until
+  # No remote is configured here, so a local shell is a local-disk cache. The
+  # daemon (`kache-engine daemon run`) coordinates local compiles too. The first
+  # rustc through the wrapper starts one for the store if none is running. Even
+  # cargo's `rustc -vV` probe does, so `cargo tree` is enough. The daemon
+  # outlives the shell (idle shutdown is off by default) until
   # `kache daemon stop`. It is not required: a compile that cannot reach it
-  # falls back to a local engine on the same store. CI points the same wrapper at R2
-  # through a kache config file (see `.github/actions/setup-nix`). To share
-  # CI's cache locally, write the same `[cache.remote]` table, export
-  # `KACHE_S3_ACCESS_KEY` / `KACHE_S3_SECRET_KEY`, and run
-  # `kache daemon restart` — the daemon owns every remote lookup and upload,
-  # and one already running keeps the environment it started with.
+  # falls back to a local engine on the same store.
+  #
+  # CI points the same wrapper at R2 through a kache config file (see
+  # `.github/actions/setup-nix`). To share CI's cache locally, write the same
+  # `[cache.remote]` table, export `KACHE_S3_ACCESS_KEY` /
+  # `KACHE_S3_SECRET_KEY`, and run `kache daemon restart`. The restart is needed
+  # because the daemon owns every remote lookup and upload, and one already
+  # running keeps the environment it started with.
   env.RUSTC_WRAPPER = "kache-rustc";
 
   # The clang that checks the plugin protocol's C header, and `$HEPH_CLANG++` for
@@ -511,28 +511,27 @@ in
   env.HEPH_CLANG = if pkgs.stdenv.isLinux then "heph-clang" else "clang";
 
   # Use the shell's Go, always. With the default (`auto`), a go.mod that asks for
-  # a newer Go silently downloads that toolchain into the module cache — so the
-  # Go a build ran with depended on the network and on which module it was in.
+  # a newer Go silently downloads that toolchain into the module cache. The Go
+  # that a build runs with would then depend on the network and on the module.
   env.GOTOOLCHAIN = "local";
 
   # Cache linked `bin` and `--test` executables on macOS too, not just Linux.
   #
-  # kache 1.x and 2.x default this on everywhere; it is set explicitly because kache
-  # 0.x defaulted it off for macOS, and the reason to want it on there is not
-  # obvious. A Mach-O binary carries
-  # only a *debug map* (`N_OSO` entries naming each `.o` by path + mtime) rather
-  # than embedded DWARF, so a restored mac binary points at object files that no
-  # longer match and LLDB drops to function names without file:line. Linux
-  # embeds DWARF in the binary and restores losslessly.
+  # This is also kache's default. It is set explicitly because it has a cost on
+  # macOS. A Mach-O binary carries only a *debug map* (`N_OSO` entries naming
+  # each `.o` by path + mtime) rather than embedded DWARF. So a restored mac
+  # binary points at object files that do not match, and LLDB shows function
+  # names without file:line. Linux embeds DWARF in the binary and restores
+  # losslessly.
   #
-  # Turned on anyway, uniformly, because the release artifacts already have no
-  # file:line on macOS to lose: cargo overrides rustc's macOS default to
+  # The release artifacts lose nothing, because they have no file:line on macOS
+  # anyway. Cargo overrides rustc's macOS default to
   # `split-debuginfo = "unpacked"` for any profile with debug info (including
-  # `[profile.release]`, which sets `debug = "line-tables-only"`), so the shipped
-  # mac binary references `.o` files left behind on a CI runner. Fixing that
-  # needs a `.dSYM` shipped as a release asset — tracked separately, not here.
-  # The only live cost is attaching a debugger to a locally cache-restored mac
-  # binary; touch the crate and rebuild to get a freshly linked one.
+  # `[profile.release]`, which sets `debug = "line-tables-only"`). So the shipped
+  # mac binary references `.o` files that stay on a CI runner. To fix that, a
+  # release would have to ship a `.dSYM`. The only cost is for a debugger
+  # attached to a mac binary restored from the local cache. Touch the crate and
+  # rebuild to get a freshly linked one.
   env.KACHE_CACHE_EXECUTABLES = "1";
 
   # https://devenv.sh/languages/
@@ -544,12 +543,12 @@ in
      components = [ "rustc" "cargo" "clippy" "rustfmt" "rust-analyzer" "llvm-tools" ];
      targets = [ "x86_64-apple-darwin" "aarch64-apple-darwin" ]
        ++ lib.optionals pkgs.stdenv.isLinux [ "x86_64-unknown-linux-gnu" "aarch64-unknown-linux-gnu" ];
-     # devenv defaults this on for Linux (since 2026-10-22). Keep it off; it
-     # breaks every link and fights the linkers `.cargo/config.toml` picks:
+     # devenv defaults this on for Linux. Keep it off, because it breaks every
+     # link and overrides the linkers that `.cargo/config.toml` picks:
      # - It exports NIX_LD_USE_RESPONSE_FILE=1 shell-wide. rust-overlay's
      #   `gcc-ld/ld.lld` is nixpkgs's ld-wrapper.sh with `@mktemp@`/`@rm@`
-     #   left unsubstituted, and that variable is what steers it into the
-     #   branch using them: "ld.lld: line 280: @mktemp@: command not found".
+     #   left unsubstituted, and that variable makes it take the branch that
+     #   uses them: "ld.lld: line 280: @mktemp@: command not found".
      # - It sets CARGO_TARGET_<host>_LINKER, which overrides the linker that
      #   `.cargo/config.toml` names for aarch64 Linux.
      clangLinker.enable = false;
@@ -565,12 +564,13 @@ in
   # `gen` writes the code of the plugin protocol inside `crates/plugin-abi`, by
   # `tools/protogen`, which leaves a file that comes out the same alone.
   #
-  # It works on the checkout it is run from — the cargo workspace around
-  # `$PWD`, as `target-dir .` resolves it — not on `$DEVENV_ROOT`, which is
-  # wherever the shell was started: an agent in a second worktree runs it from a
-  # shell started in the main checkout. A workspace without heph's
-  # `proto/protocol` is refused. `--locked` in CI, whose jobs get their
-  # `Cargo.lock` from the job that ran this: they are to refuse a stale one.
+  # It works on the checkout it is run from: the cargo workspace around `$PWD`,
+  # as `target-dir .` resolves it. `$DEVENV_ROOT` would be wrong, because it is
+  # wherever the shell was started: an agent in a second worktree runs `gen` from
+  # a shell started in the main checkout. A workspace without heph's
+  # `proto/protocol` is refused. CI passes `--locked`, so that a stale
+  # `Cargo.lock` is refused: CI's other jobs get theirs from the job that ran
+  # this.
   # `tests/root/gen_script.rs` runs this text.
   scripts.gen.exec = ''
     set -euo pipefail
@@ -591,9 +591,8 @@ in
   '';
   # Set up the example workspace end to end: regenerate the large go repo and
   # install the go plugin (cdylib + manifest) into ~/.heph/plugins/go via
-  # `install-go-plugin`. example/.hephconfig2 loads it in-process behind the
-  # stable ABI via `path: ~/.heph/plugins/go/plugin-go.json` (native speed —
-  # see ai-docs/PERFORMANCE.md).
+  # `install-go-plugin`. example/.hephconfig2 loads it in-process over the
+  # plugin protocol via `path: ~/.heph/plugins/go/plugin-go.json`.
   scripts.gen-example.exec = ''
     gen
     gen-go-large
@@ -604,77 +603,64 @@ in
     install-devenv-plugin
     install-oci-plugin
   '';
-  # Three clippy passes — default features, `--all-features`, and
-  # `--no-default-features` — then fmt-check all hand-written crates
-  # (qualityCrates). What each pass is actually
-  # worth is measured below rather than assumed from its name: the
-  # `--all-features` one covers almost nothing here, and the
-  # `--no-default-features` one only works with the exclusions it carries.
+  # The comment check, then three clippy passes over the workspace (default
+  # features, `--all-features`, and `--no-default-features`), one over
+  # `plugin-example`, and a fmt check of all hand-written crates
+  # (qualityCrates).
   #
-  # `--workspace --all-targets` is load-bearing. Do NOT shorten it. Both flags
-  # were verified by injecting a deliberate error and re-running, not assumed
-  # from the flag name:
+  # Do NOT shorten `--workspace --all-targets`. Without them, `Lint` can pass on
+  # a commit that does not compile, while every `Test` job fails. For example, a
+  # trait impl that misses a method inside `crates/engine`'s `mod tests` is
+  # invisible to a run that never builds that target.
   #
   #   - Without `--workspace`: the repo root is itself a package (`heph`), so
   #     cargo's default selection is that package and *its dependency graph*.
   #     Two things fall outside it. Every member that the root binary does not
-  #     depend on is never compiled at all — `plugin-go`, `plugin-gh`, the
-  #     cdylibs, `plugin-sdk`, `testkit`, and the `e2e` crates.
-  #     And no member's **test** targets are built, in the graph or out. (A
-  #     member lib that *is* in the graph does get linted, because cargo passes
-  #     that package's `[lints]` to rustc regardless of primary status — so the
-  #     hole is "not compiled" and "tests not compiled", not "compiled without
-  #     lints".)
+  #     depend on is never compiled: `plugin-go`, `plugin-gh`, the cdylibs,
+  #     `plugin-sdk`, `testkit`, and the `e2e` crates. And no member's **test**
+  #     targets are built, in the graph or out. (A member lib that *is* in the
+  #     graph does get linted, because cargo passes that package's `[lints]` to
+  #     rustc regardless of primary status.)
   #   - Without `--all-targets`: `#[cfg(test)]` modules, `tests/`, `benches/`
   #     and `examples/` are skipped. Most of this repo's test code lives in
   #     `#[cfg(test)] mod tests` inside member crates.
-  #   - Without `--workspace` the `--all-features` pass was a 0.30s no-op: the
-  #     root package's sole feature (`fuse-sandbox`) is already default, and the
-  #     feature-gated code it promises to cover lives in members that were not
-  #     selected. Measured honestly, it is *still* close to a no-op with
-  #     `--workspace` (2.31s, zero units recompiled after the default pass):
-  #     only a few members declare features, and `--workspace` already unifies
-  #     every one of them on: the root's default pulls
-  #     `sandboxfuse/fuse-sandbox`. It is kept as cheap insurance against a
-  #     future feature nothing else references, not because it covers anything
-  #     today. The pass that does add coverage is `--no-default-features`.
   #
-  # Together those hid 323 clippy errors, and let the gate pass on a tree that
-  # did not compile: a trait impl missing a method inside `crates/engine`'s
-  # `mod tests` is invisible to a run that never builds that target, so `Lint`
-  # went green while every `Test` job went red on the same commit.
+  # The `--all-features` pass adds almost no coverage: it recompiles nothing
+  # after the default pass, and takes about 2s. Only a few members declare
+  # features, and `--workspace` already unifies every one of them on: the root's
+  # default pulls `sandboxfuse/fuse-sandbox`. The pass is there for a future
+  # feature that nothing else references. The pass that does add coverage is
+  # `--no-default-features`.
   #
-  # A bare `cargo clippy` here is green while CI is red, and vice versa. If you
-  # want a faster local loop, narrow with `-p <crate>` — never by dropping
+  # A bare `cargo clippy` here can pass while CI fails, and vice versa. For a
+  # faster local loop, narrow with `-p <crate>`, never by dropping
   # `--workspace`.
   #
-  # `tests/root/lint_gate.rs` asserts these flags are still here, and that every
-  # workspace member inherits `[workspace.lints]` — a member that does not is
-  # linted with stock clippy only, which is the same silent hole one level down.
+  # `tests/root/lint_gate.rs` asserts that these flags are here, and that every
+  # workspace member inherits `[workspace.lints]`. A member that does not is
+  # linted with stock clippy only, and nothing reports it.
   #
-  # The third pass covers `fuse-sandbox` **off**, and its selection is the
-  # subtle one. `--workspace --no-default-features` looks like it turns the
-  # feature off and does not: `crates/e2e`, `crates/plugingo-e2e` and
-  # `crates/testkit` depend on the root `heph` package with default features on,
-  # and cargo unifies features across the whole selection, so that edge switches
-  # `fuse-sandbox` straight back on. Verified, not reasoned: with an
-  # `indexing_slicing` error injected into `crates/sandboxfuse/src/stub.rs` — the
-  # file that is compiled *only* when the feature is off — the naive invocation
-  # exits 0 and the excluded one exits 101.
+  # The third pass covers `fuse-sandbox` **off**. `--workspace
+  # --no-default-features` alone does not turn the feature off: `crates/e2e`,
+  # `crates/plugingo-e2e` and `crates/testkit` depend on the root `heph` package
+  # with default features on, and cargo unifies features across the whole
+  # selection. So the pass excludes them. To check it, put an `indexing_slicing`
+  # error into `crates/sandboxfuse/src/stub.rs`, which is compiled *only* when
+  # the feature is off. Without the excludes the pass exits 0, with them 101.
   #
-  # Because that is invisible when it regresses (a new member with
-  # `heph = { path = ".." }` silently re-enables it, and the pass keeps
-  # reporting green while linting the wrong arm), the script *asserts* the
-  # feature is off before linting rather than trusting the flag. `cargo tree -i`
-  # exits non-zero when the package is absent from the resolved graph, which is
-  # the state we want.
+  # A new member with `heph = { path = ".." }` would switch the feature back on,
+  # and the pass would still succeed while it lints the wrong code. So the script
+  # *asserts* that the feature is off before it lints. `cargo tree -i` exits
+  # non-zero when the package is absent from the resolved graph, which is the
+  # state we want.
   #
-  # Remaining gaps, so nobody has to rediscover them:
-  #   - `--all-targets` does not include doctests (10 blocks).
-  #   - `cargo test --no-default-features` is not run — the feature-off arm is
-  #     compiled and linted, never executed. `crates/sandboxfuse`'s
-  #     `fuse_sandbox_is_a_default_feature` asserts the feature *is* on, so a
-  #     test leg would need that test `#[cfg]`-split first.
+  # Known gaps:
+  #   - `--all-targets` does not include doctests.
+  #   - `cargo test --no-default-features` is not run, so the code for the
+  #     feature off is compiled and linted, but never executed.
+  #     `crates/sandboxfuse`'s `fuse_sandbox_is_a_default_feature` asserts that
+  #     the feature *is* on, so a test job would need that test split by
+  #     `#[cfg]` first.
   #   - CI lints all three supported platforms, one Lint job each, so an
   #     `#[expect(clippy::…)]` that is unfulfilled only on
   #     `aarch64-unknown-linux-gnu` is caught there.
@@ -683,17 +669,17 @@ in
   #     by a `lint` run on a Mac.
   #
   # `HEPH_LINT_TARGET` names the target triple to lint; unset, it is the host.
-  # CI sets it on every leg. The one cross direction supported is
+  # CI sets it in every Lint job. The only cross lint supported is
   # aarch64-apple-darwin from Linux: clippy never links, so all it needs beyond
   # rustc's darwin std is a C compiler for the build scripts (aws-lc-sys, ring,
   # zstd-sys, …), which zig provides. Any other mismatch is an error, never a
-  # quiet lint of the host.
+  # silent lint of the host.
   #
-  # The selection flags are written out in both scripts, except the feature-off
-  # passes' excludes, which come from `clippyExcludeNames` (`${clippyExcludes}`).
-  # `tests/root/lint_gate.rs` guards them by reading this file, and fills that
-  # hole from the list before checking, since a guard that reads back an
-  # interpolation hole rather than the flags guards nothing.
+  # The selection flags are written out in both scripts, `lint` and `fix`. Only
+  # the excludes of the feature-off passes come from `clippyExcludeNames`
+  # (`${clippyExcludes}`). `tests/root/lint_gate.rs` reads this file to check the
+  # flags, and puts the names from the list in place of that interpolation first.
+  # Otherwise it would check the text of the interpolation and not the flags.
   scripts.lint.exec = ''
     set -euo pipefail
     # First, because it takes seconds and the rest takes minutes. It must also
@@ -726,18 +712,17 @@ in
     cargo clippy --workspace --all-targets --locked -- -D warnings
     echo '> clippy --all-features'
     cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-    # Assert the feature is genuinely off before linting it. A *successful*
-    # `cargo tree -i fuser` means `fuser` is still in the resolved graph, i.e.
-    # the pass below would lint the fuse-sandbox=on arm while announcing the
-    # opposite. Absence is specifically "did not match any packages" — matching
-    # on the exit code alone would read *any* cargo failure (an ambiguous
-    # `fuser` after a transitive version bump, a resolver error) as "feature
-    # off" and wave the wrong arm through, which is the silent-green failure
-    # this whole gate exists to remove.
+    # Assert that the feature is off before linting. A *successful*
+    # `cargo tree -i fuser` means `fuser` is still in the resolved graph, so
+    # the pass below would lint the code for fuse-sandbox on. Only the text "did
+    # not match any packages" means that it is absent. The exit code is not
+    # enough: *any* cargo failure (an ambiguous `fuser` after a transitive
+    # version bump, a resolver error) would then read as "feature off", and the
+    # wrong code would be linted without an error.
     #
-    # The feature-off arm needs cargo's per-selection resolve: a local shell
-    # resolves features for the whole workspace (see `enterShell`), so the
-    # excluded members' default features would turn fuse-sandbox back on.
+    # The pass needs cargo's per-selection resolve: a local shell resolves
+    # features for the whole workspace (see `enterShell`), so the excluded
+    # members' default features would turn fuse-sandbox back on.
     unset __CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS CARGO_UNSTABLE_FEATURE_UNIFICATION CARGO_RESOLVER_FEATURE_UNIFICATION
     echo '> checking --no-default-features really disables fuse-sandbox'
     if fuser_tree=$(cargo tree --workspace ${clippyExcludes} --no-default-features --locked -i fuser 2>&1); then
@@ -750,26 +735,26 @@ in
       printf '%s\n' "$fuser_tree" >&2
       exit 1
     fi
-    # Positive control. Without it, `fuser` leaving the graph for an unrelated
-    # reason — renamed, or the FUSE backend swapped — makes the check above pass
-    # forever while proving nothing, because "absent when off" and "absent
-    # always" look identical from one direction.
+    # Check that `fuser` is in the graph with the feature on. If it left the
+    # graph for another reason (a rename, or another FUSE backend), the check
+    # above would always pass and prove nothing.
     if ! cargo tree --workspace --locked -i fuser >/dev/null 2>&1; then
       echo "error: 'fuser' is not in the graph even with fuse-sandbox on, so the check above cannot tell 'feature off' from 'package gone'. Point this probe at whatever the feature now pulls in." >&2
       exit 1
     fi
     echo '> clippy --no-default-features'
     cargo clippy --workspace ${clippyExcludes} --all-targets --no-default-features --locked -- -D warnings
-    # As a plugin author builds it, without the feature `in-tree` (the `unset`
-    # above): only here is what the SDK exposes `#[non_exhaustive]`.
+    # Built as a plugin author builds it, without the feature `in-tree`, which the
+    # `unset` above keeps off. Only this pass sees the types of the SDK as
+    # `#[non_exhaustive]`.
     echo '> clippy plugin-example'
     cargo clippy -p plugin-example --locked -- -D warnings
     echo '> fmt'
     cargo fmt --check ${qualityCrates}
   '';
-  # The write half of `lint`, and it must select the same code — a `fix` that
-  # only reaches the root package leaves the member lints `lint` reports with
-  # no automated fix at all. `clippy --fix` rather than `cargo fix`: it applies
+  # Applies the fixes for what `lint` reports, so it must select the same code. A
+  # `fix` that only reached the root package would leave the lints of the other
+  # members with no automated fix. `clippy --fix` rather than `cargo fix`: it applies
   # clippy's machine-applicable suggestions as well as rustc's, and clippy's are
   # what `lint` fails on. The `--no-default-features` line carries the same
   # exclusions for the same reason as in `lint`; without it CI reports a lint in
@@ -778,7 +763,7 @@ in
   scripts.fix.exec = ''
     set -euo pipefail
     cargo clippy --fix --workspace --all-targets --allow-dirty --allow-staged
-    # Per-selection resolve for the feature-off arm, as in `lint`.
+    # Per-selection resolve for the feature-off pass, as in `lint`.
     unset __CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS CARGO_UNSTABLE_FEATURE_UNIFICATION CARGO_RESOLVER_FEATURE_UNIFICATION
     cargo clippy --fix --workspace ${clippyExcludes} --all-targets --no-default-features --allow-dirty --allow-staged
     cargo fmt ${qualityCrates}
@@ -789,14 +774,12 @@ in
   #
   # Both calls run and every failure is reported: `--no-fail-fast` inside each,
   # and no `&&` between them, with the script exiting non-zero if either
-  # failed. One red test binary used to stop the rest of the workspace from
-  # running at all, so a single unrelated failure (a Docker test on a machine
-  # with the daemon down) hid everything after it and cost a second full run.
+  # failed. Otherwise a single unrelated failure (a Docker test on a machine
+  # with the daemon down) hides everything after it and costs a second full run.
   #
-  # `cargo nextest run` is followed by `cargo test --doc`: nextest
-  # schedules every test binary at once and runs each test in its own process,
-  # but it does not run doctests, so without the second call the doc examples
-  # would silently stop being tested. CI selects the nextest profile with
+  # `cargo nextest run` schedules every test binary at once and runs each test
+  # in its own process, but it does not run doctests. `cargo test --doc` runs
+  # those. CI selects the nextest profile with
   # `NEXTEST_PROFILE=ci` (`.config/nextest.toml`: a per-test timeout, no
   # retries).
   #
@@ -827,15 +810,15 @@ in
   # Binary end-to-end suite: black-box tests against the artifacts CI publishes
   # (the `heph` binary + the plugin cdylibs), plus one test-only cdylib the
   # build job uploads but never publishes (`plugin-entrypoint-test-cdylib`,
-  # staged as `test-entrypoint-plugin.<ext>`). ONE entrypoint, identical
-  # locally and in CI — the only difference is where the artifacts come from:
+  # staged as `test-entrypoint-plugin.<ext>`). The one script serves local runs
+  # and CI. The only difference is where the artifacts come from:
   #
   #   e2e                      # build them from this tree (local default)
   #   HEPH_E2E_FROM=dist e2e   # use an already-downloaded set (CI)
   #
-  # Both branches converge on the same normalized layout, so the tests never
-  # learn which one ran. Extra args pass through to cargo test (e.g.
-  # `e2e tui_pty -- --nocapture`).
+  # Both branches produce the same layout, so the tests cannot tell which one
+  # ran. Extra args pass through to cargo test (e.g.
+  # `e2e --test tui_pty -- --nocapture`).
   scripts.e2e.exec = ''
     set -euo pipefail
 
@@ -850,13 +833,10 @@ in
 
     target="$(target-dir .)"
 
-    # Stage into a directory unique to THIS run. Worktrees no longer share one
-    # target dir, but two `e2e` runs in the *same* worktree — another terminal,
-    # or a re-run started before the first finished — still collide: a fixed
-    # path would let the second `rm -rf` the binaries the first is still running
-    # tests against, and the failure would surface as an unrelated test blowing
-    # up somewhere else. mktemp costs one copy of three files and removes the
-    # whole class.
+    # Stage into a directory unique to THIS run. Two `e2e` runs in the *same*
+    # worktree (another terminal, or a re-run started before the first finished)
+    # would collide on a fixed path. The second would `rm -rf` the binaries that
+    # the first still runs tests against, and an unrelated test would fail.
     dist_root="$target/e2e-dist"
     mkdir -p "$dist_root"
     dist="$(mktemp -d "$dist_root/run.XXXXXXXX")"
@@ -874,27 +854,25 @@ in
       cp "$src/heph_''${os}_''${arch}" "$dist/heph"
       ${e2eLines "\n  " (c: ''cp "$src/${c.staged}_''${os}_''${arch}.$ext" "$dist/${c.staged}.$ext"'')}
     else
-      # Local: build the same artifacts the build job builds, the same way (one
-      # invocation so cargo overlaps their LTO tails — see heph.yml).
-      # Plus the test-only entrypoint cdylib, which the build job also builds
-      # (and uploads unpublished). Without the local shell's workspace-wide
-      # feature unification (see `enterShell`): the build job does not have it.
+      # Local: build the same artifacts the build job builds, the same way. It is
+      # one invocation so that cargo overlaps their LTO phases (see heph.yml).
+      # The test-only entrypoint cdylib is included: the build job builds it too,
+      # and uploads it unpublished. The local shell's workspace-wide feature
+      # unification (see `enterShell`) is off, as it is in the build job.
       env -u __CARGO_TEST_CHANNEL_OVERRIDE_DO_NOT_USE_THIS -u CARGO_UNSTABLE_FEATURE_UNIFICATION -u CARGO_RESOLVER_FEATURE_UNIFICATION \
         cargo build --release --locked --bin heph --lib -p heph \
           ${e2eLines " \\\n      " (c: "-p ${c.crate}")}
       out="$target/release"
 
       # cargo's build lock covers the build but not the gap between it and the
-      # copy below. Worktrees no longer share `release/`, which removes the
-      # cross-worktree case — but a second build in *this* worktree (another
-      # terminal, an editor's check-on-save, a rust-analyzer run) landing in
-      # that gap still hands this run different bytes, and every assertion would
-      # still pass. Fingerprint the artifacts around the copy so that becomes a
-      # loud failure instead of a green run against the wrong binary.
-      # Selected by which `stat` is on PATH, not by `$os`: the devenv shell puts
-      # GNU coreutils ahead of /usr/bin on macOS too, so keying this off `darwin`
-      # ran BSD syntax against GNU stat (`-f` there means "filesystem") and every
-      # local `e2e` on a Mac died before running a single test.
+      # copy below. A second build in *this* worktree (another terminal, an
+      # editor's check-on-save, a rust-analyzer run) can land in that gap and
+      # give this run different bytes, and every assertion could still pass.
+      # Fingerprint the artifacts around the copy, so that this run fails instead
+      # of testing the wrong binary.
+      # The syntax follows which `stat` is on PATH, not `$os`: the devenv shell
+      # puts GNU coreutils ahead of /usr/bin on macOS too, and GNU stat rejects
+      # the BSD syntax (its `-f` means "filesystem").
       fingerprint() {
         stat -c '%i %s %Y' "$@" 2>/dev/null || stat -f '%i %z %m' "$@"
       }
@@ -923,14 +901,13 @@ in
 
       # Stamp the version slot, for the same reason as the macOS step above:
       # the shipped artifacts get this patch (see the `build` job in
-      # .github/workflows/heph.yml), so a local run must too. The version is no
-      # longer compiled in, so without this a locally staged binary reports
-      # `v0.0.0-dev` — and `crates/bin-e2e`'s assertion that a shipped artifact
-      # is never the dev sentinel would fail locally while passing in CI, which
-      # is the exact CI-vs-local split that assertion exists to prevent.
+      # .github/workflows/heph.yml), so a local run must too. The version is not
+      # compiled in, so without this a locally staged binary reports
+      # `v0.0.0-dev`. `crates/bin-e2e` asserts that a shipped artifact never
+      # reports that version, and would fail locally while it passes in CI.
       #
-      # After macos-portable.sh, not before: both re-sign, and this one must
-      # have the last word or the signature covers pre-patch bytes.
+      # This runs after macos-portable.sh. Both re-sign, and this one must sign
+      # last, or the signature covers the bytes from before the patch.
       version="$(bash "$DEVENV_ROOT/.github/workflows/version.sh")"
       for f in "$dist/heph" \
         ${e2eLines " \\\n    " (c: ''"$dist/${c.staged}.$ext"'')}; do
@@ -944,28 +921,26 @@ in
     export HEPH_E2E_DIST="$dist"
     # --no-fail-fast: each test file is a separate binary, and cargo stops at the
     # first one that fails. A CI run that spends 20 minutes building artifacts
-    # should report every broken seam it found, not just the first.
+    # should report every failure, not just the first.
     cargo test --locked -p bin-e2e --no-fail-fast "''${@}"
   '';
 
-  # Cargo's target directory for *this checkout* — the one cargo writes to,
-  # asked rather than assumed.
+  # Prints cargo's target directory for *this checkout*.
   #
-  # Anchored at `$DEVENV_ROOT`, not `$PWD`. Every caller means "the heph I
-  # built", and heph is a build tool you deliberately run against some other
-  # project: `cd ~/someproject && run-release build //...`. Resolving from
-  # `$PWD` breaks that outright outside a cargo workspace, and does something
-  # worse inside one — it silently resolves to *that* project's `target/` and
-  # looks for heph there.
+  # Without an argument it answers for `$DEVENV_ROOT`, not `$PWD`. The caller
+  # wants the heph it built, and heph is a build tool that you run against some
+  # other project: `cd ~/someproject && run-release build //...`. Outside a cargo
+  # workspace, resolving from `$PWD` would fail. Inside one, it would silently
+  # give *that* project's `target/`, and the caller would look for heph there.
   #
-  # `locate-project` rather than a bare `$DEVENV_ROOT/target` so the answer
-  # still comes from cargo; it resolves no dependencies, so this is cheap.
+  # It uses `locate-project` rather than a bare `$DEVENV_ROOT/target`, so that
+  # the answer comes from cargo. That resolves no dependencies, so it is cheap.
   #
   # A script that has just run `cargo build` passes `.`: it built the
   # workspace it was run from, and its artifacts are in *that* target dir. The
   # shell's `$DEVENV_ROOT` is wherever it was started, which in another
-  # worktree is the wrong checkout — `e2e` there built the worktree, then
-  # staged and tested the main checkout's stale binaries, green.
+  # worktree is the wrong checkout. `e2e` would then build the worktree, but
+  # test the main checkout's stale binaries, and pass.
   # `tests/root/target_dir_script.rs` holds every building script to this.
   scripts.target-dir.exec = ''
     set -euo pipefail
@@ -1006,19 +981,18 @@ in
   # `scripts.<name> = …` with `scripts = <expression>`.
   imports = [ { scripts = installPluginScripts; } ];
 
-  # The counterpart to every `install-<name>-plugin` above: instead of building a
-  # cdylib from this tree, install the plugin manifests published alongside the
-  # *installed* binary — the release `heph version` reports.
+  # The counterpart to every `install-<name>-plugin` above. Instead of building a
+  # cdylib from this tree, it installs the plugin manifests published with the
+  # *installed* binary, which is the release that `heph version` reports.
   #
-  # It matters which one you want. A plugin built from this tree has what this
-  # tree has, and an installed `heph` does without whatever it does not know yet,
-  # or refuses the plugin if that is a must (docs/PLUGIN_PROTOCOL.md). Building
-  # from source is right while developing a plugin; this is right for running an
-  # installed `heph` (the `example/` workspace, say, whose `.hephconfig2` names
-  # the go, devenv and oci plugins by path).
+  # Build from source while you develop a plugin. Use this to run an installed
+  # `heph`, for example in the `example/` workspace, whose `.hephconfig2` names
+  # the go, devenv and oci plugins by path. A plugin built from this tree can use
+  # features that the installed `heph` does not know. `heph` then runs it without
+  # them, or refuses the plugin if it requires them (docs/PLUGIN_PROTOCOL.md).
   #
-  # Which plugins it installs is whatever the release published, not a list kept
-  # here — a new plugin needs no change. A released manifest names its cdylibs
+  # It installs every plugin that the release published. There is no list here,
+  # so a new plugin needs no change. A released manifest names its cdylibs
   # by urls relative to itself, so the one this host selects (the `.zst`) is
   # downloaded beside the installed manifest, verified against its checksum;
   # heph copies it into its plugin store on first load.
@@ -1034,8 +1008,9 @@ in
   scripts.install-dev-build.exec = ''
     cargo build
     mkdir -p $(dirname "${binLocation}")
-    # Atomic replace (new inode) — overwriting the binary in place leaves macOS
-    # holding the previous code-signature for that path and SIGKILLs the next run.
+    # Replace the file atomically, with a new inode. If the binary is overwritten
+    # in place, macOS keeps the previous code signature for that path and
+    # SIGKILLs the next run.
     cp "$(target-dir .)"/debug/heph "${binLocation}.new"
     mv -f "${binLocation}.new" "${binLocation}"
     install-go-plugin
@@ -1048,7 +1023,7 @@ in
       # The nix toolchain hard-links libiconv against its /nix/store path, which
       # dyld aborts on once that store path is GC'd ("Killed"). Rewrite to the
       # OS /usr/lib copy and re-sign ad-hoc so the installed binary keeps
-      # launching — same treatment the shipped CI artifact gets.
+      # launching. The shipped CI artifact gets the same treatment.
       bash "$DEVENV_ROOT/scripts/macos-portable.sh" "$bin"
     fi
     mkdir -p $(dirname "${binLocation}")
@@ -1063,32 +1038,25 @@ in
 
   # https://devenv.sh/basics/
   #
-  # No `CARGO_TARGET_DIR` export. Every worktree used to be pointed at one
-  # shared target dir so dependencies were compiled once rather than per
-  # worktree — a job kache now does properly: it keys on content rather than on
-  # a directory, shares across worktrees *and* machines through R2, and on a
+  # Do not export `CARGO_TARGET_DIR` here. One target dir for every worktree is a
+  # race between concurrent builds: `scripts.e2e` could pick up another branch's
+  # binary with every assertion still passing. It is not needed either, because
+  # kache already compiles dependencies once for all worktrees. kache keys on
+  # content, shares across worktrees *and* machines through R2, and on a
   # copy-on-write filesystem (APFS, btrfs, XFS-with-reflink) a restored
-  # `target/` costs almost no additional disk. Cargo's own per-workspace
-  # default is what runs now.
+  # `target/` costs almost no additional disk. Scripts locate the target dir with
+  # `target-dir`, which asks cargo.
   #
-  # The override was not free. One directory written by concurrent builds from
-  # different worktrees is a race: `scripts.e2e` still fingerprints `release/`
-  # around its copy because a build from elsewhere landing in that window would
-  # otherwise hand it another branch's binary with every assertion still
-  # passing. It also left `target-verify/` behind as a workaround for the same
-  # poisoning. Scripts locate the target dir with `target-dir` instead, which
-  # asks cargo rather than assuming.
-  # `ld64.heph` (above) execs `$HEPH_DARWIN_LD`. Resolving ld-prime costs
-  # an `xcrun` and an `ld -v`, about 40ms — a tenth of a debug link — so it is
-  # done once per shell, not once per link.
+  # `ld64.heph` (above) execs `$HEPH_DARWIN_LD`. Resolving ld-prime costs an
+  # `xcrun` and an `ld -v`, about 40ms, which is a tenth of a debug link. So it
+  # is done once per shell, not once per link.
   #
   # A local mac shell packs debug builds' debug info into a `.dSYM` per binary
   # (`split-debuginfo = "packed"`). Cargo's macOS default, `unpacked`, leaves
   # the binary's object files beside it in `build/<pkg>/<hash>/out/` for its
-  # debug map, and nothing ever deletes them: every incremental session names
-  # its codegen units afresh, so each edit of a crate adds a new set. One
-  # worktree held 4.7 GB of them, a third of it referenced by no binary, and
-  # `core`'s test binary alone had 784 beside it. Packed, rustc runs `dsymutil`
+  # debug map, and nothing ever deletes them. Every incremental session gives its
+  # codegen units new names, so each edit of a crate adds a new set, and one
+  # worktree can hold several GB of them. Packed, rustc runs `dsymutil`
   # after the link and deletes the objects. Backtraces keep file:line; kache
   # stores the `.dSYM` rustc wrote instead of running `dsymutil` again.
   #
@@ -1099,13 +1067,14 @@ in
   # cache keys must not move.
   #
   # Local shells resolve features once for the whole workspace, whatever `-p` a
-  # command selects. Stable cargo unifies a dependency's features only across
-  # the selected packages, so `cargo test -p engine`, `cargo test -p e2e` and
-  # `cargo clippy --workspace` each built their own copy of every shared crate,
-  # and each new `-p` set an agent ran added another: 21 copies of `engine` in
-  # one worktree's `target/` after a day. With this, every test build shares one
-  # copy per crate. What still splits is a plain `cargo build` (no dev-dependency
-  # features), check vs build, and the profile.
+  # command selects. By default, stable cargo unifies a dependency's features
+  # only across the selected packages. `cargo test -p engine`,
+  # `cargo test -p e2e` and `cargo clippy --workspace` would then each build their
+  # own copy of every shared crate, and each new `-p` set would add another: 21
+  # copies of `engine` in one worktree's `target/` after a day. With this, every
+  # test build shares one copy per crate. Separate copies remain for a plain
+  # `cargo build` (no dev-dependency features), for check and build, and for each
+  # profile.
   #
   # `resolver.feature-unification` is nightly-only in cargo 1.100; the channel
   # override unlocks it for cargo alone (rustc and build scripts still see a

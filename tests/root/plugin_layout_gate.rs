@@ -1,9 +1,9 @@
 //! Guards that a plugin does not know how heph lays things out.
 //!
-//! A built plugin goes on working under a later heph, which is free to move its
+//! A built plugin keeps working under a later heph. That heph may move its
 //! stage, its home, the files it writes into a sandbox and the variables its
 //! agent reads. So the code that is compiled into a plugin (`plugin-sdk` and the
-//! plugin crates) names none of them: what it needs of them heph sends.
+//! plugin crates) names none of them. heph sends the plugin what it needs.
 //!
 //! What it scans: the non-test code of those crates' `src/`, identifiers and
 //! string literals. Comments may explain heph's layout.
@@ -12,14 +12,14 @@ use super::execrunner_gate::repo_root;
 use super::plugin_agnostic_gate::{Scanned, non_test_sources};
 use std::path::Path;
 
-/// What an identifier may not be: the constants that name heph's layout, and a
-/// walk that skips heph's directories without being told them.
+/// Forbidden identifiers: the constants that name heph's layout, and a walk
+/// (`git_only`) that skips heph's directories without receiving their names.
 const IDENTS: [&str; 4] = ["HEPH_DIR_PREFIX", "SOCK_ENV", "PATH_SUFFIX_ENV", "git_only"];
 
-/// A walk's ignore set that has heph's own prefix in it.
+/// Constructors of a walk's ignore set that put heph's own prefix in it.
 const IGNORES: [&str; 2] = ["Ignore::new(", "Ignore::default("];
 
-/// The word a literal names heph's layout by, if it does.
+/// The word in a literal that names heph's layout, if there is one.
 fn literal_names(text: &str) -> Option<&'static str> {
     // `.hephconfig` is the user's file, not heph's layout.
     let home = text
@@ -41,14 +41,14 @@ fn literal_names(text: &str) -> Option<&'static str> {
     }
 }
 
-/// What a line of code names heph's layout by.
+/// The words in a line of code that name heph's layout.
 fn code_names(code: &str) -> Vec<&'static str> {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     let is = |name: &str| code.split(|c| !is_word(c)).any(|ident| ident == name);
     let idents = IDENTS.into_iter().filter(|name| is(name));
     let ignores = IGNORES.into_iter().filter(|call| code.contains(call));
-    // The module `hdriver_support::stage`. A field or a variable may have the name: Docker has stages,
-    // and so do heph's diagnostics.
+    // Only the module `hdriver_support::stage` counts. A field or a variable may have the name:
+    // Docker has stages, and so do heph's diagnostics.
     let module = code.match_indices("stage").any(|(at, found)| {
         let (before, rest) = code.split_at(at);
         let after = rest.split_at(found.len()).1;
@@ -58,7 +58,7 @@ fn code_names(code: &str) -> Vec<&'static str> {
     module.into_iter().chain(idents).chain(ignores).collect()
 }
 
-/// What a literal may say all the same: in which file, which part of the literal, and why.
+/// The exceptions for literals: the file, the allowed part of the literal, and the reason.
 const ALLOWED: [(&str, &str, &str); 10] = [
     (
         "crates/plugin-go/src/plugingo/gocache.rs",
@@ -140,7 +140,7 @@ fn crates() -> Vec<String> {
         .collect()
 }
 
-/// The offending lines of a file, and which of [`ALLOWED`] it made use of.
+/// The offending lines of a file, and the entries of [`ALLOWED`] that it uses.
 fn offenders(
     rel: &Path,
     file: &Scanned,
@@ -154,7 +154,7 @@ fn offenders(
         let Some(what) = literal_names(text) else {
             continue;
         };
-        // Without the part that may be there, nothing else of heph's may be.
+        // The rest of the literal, without the allowed part, must not name heph's layout.
         let allowed = ALLOWED.iter().find(|(of, part, _)| {
             rel == Path::new(of) && literal_names(&text.replace(part, "")).is_none()
         });
@@ -195,7 +195,7 @@ fn a_plugin_does_not_know_hephs_layout() {
          plugin depends on may go on this gate's list, with the reason.",
         found.join("\n  ")
     );
-    // An entry that nothing uses would let the next one in unseen.
+    // An unused entry would hide a later offender that matches it.
     for (of, name, _) in ALLOWED {
         assert!(
             used.contains(&(of, name)),

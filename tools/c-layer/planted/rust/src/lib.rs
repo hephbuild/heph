@@ -22,9 +22,11 @@ mod tests {
     struct Apart<T>(T);
 
     /// `rust-tsan` must stop it, every time. As in `race.c`: one write after the other, with only a
-    /// relaxed flag between them, which orders nothing. The first thread must not wait for the second
-    /// write: TSan remembers only the last events of a thread, each call of a function is one, and it
-    /// says nothing of a race whose first write it has forgotten.
+    /// relaxed flag between them, which orders nothing.
+    ///
+    /// The first thread must not wait for the second write. TSan remembers only the last events of a
+    /// thread, and each function call is an event. It does not report a race whose first write it has
+    /// forgotten.
     #[test]
     fn writes_from_two_threads() {
         static mut SHARED: Apart<u32> = Apart(0);

@@ -1,7 +1,7 @@
 //! What is recorded of each converter, `revs/rNNNN.vectors`: which files there have to be, and the
-//! hash of each, which the digest of its number covers. This tool can't run a converter; that a file
-//! has what its converter gives is for the test that writes it, `plugin-abi`'s
-//! `protocol::converters_tests`.
+//! hash of each, which the digest of its number covers. This tool can't run a converter. The test
+//! that writes a file, `plugin-abi`'s `protocol::converters_tests`, checks that it has what its
+//! converter gives.
 
 use crate::{Problems, Protocol, reshape};
 use anyhow::Context;

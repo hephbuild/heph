@@ -1,13 +1,12 @@
-//! I1, structurally: a command module that opts into the output flags
-//! (`output::JsonArgs`, `output::DocArgs`) never uses `print!`/`println!`.
+//! A command module that opts into the output flags (`output::JsonArgs`,
+//! `output::DocArgs`) never uses `print!`/`println!`.
 //!
 //! Under `--json` stdout carries the document and nothing else. A command
 //! writes its human output with `writeln!(stdout)` behind
-//! `!out.enabled()`, or through the TUI's buffered stdout, both of which
-//! return the write error a `println!` turns into a panic on a closed pipe.
-//! A `println!` slipped into such a module is the one line that can land in
-//! the middle of a document, and no test of the JSON path would notice it
-//! unless that exact branch ran.
+//! `!out.enabled()`, or through the TUI's buffered stdout. Both return the
+//! write error that a `println!` turns into a panic on a closed pipe.
+//! A `println!` in such a module can write into the middle of a document, and a
+//! test of the JSON path notices it only if it runs that exact branch.
 //!
 //! Cheap: a walk of `src/commands` and some string work, no build.
 
@@ -59,7 +58,7 @@ fn no_print_in_opted_in_commands() {
     );
     assert!(
         offenders.is_empty(),
-        "print!/println! in a module that opts into --json (I1); write with \
+        "print!/println! in a module that opts into --json; write with \
          `writeln!(std::io::stdout(), …)` behind `!out.enabled()` instead:\n{}",
         offenders.join("\n")
     );

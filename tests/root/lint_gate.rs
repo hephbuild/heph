@@ -1,40 +1,37 @@
 //! Guards on the lint gate itself.
 //!
-//! `lint` used to run `cargo clippy --all-targets` with no `--workspace`. The
-//! repo root is itself a package, so cargo selected *only* that package: every
-//! member's lib was compiled as a plain dependency with lints switched off, and
-//! no member's test targets were built at all. 323 clippy errors accumulated
-//! behind it, and on 2026-07-29 the `Lint` job reported pass on a master commit
-//! whose `engine (lib test)` did not compile.
+//! The repo root is itself a package, so `cargo clippy --all-targets` without
+//! `--workspace` selects *only* that package. Every member's lib is then
+//! compiled as a plain dependency with lints switched off, and no member's test
+//! targets are built at all. The `Lint` job passes even when a member's tests
+//! do not compile.
 //!
-//! Every test below asserts a *selection* invariant — which code the gate is
-//! pointed at, and whether what it finds can actually turn a check red —
-//! because that is the class of failure that is silent. A lint the gate can see
-//! fails loudly; a crate the gate cannot see fails never. Five axes, each of
-//! which has already gone wrong or been left open:
+//! Every test below checks a *selection*: which code the gate is pointed at,
+//! and whether what it finds can turn a check red. These failures are silent: a
+//! lint in code that the gate sees turns it red, but a crate that the gate does
+//! not see never does. The selection has five parts:
 //!
-//!   - which packages — `--workspace`;
-//!   - which targets — `--all-targets`;
-//!   - which feature set — `--no-default-features`, whose obvious spelling is a
-//!     silent no-op in this workspace;
-//!   - which platform — macOS was linted nowhere;
-//!   - whether a red leg has any consequence at all — a leg can be made to
-//!     conclude `success` without clippy ever running, and the `needs:` wiring
-//!     that makes a red lint stop a release can simply be deleted.
+//!   - which packages: `--workspace`;
+//!   - which targets: `--all-targets`;
+//!   - which feature set: `--no-default-features`, which alone changes nothing
+//!     in this workspace, and reports no error;
+//!   - which platform: macOS-only code is linted only by a leg whose
+//!     target is macOS;
+//!   - whether a red leg has any consequence: a leg can be made to conclude
+//!     `success` without a clippy run, and the `needs:` entries that make a red
+//!     lint stop a release can be deleted.
 //!
-//! What these tests **cannot** cover: lint reports through the rendered
-//! per-leg check names (`Lint linux/amd64`, `Lint linux/arm64`,
-//! `Lint darwin/arm64`). Whether those are
-//! *required* lives in the repo's
-//! branch protection, outside this tree — so nothing here can assert that a red
-//! lint blocks a merge. `lint_gates_release_and_cleanup` guards the only part
-//! the workflow owns.
+//! What these tests **cannot** cover: lint reports through one check name per
+//! leg (`Lint linux/amd64`, `Lint linux/arm64`, `Lint darwin/arm64`). Whether
+//! those are *required* is set in the repo's branch protection, outside this
+//! tree. So nothing here can assert that a red lint blocks a merge.
+//! `lint_gates_release_and_cleanup` guards the only part the workflow owns.
 //!
 //! Cheap on purpose: a few file reads and some string work, no build.
 
 use std::path::{Path, PathBuf};
 
-/// The repo root — this test belongs to the root package, so its manifest dir
+/// The repo root. This test belongs to the root package, so its manifest dir
 /// *is* the root.
 fn repo_root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).to_path_buf()
@@ -43,13 +40,13 @@ fn repo_root() -> PathBuf {
 /// `crates/vendored-starlark-lsp` is `starlark_lsp` 0.14.2's analysis code,
 /// copied and owned (its NOTICE lists every divergence). It keeps upstream's
 /// style under `[lints.clippy] all = "allow"`, so a toolchain bump cannot break
-/// an `expect` list in code nobody restyles.
+/// an `expect` list in code whose style nobody changes.
 const LINTS_EXEMPT: &[&str] = &["crates/vendored-starlark-lsp"];
 
 /// The paths in the root manifest's `workspace.members` array.
 ///
-/// Read from the manifest rather than hardcoded: a copy of the list would stop
-/// covering exactly the crates this test exists to catch — the new ones.
+/// Read from the manifest rather than hardcoded: a copy of the list would not
+/// cover new crates, and those are the ones this test exists to catch.
 pub(super) fn workspace_members(manifest: &str) -> Vec<String> {
     let after = manifest
         .split_once("members = [")
@@ -67,9 +64,9 @@ pub(super) fn workspace_members(manifest: &str) -> Vec<String> {
 
 /// Whether `manifest` has a `[lints]` table containing `workspace = true`.
 ///
-/// Deliberately section-aware: `[lints.clippy]` is a *different* table and must
-/// not satisfy this, since a crate that defines its own lints does not inherit
-/// the workspace set (cargo rejects having both).
+/// `[lints.clippy]` is a *different* table and must not satisfy this: a crate
+/// that defines its own lints does not inherit the workspace set (cargo rejects
+/// having both).
 fn inherits_workspace_lints(manifest: &str) -> bool {
     let mut in_lints = false;
     for line in manifest.lines() {
@@ -87,10 +84,10 @@ fn inherits_workspace_lints(manifest: &str) -> bool {
 
 /// Every member must inherit `[workspace.lints]`.
 ///
-/// This is the other half of the gate's coverage, and it fails the same silent
-/// way: `--workspace --all-targets` will happily lint a member that never
-/// opted in, using stock clippy only — no `unwrap_used`, no `indexing_slicing`,
-/// no `map_err_ignore`, no `undocumented_unsafe_blocks` — and report green.
+/// Without this, the gate has a silent hole: `--workspace --all-targets` lints a
+/// member that does not opt in with clippy's default lints only, and reports
+/// green. That leaves out `unwrap_used`, `indexing_slicing`, `map_err_ignore`
+/// and `undocumented_unsafe_blocks`.
 #[test]
 fn every_workspace_member_inherits_the_workspace_lints() {
     let root = repo_root();
@@ -127,13 +124,11 @@ fn every_workspace_member_inherits_the_workspace_lints() {
 
 /// The body of a `scripts.<name>.exec = ''…'';` block in `devenv.nix`.
 ///
-/// Split per script rather than scanning the whole file: `lint` and `fix` both
-/// contain `cargo clippy` lines, and the invariant below is that they *agree* —
-/// which cannot be checked if the two are read as one pile.
+/// One script at a time, not the whole file: `lint` and `fix` both contain
+/// `cargo clippy` lines, and a test below checks that they *agree*.
 ///
 /// `${clippyExcludes}` is filled in from `clippyExcludeNames` (see
-/// [`clippy_excludes`]), so the flags below are checked as the shell runs them
-/// rather than as an interpolation hole that would select nothing here.
+/// [`clippy_excludes`]), so the flags are checked as the shell runs them.
 ///
 /// `expect`, not `panic!`: `clippy.toml`'s `allow-panic-in-tests` only covers
 /// `#[test]` bodies, and this is a free function.
@@ -168,9 +163,8 @@ fn nix_list<'a>(devenv: &'a str, name: &str) -> Vec<&'a str> {
 /// `clippyExcludes` as Nix renders it: `--exclude <name>` for each name in
 /// `clippyExcludeNames`, joined by spaces.
 ///
-/// Only after checking `clippyExcludes` is still derived that way: a list read
-/// back from the file is only what the scripts select if the scripts' hole is
-/// built from it.
+/// It first checks that `clippyExcludes` is derived that way. Otherwise the list
+/// read from the file would not be what the scripts select.
 #[track_caller]
 fn clippy_excludes(devenv: &str) -> String {
     assert!(
@@ -198,9 +192,8 @@ fn clippy_lines(script: &str) -> Vec<&str> {
 
 /// The `--exclude <name>` arguments on a single invocation.
 ///
-/// Both spellings cargo accepts, `--exclude name` and `--exclude=name`: reading
-/// only the first would turn a legal rewrite of the script into a spurious
-/// failure.
+/// It reads both spellings that cargo accepts, `--exclude name` and
+/// `--exclude=name`, so that a script with either one passes.
 fn excludes(line: &str) -> Vec<&str> {
     let mut out = Vec::new();
     let mut words = line.split_whitespace();
@@ -218,15 +211,15 @@ fn excludes(line: &str) -> Vec<&str> {
 
 /// The `lint` script must point clippy at the whole workspace, every target.
 ///
-/// This restates the implementation on purpose: the literal regression was
-/// someone writing the shorter invocation, and the comment above it in
-/// `devenv.nix` is documentation, not a gate.
+/// This repeats the script on purpose: the mistake to catch is a shorter
+/// invocation, and the comment above it in `devenv.nix` stops nobody.
 #[test]
 fn the_lint_script_selects_the_whole_workspace() {
     let devenv = std::fs::read_to_string(repo_root().join("devenv.nix")).expect("read devenv.nix");
     let lint = devenv_script(&devenv, "lint");
-    // A plugin author's build: in the workspace's, heph's own crates turn on a
-    // feature that takes the SDK's `#[non_exhaustive]` away.
+    // `plugin-example` is built alone, as a plugin author builds it. In a
+    // workspace build, heph's own crates turn on a feature that takes the SDK's
+    // `#[non_exhaustive]` away.
     let (author, lines): (Vec<_>, Vec<_>) = clippy_lines(&lint)
         .into_iter()
         .partition(|line| line.contains("clippy -p plugin-example "));
@@ -265,16 +258,15 @@ fn the_lint_script_selects_the_whole_workspace() {
          {feature_off:?}"
     );
 
-    // The guard that proves the pass above is pointed at the feature-*off* arm
-    // must itself exist, and must select the same packages. Without this, the
-    // guard can be deleted the first time it is inconvenient and the third pass
-    // silently reverts to re-linting the arm pass 1 already covered — with the
-    // script still printing `> clippy --no-default-features`.
+    // `lint` proves with a probe that the pass above has the feature *off*. The
+    // probe must exist and select the same packages. Without it, that pass can
+    // silently lint the same code as the first pass, while the script still
+    // prints `> clippy --no-default-features`.
     let probe = lint
         .lines()
         .map(str::trim)
-        // `!starts_with('#')`: the block is commented, and a comment mentioning
-        // the probe is not the probe.
+        // `!starts_with('#')`: a comment that mentions the probe is not the
+        // probe.
         .find(|line| {
             !line.starts_with('#') && line.contains("cargo tree") && line.contains("-i fuser")
         })
@@ -295,26 +287,24 @@ fn the_lint_script_selects_the_whole_workspace() {
 }
 
 /// The `--no-default-features` pass must exclude every member that switches
-/// `fuse-sandbox` back on, or it silently lints the wrong arm.
+/// `fuse-sandbox` back on, or it silently lints the code with the feature on.
 ///
-/// Cargo unifies features across the whole selected set. `crates/e2e`,
-/// `crates/plugingo-e2e` and `crates/testkit` depend on the root `heph` package
-/// with default features on, so a plain `--workspace --no-default-features`
-/// re-enables `fuse-sandbox` through that edge and the pass becomes a no-op
-/// that still reports green — the same silent-selection failure the rest of
-/// this file exists to catch, one axis over.
+/// Cargo unifies features across the whole selected set. Some members, such as
+/// `crates/e2e` and `crates/testkit`, depend on the root `heph` package with
+/// default features on. So a plain `--workspace --no-default-features` turns
+/// `fuse-sandbox` on again through them. The pass then checks nothing new and
+/// still reports green.
 ///
-/// Derived from the manifests, never copied: a *new* member with a default-
-/// featured `heph` edge is exactly the case a hardcoded list would miss.
+/// The list comes from the manifests: a hardcoded one would miss a *new* member
+/// that depends on `heph` with default features.
 ///
-/// **Scope, stated so it is not over-trusted.** This reads one line per
-/// manifest, so it sees a *direct*, single-line `heph = { … }` edge and nothing
-/// else — not a `[dependencies.heph]` table, not a multi-line inline table, and
-/// not a transitive re-enable (a new member dev-depending on `htestkit`, which
-/// itself pulls `heph` with default features, gets the feature back without
-/// appearing here). The authority is the `cargo tree -i fuser` assertion inside
-/// `lint`, which sees the fully resolved graph; this test is the cheap early
-/// warning that costs no build, not a replacement for it.
+/// **Limits.** This sees only a *direct* `heph = { … }` dependency on a single
+/// line. It does not see a `[dependencies.heph]` table or a multi-line inline
+/// table. It also does not see a transitive one: a new member that dev-depends
+/// on `htestkit`, which pulls `heph` with default features, gets the feature
+/// back. The `cargo tree -i fuser` assertion inside `lint` sees the fully
+/// resolved graph and is the authority. This test is an early warning that
+/// costs no build, not a replacement for it.
 #[test]
 fn the_feature_off_pass_excludes_every_member_that_re_enables_fuse_sandbox() {
     let root = repo_root();
@@ -373,13 +363,13 @@ fn the_feature_off_pass_excludes_every_member_that_re_enables_fuse_sandbox() {
              member's `heph` dependency `default-features = false`."
         );
 
-        // Equality, not just containment. An *extra* exclusion is the more
-        // dangerous direction and a subset check waves it through: `--exclude
-        // engine` or `--exclude driver-bridge` drops the two callers `stub.rs`
-        // has to satisfy, and `--exclude sandboxfuse` drops the only package
-        // the feature changes at all. Each turns the pass into a no-op that
-        // still reports green, and none of them puts `fuser` back in the graph,
-        // so the `cargo tree` guard in `lint` cannot see it either.
+        // Equality, not just containment: an *extra* exclusion is the more
+        // dangerous mistake. `--exclude engine` or `--exclude driver-bridge`
+        // drops a caller that `stub.rs` has to satisfy, and `--exclude
+        // sandboxfuse` drops the only package that the feature changes. The
+        // pass then checks less and still reports green. None of them puts
+        // `fuser` back in the graph, so the `cargo tree` guard in `lint` does
+        // not see it either.
         let extra: Vec<&&str> = excluded
             .iter()
             .filter(|name| !re_enablers.iter().any(|r| r == *name))
@@ -399,9 +389,8 @@ fn the_feature_off_pass_excludes_every_member_that_re_enables_fuse_sandbox() {
 
 /// `fix` must select the same code as `lint`.
 ///
-/// A `fix` that reaches less than `lint` leaves CI reporting lints with no
-/// automated fix — and the person who hits it has to work out which of three
-/// invocations produced the error before they can reproduce it.
+/// If `fix` reaches less than `lint`, CI reports lints with no automated fix.
+/// Whoever gets one must first find out which clippy invocation produced it.
 #[test]
 fn fix_selects_the_same_code_as_lint() {
     let devenv = std::fs::read_to_string(repo_root().join("devenv.nix")).expect("read devenv.nix");
@@ -423,18 +412,17 @@ fn fix_selects_the_same_code_as_lint() {
 
     // Every feature selection `lint` checks must have a `fix` counterpart, or
     // CI reports a lint in code `fix` cannot reach. `--all-features` is the one
-    // exemption: it selects no code that the default pass does not already
-    // select in this workspace (every member feature is unified on by
-    // `--workspace`), so a fourth rewriting pass would buy nothing.
+    // exemption: in this workspace it selects no code that the default pass
+    // does not select, because `--workspace` unifies every member feature on.
     //
-    // Both halves are asserted, not just the feature-off one. Checking only the
-    // `--no-default-features` axis let `fix` lose its *default* pass entirely
-    // and still pass every assertion above — the remaining feature-off line
-    // carries `--fix`, `--workspace` and `--all-targets`, so nothing went red
-    // while `fix` could no longer touch anything the first `lint` pass reports.
+    // Both the default pass and the feature-off pass are asserted. The
+    // feature-off line alone satisfies every assertion above, because it has
+    // `--fix`, `--workspace` and `--all-targets`. So without this check, `fix`
+    // could lose its *default* pass, and nothing would go red.
     //
-    // `plugin-example` by itself is no selection of its own: the workspace has
-    // it, and what only that pass finds is a compile error.
+    // The pass for `plugin-example` alone needs no counterpart: the workspace
+    // passes cover that crate, and what only its own pass finds is a compile
+    // error.
     let lint = devenv_script(&devenv, "lint");
     let mut lint_lines = clippy_lines(&lint);
     lint_lines.retain(|line| !line.contains("clippy -p plugin-example "));
@@ -474,11 +462,10 @@ fn fix_selects_the_same_code_as_lint() {
 
 /// `cargo fmt --check` must cover every member too.
 ///
-/// The fourth selection axis, and the last one still hand-maintained: the fmt
-/// pass takes an explicit `-p` list (`qualityCrateNames` in `devenv.nix`)
-/// rather than `--all`. Add a member and forget the `-p`, and `lint` reports
-/// green on an unformatted crate forever — the same silent hole as a member
-/// that never gets clippy'd, one tool over.
+/// The fmt pass takes an explicit `-p` list (`qualityCrateNames` in
+/// `devenv.nix`), not `--all`, and that list is maintained by hand. Without this
+/// test, `lint` would report green on an unformatted crate that is not on the
+/// list.
 #[test]
 fn the_fmt_pass_covers_every_workspace_member() {
     let root = repo_root();
@@ -486,10 +473,10 @@ fn the_fmt_pass_covers_every_workspace_member() {
     let members = workspace_members(&manifest);
     let devenv = std::fs::read_to_string(root.join("devenv.nix")).expect("read devenv.nix");
 
-    // Scoped to the `qualityCrateNames = [ … ];` list, not searched across the
-    // whole file: another script or a comment may name a crate too, and a
-    // whole-file search would stay green on that when the crate is deleted from
-    // the list, while `cargo fmt --check` quietly stops looking at it.
+    // Only the `qualityCrateNames = [ … ];` list is searched, not the whole
+    // file: another script or a comment may name a crate too. A whole-file
+    // search would then stay green when the crate is deleted from the list, and
+    // `cargo fmt --check` would not look at it.
     assert!(
         devenv.contains(
             "qualityCrates = lib.concatMapStringsSep \" \" (c: \"-p ${c}\") qualityCrateNames;"
@@ -519,9 +506,8 @@ fn the_fmt_pass_covers_every_workspace_member() {
 /// A job id and the text of its body, for every job in the workflow.
 ///
 /// A job id is a two-space-indented `<id>:` alone on its line, below the
-/// top-level `jobs:` key. Anchored on `jobs:` rather than matched everywhere,
-/// because `on:` has `push:` and `pull_request:` at the same indent and they
-/// are not jobs.
+/// top-level `jobs:` key. Only what is below `jobs:` counts, because `on:` has
+/// `push:` and `pull_request:` at the same indent and they are not jobs.
 fn workflow_jobs(workflow: &str) -> Vec<(&str, String)> {
     let (_, body) = workflow
         .split_once("\njobs:\n")
@@ -555,9 +541,9 @@ fn workflow_jobs(workflow: &str) -> Vec<(&str, String)> {
 
 /// The `needs:` of a job body, tokenised.
 ///
-/// Tokenised rather than substring-matched: `lint` is a prefix of
-/// `lint_matrix`, so a `contains` check reports `lint` present when only
-/// `lint_matrix` is.
+/// Tokenised rather than substring-matched, because one job id can be a prefix
+/// of another, as `go_e2e` is of `go_e2e_count`. A `contains` check on the text
+/// would report the shorter one present when only the longer one is.
 fn job_needs(body: &str) -> Vec<&str> {
     body.lines()
         .map(str::trim)
@@ -586,9 +572,8 @@ fn job_run_steps(body: &str) -> Vec<&str> {
 
 /// Job ids that actually run the `lint` script.
 ///
-/// Derived from the `run:` steps rather than from the job name: a job that
-/// keeps the name and the runner while running something narrower is the
-/// regression, not the thing to trust.
+/// Derived from the `run:` steps rather than from the job name: a job can keep
+/// its name and its runner and still run something narrower.
 fn lint_legs<'a>(jobs: &[(&'a str, String)]) -> Vec<&'a str> {
     jobs.iter()
         .filter(|(_, body)| job_run_steps(body).contains(&"lint"))
@@ -661,12 +646,9 @@ fn job_steps(body: &str) -> Vec<String> {
 
 /// `text` with whole-line YAML comments removed.
 ///
-/// A content assertion must not be satisfiable by prose. `workflow_jobs`
-/// attributes a job's *leading* comment block to the job above it, so a
-/// comment that merely mentions `needs.<dep>.result` would otherwise satisfy
-/// the assertion that the aggregator checks it — reordering the two jobs is
-/// enough to hand the aggregator that block and let it pass with its script
-/// gutted.
+/// The text of a comment must not decide an assertion. `workflow_jobs` gives a
+/// job's *leading* comment block to the job above it, so a comment can even be
+/// about another job than the one it is read with.
 fn without_comments(text: &str) -> String {
     text.lines()
         .filter(|line| !line.trim_start().starts_with('#'))
@@ -695,19 +677,16 @@ fn lint_coordinates(jobs: &[(&str, String)]) -> Vec<String> {
 
 /// The gate must lint every supported platform.
 ///
-/// Platform-gated code is linted only where it compiles: the Mach
-/// `sweep_threads` block in `src/diag.rs`, `crates/proc/src/proc_exec/
-/// imp_macos.rs` and `kqueue_macos.rs` on darwin, the aarch64-linux arms on
-/// linux/arm64. Before the darwin lint leg, macOS-only code was clippy-linted
-/// nowhere.
+/// Platform-gated code is linted only for the target it compiles for. On darwin
+/// that is the Mach `sweep_threads` block in `src/diag.rs`, `imp_macos.rs` and
+/// `kqueue_macos.rs` in `crates/proc`; on linux/arm64, the aarch64-linux code.
 ///
-/// It is also the half that cannot fail loudly on its own: `#[expect]` is
-/// fulfilled-or-error, so the crate-root test exemptions are pinned to whatever
-/// lint set the gate actually runs. Drop a platform's leg and nothing goes red
-/// — that platform's half of every `#[expect]` simply stops being checked.
+/// A missing leg turns nothing red. An `#[expect]` that no lint fulfills is an
+/// error, but only for a platform that is linted. Without a platform's leg, the
+/// crate-root `#[expect]` test exemptions are not checked for that platform.
 ///
-/// A lint leg is any job whose steps run the `lint` script, located by its
-/// matrix coordinates — today the three legs of the `lint` job.
+/// A lint leg is a matrix entry of any job whose steps run the `lint` script.
+/// Its matrix coordinates name its platform.
 #[test]
 fn the_lint_gate_runs_on_every_supported_platform() {
     let workflow = std::fs::read_to_string(repo_root().join(".github/workflows/heph.yml"))
@@ -732,9 +711,9 @@ fn the_lint_gate_runs_on_every_supported_platform() {
 /// Each lint leg must tell `lint` which target it is for.
 ///
 /// `Lint darwin/arm64` runs on Linux. Without `HEPH_LINT_TARGET` it would lint
-/// the runner's own platform, a second time, and go green with macOS-only code
-/// clippy-linted nowhere. The coordinates checked above are only names, so the
-/// triple behind each is checked here.
+/// the runner's own platform a second time and go green, and no leg would lint
+/// macOS-only code. The coordinates checked above are only names, so the triple
+/// behind each is checked here.
 #[test]
 fn every_lint_leg_lints_the_target_it_is_named_for() {
     let workflow = std::fs::read_to_string(repo_root().join(".github/workflows/heph.yml"))
@@ -791,13 +770,10 @@ fn every_lint_leg_lints_the_target_it_is_named_for() {
 
 /// A lint leg must not be able to conclude `success` without linting.
 ///
-/// The aggregator can only be as good as the legs' own conclusions, and there
-/// are two one-line ways to make a leg green while clippy never ran:
-/// `continue-on-error: true`, which converts a failure into a success, and an
-/// `if:` on the Lint step, which can skip it entirely. Either makes
-/// `needs.lint_matrix.result` `success` and the required `Lint` check green
-/// over a platform that was not linted — the last remaining route to a silent
-/// pass here, and invisible to every other test in this file.
+/// Two one-line changes can make a leg green without a clean clippy run.
+/// `continue-on-error: true` turns a failure into a success, and an `if:` on the
+/// Lint step can skip it. Either one makes the leg's own check green and lets
+/// `release` proceed over that platform. No other test in this file sees it.
 #[test]
 fn a_lint_leg_cannot_report_success_without_running_the_lint() {
     let workflow = std::fs::read_to_string(repo_root().join(".github/workflows/heph.yml"))
@@ -840,17 +816,15 @@ fn a_lint_leg_cannot_report_success_without_running_the_lint() {
 
 /// Every lint leg must be a fail-slow matrix, and no platform linted twice.
 ///
-/// The legs *are* the status contexts — there is no aggregator and no context
-/// named plain `Lint` — so the matrices' shape is the gate's shape. Two
-/// things are asserted because each fails silently:
+/// Each leg is its own status check: no job aggregates them, and no check is
+/// named plain `Lint`. Two things are asserted, because each fails silently:
 ///
-///   - `fail-fast: false` on every lint job, or the first red leg *cancels*
-///     the others and the platform you did not see reports `cancelled` rather
-///     than a result. On the pass that matters — a lint that fires on one
-///     platform only — fail-fast hides exactly the half you need;
-///   - one leg per platform across all lint jobs, so a duplicated coordinate
-///     cannot masquerade as coverage of another platform (and linux/amd64 is
-///     not linted twice, once in `lint` and again in a Test leg).
+///   - `fail-fast: false` on every lint job. Otherwise the first red leg
+///     *cancels* the others, and those platforms report `cancelled` rather than
+///     a result;
+///   - one leg per platform across all lint jobs, so that a duplicated
+///     coordinate does not look like coverage of another platform. It also
+///     keeps linux/amd64 from being linted twice, in `lint` and in a Test leg.
 #[test]
 fn every_lint_leg_is_a_fail_slow_matrix_with_unique_platforms() {
     let workflow = std::fs::read_to_string(repo_root().join(".github/workflows/heph.yml"))
@@ -894,17 +868,12 @@ fn every_lint_leg_is_a_fail_slow_matrix_with_unique_platforms() {
 
 /// The lint job must gate `release` and `cleanup`.
 ///
-/// This is the *only* automatic consequence of a red lint that lives in the
-/// repo. The status contexts are named per leg (`Lint linux/amd64`,
-/// `Lint darwin/arm64`) and branch protection is configured outside the tree,
-/// so nothing here can assert that a red lint blocks a merge — these two
-/// `needs:` entries are the whole of what the workflow itself enforces. Drop
-/// them and a red lint blocks nothing at all.
+/// This is the *only* consequence of a red lint that the workflow itself
+/// enforces. Branch protection is configured outside the tree, so nothing here
+/// can assert that a red lint blocks a merge.
 ///
-/// `needs:` on a matrix job waits for every leg and is satisfied only if all of
-/// them succeeded — verified against a real run rather than assumed:
-/// `bin_e2e` (`needs: [gen, build, …]`) started 4s after the *last* `build` leg
-/// finished, not the first.
+/// `needs:` on a matrix job waits for every leg, and is satisfied only if all of
+/// them succeeded.
 #[test]
 fn lint_gates_release_and_cleanup() {
     let workflow = std::fs::read_to_string(repo_root().join(".github/workflows/heph.yml"))

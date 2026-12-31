@@ -1,5 +1,6 @@
 //! What a converter does is in its number's digest, and nothing about it can be forgotten. The toy
-//! protocol has one converter, number 5's; [`with_the_next_number`] gives a copy of the real one another.
+//! protocol has one converter, number 5's. [`with_the_next_number`] adds another converter to a copy
+//! of the real protocol.
 
 mod common;
 

@@ -79,18 +79,18 @@ members = [
 ]
 
 [workspace.dependencies]
-# Pinned exactly: the plugin protocol's generated code reaches into
-# `::buffa::__private`, which carries no semver promise, so the runtime must be
-# the very release of `buffa-codegen`, which writes it (`tools/protogen`).
-# Bump both together.
+# Pinned exactly: the generated code of the plugin protocol uses
+# `::buffa::__private`, which has no semver promise. So this must be the same
+# release as `buffa-codegen`, which writes that code (`tools/protogen`). Bump
+# both together.
 buffa = "=0.9.2"
 
 # Line tables for workspace crates, none for dependencies. Backtraces and panic
-# locations keep file:line; what goes is variable and type info, which only a
-# debugger reads. Full DWARF made every test binary — ~130 of them, each linking
-# all of heph — several times larger: it dominated link time in CI, the kache
-# blobs each job uploads and restores, and the disk the Linux test job ran out
-# of. `[profile.test]` inherits all of this.
+# locations keep file:line. Variable and type info is left out: only a debugger
+# reads it. Full DWARF makes each test binary several times larger, and many of
+# them link all of heph. That costs link time in CI, larger kache blobs for each
+# job to upload and restore, and enough disk to fill the Linux test runner.
+# `[profile.test]` inherits all of this.
 #
 # For a debugger: `CARGO_PROFILE_DEV_DEBUG=full cargo build` restores full
 # debuginfo for the *workspace* crates only. Dependencies need
@@ -102,7 +102,8 @@ debug = "line-tables-only"
 [profile.dev.package."*"]
 debug = false
 
-# C, and slow without: a test that packs a plugin compresses its library for a minute.
+# C code, and slow without optimization: a test that packs a plugin would compress
+# its library for a minute.
 [profile.dev.package.zstd-sys]
 debug = false
 opt-level = 3
@@ -113,30 +114,32 @@ debug = true
 strip = "none"
 
 [profile.release]
-# Thin LTO keeps cross-crate inlining but links in parallel (fat `lto = true`
-# is a single-threaded whole-program pass that dominated wall time and erased
-# the benefit of the crate split). codegen-units > 1 restores parallel codegen.
-# Runtime perf stays within noise of fat LTO.
+# Thin LTO keeps inlining across crates and links in parallel. Fat LTO
+# (`lto = true`) is one single-threaded pass over the whole program: it takes most
+# of the build time and cancels the benefit of the crate split. More than one
+# codegen unit keeps codegen parallel. The runtime speed is within noise of fat
+# LTO.
 codegen-units = 16
 lto = "thin"
 opt-level = 3 # Prioritizes speed.
-# Emit line-table DWARF and keep it (no strip) so in-process backtraces
-# (`--diag-backtrace`, panic backtraces) resolve to function names + file:line.
-# `.symtab` alone is not enough — std's symbolizer reads DWARF. This is the
-# "debug" release flavour's shape; CI derives the "std" flavour from the same
-# build by running `strip` on a copy afterwards (see `.github/workflows/heph.yml`)
-# rather than recompiling under a stripped profile — a second full compile
-# under `codegen-units = 16` + thin-LTO costs roughly as much wall time as this
-# one, for no runtime-behavior difference.
+# Emit line-table DWARF and do not strip it, so in-process backtraces
+# (`--diag-backtrace`, panic backtraces) resolve to function names and file:line.
+# `.symtab` alone is not enough, because std's symbolizer reads DWARF.
+#
+# This is the "debug" flavour of a release. CI makes the "std" flavour with
+# `strip` on a copy of the same build (`.github/workflows/heph.yml`). A second
+# compile under a stripped profile would take about as long as this one, for the
+# same runtime behavior.
 debug = "line-tables-only"
 strip = "none"
 
 [workspace.lints.rust]
-# Set in `.cargo/config.toml`, and lost when `RUSTFLAGS` replaces that.
+# `.cargo/config.toml` sets this cfg. The cfg is lost when `RUSTFLAGS` replaces
+# the flags of that file.
 unexpected_cfgs = { level = "warn", check-cfg = ['cfg(tokio_unstable)'] }
 
 [workspace.lints.clippy]
-# Don't Panic - prevent panics from unwraps and unsafe slicing or indexing
+# Prevent panics from unwraps and from unchecked slicing or indexing.
 string_slice = "warn"
 indexing_slicing = "warn"
 unwrap_used = "warn"
@@ -148,42 +151,42 @@ get_unwrap = "warn"
 unwrap_in_result = "warn"
 unchecked_time_subtraction = "warn"
 panic_in_result_fn = "warn"
-# Optional - see post for caveats
+# Optional, and off:
 # expect_used = "warn"
 # arithmetic_side_effects = "warn"
 
-# Don't Fail Silently - prevent dropped futures and swallowed errors
+# Prevent dropped futures and swallowed errors.
 let_underscore_future = "warn"
 let_underscore_must_use = "warn"
 unused_result_ok = "warn"
 map_err_ignore = "warn"
 assertions_on_result_states = "warn"
 
-# Don't Do Bad Async Stuff - prevent deadlocks and concurrency bugs
+# Prevent deadlocks and other concurrency bugs in async code.
 await_holding_lock = "warn"
 await_holding_refcell_ref = "warn"
 if_let_mutex = "warn"  # only relevant on editions before 2024
 large_futures = "warn"
 
-# Don't Do Unsafe Things with Memory
+# Prevent leaks and unexplained unsafe code.
 mem_forget = "warn"
 undocumented_unsafe_blocks = "warn"
 multiple_unsafe_ops_per_block = "warn"
 unnecessary_safety_doc = "warn"
 unnecessary_safety_comment = "warn"
 
-# Don't Do Potentially Incorrect Things with Numbers
+# Prevent wrong results from casts and float comparisons.
 float_cmp = "warn"
 float_cmp_const = "warn"
 lossy_float_literal = "warn"
 cast_sign_loss = "warn"
 invalid_upcast_comparisons = "warn"
-# Optional - these effectively force you to document numeric invariants
+# Optional, and off: each cast would need its numeric limits documented.
 # cast_possible_wrap = "warn"
 # cast_precision_loss = "warn"
 # cast_possible_truncation = "warn"
 
-# Don't Do Bad Things That are Easy to Avoid
+# Mistakes that are easy to avoid.
 rc_mutex = "warn"
 debug_assert_with_mut_call = "warn"
 iter_not_returning_iterator = "warn"
@@ -191,8 +194,8 @@ expl_impl_clone_on_copy = "warn"
 infallible_try_from = "warn"
 dbg_macro = "warn"
 
-# Don't `allow` Your Way Around These Lints - every suppression must be
-# a deliberate #[expect(..., reason = "…")] rather than a silent #[allow]
+# Each suppression must be an `#[expect(..., reason = "…")]`, not a silent
+# `#[allow]`.
 allow_attributes = "warn"
 allow_attributes_without_reason = "warn"
 
@@ -233,17 +236,17 @@ hengine = { package = "engine", path = "crates/engine" }
 # Records the host's log filter for the plugins it loads (`log::init`).
 hplugin-runtime = { package = "plugin-runtime", path = "crates/plugin-runtime" }
 hxstarlark-fmt = { package = "xstarlark-fmt", path = "crates/xstarlark-fmt" }
-# `--json`/`--fields`/`--jq`. Named `output`, unaliased: `#[derive(Record)]`
+# `--json`, `--fields` and `--jq`. It has no alias, because `#[derive(Record)]`
 # emits `::output::…` paths.
 output = { path = "crates/output" }
 anyhow = "1.0.104"
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "io-util", "io-std", "process", "macros", "sync", "signal", "fs", "time", "tracing", "net"] }
-# `frame-pointer` swaps pprof's stack walk from `_Unwind_Backtrace` (not
-# async-signal-safe — it faulted the process it was profiling) to a frame-pointer
-# chain walk that probes every address before dereferencing it. It needs the
-# frame pointers `-Cforce-frame-pointers=yes` in `.cargo/config.toml` emits; see
-# `src/pprof_dump.rs`. Default features off: the default `cpp` only builds a C++
-# demangler, and heph has no C++ frames of its own (Rust symbols still demangle).
+# With `frame-pointer`, pprof walks the chain of frame pointers and probes each
+# address before it reads it. Without it, pprof calls `_Unwind_Backtrace`, which is
+# not async-signal-safe and can crash the profiled process. The walk needs the
+# frame pointers from `-Cforce-frame-pointers=yes` in `.cargo/config.toml`; see
+# `src/pprof_dump.rs`. The default feature `cpp` is off: it only builds a C++
+# demangler, and heph has no C++ frames of its own. Rust symbols still demangle.
 pprof = { version = "0.15", default-features = false, features = ["prost-codec", "frame-pointer"] }
 futures = "0.3.34"
 async-trait = "0.1.92"
@@ -260,31 +263,31 @@ which = "8.0.6"
 ratatui = { version = "0.30", default-features = false, features = ["crossterm", "macros", "scrolling-regions"] }
 crossterm = { version = "0.29", features = ["event-stream"] }
 libc = "0.2"
-# A synchronous action beside tokio's own signal handlers (which go through
-# it too): an entrypoint's relayed Ctrl-C recorded as a cancel, `bootstrap.rs`.
+# Runs a synchronous action beside tokio's signal handlers, which use this crate
+# too. `bootstrap.rs` records the Ctrl-C that an entrypoint relays as a cancel.
 signal-hook-registry = "1.4"
 mimalloc = { version = "0.1", default-features = false }
 object_store = { version = "0.14.2", features = ["http", "tokio"] }
 url = "2.5.8"
 
 [features]
-# FUSE sandbox is on by default. The FUSE machinery (and its `fuser`/libfuse
-# link) lives in `heph-sandboxfuse`; this just forwards the feature. Linux links
-# nothing (pure-Rust); macOS links macFUSE. `support_check` probes at runtime
-# and falls back to the copy path when FUSE is unavailable, so a default build
-# is safe on hosts without it. The `-weak-lfuse` link arg is emitted by this
-# crate's build.rs (the final binary link).
+# The FUSE sandbox is on by default. The FUSE code, and its link to `fuser` and
+# libfuse, is in `crates/sandboxfuse`; this only forwards the feature. Linux is
+# pure Rust and links nothing; macOS links macFUSE. `support_check` probes at
+# runtime, and heph uses the copy path when FUSE is not available, so a default
+# build is safe on a host without it. The build.rs of this crate emits the
+# `-weak-lfuse` link argument, because this crate links the final binary.
 default = ["fuse-sandbox"]
 fuse-sandbox = ["hsandboxfuse/fuse-sandbox"]
 
-# macOS-only: enumerating the task's threads for `SIGQUIT` dumps goes through
-# Mach (`task_threads`), and libc has deprecated its re-exports in favour of this
-# crate. Linux uses `tgkill` from libc and needs nothing extra.
+# macOS only: a `SIGQUIT` dump lists the threads of the task through Mach
+# (`task_threads`). libc deprecates its own re-exports of Mach in favour of this
+# crate. Linux uses `tgkill` from libc and needs no other crate.
 [target.'cfg(target_os = "macos")'.dependencies]
 mach2 = "0.7"
 
 [dev-dependencies]
-# What plugin authors see, read off the sources (`tests/root/author_types_gate.rs`).
+# `tests/root/author_types_gate.rs` reads from the sources what plugin authors see.
 syn = { version = "3", features = ["full"] }
 # A made-up connection for the rows of `heph tool plugin list`.
 hplugin-abi = { package = "plugin-abi", path = "crates/plugin-abi" }
@@ -295,10 +298,10 @@ sha2 = "0.10"
 proc-macro2 = "1"
 # `engine::fault_provider` for the command tests.
 hengine = { package = "engine", path = "crates/engine", features = ["test-support"] }
-# What the library of `tests/fixture/` is written with.
+# The libraries of `tests/fixture/` use these two.
 hdriver-support = { package = "driver-support", path = "crates/driver-support" }
 plugin-sdk = { path = "crates/plugin-sdk", features = ["unstable-relay"] }
-# `built::example`: finds that library.
+# `built::example` finds those libraries.
 hplugin-runtime = { package = "plugin-runtime", path = "crates/plugin-runtime", features = ["test-support"] }
 
 # The plugin `tests/root/limited_plugin_cli.rs` loads as a real library.
@@ -313,43 +316,49 @@ name = "hanging_host"
 path = "tests/fixture/hanging_host.rs"
 crate-type = ["cdylib"]
 
-# The one that `docs/PLUGINS.md` shows for a host, loaded by
-# `tests/root/tool_plugin_hosts_cli.rs`.
+# The example of a host in `docs/PLUGINS.md`.
+# `tests/root/tool_plugin_hosts_cli.rs` loads it.
 [[example]]
 name = "text_host"
 path = "tests/fixture/text_host.rs"
 crate-type = ["cdylib"]
 
-# Fork with three fixes the TUI depends on:
-# - `cursor::position_to(writer)`: send the `ESC[6n` query to stderr, so a piped
-#   stdout is never corrupted (crates/tui/src/tui/stderr_backend.rs).
-# - an `EventStream` reader no longer loses a wake to input in the same poll batch.
-# - a stale wake left by `EventStream::drop` no longer ends the cursor-position
-#   wait early. It used to, and the unread reply reached the shell after exit as
-#   `^[[35;1R`.
+# A fork with three fixes that the TUI needs:
+# - `cursor::position_to(writer)` sends the `ESC[6n` query to stderr, so it never
+#   corrupts a piped stdout (crates/tui/src/tui/stderr_backend.rs).
+# - An `EventStream` reader keeps a wake that arrives in the same poll batch as
+#   input. Upstream loses it.
+# - A stale wake left by `EventStream::drop` does not end the wait for the cursor
+#   position early. Upstream ends it, and the unread reply reaches the shell after
+#   exit as `^[[35;1R`.
 [patch.crates-io]
 crossterm = { git = "https://github.com/hephbuild/crossterm.git", branch = "fix-eventstream-wake-loss" }
-# starlark 0.14.2 plus two fixes to the static typechecker, where it used `Any`:
-# - it infers the return type of a top-level `def` without a return annotation;
-# - it types an unannotated parameter from a literal default (`n = 1` is an
-#   `int`, `x = 1.5` is `int | float`; `None` and non-literals still give
-#   `Any`).
-# So under the buildfile plugin's `requireTypeAnnotations`, return annotations
-# and those parameters' annotations stay optional, and calls are still checked
-# against the inferred types. Both are lint-only: only the AST typechecker heph
-# uses infers, and the one evaluation runs (`enable_static_typechecking`, or
+# starlark 0.14.2 with four changes.
+#
+# Two make the static typechecker infer a type where upstream uses `Any`:
+# - the return type of a top-level `def` without a return annotation;
+# - the type of an unannotated parameter with a literal default (`n = 1` is an
+#   `int`, `x = 1.5` is `int | float`; `None` and non-literals still give `Any`).
+# So under the buildfile plugin's `requireTypeAnnotations`, these annotations stay
+# optional, and calls are still checked against the inferred types. Both changes
+# affect lint only: they are in the AST typechecker that heph's lint uses. The
+# typechecker that evaluation runs (`enable_static_typechecking`, or
 # `@starlark-rust: typecheck`) still sees `Any`.
-# And a third change, a typed-kwargs type (`starlark::typing::TyTypedKwargs`,
-# Python's `**kwargs: Unpack[TypedDict]`): `**kwargs: T` with T built by
-# `TyTypedKwargs::new` checks each key against its own type and rejects an
-# unknown key, in both typecheckers and at evaluation; outside `**kwargs` it
-# types as a dict (`in`, `|`, index, `.get`). heph builds one per
-# driver as `heph.types.<driver>.Kwargs`. The branch keeps starlark's
-# own dependencies on crates.io, so heph links one starlark_syntax.
-# It also puts the Debug Adapter Protocol types (debugserver-types, built by
-# schemafy) and the rustyline REPL behind `dap` and `repl` features, off by
-# default; heph enables neither, so neither is compiled.
-# To be proposed to meta/starlark-rust; drop this once a release carries it.
+#
+# The third is a type for keyword arguments, `starlark::typing::TyTypedKwargs`, as
+# Python's `**kwargs: Unpack[TypedDict]`. `**kwargs: T`, with T from
+# `TyTypedKwargs::new`, checks each key against its own type and rejects an unknown
+# key, in both typecheckers and at evaluation. Outside `**kwargs` it types as a
+# dict (`in`, `|`, index, `.get`). heph builds one per driver as
+# `heph.types.<driver>.Kwargs`.
+#
+# The fourth puts the Debug Adapter Protocol types (debugserver-types, built by
+# schemafy) behind the feature `dap`, and the rustyline REPL behind `repl`. Both
+# are off by default and heph enables neither, so neither is compiled.
+#
+# The branch keeps starlark's own dependencies on crates.io, so heph links one
+# starlark_syntax. Remove the fork once a release of meta/starlark-rust has these
+# changes, which are still to be proposed there.
 # `crates/plugin-buildfile/src/pluginbuildfile/starlark_patch.rs` fails without it.
 starlark = { git = "https://github.com/hephbuild/starlark-rust.git", branch = "heph/v0.14.2" }
 
