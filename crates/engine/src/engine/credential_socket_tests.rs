@@ -828,11 +828,13 @@ async fn a_run_that_ends_while_the_presenter_answers_sends_no_material() {
 
     live.close();
     host.open.add_permits(1);
-    let closed = tokio::time::timeout(Duration::from_secs(5), first)
+    // Either of the two: one has entered before it is in line at the gate.
+    let answered = futures::future::select(first, second);
+    let (closed, other) = tokio::time::timeout(Duration::from_secs(5), answered)
         .await
         .expect("the one let through is answered")
-        .expect("join")
-        .expect_err("the run ended");
+        .factor_first();
+    let closed = closed.expect("join").expect_err("the run ended");
     let msg = format!("{closed:#}");
     assert!(
         msg.contains("the run it was presented to has ended"),
@@ -841,7 +843,7 @@ async fn a_run_that_ends_while_the_presenter_answers_sends_no_material() {
     assert!(!msg.contains("s3cret"), "{msg}");
 
     drop(socket);
-    let err = tokio::time::timeout(Duration::from_secs(5), second)
+    let err = tokio::time::timeout(Duration::from_secs(5), other)
         .await
         .expect("the helper returns once its socket closes")
         .expect("join")
