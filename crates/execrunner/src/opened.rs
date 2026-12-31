@@ -20,6 +20,7 @@ use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
 use std::os::unix::fs::OpenOptionsExt as _;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 /// A folder whose path differs per machine, user or checkout.
 ///
@@ -274,13 +275,21 @@ const EXTENSIONS: [&str; 6] = [
 /// Delete the files in `dir`, the folder of the sockets, that a heph left which no
 /// longer runs. They can hold values of variables.
 ///
-/// The number of the process is in the name: `<digest>-<pid>-<launch>`.
-pub(crate) fn delete_files_of_the_dead(dir: &Path) {
+/// The number of the process is in the name: `<digest>-<pid>-<random>`. A heph in
+/// another container can share `dir`, and its number means nothing here. So a file
+/// must also be older than `age`.
+pub(crate) fn delete_files_of_the_dead(dir: &Path, age: Duration) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
+    let is_old = |entry: &std::fs::DirEntry| {
+        let modified = entry.metadata().and_then(|meta| meta.modified()).ok();
+        // A time in the future is an error, and does not count as old.
+        let elapsed = modified.and_then(|time| time.elapsed().ok());
+        elapsed.is_some_and(|elapsed| elapsed > age)
+    };
     for entry in entries.flatten() {
-        if pid_in(Path::new(&entry.file_name())).is_some_and(is_dead) {
+        if pid_in(Path::new(&entry.file_name())).is_some_and(is_dead) && is_old(&entry) {
             // Another heph can delete it at the same time.
             _ = std::fs::remove_file(entry.path());
         }
@@ -291,11 +300,11 @@ pub(crate) fn delete_files_of_the_dead(dir: &Path) {
 fn pid_in(name: &Path) -> Option<i32> {
     let extension = name.extension()?.to_str()?;
     let mut parts = name.file_stem()?.to_str()?.split('-');
-    let (digest, pid, launch) = (parts.next()?, parts.next()?, parts.next()?);
+    let (digest, pid, random) = (parts.next()?, parts.next()?, parts.next()?);
+    let is_hex = |part: &str| part.len() == 16 && part.bytes().all(|b| b.is_ascii_hexdigit());
     let is_ours = EXTENSIONS.contains(&extension)
-        && digest.len() == 16
-        && digest.bytes().all(|b| b.is_ascii_hexdigit())
-        && launch.parse::<u64>().is_ok()
+        && is_hex(digest)
+        && is_hex(random)
         && parts.next().is_none();
     pid.parse().ok().filter(|_| is_ours)
 }
@@ -345,19 +354,15 @@ impl Files {
     fn partial_refusal(&self) -> PathBuf {
         self.refusal.with_extension("refusal-partial")
     }
+}
 
-    pub(crate) fn delete(&self) {
+impl Drop for Files {
+    fn drop(&mut self) {
         // Usually the files are not there, so an error is normal.
         _ = std::fs::remove_file(&self.plan);
         _ = std::fs::remove_file(&self.refusal);
         _ = std::fs::remove_file(self.partial_refusal());
         _ = std::fs::remove_file(&self.applied);
-    }
-}
-
-impl Drop for Files {
-    fn drop(&mut self) {
-        self.delete();
     }
 }
 

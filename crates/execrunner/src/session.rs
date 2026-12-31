@@ -54,8 +54,8 @@ use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
+use std::hash::RandomState;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -293,14 +293,15 @@ impl SessionRunner {
             .map_err(|e| anyhow::anyhow!("runner {}: locate the heph binary: {e}", ctx.addr))?;
 
         // Short, for `sun_path`. No two launches share a name. Otherwise the end
-        // of one deletes the files of the other.
-        static LAUNCHES: AtomicU64 = AtomicU64::new(0);
-        let number = LAUNCHES.fetch_add(1, Ordering::Relaxed);
-        let stem = format!("{}-{}-{number}", short_digest(ctx), std::process::id());
+        // of one deletes the files of the other. Two containers can share the
+        // folder and have equal process numbers, so the last part is random.
+        let random = std::hash::BuildHasher::hash_one(&RandomState::new(), 0_u8);
+        let stem = format!("{}-{}-{random:016x}", short_digest(ctx), std::process::id());
         let socket = socket_path(&self.socket_root, &format!("{stem}.sock"))
             .with_context(|| format!("runner {}: place the agent socket", ctx.addr))?;
         if let Some(dir) = socket.parent() {
-            opened::delete_files_of_the_dead(dir);
+            // No launch lasts longer, so none needs an older file.
+            opened::delete_files_of_the_dead(dir, HANDSHAKE_TIMEOUT);
         }
 
         let mut env: BTreeMap<OsString, OsString> = cfg
@@ -349,8 +350,6 @@ impl SessionRunner {
         }
 
         let opened = opened::Files::beside(&socket);
-        // An earlier heph with the same number can have left files behind.
-        opened.delete();
         let plan = self
             .plan(cfg, &cwd, launch_only, handoff.as_ref())
             .with_context(|| format!("runner {}", ctx.addr))?;
@@ -1025,6 +1024,7 @@ mod tests {
     use super::*;
     use crate::machine::settings::MachineConfig;
     use crate::machine::variables::CaVars;
+    use std::ffi::OsStr;
 
     /// A cancelled run drops the launch that it waits for. Without this, the
     /// launched process stays.
@@ -1360,7 +1360,9 @@ mod tests {
 
     const REFUSE: &str = r#"echo no > "${HEPH_RUNNER_SOCK%.sock}.refusal""#;
 
-    /// With one name, the end of the first launch deletes the plan of the second.
+    /// With one name, the end of the first launch deletes the plan of the second. Two
+    /// containers can share `/tmp` and have equal process numbers, so the number is
+    /// not enough.
     #[tokio::test]
     async fn two_launches_of_one_runner_have_different_files() {
         let root = tempfile::tempdir_in("/tmp").expect("tempdir");
@@ -1372,11 +1374,18 @@ mod tests {
             .await;
         }
         assert_eq!(sockets.len(), 2, "{sockets:?}");
+        for socket in &sockets {
+            let stem = socket.file_stem().and_then(OsStr::to_str).expect("a name");
+            let random = stem.rsplit('-').next().expect("a last part");
+            // A counter is short, and starts again in each process.
+            assert_eq!(random.len(), 16, "{stem}");
+        }
     }
 
-    /// The files hold values of the environment.
+    /// The files hold values of the environment. A heph in another container looks
+    /// dead from here, so only the age of a file shows that no launch needs it.
     #[tokio::test]
-    async fn a_launch_deletes_the_files_of_a_dead_heph_and_no_others() {
+    async fn a_launch_deletes_the_old_files_of_a_dead_heph_and_no_others() {
         let root = tempfile::tempdir_in("/tmp").expect("tempdir");
         let mut child = std::process::Command::new("/usr/bin/true")
             .spawn()
@@ -1386,16 +1395,23 @@ mod tests {
         let digest = "0123456789abcdef";
         let any = private_socket_path(root.path(), "any").expect("a folder");
         let folder = any.parent().expect("a folder");
+        let (old, new) = ("00000000000000aa", "00000000000000bb");
         let stay = [
-            format!("{digest}-{mine}-77.plan"),
-            format!("{digest}-{dead}-0.txt"),
-            format!("{digest}-0.plan"),
-            format!("cred-{dead}-0.sock"),
-            format!("notes-{dead}-0.plan"),
+            format!("{digest}-{dead}-{new}.plan"),
+            format!("{digest}-{mine}-{old}.plan"),
+            format!("{digest}-{dead}-{old}.txt"),
+            format!("{digest}-{old}.plan"),
+            format!("cred-{dead}-{old}.sock"),
+            format!("notes-{dead}-{old}.plan"),
         ];
-        let go = ["plan", "env", "cas", "refusal"].map(|ext| format!("{digest}-{dead}-0.{ext}"));
+        let go =
+            ["plan", "env", "cas", "refusal"].map(|ext| format!("{digest}-{dead}-{old}.{ext}"));
+        let long_ago = std::time::SystemTime::now() - HANDSHAKE_TIMEOUT - Duration::from_secs(1);
         for name in stay.iter().chain(&go) {
-            std::fs::write(folder.join(name), "").expect("write");
+            let file = std::fs::File::create(folder.join(name)).expect("create");
+            if name.contains(old) {
+                file.set_modified(long_ago).expect("set the time");
+            }
         }
         launch_checked_in(root.path(), REFUSE, |_| {}).await;
         let left = std::fs::read_dir(folder).expect("list");
