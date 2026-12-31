@@ -1,24 +1,23 @@
 //! Process-level guarantees of the shipped binary: that it launches at all on
 //! this host, and that a run's outcome reaches the shell as an exit status.
 //!
-//! None of this is reachable in-process — a linked test observes an
-//! `anyhow::Result`, never an exit code, and it exercises the *test* build's
-//! link closure rather than the artifact CI publishes.
+//! None of this is reachable in-process. A linked test observes an
+//! `anyhow::Result`, never an exit code, and it exercises the libraries linked
+//! into the *test* build, not the artifact CI publishes.
 
 mod common;
 
 use common::session::{Bg, SHORT, recorded};
 use common::{Dist, Workspace, describe};
 
-/// The published artifact must launch on a stock host. This is the canary for
-/// the whole class of link-time portability breakage that only shows at
-/// `execve` time: the macOS `libiconv` /nix/store hard-link (dyld aborts),
-/// weak-linked libfuse with no macFUSE installed, and a glibc floor raised
-/// above the oldest supported distro. Every one of those passes `cargo test`
-/// and fails here.
+/// The published artifact must launch on a stock host. Some link errors only
+/// show at `execve` time, so they pass `cargo test` and fail here: a macOS
+/// binary linked to a `libiconv` in /nix/store (dyld aborts), a weak-linked
+/// libfuse with no macFUSE installed, and a minimum glibc above that of the
+/// oldest supported distro.
 ///
-/// `version` is the right probe: it is the one command that runs outside a
-/// workspace, so a failure is unambiguously about the binary, not the fixture.
+/// The test runs `version` because it works outside a workspace, so a failure
+/// is about the binary, not the fixture.
 #[test]
 fn shipped_binary_launches_outside_a_workspace() {
     let dist = Dist::locate();
@@ -42,16 +41,16 @@ fn shipped_binary_launches_outside_a_workspace() {
         describe(&out)
     );
 
-    // `dist/heph` is always the "std" release flavour (the `e2e` script only
-    // ever stages the exact `heph_<os>_<arch>` name, never a flavoured one —
-    // see devenv.nix). Its `version_flavour` slot must have been patched
-    // empty by `scripts/patch-slot.sh`, not left as "debug" or the
-    // unpatched marker — a compile-only (in-process) test can't catch this,
-    // since it never runs the patch/strip pipeline the shipped binary went
-    // through. The baked-in version already carries its own build metadata (a
-    // commit hash), so check for the debug flavour marker specifically —
-    // `hcore::version::reported` would join it onto the existing metadata
-    // with a `.`, or add a bare `+` if there wasn't any.
+    // `dist/heph` is always the "std" release flavour: the `e2e` script in
+    // devenv.nix stages only the exact `heph_<os>_<arch>` name, never a
+    // flavoured one. `scripts/patch-slot.sh` must have patched its
+    // `version_flavour` slot to empty, not left it as "debug" or as the
+    // unpatched marker. An in-process test cannot catch this, because it never
+    // runs the patch/strip pipeline of the shipped binary.
+    //
+    // The version carries its own build metadata (a commit hash), so check for
+    // the debug flavour marker itself. `hcore::version::reported` joins it to
+    // existing metadata with a `.`, or adds it with a `+` when there is none.
     let trimmed = stdout.trim();
     assert!(
         !trimmed.ends_with("+debug") && !trimmed.ends_with(".debug"),
@@ -59,13 +58,11 @@ fn shipped_binary_launches_outside_a_workspace() {
         describe(&out)
     );
 
-    // The version slot took as well. Same reason this test exists for the
-    // flavour, and now load-bearing for the version too: it is no longer
-    // compiled in, so a `patch-slot.sh` that was dropped from the pipeline, or
-    // that matched nothing, yields an artifact which builds, launches and
-    // prints a version — just the dev sentinel. An in-process test cannot see
-    // it, because it never runs the patch/strip pipeline at all. A shipped
-    // binary reporting `v0.0.0-dev` silently never self-upgrades.
+    // The version slot must be patched as well. The version is not compiled in,
+    // so when `patch-slot.sh` does not run or matches nothing, the artifact
+    // still builds, launches and prints a version, but it is the dev one. A
+    // shipped binary that reports `v0.0.0-dev` never self-upgrades, and says
+    // nothing about it.
     assert!(
         !trimmed.contains(hcore_dev_version()),
         "shipped binary reports the unstamped dev version — the version slot \
@@ -81,11 +78,9 @@ fn hcore_dev_version() -> &'static str {
     "v0.0.0-dev"
 }
 
-/// A target that exits non-zero must make `heph` exit non-zero. The mapping
-/// from a failed build to `ExitCode` lives in `main`, past the last function an
-/// in-process test can call.
-///
-/// U8, F7, D7: exit 1, whatever the target's own code (3 here).
+/// A target that exits non-zero must make `heph` exit 1, whatever the target's
+/// own code (3 here). The mapping from a failed build to `ExitCode` lives in
+/// `main`, past the last function an in-process test can call.
 #[test]
 fn target_failure_exits_1() {
     let dist = Dist::locate();
@@ -126,7 +121,7 @@ fn succeeding_target_exits_zero() {
 /// A BUILD file that does not parse.
 const BROKEN_BUILD: &str = "target(name = \"t\", driver = \"bash\", run = \"true\")\nbroken(\n";
 
-/// D5: `heph query <addr>` on a target whose BUILD file does not evaluate
+/// `heph query <addr>` on a target whose BUILD file does not evaluate
 /// fails as `run` does: one box for the file, and exit 1, never the
 /// "selection incomplete" gap report. The exit code is `main`'s, past the
 /// last function an in-process test can call; the culprit it records is
@@ -156,10 +151,9 @@ fn query_on_broken_file_one_box_exits_1() {
 }
 
 /// With stderr piped rather than attached to a terminal, the interactive
-/// renderer must stay off. A tool that drives a viewport when its output is
-/// being captured corrupts every CI log and every `heph … | tee` — and the tty
-/// check that prevents it is unobservable from a linked test, which has no
-/// controlling terminal either way and so passes vacuously.
+/// renderer must stay off. Otherwise it corrupts every CI log and every
+/// `heph … | tee`. A linked test cannot check this: it never has a controlling
+/// terminal, so it always passes.
 #[test]
 fn piped_output_stays_plain() {
     let dist = Dist::locate();
@@ -217,8 +211,8 @@ fn stopped_run(args: &[&str], after: &[&str], sig: i32) -> (Option<i32>, String)
     (status.code(), run.stderr())
 }
 
-/// A Ctrl-C (SIGINT) with no terminal is a cancel, and a cancel exits 130
-/// (error-reporting I6, RUN-22), not 1.
+/// A Ctrl-C (SIGINT) with no terminal is a cancel, and a cancel exits 130,
+/// not 1.
 #[test]
 fn cancel_exits_130_non_tui() {
     let (code, stderr) = stopped_run(&["//pkg:slow"], &[], libc::SIGINT);
@@ -226,7 +220,7 @@ fn cancel_exits_130_non_tui() {
 }
 
 /// A target failed, then the user stopped the rest: the stop decides the exit
-/// code (I6), while the failure's box is still printed.
+/// code, while the failure's box is still printed.
 #[test]
 fn failure_then_ctrl_c_exits_130() {
     let (code, stderr) = stopped_run(
@@ -241,7 +235,7 @@ fn failure_then_ctrl_c_exits_130() {
     );
 }
 
-/// RUN-24: under `--fail-fast`, `bad`'s failure stops its sibling `slow`.
+/// Under `--fail-fast`, `bad`'s failure stops its sibling `slow`.
 /// That stop is heph's, not the user's, so the run exits 1, never 130,
 /// whether `slow` was running, queued or not yet started when `bad` failed.
 /// Which one it is depends on scheduling, so the run is repeated.
@@ -261,10 +255,10 @@ fn fail_fast_after_failure_exits_1() {
     }
 }
 
-/// U6 non-TUI: with no terminal, a failure's box is printed as it happens,
-/// while a sibling is still running, and the end of the run does not print
-/// it again: one header, then only the totals. The sibling runs until the
-/// test opens its gate, after the box is seen.
+/// With no terminal, a failure's box is printed as it happens, while a sibling
+/// is still running. The end of the run does not print it again: one header,
+/// then only the totals. The sibling runs until the test opens its gate, after
+/// the box is seen.
 #[test]
 fn non_tui_box_before_slow_sibling_not_repeated() {
     let dist = Dist::locate();
@@ -373,11 +367,11 @@ fn sigterm_cancels_when_sighup_inherited_ignored() {
     assert_eq!(status.code(), Some(130), "{}", run.stderr());
 }
 
-/// `heph log -f` is not a build: TERM is not routed through the shutdown
-/// trigger there, since a cancel would not end a follow, so it keeps dying of
-/// the signal (D7). The follower is stopped only once it has printed the
-/// live run's first line, so it is inside the follow and not still starting.
-/// A change that arms the cancel for it makes this exit instead, and red.
+/// `heph log -f` is not a build. TERM is not routed through the shutdown
+/// trigger there, because a cancel would not end a follow, so it dies of the
+/// signal. The follower is stopped only once it has printed the live run's
+/// first line, so it is inside the follow and not still starting. If a change
+/// arms the cancel for it, it exits instead, and this test fails.
 #[test]
 fn log_follow_dies_of_sigterm() {
     use std::io::Read as _;
@@ -454,8 +448,8 @@ fn near_miss_ws() -> Workspace {
     ws
 }
 
-/// D7, GRAPH-12: `heph query` of an exact address that names no target is
-/// an error, exit 1, with the did-you-mean, not an empty answer that exits 0.
+/// `heph query` of an exact address that names no target is an error: exit 1
+/// with the did-you-mean, not an empty answer that exits 0.
 #[test]
 fn query_missing_exact_addr_exits_1_with_suggestion() {
     let dist = Dist::locate();
@@ -510,9 +504,9 @@ fn inspect_revdeps_missing_exits_1() {
     );
 }
 
-/// An address that a composite `-e` names fails `run` and `query` when it
-/// names no target; it used to be dropped, and the rest ran, exit 0. One
-/// under a `!` excludes nothing and is not an error.
+/// An address in a composite `-e` fails `run` and `query` when it names no
+/// target. Otherwise it is dropped, the rest runs, and the exit code is 0. An
+/// address under a `!` excludes nothing and is not an error.
 #[test]
 fn unmatched_e_term_exits_1() {
     let dist = Dist::locate();
@@ -546,8 +540,8 @@ fn unmatched_e_term_exits_1() {
     assert_eq!(out.status.code(), Some(0), "{}", describe(&out));
 }
 
-/// U15, D7: a plugin that does not load fails the command, exit 1, naming
-/// it; never a workspace with that plugin's targets silently missing.
+/// A plugin that does not load fails the command: exit 1, and the error names
+/// the plugin. The command never goes on without that plugin's targets.
 #[test]
 fn plugin_load_failure_exits_1() {
     let dist = Dist::locate();
@@ -566,7 +560,7 @@ fn plugin_load_failure_exits_1() {
     );
 }
 
-/// Clap's own usage errors keep their 2: the one code D7 does not flatten.
+/// Clap's own usage errors exit 2, not the 1 of a failed command.
 #[test]
 fn clap_usage_error_exits_2() {
     let dist = Dist::locate();
@@ -577,10 +571,10 @@ fn clap_usage_error_exits_2() {
     assert_eq!(out.status.code(), Some(2), "{}", describe(&out));
 }
 
-/// D7: a build flag on `log` or `version` is accepted for one release, with a
-/// warning naming it, and does nothing: the exit code stays the command's 0,
-/// and `-j 4 --resource cpu=8`, an error on `run`, is not checked. Refusing
-/// it would be clap's 2.
+/// A build flag on `log` or `version` is accepted for one release. It does
+/// nothing but print a warning that names it. The exit code stays the command's
+/// 0, not clap's 2, and `-j 4 --resource cpu=8`, an error on `run`, is not
+/// checked.
 #[test]
 fn log_with_build_flag_warns_and_exits_0() {
     let dist = Dist::locate();
@@ -646,7 +640,7 @@ fn log_with_build_flag_warns_and_exits_0() {
     );
 }
 
-/// U8, F7: a BUILD file that does not evaluate fails the run, exit 1.
+/// A BUILD file that does not evaluate fails the run, exit 1.
 #[test]
 fn eval_error_exits_1() {
     let dist = Dist::locate();
@@ -656,7 +650,7 @@ fn eval_error_exits_1() {
     assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
 }
 
-/// U8, F7: `heph run` of a target that does not exist, exit 1.
+/// `heph run` of a target that does not exist exits 1.
 #[test]
 fn not_found_exits_1() {
     let dist = Dist::locate();
@@ -665,7 +659,7 @@ fn not_found_exits_1() {
     assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
 }
 
-/// U8, F7: a `.hephconfig` that does not parse, exit 1 (not clap's 2).
+/// A `.hephconfig` that does not parse exits 1, not clap's 2.
 #[test]
 fn bad_config_exits_1() {
     let dist = Dist::locate();
@@ -680,7 +674,7 @@ fn bad_config_exits_1() {
     );
 }
 
-/// U8, F7: a command that needs a workspace, run outside one, exit 1.
+/// A command that needs a workspace exits 1 when it runs outside one.
 #[test]
 fn no_workspace_exits_1() {
     let dist = Dist::locate();
@@ -699,7 +693,7 @@ fn no_workspace_exits_1() {
     assert_eq!(out.status.code(), Some(1), "{}", describe(&out));
 }
 
-/// U19: a builtin utility is the tool a target's script runs, not heph, so
+/// A builtin utility is the tool a target's script runs, not heph, so
 /// its own exit code reaches the shell, through both entry points: `false`
 /// exits 1, and a program `env` cannot find exits 127. A name that is no
 /// utility is 127 under `__coreutils` (the shell's "not found"), and heph's

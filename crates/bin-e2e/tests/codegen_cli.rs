@@ -1,7 +1,6 @@
 //! `heph tool codegen` at the process boundary: its exit codes (0, 1 for
-//! findings and for a failure, clap's 2 for a usage error; U15) reach the
-//! shell as statuses, and commands that build no engine leave no codegen
-//! index behind (Lifecycle row 22).
+//! findings and for a failure, clap's 2 for a usage error) reach the shell as
+//! statuses, and commands that build no engine leave no codegen index behind.
 //!
 //! Neither has an in-process form: a linked test sees a `CodegenExit` value,
 //! never the status `main` turns it into, nor clap's own usage-error exit.
@@ -30,8 +29,8 @@ fn code(ws: &Workspace, dist: &Dist, args: &[&str]) -> (Option<i32>, String) {
 
 const CHECK: [&str; 4] = ["tool", "codegen", "gitignore", "--check"];
 
-/// Stale is a finding: exit 1 with the report on stdout; once written,
-/// clean is 0.
+/// A stale section is a finding: exit 1 with the report on stdout. Once the
+/// section is written, the check exits 0.
 #[test]
 fn tool_codegen_findings_exit_1() {
     let dist = Dist::locate();
@@ -53,8 +52,8 @@ fn tool_codegen_findings_exit_1() {
     assert_eq!(c, Some(0), "clean: {out}");
 }
 
-/// A failure exits 1 like findings (U15), with nothing on stdout; clap's
-/// usage errors keep 2.
+/// A failure exits 1 like findings, with nothing on stdout. A usage error
+/// exits with clap's own 2.
 #[test]
 fn tool_codegen_failure_exit_1() {
     let dist = Dist::locate();

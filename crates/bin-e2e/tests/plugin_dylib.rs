@@ -1,11 +1,14 @@
 //! The cdylib plugin loader, against the cdylibs CI actually publishes.
 //!
-//! In-process tests construct `plugin-go` / `plugin-gh` directly and call
-//! them through Rust generics — the dynamic seam is never crossed. Everything
-//! that can only break at the seam is invisible to them: a symbol missing from
-//! the built `.so`/`.dylib`, an ABI version the host refuses, a plugin whose
-//! own statically-linked tokio/tracing misbehaves once loaded into a foreign
-//! process, and the manifest → checksum → `dlopen` resolution chain.
+//! In-process tests construct `plugin-go` / `plugin-gh` directly and call them
+//! as Rust code, so they never load a library. They cannot see what breaks only
+//! when one is loaded:
+//!
+//! - a symbol missing from the built `.so`/`.dylib`;
+//! - an ABI version the host refuses;
+//! - a plugin whose own statically-linked tokio/tracing misbehaves inside
+//!   another process;
+//! - the path from the manifest to the checksum to `dlopen`.
 
 mod common;
 
@@ -17,8 +20,8 @@ use common::{
 };
 
 /// The k8s plugin has a presenter and a function, and its library has the SDK's code for those two
-/// kinds alone. Serving all eight in it is 6 MB more. Read from the symbols, which a published library
-/// keeps: a stripped one fails on the kinds that it has.
+/// kinds alone. The code for all eight kinds would add 6 MB. The test reads the symbols, which a
+/// published library keeps. On a stripped library it fails, because it finds no kind at all.
 #[test]
 fn a_shipped_library_serves_only_the_kinds_it_has() {
     let bytes = std::fs::read(Dist::locate().plugin("k8s")).expect("read the k8s library");
@@ -41,10 +44,9 @@ fn a_shipped_library_serves_only_the_kinds_it_has() {
     assert_eq!(served, ["function", "presenter"]);
 }
 
-/// A shipped cdylib must load *and answer*. Merely dlopening proves little —
-/// `inspect functions` renders the signatures the loaded plugin's function
-/// metadata carried across the ABI, so a passing assertion means a real
-/// round trip across the ABI seam with real data coming back.
+/// A shipped cdylib must load *and answer*. A `dlopen` alone proves little.
+/// `inspect functions` prints the signatures that the loaded plugin sent across
+/// the ABI, so this test needs a full round trip with real data.
 #[test]
 fn shipped_go_cdylib_loads_and_answers_across_the_abi() {
     let dist = Dist::locate();
@@ -56,9 +58,9 @@ fn shipped_go_cdylib_loads_and_answers_across_the_abi() {
     let sum = sha256_file(&dylib).expect("hash go cdylib");
     write_manifest(&manifest, "go", &dylib, Some(&sum)).expect("write manifest");
 
-    // `gotool: host` keeps the fixture offline: toolchain resolution is lazy, so
-    // nothing is downloaded and no `go` is executed unless a Go target is built
-    // — and none is. This test is about the loader, not about Go.
+    // `gotool: host` keeps the fixture offline. The plugin resolves the
+    // toolchain only when a Go target is built, and this test builds none, so
+    // nothing is downloaded and no `go` runs.
     ws.config(&format!(
         "{BASE_CONFIG}  - path: {}\n    options:\n      gotool: \"host\"\n",
         manifest.display()
@@ -79,19 +81,16 @@ fn shipped_go_cdylib_loads_and_answers_across_the_abi() {
 /// **A driver inside a cdylib runs its target in the environment a runner
 /// describes.**
 ///
-/// This is the seam nothing else covers, and it shipped broken because of that.
-/// A cdylib links its own copy of `execrunner`, whose host registry the engine
-/// populated only in the *binary* — so a plugin driver under a runner failed
-/// with "no runner host is installed in this component" no matter how correct
-/// the engine side was. Every in-process test passed: `plugingo-e2e` links
-/// `plugin-go` directly, and `exec_runner.rs` drives the builtin bash/exec
-/// drivers. Neither crosses a real `dlopen`.
+/// A cdylib links its own copy of `execrunner`, with its own host registry. If
+/// only the *binary*'s registry has a host, a plugin driver under a runner fails
+/// with "no runner host is installed in this component". No in-process test sees
+/// that failure: `plugingo-e2e` links `plugin-go` directly, and `exec_runner.rs`
+/// drives the builtin bash/exec drivers. Neither does a real `dlopen`.
 ///
-/// The proof does not need Go to succeed, or even to exist. `gotool = "host"`
-/// resolves the toolchain by spawning a bare `go` **through the runner**, so a
-/// `wrap` prefix that announces itself on stderr is evidence that a driver
-/// living in the cdylib reached the host's registry across the ABI. Whatever
-/// the Go build then does is beside the point.
+/// Go does not have to succeed, or even to exist. `gotool = "host"` resolves the
+/// toolchain by spawning a bare `go` **through the runner**. When the error names
+/// the `wrap` prefix, a driver in the cdylib reached the host's registry across
+/// the ABI. The result of the Go build does not matter.
 #[test]
 fn a_cdylib_driver_runs_its_target_through_the_hosts_runner() {
     let dist = Dist::locate();
@@ -103,27 +102,26 @@ fn a_cdylib_driver_runs_its_target_through_the_hosts_runner() {
     let sum = sha256_file(&dylib).expect("hash go cdylib");
     write_manifest(&manifest, "go", &dylib, Some(&sum)).expect("write manifest");
 
-    // The go plugin's `runner:` option is the only way a *generated* Go target
-    // ever names a runner, so it is also the only way to reach this seam.
+    // A *generated* Go target names a runner only through the go plugin's
+    // `runner:` option.
     ws.config(&format!(
         "{BASE_CONFIG}  - path: {}\n    options:\n      gotool: \"host\"\n      runner: \"//:runner\"\n",
         manifest.display()
     ))
     .expect("write config");
 
-    // A `wrap` runner written by hand, which is the point of `runner.json` being
-    // a plain artifact: no plugin is needed to produce one, so this test needs
-    // neither devenv nor docker.
+    // A `wrap` runner written by hand. `runner.json` is a plain artifact that
+    // needs no plugin, so this test needs neither devenv nor docker.
     //
-    // The prefix is a program that deliberately does not exist. A `wrap` runner
-    // makes its prefix head the program, so the driver's `go env GOROOT` probe
-    // tries to exec *this* — and `hexecrunner::output` names what a runner
-    // substituted, so the marker lands in the failure. Only reachable if the
-    // rewrite crossed back from the host.
+    // The prefix is a program that does not exist, on purpose. A `wrap` runner
+    // runs the first word of its prefix, so the driver's `go env GOROOT` probe
+    // tries to exec that program. `hexecrunner::output` names what a runner
+    // substituted, so the failure holds the marker. It can hold it only if the
+    // host sent the rewritten command back to the cdylib.
     //
-    // No shell and no quoting on purpose: Starlark strips backslash escapes
-    // inside a triple-quoted string, which silently turns an `exec "$@"` prefix
-    // into malformed JSON.
+    // The prefix has no shell and no quotes. Starlark strips backslash escapes
+    // inside a triple-quoted string, so an `exec "$@"` prefix would silently
+    // become malformed JSON.
     let runner_json = r#"{
   "version": 1,
   "fingerprint": "test:cdylib-seam",
@@ -132,9 +130,10 @@ fn a_cdylib_driver_runs_its_target_through_the_hosts_runner() {
 }
 "#;
     let (goos, goarch) = common::host_os_arch();
-    // Both at the workspace root: `provider_state` applies to its own package and
-    // descendants, and the Go package is `cmd/`, so a state in `pkg/` would not
-    // reach it — the variant lookup walks *ancestors* within the module.
+    // Both are at the workspace root. A `provider_state` applies to its own
+    // package and the packages below it: the variant lookup walks *ancestors*
+    // within the module. The Go package is `cmd/`, so a state in `pkg/` would
+    // not reach it.
     ws.write(
         "BUILD",
         &format!(
@@ -160,15 +159,15 @@ provider_state(
     let out = ws.run(&dist, &["run", "//cmd:build@v=host"]).expect("run");
     let combined = describe(&out);
 
-    // The failure this test exists for. Named separately so a regression reports
-    // the cause rather than "the marker was missing".
+    // The failure this test prevents. It has its own assertion so that a
+    // regression reports the cause, not only a missing marker.
     assert!(
         !combined.contains("no runner host is installed"),
         "the cdylib has no runner host; the plugin SDK installs it when the plugin starts: {combined}"
     );
-    // Only reachable if the rewrite crossed back: the driver in the cdylib built
-    // a spec naming `go`, and what it actually tried to spawn was the host wrap
-    // runner's prefix.
+    // The driver in the cdylib built a spec that names `go`, but it tried to
+    // spawn the prefix of the host's wrap runner. So the rewritten command came
+    // back from the host.
     assert!(
         combined.contains("/heph-runner-reached-the-host"),
         "a driver in the cdylib must spawn through the host's wrap runner: {combined}"
@@ -177,20 +176,18 @@ provider_state(
 
 /// **A cdylib driver can start a cold `session` runner.**
 ///
-/// Plugins load on rayon workers, where there is no current tokio runtime. A
-/// loader that probed `Handle::try_current()` there always got `Err` and handed
-/// the plugin an *inline* runner host, so the host's `prepare` body ran on the
-/// plugin worker that polled it. A `wrap` runner never notices (its `prepare`
-/// touches no timer or IO), but a cold `session` start polls for the agent's
-/// socket with a host `tokio::time::sleep` — off the host runtime that is a
-/// panic, and a panic at the ABI seam is a non-unwinding abort. (The inline
-/// loader passed this on darwin/arm64: the polling thread there happened to
-/// carry the host runtime. The loader now passes the engine's handle so the
-/// outcome no longer depends on which thread polls.)
+/// Plugins load on rayon workers, where there is no current tokio runtime, so
+/// the loader passes the engine's runtime handle and does not look for a current
+/// one. Without that handle, the host's `prepare` body runs on the plugin worker
+/// that polls it. A `wrap` runner still works, because its `prepare` uses no
+/// timer and no IO. A cold `session` start polls for the agent's socket with a
+/// host `tokio::time::sleep`, which panics off the host runtime. The failure
+/// depends on the thread that polls: on darwin/arm64 that thread can carry the
+/// host runtime, and then the test passes.
 ///
-/// Nothing in-process uses the runner first, so the session is genuinely cold
-/// when the cdylib driver reaches it. The launch is a passthrough shell that
-/// drops a marker, so the marker proves the session start ran to the spawn.
+/// Nothing in-process uses the runner first, so the session is cold when the
+/// cdylib driver reaches it. The launch is a shell that creates a marker file
+/// and then runs the agent, so the marker proves that the launch was spawned.
 #[test]
 fn a_cdylib_driver_starts_a_cold_session_runner() {
     let dist = Dist::locate();
@@ -208,10 +205,10 @@ fn a_cdylib_driver_starts_a_cold_session_runner() {
     ))
     .expect("write config");
 
-    // `sh -c SCRIPT ARG0 ARGS…`: the runner appends the agent invocation, so the
-    // heph binary lands in `$0` and its arguments in `$@`. Unquoted on purpose:
-    // Starlark strips backslash escapes in a triple-quoted string, and the
-    // temp paths involved carry no spaces.
+    // `sh -c SCRIPT ARG0 ARGS…`: the runner appends the agent invocation, so
+    // `$0` is the heph binary and `$@` its arguments. They have no quotes,
+    // because Starlark strips backslash escapes in a triple-quoted string. The
+    // temp paths have no spaces.
     let marker = ws.root().join("session-launched");
     let runner_json = format!(
         r#"{{
@@ -246,8 +243,8 @@ provider_state(
     ws.write("cmd/main.go", "package main\n\nfunc main() {}\n")
         .expect("write main.go");
 
-    // Whether Go is on the host is beside the point: the toolchain probe goes
-    // through the runner either way, and that is the cold start under test.
+    // The host needs no Go: the toolchain probe goes through the runner either
+    // way, and that is the cold start under test.
     let out = ws.run(&dist, &["run", "//cmd:build@v=host"]).expect("run");
     let combined = describe(&out);
 
@@ -271,14 +268,17 @@ provider_state(
 
 /// **`gotool` naming a target, through the shipped cdylib.** The toolchain is
 /// a `bash` target whose only output is `bin/go`, a launcher script that
-/// `exec`s the host's Go: the shape of a hostbin or a nix wrapper. The managed
-/// drivers find `go` by name in the tool's staged file list and read the
-/// launcher's GOROOT from its probe target; `std:install`'s prelude asks the
-/// launcher itself. A binary built and run proves `std:install`, `_golist`,
-/// compile and link all took the launcher.
+/// `exec`s the host's Go. A hostbin or a nix wrapper has the same shape. The
+/// managed drivers find `go` by name in the tool's staged file list and read the
+/// launcher's GOROOT from its probe target. The prelude of `std:install` asks the
+/// launcher itself. The test builds a binary and runs it, which proves that
+/// `std:install`, `_golist`, compile and link all took the launcher.
 ///
-/// The in-process suite constructs the plugin directly, so the list the cdylib
-/// reads came through the ABI only here; PR #767's bug lived in this seam.
+/// The staged file list of a read-only input names the directory `bin`, not the
+/// file `bin/go`. A cdylib driver that takes each line for a file finds no `go`.
+/// Only this test sees that, because an in-process driver gets the artifact
+/// itself: https://github.com/hephbuild/heph/pull/767
+///
 /// Needs `go` on the host, which CI's devenv provides.
 #[test]
 fn gotool_target_launcher_builds() {
@@ -312,8 +312,8 @@ fn gotool_target_launcher_builds() {
         ),
     )
     .expect("write BUILD");
-    // No `support_files`, so the toolchain is a launcher (I1). Its bytes name
-    // the host Go, so they key every Go target by it.
+    // A toolchain with no `support_files` is a launcher. Its bytes name the
+    // host Go, so they put it in the key of every Go target.
     ws.write(
         "tools/BUILD",
         &format!(
@@ -366,10 +366,10 @@ fn gotool_target_launcher_builds() {
 
 /// **A dependency cycle through the shipped Go cdylib is reported.** `//p`'s
 /// generated source needs `//b`, which imports `//p`; `//a`, which is built,
-/// imports `//p` too. The plugin used to have `//b` wait, inside the cdylib,
-/// for what it was working out for `//a`: the host saw nobody waiting, and the
-/// run hung. `crates/plugingo-e2e/tests/shared_cell_cycle.rs` has the cases;
-/// what only runs here is the plugin with statics of its own.
+/// imports `//p` too. If `//b` waits inside the cdylib for what the plugin
+/// computes for `//a`, the host does not see the wait, and the run hangs.
+/// `crates/plugingo-e2e/tests/shared_cell_cycle.rs` has the cases. Only this
+/// test runs them in a plugin that has its own statics.
 /// Needs `go` on the host, which CI's devenv provides.
 #[test]
 fn a_dependency_cycle_through_the_go_cdylib_is_reported() {
@@ -475,8 +475,8 @@ fn configure_gh(ws: &Workspace, dist: &Dist, options: &str) {
 }
 
 /// The `options:` lines for the gh plugin: `top` (top-level lines, already
-/// indented, or empty) and, `hook_enabled`, a `hook:` map turning the hook on.
-/// Disabled is no `hook:` at all, the default.
+/// indented, or empty) and, with `hook_enabled`, a `hook:` map that turns the
+/// hook on. Without it there is no `hook:` at all, which is the default.
 fn gh_options(top: &str, hook_enabled: bool) -> String {
     if hook_enabled {
         format!("{top}      hook:\n        enable: true\n")
@@ -485,12 +485,12 @@ fn gh_options(top: &str, hook_enabled: bool) -> String {
     }
 }
 
-/// `heph <args>` in a controlled GitHub Actions environment: every
-/// `GITHUB_*`/`RUNNER_*` variable of the test's own environment is removed (on
-/// a CI runner they would point the hook at the real job's summary and token),
-/// then `GITHUB_ACTIONS=true` with [`step_summary`] as the step summary. Set
-/// on the child only, never on this process. Whether the hook exists is the
-/// config's `hook.enable`, never this environment.
+/// `heph <args>` in a controlled GitHub Actions environment. The child gets no
+/// `GITHUB_*`/`RUNNER_*` variable of the test's own environment: on a CI runner
+/// they would point the hook at the real job's summary and token. It gets
+/// `GITHUB_ACTIONS=true`, and [`step_summary`] as the step summary. This process
+/// keeps its own environment. The config's `hook.enable` alone decides whether
+/// the hook exists, never this environment.
 fn run_gh(ws: &Workspace, dist: &Dist, args: &[&str]) -> Output {
     let mut cmd = ws.cmd(dist, args);
     clear_actions_env(&mut cmd);
@@ -525,19 +525,19 @@ fn spec_driver(ws: &Workspace, dist: &Dist, addr: &str) -> String {
     driver.unwrap_or_default()
 }
 
-/// The second shipped cdylib, exporting a hook, a function and drivers rather
-/// than a provider — different export kinds over the same seam, so a loader
-/// that only handles providers fails here and nowhere else.
+/// The gh cdylib exports a hook, a function and drivers, and no provider. A
+/// loader that handles only providers fails here and nowhere else.
 ///
-/// `heph.gh.release_asset` is called across the seam and its declarations come
+/// `heph.gh.release_asset` is called across the ABI and its declarations come
 /// back: `inspect spec` resolves the declared targets without building, so no
 /// network is needed. The extract it declares is the host's builtin
-/// `archive.extract`, not the cdylib's, and the release binary must have it:
-/// it unpacks an archive built offline by the builtin coreutils' `tar`, with
-/// the gh cdylib loaded. Both with the hook
-/// enabled (`hook: {enable: true}`, when it writes the step summary at the end
-/// of the run) and without (when it writes nothing, though `GITHUB_ACTIONS`
-/// is `true`).
+/// `archive.extract`, not the cdylib's, and the release binary must have it.
+/// With the gh cdylib loaded, it unpacks an archive that the `tar` of the
+/// builtin coreutils made offline.
+///
+/// The test runs with the hook enabled (`hook: {enable: true}`) and without it.
+/// Enabled, the hook writes the step summary at the end of the run. Without it,
+/// nothing is written, though `GITHUB_ACTIONS` is `true`.
 #[test]
 fn shipped_gh_cdylib_loads() {
     let dist = Dist::locate();
@@ -595,10 +595,10 @@ target(
 
     for hook in [false, true] {
         configure_gh(&ws, &dist, &gh_options("", hook));
-        // A query still resolving the workspace graph means the plugin (and,
-        // enabled, its hook) registered and the engine came up with it
-        // attached. Subtree selection needs `-e`: a bare positional argument
-        // is parsed strictly as an address.
+        // If a query resolves the workspace graph, the engine started with the
+        // plugin registered, and with its hook when that is enabled. Subtree
+        // selection needs `-e`: a bare positional argument is parsed strictly as
+        // an address.
         let out = run_gh(&ws, &dist, &["query", "-e", "//pkg/..."]);
         assert!(out.status.success(), "{}", describe(&out));
         assert!(
@@ -631,8 +631,8 @@ target(
             "hook={hook}: {}",
             describe(&out)
         );
-        // `hook.enable` alone decides whether the hook reports, across the
-        // seam: `GITHUB_ACTIONS=true` on its own builds none.
+        // `hook.enable` alone decides whether the hook reports:
+        // `GITHUB_ACTIONS=true` on its own builds no hook.
         assert_eq!(
             step_summary(&ws).is_file(),
             hook,
@@ -642,9 +642,9 @@ target(
     }
 }
 
-/// A misused `release_asset` call fails the command with the function's
-/// message, as an exit code: the error crosses the seam as a value, not as a
-/// panic that would abort the host.
+/// A misused `release_asset` call fails the command with an exit code and the
+/// function's message. The error crosses the ABI as a value, and heph does not end
+/// on a signal.
 #[test]
 fn shipped_gh_cdylib_reports_a_misused_call() {
     let dist = Dist::locate();
@@ -680,18 +680,18 @@ heph.gh.release_asset(
     }
 }
 
-/// G8 across the seam: the gh cdylib's credential declaration, decoded when it
-/// loads, registers the identity-token provider `gh.actions` and the CI
-/// detector `gh.actions` (the plugin declares the local name, the host names
-/// it) in the host. In-process tests hand the host the declaration directly,
-/// so only here does it cross the ABI.
+/// The host decodes the gh cdylib's credential declaration when it loads the
+/// library. The declaration registers the identity-token provider `gh.actions`
+/// and the CI detector `gh.actions`: the plugin declares the local name, and the
+/// host adds the plugin's name. In-process tests hand the declaration to the host
+/// directly, so it crosses the ABI only here.
 ///
-/// `heph auth explain --json` walks a chain naming both, without acquiring:
-/// `heph.auth.oidc("gh.actions")` evaluates to gh's Actions token request
-/// (skipped, since no token endpoint is set), and the `ci:gh.actions`
-/// source below it applies in a job and is skipped outside one, by the
-/// detector's own rule. A provider gh does not declare is refused at
-/// evaluation, naming `gh.actions` among the providers there are.
+/// `heph auth explain --json` walks a chain that names both, and acquires
+/// nothing. `heph.auth.oidc("gh.actions")` evaluates to gh's Actions token
+/// request, which is skipped because no token endpoint is set. The
+/// `ci:gh.actions` source below it applies in a job and is skipped outside one,
+/// by the detector's own rule. A provider that gh does not declare is refused at
+/// evaluation, and the error names `gh.actions` among the providers there are.
 #[test]
 fn shipped_gh_cdylib_registers_its_identity_token_provider_and_ci_detector() {
     let dist = Dist::locate();
@@ -718,8 +718,8 @@ fn shipped_gh_cdylib_registers_its_identity_token_provider_and_ci_detector() {
     .expect("write BUILD");
     configure_gh(&ws, &dist, "");
 
-    // The walk under `GITHUB_ACTIONS=<actions>`, with no Actions token
-    // endpoint whatever the runner running this test sets.
+    // The walk under `GITHUB_ACTIONS=<actions>`. It never has an Actions token
+    // endpoint, even if the runner of this test sets one.
     let explain = |actions: &str| -> Vec<serde_json::Value> {
         let mut cmd = ws.cmd(&dist, &["auth", "explain", "--json", "//auth:t"]);
         for (key, _) in std::env::vars_os() {
@@ -786,9 +786,9 @@ fn shipped_gh_cdylib_registers_its_identity_token_provider_and_ci_detector() {
 }
 
 /// With `credentials`, `release_asset` declares the API lookup, the
-/// `gh.asset_url` driver that reads it, and the asset fetch, all across the
-/// seam. Resolved by `inspect spec`, so neither the token nor the network is
-/// touched.
+/// `gh.asset_url` target that reads it, and the asset fetch, all across the ABI.
+/// `inspect spec` resolves them, so the test uses neither the token nor the
+/// network.
 #[test]
 fn shipped_gh_cdylib_declares_a_private_asset() {
     let dist = Dist::locate();
@@ -830,9 +830,10 @@ heph.gh.release_asset(
 }
 
 /// The shipped gh cdylib registers `gh.app_token` and runs it on its own
-/// runtime: the source reads the key's variable through the host, and its
-/// refusal of one that holds no key comes back across the seam without the
-/// value. No request is made. Unset, the source is skipped by name.
+/// runtime. The source reads the key's variable through the host. When the
+/// variable holds no key, the source refuses it, and the error that comes back
+/// across the ABI does not contain the value. No request is made. When the
+/// variable is unset, the source is skipped by name.
 #[test]
 fn shipped_gh_cdylib_runs_its_app_token_source() {
     let dist = Dist::locate();
@@ -881,16 +882,17 @@ target(name = "t", driver = "bash", run = ["true"], cache = False, credentials =
     }
 }
 
-/// A bad plugin option does not fail the gh plugin's load: its create stands
-/// a hook in for the one the options configure rather than returning an error,
-/// which would fail the load (exit 1, see
-/// [`cdylib_create_error_fails_load_exit_1`]). The plugin loads, the build resolves, and the hook that stands in for the
-/// one that could not be configured logs the option as an unknown key once a
-/// build sends it an event. A
-/// `serverUrl` (the server is `release_asset`'s `server_url` argument, not an
-/// option), with the hook on and off, and a hook option left at the top level.
-/// `release_asset` reads no option, so it still declares its targets; a bad
-/// `server_url` argument fails that call, naming the argument.
+/// A bad plugin option does not fail the gh plugin's load. An error from its
+/// create would fail the load (exit 1, see
+/// [`cdylib_create_error_fails_load_exit_1`]), so the create returns a stand-in
+/// hook. The plugin loads and the build resolves. When a build sends the
+/// stand-in an event, it logs the option as an unknown key.
+///
+/// The bad options are a `serverUrl`, with the hook on and off, and a hook
+/// option at the top level. The server is `release_asset`'s `server_url`
+/// argument, not an option. `release_asset` reads no option, so it still declares
+/// its targets. A bad `server_url` argument fails that call, and the error names
+/// the argument.
 #[test]
 fn shipped_gh_cdylib_survives_a_bad_option() {
     let dist = Dist::locate();
@@ -944,8 +946,8 @@ heph.gh.release_asset(
             describe(&out)
         );
 
-        // The stand-in hook logs on the build's first event, so it is a build
-        // (not a query, which sends hooks none) that names the bad key.
+        // The stand-in hook logs the bad key on the first event of a build. A
+        // query sends hooks no event.
         let out = run_gh(&ws, &dist, &["run", "//pkg:ok"]);
         assert!(
             out.status.code().is_some(),
@@ -980,22 +982,18 @@ heph.gh.release_asset(
     }
 }
 
-/// The spawn-at-the-seam host mirror, across a REAL cdylib: the go provider's
-/// `list` calls back into the engine executor (`states_under`, the module
-/// variant universe) from a plugin-runtime worker. In-process tests
-/// structurally cannot cover this — host and plugin share one tokio image
-/// there, so the callback body always finds a runtime to run on. Here the
-/// callback future is built by the host binary and polled by the plugin's own
-/// workers: exactly the asymmetry that panics ("no reactor running") and then
-/// aborts at the extern seam if the host side does not spawn the body onto the
-/// engine runtime.
+/// The go provider's `list` calls back into the engine from a worker of the
+/// plugin's runtime: `states_under` returns every variant of the module. The host
+/// binary builds the callback's future, and the plugin's own workers poll it. The
+/// host must spawn the callback's body onto the engine runtime. Otherwise the body
+/// panics ("no reactor running"). In-process tests cannot cover this: host and
+/// plugin share one tokio there, so the body always finds a runtime.
 ///
-/// The fixture mirrors plugingo-e2e's `variant_sibling`: the `release` variant
-/// is declared ONLY at `//cmd`, so it is absent from `//lib`'s ancestry and
-/// `//lib:build_lib@v=release` can be listed only if the module universe came
-/// back through the `states_under` callback — the assertion cannot pass
-/// vacuously. `gotool: host` + query-only keeps the fixture offline: listing
-/// runs no toolchain.
+/// The fixture is the one of plugingo-e2e's `variant_sibling`. Only `//cmd`
+/// declares the `release` variant, and `//cmd` is not an ancestor of `//lib`. So
+/// `//lib:build_lib@v=release` is listed only if the variants of the module came
+/// back through the `states_under` callback. `gotool: host` and a query alone
+/// keep the fixture offline, because a listing runs no toolchain.
 #[test]
 fn shipped_go_cdylib_list_calls_back_states_under_across_the_seam() {
     let dist = Dist::locate();
@@ -1028,8 +1026,8 @@ fn shipped_go_cdylib_list_calls_back_states_under_across_the_seam() {
     )
     .expect("write BUILD");
 
-    // `--candidates`: the listing is what crosses the seam, and confirming a
-    // match would run `go list`.
+    // `--candidates` prints the listing alone, which is what crosses the ABI.
+    // Without it, the query confirms each match, which runs `go list`.
     let out = ws
         .run(&dist, &["query", "--candidates", "-e", "//lib/..."])
         .expect("run");
@@ -1043,12 +1041,11 @@ fn shipped_go_cdylib_list_calls_back_states_under_across_the_seam() {
     );
 }
 
-/// `states_at` across a REAL cdylib: a std target is built with the variant its
-/// `vp` package declares, read from that package's BUILD file alone, so a
-/// broken one below it does not fail it. The plugin asks for one package only
-/// when the host's create config announced it can, a bit no in-process test
-/// sends through a real create: without it the plugin asks for the subtree, and
-/// this fails with the broken file's error.
+/// `states_at` across a real cdylib: a std target is built with the variant that
+/// its `vp` package declares. The plugin reads that package's BUILD file alone, so
+/// a broken BUILD file below it does not fail the target. If the call did not
+/// cross as `states_at`, the plugin would ask for the whole subtree, and this test
+/// would fail with the error of the broken file.
 #[test]
 fn shipped_go_cdylib_reads_a_pinned_variant_beside_a_broken_build_file() {
     let dist = Dist::locate();
@@ -1082,8 +1079,8 @@ fn shipped_go_cdylib_reads_a_pinned_variant_beside_a_broken_build_file() {
     let out = spec("//@heph/go/std/errors:build_lib@v=cross,vp=big");
     assert!(out.status.success(), "{}", describe(&out));
 
-    // The variant did come from `big`: a name it does not declare is the error
-    // that says so.
+    // The variant did come from `big`: a variant that `big` does not declare is
+    // refused with an error that says so.
     let out = spec("//@heph/go/std/errors:build_lib@v=nope,vp=big");
     assert!(!out.status.success(), "{}", describe(&out));
     assert!(
@@ -1093,14 +1090,15 @@ fn shipped_go_cdylib_reads_a_pinned_variant_beside_a_broken_build_file() {
     );
 }
 
-/// Listed facts cross the REAL cdylib seam: the go plugin's `list` carries
-/// each entry's driver, and the host decides `driver(...)` from it without a
-/// single `get`. `get` of any go target runs `_golist`, which needs `go`; the
-/// only `go` on `PATH` here is a stub that fails, so a run that resolved even
-/// one spec would fail. `driver("nonexistent")` must therefore come back
-/// empty and green (a listed No is never resolved), and
-/// `--candidates` with `driver(go.compile)` must name the lib's compile —
-/// both decided from the listing alone.
+/// Listed facts cross the ABI of a real cdylib. The go plugin's `list` gives the
+/// driver of each entry, and the host decides `driver(...)` from it without one
+/// `get`. A `get` of any go target runs `_golist`, which needs `go`. The only
+/// `go` on `PATH` here is a stub that fails, so a run that resolves even one spec
+/// fails.
+///
+/// The listing alone decides both queries. `driver("nonexistent")` must succeed
+/// with no match, because an entry that the listing rules out is never resolved.
+/// `--candidates` with `driver(go.compile)` must name the lib's compile.
 #[cfg(unix)]
 #[test]
 fn shipped_go_cdylib_listed_facts_decide_without_get() {
@@ -1176,8 +1174,8 @@ fn shipped_go_cdylib_listed_facts_decide_without_get() {
         describe(&out)
     );
 
-    // A listed Yes is confirmed by default, which would run the stub; the
-    // listing alone is `--candidates`.
+    // By default a query confirms each match of the listing, which would run
+    // the stub. `--candidates` prints the listing alone.
     let out = query_flags(&["--candidates"], "//lib/... && driver(go.compile)", "");
     assert!(out.status.success(), "{}", describe(&out));
     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1189,14 +1187,14 @@ fn shipped_go_cdylib_listed_facts_decide_without_get() {
     );
 }
 
-/// **A shipped plugin whose create fails fails the load, exit 1, with the
-/// reason**. Once, the go plugin logged the error and aborted: the log line was
-/// the only diagnostic, and only if the host had installed its log sink before
-/// calling `create`. Now the error crosses to heph and is the run's error.
+/// **When the create of a shipped plugin fails, the load fails with exit 1 and
+/// the reason.** The error must cross to heph and be the error of the run. A log
+/// line is not enough: it is lost if the host has not installed its log sink
+/// before it calls `create`.
 ///
-/// The shipped go plugin fails construction deterministically given a
-/// malformed `walk_db` option (it decodes as a `PathBuf`; a YAML sequence
-/// can't deserialize into one) — no purpose-built test hook needed.
+/// A malformed `walk_db` option always makes the create of the shipped go plugin
+/// fail: the option decodes as a `PathBuf`, and a YAML sequence is not one. So
+/// the plugin needs no code for this test.
 #[test]
 fn plugin_construction_failure_fails_the_load_exit_1() {
     let dist = Dist::locate();
@@ -1224,15 +1222,14 @@ fn plugin_construction_failure_fails_the_load_exit_1() {
     );
 }
 
-/// A plugin's log line is selected by `HEPH_LOG` under the plugin's own target,
-/// through the real seam: the host's filter handed to the cdylib
-/// (`heph_plugin_set_log_filter`) and the line coming back over the log sink. The
-/// host used to re-emit every plugin event as `heph::plugin`, so neither
-/// directive below reached it.
+/// `HEPH_LOG` selects a plugin's log line by the plugin's own target. The host
+/// gives its filter to the cdylib, and the line comes back over the log sink. The
+/// host must keep the target of the event. If it emits every plugin event as
+/// `heph::plugin`, neither directive below selects the line.
 ///
-/// The line is logged during the cdylib's create (`HEPH_TEST_PLUGIN_FAULT=
-/// create_log`), so the test also pins the load order: the host installs its
-/// log sink and filter before the plugin is created, or the line is
+/// The cdylib logs the line during its create (`HEPH_TEST_PLUGIN_FAULT=
+/// create_log`), so the test also holds the load order. The host installs its
+/// log sink and filter before it creates the plugin. Otherwise the line is
 /// dropped and the first assertion fails.
 #[test]
 fn plugin_log_is_filtered_by_its_own_target() {
@@ -1269,10 +1266,10 @@ fn plugin_log_is_filtered_by_its_own_target() {
     assert!(logged, "RUST_LOG must not configure heph: {out}");
 }
 
-/// The checksum in the manifest is the supply-chain guard on a dylib that is
-/// about to be mapped into the process with full privileges. It must reject,
-/// loudly, before loading. Nothing about this path exists in a linked test —
-/// there is no manifest and no artifact to verify.
+/// The checksum in the manifest protects the user from a changed library, which
+/// would run in the process with full privileges. heph must refuse the library,
+/// with an error, before it loads it. A linked test cannot cover this: it has no
+/// manifest and no artifact to verify.
 #[test]
 fn manifest_checksum_mismatch_is_rejected() {
     let dist = Dist::locate();
@@ -1303,20 +1300,17 @@ fn manifest_checksum_mismatch_is_rejected() {
     );
 }
 
-/// The oci cdylib, exercised through `inspect def` — which makes the host call
-/// the plugin's `parse` across the seam.
+/// `inspect def` makes the host call the oci plugin's `parse` across the ABI.
 ///
-/// `parse` is where `docker_build` asks buildx for its default platform, i.e. where
-/// it shells out. A cdylib's statically-linked tokio is a *different instance*
-/// from the host's, and the future the host polls carries none of it, so a
-/// reactor touch there panics — and a panic across the ABI seam is a
-/// non-unwinding abort that kills `heph` outright, with a backtrace instead of
-/// an error. That is invisible to every in-process test: they run on the host's
-/// runtime, where the reactor is right there.
+/// In `parse`, `docker_build` starts a process to ask buildx for its default
+/// platform. The tokio linked into a cdylib is a *different instance* from the
+/// host's, so `parse` must run on the plugin's own runtime. Off that runtime, the
+/// use of the reactor panics, and a panic that unwinds into the C layer aborts
+/// `heph` with a backtrace and no error. In-process tests cannot see this, because
+/// they run on the host's runtime, which has a reactor.
 ///
-/// So the assertion is not "the target parses" — without docker it cannot, and
-/// that is fine. It is that the process came back at all, with a diagnosable
-/// error rather than a SIGABRT.
+/// Without docker the target cannot parse, and the test accepts that. It asserts
+/// that the process exits with a clear error and not with a SIGABRT.
 #[test]
 fn shipped_oci_cdylib_parses_across_the_abi_without_aborting() {
     let dist = Dist::locate();
@@ -1330,8 +1324,8 @@ fn shipped_oci_cdylib_parses_across_the_abi_without_aborting() {
     ws.config(&format!("{BASE_CONFIG}  - path: {}\n", manifest.display()))
         .expect("write config");
 
-    // `platforms` is left unset on purpose: that is the branch that probes the
-    // builder, and therefore the branch that shells out from `parse`.
+    // `platforms` is unset on purpose: only then does `parse` start a process,
+    // to probe the builder.
     ws.write(
         "pkg/BUILD",
         "target(name = \"df\", driver = \"bash\", run = \"echo 'FROM scratch' > $OUT\", \
@@ -1344,8 +1338,8 @@ fn shipped_oci_cdylib_parses_across_the_abi_without_aborting() {
         .run(&dist, &["inspect", "def", "//pkg:img"])
         .expect("run");
 
-    // A non-unwinding abort leaves no exit code (killed by SIGABRT) and prints
-    // the panic banner. Either is the failure this test exists to catch.
+    // An abort leaves no exit code (killed by SIGABRT) and prints the panic
+    // message. Either one is the failure this test prevents.
     let combined = format!(
         "{}{}",
         String::from_utf8_lossy(&out.stdout),
@@ -1363,8 +1357,8 @@ fn shipped_oci_cdylib_parses_across_the_abi_without_aborting() {
         describe(&out)
     );
 
-    // With a builder present the def resolves; without one the probe fails and
-    // heph says so. Both are a working seam — an abort is not.
+    // With a builder the def resolves. Without one the probe fails and heph says
+    // so. Both prove that the call crossed the ABI.
     assert!(
         out.status.success() || combined.contains("docker"),
         "expected a def or a docker-shaped failure, got: {}",
@@ -1374,16 +1368,13 @@ fn shipped_oci_cdylib_parses_across_the_abi_without_aborting() {
 
 /// The devenv cdylib loads across the ABI and its driver is reachable.
 ///
-/// Every other shipped cdylib has a load test here; without this one the devenv
-/// plugin would be the one artifact heph publishes whose `dlopen` nothing
-/// proves — and a cdylib whose entries do not match the host's shows only at
-/// load.
+/// Every shipped cdylib has a load test here. A cdylib whose entries do not match
+/// the host's fails only at load.
 ///
-/// Deliberately does not run a `devenv.runner` target: that needs `devenv` and
-/// a nix evaluation, which is what `crates/e2e/tests/devenv_runner.rs` covers
-/// behind an opt-in. What is asserted here is what only the shipped artifact
-/// can answer — that the library maps, the create entry's type report matches,
-/// and the driver it exports is registered under the name a BUILD file uses.
+/// The test does not run a `devenv.runner` target, which needs `devenv` and a nix
+/// evaluation. `crates/e2e/tests/e2e/devenv_runner.rs` covers that, behind an
+/// opt-in. This test asserts what only the shipped artifact can show: the library
+/// loads, and its driver is registered under the name that a BUILD file uses.
 #[test]
 fn shipped_devenv_cdylib_loads_and_registers_its_driver() {
     let dist = Dist::locate();
@@ -1403,8 +1394,8 @@ fn shipped_devenv_cdylib_loads_and_registers_its_driver() {
     )
     .expect("write BUILD");
 
-    // `inspect def` parses the target without executing it, so this reaches the
-    // driver across the seam and stops short of running devenv.
+    // `inspect def` parses the target and does not execute it, so this calls the
+    // driver across the ABI and does not run devenv.
     let out = ws
         .run(&dist, &["inspect", "def", "//pkg:runner"])
         .expect("run");
@@ -1432,10 +1423,10 @@ fn shipped_devenv_cdylib_loads_and_registers_its_driver() {
 }
 
 /// The cloud cdylibs (credential presenters, and the `s3://`/`gs://`/`az://`
-/// cache backends) export no driver, so nothing above reaches them. Each
-/// shipped one maps, passes its ABI check and builds its components when a
-/// workspace configures it, and a target still runs beside it. The backends
-/// themselves are driven across the seam by the cache tests.
+/// cache backends) export no driver, so no test above reaches them. When a
+/// workspace configures one, it loads, passes its ABI check and builds its
+/// components, and a target still runs beside it. The cache tests call the
+/// backends themselves across the ABI.
 #[test]
 fn shipped_cloud_cdylibs_load() {
     let dist = Dist::locate();
@@ -1477,7 +1468,7 @@ fn a_shipped_cdylib_is_packed_and_loaded() {
         if (o, a) == (os, arch) {
             std::fs::copy(dist.plugin("k8s"), ws.root().join(to)).expect("copy the library");
         } else {
-            // `pack` opens this platform's alone.
+            // `pack` opens only the library of this platform.
             ws.write(to, "another platform's").expect("a stand-in");
         }
     }
@@ -1522,11 +1513,11 @@ fn load_as(ws: &Workspace, dist: &Dist, plugin: &str, name: &str, options: &str)
 
 const GO_OPTIONS: &str = "      gotool: \"host\"\n";
 
-/// **A cdylib's namespace is its manifest's `name`.** The binary reports
-/// none: the same go cdylib loaded as `go` answers `heph.go.*`, and loaded as
+/// **A cdylib's namespace is its manifest's `name`.** The library reports no
+/// name: the same go cdylib loaded as `go` answers `heph.go.*`, and loaded as
 /// `gopher` answers `heph.gopher.*`. A manifest name that is not a valid
-/// `heph.<name>` segment fails the load, naming the name, the rule and the
-/// manifest.
+/// `heph.<name>` segment fails the load. The error has the name, the rule and
+/// the manifest.
 #[test]
 fn cdylib_namespace_is_its_manifest_name() {
     let dist = Dist::locate();
@@ -1576,9 +1567,9 @@ fn cdylib_namespace_is_its_manifest_name() {
     }
 }
 
-/// The cdylib rows of the spec's name map (the builtin rows are pinned in the
-/// root crate's `bootstrap` tests): each shipped driver answers to its new
-/// `<plugin>.<local>` name, and the name it had before is an unknown driver.
+/// Each driver of a shipped cdylib answers to its `<plugin>.<local>` name, and
+/// its flat name (`go_format`) is an unknown driver. The `bootstrap` tests of the
+/// root crate hold the names of the builtin drivers.
 #[test]
 fn shipped_names_match_the_name_map() {
     let dist = Dist::locate();
@@ -1597,11 +1588,10 @@ fn shipped_names_match_the_name_map() {
                 ("go.lint", "go_lint"),
                 ("go.lint_gate", "go_lint_gate"),
                 ("go.lint_fix", "go_lint_fix"),
-                // Never had a flat name; listed so the shipped cdylib is held
-                // to registering it.
+                // These three never had a flat name. The rows check that the
+                // shipped cdylib registers them.
                 ("go.lint_facts", "go_lint_facts"),
                 ("go.lint_std_facts", "go_lint_std_facts"),
-                // Likewise (`lint-inspect`, A18).
                 ("go.lint_inspect", "go_lint_inspect"),
                 ("go.format", "go_format"),
                 ("go.format_check", "go_format_check"),
@@ -1620,8 +1610,8 @@ fn shipped_names_match_the_name_map() {
                 ("oci.load", "oci_load"),
                 ("oci.builder_platform", "oci_builder_platform"),
                 ("oci.runner", "oci_runner"),
-                // Never had a flat name; listed so the shipped cdylib is held
-                // to registering them.
+                // These two never had a flat name. The rows check that the
+                // shipped cdylib registers them.
                 ("oci.exists", "oci_exists"),
                 ("oci.tag", "oci_tag"),
             ],
@@ -1631,9 +1621,9 @@ fn shipped_names_match_the_name_map() {
     for (plugin, options, names) in rows {
         let ws = Workspace::new().expect("workspace");
         load_as(&ws, &dist, plugin, plugin, options);
-        // One target per name; `inspect def` reaches each driver's `parse`
-        // without running anything. A config error is fine — it came from the
-        // driver — but "driver not found" means the name is not registered.
+        // One target per name. `inspect def` calls each driver's `parse` and runs
+        // nothing. A config error is fine, because it comes from the driver, but
+        // "driver not found" means that the name is not registered.
         let mut build = String::new();
         for (i, (new, old)) in names.iter().enumerate() {
             build.push_str(&format!("target(name = \"new{i}\", driver = \"{new}\")\n"));
@@ -1674,9 +1664,8 @@ fn shipped_names_match_the_name_map() {
 /// Compile `src` with the system C compiler as the library of plugin `name`,
 /// in `ws`.
 ///
-/// The system C compiler, because a checked-in binary per platform, or a whole
-/// fixture crate staged with the release artifacts, would cost more than the
-/// seam it covers.
+/// The alternatives cost more than they are worth: a checked-in binary per
+/// platform, or a whole fixture crate staged with the release artifacts.
 fn compile_plugin(
     ws: &Workspace,
     name: &str,
@@ -1698,11 +1687,12 @@ fn compile_plugin(
     dylib
 }
 
-/// The library of plugin `name` that `source` is, its manifest, and what heph
-/// writes to stderr when it refuses to load that: exit 1.
+/// Compiles `source` as the library of plugin `name`, writes its manifest, and
+/// asserts that heph refuses to load it with exit 1. Returns the library, the
+/// manifest and what heph writes to stderr.
 ///
-/// Its `requires` is declared, not probed: the probe refuses the library as the
-/// load does.
+/// The manifest's `requires` is written by hand and not probed, because the probe
+/// refuses the library as the load does.
 fn refused(
     ws: &Workspace,
     name: &str,
@@ -1724,9 +1714,9 @@ fn refused(
     (dylib, manifest, said)
 }
 
-/// **A library with only an entry that this heph does not know yet: exit 1, and
-/// the message says to upgrade heph.** What the other libraries that do not
-/// load are told is in the engine's `protocol_library` tests.
+/// **A library with only an entry that this heph does not know: exit 1, and the
+/// message says to upgrade heph.** The engine's `protocol_library` tests cover
+/// the messages for the other libraries that do not load.
 #[test]
 fn a_plugin_for_a_newer_heph_is_refused() {
     let ws = Workspace::new().expect("workspace");
@@ -1742,8 +1732,8 @@ fn a_plugin_for_a_newer_heph_is_refused() {
 }
 
 /// **A library with only the entries from before the plugin protocol: exit 1,
-/// from a load and from the probe, and neither calls it.** Each function would
-/// end heph with a signal.
+/// from a load and from the probe, and neither calls it.** Each function of the
+/// library ends the process with a signal, so a call would show.
 #[test]
 fn a_plugin_built_before_the_protocol_is_refused() {
     let ws = Workspace::new().expect("workspace");
@@ -1772,9 +1762,9 @@ fn a_plugin_built_before_the_protocol_is_refused() {
     );
 }
 
-/// **A plugin that says "cancelled" though nobody cancelled has failed: exit
-/// 1, not 130.** Believed, it would end heph as if the user had stopped it,
-/// with the failure unreported. The plugin is `fixture/cancels.c`.
+/// **A plugin that says "cancelled" when nobody cancelled has failed: exit 1,
+/// not 130.** If heph believed it, heph would end as if the user had stopped it,
+/// and would not report the failure. The plugin is `fixture/cancels.c`.
 #[test]
 fn a_plugin_that_says_cancelled_exits_1() {
     let dist = Dist::locate();
@@ -1835,9 +1825,8 @@ fn assert_contains_all(stderr: &str, wants: &[&str]) {
     }
 }
 
-/// `path` as heph's own messages print it: relative to the workspace when
-/// under it (the error-reporting spec's path rule), as a refusal naming a
-/// fixture in the workspace does. A log line keeps it absolute.
+/// `path` as heph's own messages print it: a path under the workspace is relative
+/// to it. A log line keeps the path absolute.
 fn in_message(ws: &Workspace, path: &std::path::Path) -> String {
     path.strip_prefix(ws.root())
         .expect("a fixture under the workspace")
@@ -1847,15 +1836,16 @@ fn in_message(ws: &Workspace, path: &std::path::Path) -> String {
 
 /// **The release binary hands a real cdylib driver its allotment.**
 ///
-/// The allotment rides `RunRequest.allotment` from the host's run request,
-/// over the plugin protocol, into the cdylib's own managed layer.
-/// `convert/run/tests.rs` proves the encoding; only a real `dlopen` proves the host fills the field and the plugin's copy of the SDK
-/// reads it. The test cdylib's `allot` driver writes what it was told into its
-/// output (each granted pool as `<pool>=<amount>`, or `told-nothing`).
+/// `RunRequest.allotment` carries the allotment over the plugin protocol into
+/// the cdylib's own managed layer. `convert/run/tests.rs` proves the encoding.
+/// Only a real `dlopen` proves that the host fills the field and that the
+/// plugin's copy of the SDK reads it. The test cdylib's `allot` driver writes
+/// what it was told into its output: each granted pool as `<pool>=<amount>`, or
+/// `told-nothing`.
 ///
-/// Two rows under `-j 2`: `cpu: 2` with `memory: "1G"` is told both; `cpu: 16`
-/// is clamped to the capacity and told 2, and no memory since it reserved
-/// none.
+/// Both rows run under `-j 2`. `cpu: 2` with `memory: "1G"` is told both.
+/// `cpu: 16` is clamped to the capacity and told 2. It is told no memory, because
+/// it reserved none.
 #[test]
 fn allotment_crosses_the_plugin_seam() {
     let dist = Dist::locate();
@@ -1896,15 +1886,15 @@ fn allotment_crosses_the_plugin_seam() {
     }
 }
 
-/// **`native_plugin_from_store`: a real cdylib from a `core.native` manifest
-/// loads from the plugin store**, from a plain and from a `zstd` asset: each
-/// is a relative url beside a `path:` manifest, so heph verifies its checksum,
-/// decodes it and stores it, and `dlopen`s the stored copy. Only a real
-/// `dlopen` of the stored bytes proves the store hands the loader a usable
-/// library (its mode, its name, the decoded bytes).
+/// **A real cdylib from a `core.native` manifest loads from the plugin store**,
+/// from a plain asset and from a `zstd` one. Each is a relative url beside a
+/// `path:` manifest, so heph verifies its checksum, decodes it, stores it, and
+/// `dlopen`s the stored copy. Only a real `dlopen` of the stored bytes proves
+/// that the store gives the loader a usable library: its mode, its name and the
+/// decoded bytes.
 ///
-/// And a manifest whose `entries` list fewer kinds than the library returns
-/// is refused (I14): the host returns exactly the kinds its entries run.
+/// A manifest whose `entries` list fewer kinds than the library returns is
+/// refused: a host must return exactly the kinds that its entries list.
 #[test]
 fn native_plugin_from_store() {
     let dist = Dist::locate();
@@ -1980,8 +1970,8 @@ fn native_plugin_from_store() {
         );
     }
 
-    // `entries` lists one kind fewer than the library returns: the gh
-    // library, which returns several (the test cdylib returns only drivers).
+    // `entries` lists one kind fewer than the library returns. This needs the gh
+    // library, which returns several kinds: the test cdylib returns only drivers.
     let lib = dist.plugin("gh");
     assert!(lib.is_file(), "missing {}", lib.display());
     let probe = common::probe_native(&lib, None).expect("probe the gh cdylib");
@@ -2062,10 +2052,10 @@ fn run_app(ws: &Workspace, dist: &Dist, args: &[&str], env: &[(&str, &str)]) -> 
 
 /// **A cdylib driver's host paths reach the manifest across a real `dlopen`.**
 ///
-/// The test cdylib's `hostpaths` driver declares the path its target names
-/// and writes `run=<nanoseconds>`, so equal bytes are a hit and new bytes a
-/// re-run: a second run hits, and with the path deleted the entry is stale
-/// and re-runs.
+/// The test cdylib's `hostpaths` driver declares the path its target names and
+/// writes `run=<nanoseconds>`. Equal bytes mean a cache hit, and new bytes mean a
+/// re-run. A second run hits. After the path is deleted, the entry is stale and
+/// the target runs again.
 #[test]
 fn cdylib_host_paths_reach_the_manifest() {
     let dist = Dist::locate();
@@ -2101,11 +2091,11 @@ fn cdylib_host_paths_reach_the_manifest() {
     );
 }
 
-/// **O2, D20: a third-party presenter crosses a real `dlopen` and is held to
-/// its declaration.** The test cdylib's `vault` presenter loads, and the
-/// plugin with it. Made to also declare `PATH`, which the host reserves, the
-/// load is refused at registration, naming the presenter by its component and
-/// the name, before any presentation could use it.
+/// **A third-party presenter crosses a real `dlopen`, and the host checks its
+/// declaration.** The plugin loads with the test cdylib's `vault` presenter. When
+/// the presenter also declares `PATH`, which the host reserves, the load is
+/// refused at registration, before any presentation can use it. The error names
+/// the presenter's component and `PATH`.
 #[test]
 fn a_third_party_presenter_is_loaded_and_held_to_its_declaration() {
     let dist = Dist::locate();
@@ -2127,12 +2117,12 @@ fn a_third_party_presenter_is_loaded_and_held_to_its_declaration() {
     );
 }
 
-/// **D14: a cdylib's log lines are scrubbed of the material this process
-/// holds.** The material is acquired after the plugin loaded (a credential
-/// of the run), and the test cdylib's `fault` driver logs it on the second
-/// line of a two-line event, as a careless plugin would. The host's scrub of
-/// the forwarded event replaces it; the first line, which holds no material,
-/// is kept, so the event did reach stderr.
+/// **The host removes the credential material that it holds from a cdylib's log
+/// lines.** The run acquires the material after the plugin loaded. The test
+/// cdylib's `fault` driver logs it on the second line of a two-line event, as a
+/// careless plugin would. The host replaces it in the forwarded event. The first
+/// line holds no material and is kept, which proves that the event reached
+/// stderr.
 #[test]
 fn plugin_log_lines_are_scrubbed_with_the_live_redaction_set() {
     let dist = Dist::locate();
@@ -2174,12 +2164,12 @@ target(
 /// What the test cdylib's `templates/greeting.txt` holds.
 const GREETING: &str = "hello from a template\n";
 
-/// The `protoc` asset: a tool that announces itself.
+/// The `protoc` asset: a tool whose output proves that it ran.
 const PROTOC: &str = "#!/bin/sh\necho protoc-ran\n";
 
-/// A ustar archive of one regular file `name` (mode 0644) holding `data`:
-/// what a release would ship, written by hand since this crate links no tar
-/// writer and a host `tar` may add entries of its own (macOS's AppleDouble
+/// A ustar archive of one regular file `name` (mode 0644) that holds `data`, as a
+/// release would ship it. It is written by hand because this crate links no tar
+/// writer, and a host `tar` may add entries of its own (macOS's AppleDouble
 /// files).
 fn tar_one(name: &str, data: &[u8]) -> Vec<u8> {
     fn put(h: &mut [u8], at: usize, field: &[u8]) {
@@ -2231,7 +2221,8 @@ fn assets_workspace(dist: &Dist) -> Workspace {
             "name": "entrypoint_test",
             "version": "e2e",
             "host": {"name": "core.native", "requires": probe.requires},
-            // Every kind the library returns (I14), as the probe reports them.
+            // The entries must list every kind that the library returns. The
+            // probe reports them.
             "entries": probe.kinds.iter()
                 .map(|k| (k.clone(), serde_json::Value::from("lib")))
                 .collect::<serde_json::Map<_, _>>(),
@@ -2262,9 +2253,9 @@ fn assets_workspace(dist: &Dist) -> Workspace {
 ///
 /// The test cdylib's `assets` driver asks the host for `templates` and
 /// `protoc` over the plugin interface, reads `greeting.txt` through the verified
-/// `PluginTree`, and runs `protoc` from its asset through `execrunner`. Its
-/// def hash folds the files' digests, never a path: two workspaces at other
-/// paths, with other homes (so other stores), give one `hashin`.
+/// `PluginTree`, and runs `protoc` from its asset through `execrunner`. Its def
+/// hash holds the digests of the files and never a path. So two workspaces with
+/// different paths, homes and stores give one `hashin`.
 #[test]
 fn native_plugin_reads_an_asset() {
     let dist = Dist::locate();
@@ -2291,13 +2282,14 @@ fn native_plugin_reads_an_asset() {
     );
 }
 
-/// **`mixed_native_and_starlark`: one manifest, a real cdylib's drivers and
-/// Starlark functions.** The `core.native` host runs the `drivers` entry
-/// from the test cdylib (`dlopen`ed in place), and the `buildfile.starlark`
-/// host runs the `functions` entry; both assets are `local`. A BUILD file calls `heph.entrypoint_test.app(...)`, which declares
-/// a target on the cdylib's `allot` driver, and it runs there. Only a real
-/// `dlopen` proves the two hosts of one manifest meet: the Starlark
-/// function names a driver that exists only once the library is loaded.
+/// **One manifest has a real cdylib's drivers and Starlark functions.** The
+/// `core.native` host runs the `drivers` entry from the test cdylib, which it
+/// `dlopen`s in place. The `buildfile.starlark` host runs the `functions` entry.
+/// Both assets are `local`. A BUILD file calls `heph.entrypoint_test.app(...)`,
+/// which declares a target on the cdylib's `allot` driver, and the target runs
+/// there. Only a real `dlopen` proves that the two hosts of one manifest work
+/// together: the driver that the Starlark function names exists only once the
+/// library is loaded.
 #[test]
 fn mixed_native_and_starlark() {
     let dist = Dist::locate();
@@ -2313,8 +2305,8 @@ fn mixed_native_and_starlark() {
     )
     .expect("write functions");
     let (os, arch) = common::host_os_arch();
-    // Every kind the library returns on core.native (I14), as the probe
-    // reports them; `functions` run on the Starlark host.
+    // The entries of `core.native` must list every kind that the library
+    // returns. The probe reports them. `functions` run on the Starlark host.
     let mut entries: serde_json::Map<_, _> = probe
         .kinds
         .iter()
@@ -2366,9 +2358,9 @@ const MANY: usize = 300;
 
 /// **A target holds hundreds of lazy assets under a low open-file limit.**
 ///
-/// heph, started with a soft `RLIMIT_NOFILE` of 256 (macOS's default), runs
-/// a target depending on 300 distinct lazy assets of the test cdylib: every
-/// asset is fetched and held while the target is staged, and none fails
+/// heph starts with a soft `RLIMIT_NOFILE` of 256, macOS's default. It runs a
+/// target that depends on 300 distinct lazy assets of the test cdylib. heph
+/// fetches every asset and holds it while the target is staged, and none fails
 /// with "Too many open files".
 #[test]
 fn many_lazy_assets_held() {
@@ -2408,7 +2400,8 @@ fn many_lazy_assets_held() {
             "name": "entrypoint_test",
             "version": "e2e",
             "host": {"name": "core.native", "requires": probe.requires},
-            // Every kind the library returns (I14), as the probe reports them.
+            // The entries must list every kind that the library returns. The
+            // probe reports them.
             "entries": probe.kinds.iter()
                 .map(|k| (k.clone(), serde_json::Value::from("lib")))
                 .collect::<serde_json::Map<_, _>>(),
@@ -2490,8 +2483,8 @@ fn run_fault_on(call: &str, build: &str) -> Output {
     )
 }
 
-/// A panic in plugin code at the seam is the call's error: std's panic hook
-/// never writes its raw `thread '…' panicked at <file>:<line>` to stderr.
+/// A panic in plugin code is the error of the call. std's panic hook must not
+/// write its raw `thread '…' panicked at <file>:<line>` to stderr.
 fn assert_no_raw_hook_output(out: &Output) {
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
@@ -2501,9 +2494,9 @@ fn assert_no_raw_hook_output(out: &Output) {
     );
 }
 
-/// **STAGE-14 (PR 7): a driver whose `config()` panics while the cdylib is
-/// created exits 1, never 134.** The cdylib asks its drivers for their names,
-/// so the create panics, and the load fails with it.
+/// **When a driver's `config()` panics while the cdylib is created, heph exits
+/// 1, never 134 (an abort).** The cdylib asks its drivers for their names, so the
+/// create panics, and the load fails with that panic.
 #[test]
 fn cdylib_config_panic_exits_1() {
     let out = run_fault("config");
@@ -2518,9 +2511,9 @@ fn cdylib_config_panic_exits_1() {
     );
 }
 
-/// **STAGE-14 (PR 9): a cdylib whose create panics exits 1, never 134**,
-/// naming the plugin and the panic's payload. The SDK catches it, and std's
-/// panic hook prints nothing raw.
+/// **When the create of a cdylib panics, heph exits 1, never 134 (an abort).**
+/// The error names the plugin and the panic's payload. The SDK catches the panic,
+/// and std's panic hook prints nothing raw.
 #[test]
 fn cdylib_create_panic_exits_1() {
     let out = run_fault("create_panic");
@@ -2535,9 +2528,9 @@ fn cdylib_create_panic_exits_1() {
     );
 }
 
-/// **STAGE-15 (PR 9): a cdylib whose create returns an error fails the load,
-/// exit 1, with the error**, instead of loading as a plugin with no drivers
-/// and failing later on "unknown driver".
+/// **When the create of a cdylib returns an error, the load fails with exit 1
+/// and that error.** Otherwise the plugin would load with no drivers, and the run
+/// would fail later on "unknown driver".
 #[test]
 fn cdylib_create_error_fails_load_exit_1() {
     let out = run_fault("create_error");
@@ -2553,9 +2546,9 @@ fn cdylib_create_error_fails_load_exit_1() {
     assert!(!stderr.contains("unknown driver"), "{}", describe(&out));
 }
 
-/// **STAGE-13: a panic in a cdylib driver's `run` fails the target, naming the
-/// plugin, the driver as `<plugin>.<local>` and the payload**, instead of a
-/// run stream that ends with no result.
+/// **A panic in a cdylib driver's `run` fails the target.** The error names the
+/// plugin, the driver as `<plugin>.<local>` and the payload. Without this, the run
+/// stream ends with no result.
 #[test]
 fn cdylib_run_panic_names_plugin_driver_payload() {
     let out = run_fault("run");
@@ -2572,9 +2565,9 @@ fn cdylib_run_panic_names_plugin_driver_payload() {
     assert_no_raw_hook_output(&out);
 }
 
-/// **STAGE-12: a panic in a cdylib driver's `parse` already failed the target;
-/// now it names the driver `<plugin>.<local>` and the raw panic-hook output
-/// stays off stderr.**
+/// **A panic in a cdylib driver's `parse` fails the target.** The error names the
+/// driver as `<plugin>.<local>`, and the raw output of the panic hook does not
+/// reach stderr.
 #[test]
 fn cdylib_parse_panic_no_raw_hook_output_driver_named() {
     let out = run_fault("parse");
@@ -2593,10 +2586,11 @@ fn cdylib_parse_panic_no_raw_hook_output_driver_named() {
     assert_no_raw_hook_output(&out);
 }
 
-/// `heph run <addr>` in a workspace of the test cdylib, whose provider
-/// (exported under `HEPH_TEST_PLUGIN_FAULT=get|probe` only) panics in
-/// `call`: the call's error names the plugin, the provider and the payload,
-/// exit 1, and std's panic hook prints nothing raw.
+/// `heph run <addr>` in a workspace of the test cdylib, whose provider panics in
+/// `call`. The cdylib exports that provider only under
+/// `HEPH_TEST_PLUGIN_FAULT=get|probe`. heph must exit 1 with an error that names
+/// the plugin, the provider and the payload, and std's panic hook must print
+/// nothing raw.
 fn assert_provider_panic_is_the_calls_error(call: &str, addr: &str, during: &str) {
     let dist = Dist::locate();
     let ws = entrypoint_workspace(
@@ -2604,9 +2598,9 @@ fn assert_provider_panic_is_the_calls_error(call: &str, addr: &str, during: &str
         "target(name = \"t\", driver = \"entrypoint_test.fault\")\n",
     );
     // Under `HEPH_TEST_PLUGIN_FAULT=get|probe` the library also returns a
-    // provider, and a host returns exactly the kinds its entries list (I14):
-    // the manifest lists it beside what the probe (run without the fault)
-    // reports, as a real plugin's would.
+    // provider, and a host must return exactly the kinds that its entries list.
+    // The probe runs without the fault and does not report the provider, so the
+    // manifest adds it.
     let lib = dist.test_plugin("entrypoint");
     let sum = sha256_file(&lib).expect("hash test cdylib");
     let probe = common::probe_native(&lib, None).expect("probe the test cdylib");
@@ -2646,22 +2640,22 @@ fn assert_provider_panic_is_the_calls_error(call: &str, addr: &str, during: &str
     );
 }
 
-/// **Item 6: a panic in a cdylib provider's `get` is that `get`'s error**,
-/// naming the plugin, exit 1. The buildfile provider, asked first, has no
-/// `//app:gone`, so the engine asks the cdylib's.
+/// **A panic in a cdylib provider's `get` is the error of that `get`.** It names
+/// the plugin, and heph exits 1. The engine asks the buildfile provider first,
+/// which has no `//app:gone`, and then the cdylib's.
 #[test]
 fn cdylib_provider_get_panic_is_the_gets_error() {
     assert_provider_panic_is_the_calls_error("get", "//app:gone", "get(//app:gone)");
 }
 
-/// **Item 6**, as [`cdylib_provider_get_panic_is_the_gets_error`] for
-/// `probe`, which the engine calls on the target's package before its `get`.
+/// As [`cdylib_provider_get_panic_is_the_gets_error`], for `probe`, which the
+/// engine calls on the target's package before its `get`.
 #[test]
 fn cdylib_provider_probe_panic_is_the_probes_error() {
     assert_provider_panic_is_the_calls_error("probe", "//app:t", "probe(app)");
 }
 
-/// **STAGE-12**, as [`cdylib_parse_panic_no_raw_hook_output_driver_named`] for
+/// As [`cdylib_parse_panic_no_raw_hook_output_driver_named`], for
 /// `apply_transitive`. The engine calls it only for a target with a dep whose
 /// `transitive` is not empty, so `t` takes `d`, which declares one.
 #[test]

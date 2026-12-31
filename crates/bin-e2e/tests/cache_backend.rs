@@ -3,14 +3,14 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-//! A remote cache served by a backend plugin across the real seam (D16): the
-//! shipped `aws` cdylib, `dlopen`ed by the shipped `heph`, serving an `s3://`
+//! A remote cache served by a loaded backend plugin: the shipped `heph` loads
+//! the shipped `aws` cdylib with `dlopen`, and the plugin serves an `s3://`
 //! cache against a loopback S3 this file runs.
 //!
 //! `crates/e2e` drives backends registered in-process, which never cross the
-//! plugin protocol: a blob's path, a cancelled transfer's future, the host's stall
-//! watchdog around a transfer it does not run itself, and a failure's type all
-//! cross it here and nowhere else.
+//! plugin protocol. Only here do these cross it: a blob's path, the future of a
+//! cancelled transfer, the host's stall watchdog around a transfer it does not
+//! run itself, and the type of a failure.
 
 mod common;
 
@@ -32,8 +32,8 @@ const BUCKET: &str = "bucket";
 /// smaller and are always served.
 const STALL_FROM: usize = 1 << 20;
 
-/// The big target's output: over the kit's multipart part size, so its upload
-/// is a multipart one.
+/// The big target's output. It is over the part size of a multipart upload, so
+/// its upload is a multipart one.
 const BIG_LEN: usize = 12 << 20;
 
 /// How the fake answers.
@@ -170,7 +170,7 @@ fn serve(mut sock: TcpStream, state: &Mutex<State>) {
                 head.push_str(&format!("content-length: {}\r\n", body.len()));
             }
             head.push_str("\r\n");
-            // A client that hung up is its business.
+            // The client may have hung up. That is not a failure of the fake.
             let _closed = sock.write_all(head.as_bytes());
             if req.method != "HEAD" {
                 let _closed = sock.write_all(&body);
@@ -568,14 +568,14 @@ fn populate(shared: &Shared, dist: &Dist, s3: &FakeS3) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// D16 across the real seam: the `aws` cdylib writes (a multipart blob, and a
-/// 0-byte output's archive), answers an existence probe, lists and reads them
-/// back into a workspace that never built them; and a transfer cancelled
-/// mid-blob leaves no download temp behind.
+/// The loaded `aws` cdylib writes a multipart blob and the archive of a 0-byte
+/// output, and answers an existence probe. It lists both and reads them back
+/// into a workspace that never built them. A transfer cancelled mid-blob leaves
+/// no download temp behind.
 ///
 /// No heph command writes a 0-byte *object* (a blob is an archive, a
-/// manifest is never empty), so that case crosses the seam only in the
-/// plugin's own test, `the_backend_round_trips_across_the_seam`.
+/// manifest is never empty), so only the plugin's own test,
+/// `the_backend_round_trips_across_the_seam`, covers that case.
 #[test]
 fn a_dlopened_backend_round_trips() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -681,11 +681,11 @@ fn s3_report(st: &State) -> String {
     )
 }
 
-/// The host's stall bound (a download whose file stops growing fails) holds
-/// around a transfer the plugin runs: a blob that stops arriving is a miss
-/// within the bound, the target is built here instead, and the temp is gone.
-/// The plugin's own client would retry the stalled read for up to half an
-/// hour.
+/// The host fails a download whose file stops growing, also when the plugin
+/// runs the transfer. A blob that stops arriving is then a miss within the
+/// bound, the target is built here instead, and the temp is gone. Without the
+/// bound, the plugin's own client would retry the stalled read for up to half
+/// an hour.
 #[test]
 fn inactivity_bound_survives_the_seam() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -729,12 +729,12 @@ fn inactivity_bound_survives_the_seam() -> anyhow::Result<()> {
 /// The key id the credential yields, which the fake sees in each signature.
 const KEY_ID: &str = "AKIDHEPHBINE2E";
 
-/// A 403 from the store crosses the seam typed as a refused credential: the
-/// cache is disabled for the run with the credential's sign-in command (a
-/// generic failure names none), nothing more is sent to it (the build's
-/// output is not uploaded), and the build carries on without it. The request
-/// was signed with the credential's material, which crossed the seam the
-/// other way.
+/// A 403 from the store reaches heph typed as a refused credential. heph
+/// disables the cache for the run and names the credential's sign-in command (a
+/// generic failure names none). It sends nothing more to the cache, so the
+/// build's output is not uploaded, and the build goes on without it. The
+/// request was signed with the credential's material, which heph gave to the
+/// plugin.
 #[test]
 fn an_auth_failure_crosses_typed_and_disables_with_the_remedy() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -769,7 +769,7 @@ fn an_auth_failure_crosses_typed_and_disables_with_the_remedy() -> anyhow::Resul
     Ok(())
 }
 
-/// D23: an `s3://` cache in a workspace that does not load the `aws` plugin
+/// An `s3://` cache in a workspace that does not load the `aws` plugin
 /// stops only the commands that use a cache. `--help`, `heph version` and
 /// `heph tool config-schema` build no engine; `heph query` and `heph auth status`
 /// build one that leaves the cache out with a warning. `heph run`, which
@@ -819,14 +819,15 @@ fn a_missing_backend_plugin_does_not_block_commands_that_use_no_cache() -> anyho
     Ok(())
 }
 
-/// D23 across the seam, for each shipped cloud plugin: a strict command that
-/// makes no remote call (`heph validate`) passes with the plugin's entry in
-/// `plugins:` and is refused, naming the scheme, without it. It passes only if
-/// the `dlopen`ed cdylib exports its backend and the host registers the
-/// scheme it declares; opening the store waits for the first remote call, so
-/// no credential or network is needed for a cache that only reads. The same
-/// cache writing with no `credential:` is refused, which it is only if the
-/// material kinds the backend takes crossed the seam too.
+/// For each shipped cloud plugin, `heph validate` passes with the plugin's entry
+/// in `plugins:`, and without it is refused with an error that names the scheme.
+/// It is a strict command that makes no remote call. It passes only if the
+/// loaded cdylib exports its backend and the host registers the scheme it
+/// declares. The store opens at the first remote call, so a cache that only
+/// reads needs no credential and no network here.
+///
+/// The same cache is refused when it writes and has no `credential:`. That
+/// happens only if the host also received the material kinds the backend takes.
 #[test]
 fn each_cloud_plugin_serves_its_scheme_to_a_strict_command() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -855,8 +856,8 @@ fn each_cloud_plugin_serves_its_scheme_to_a_strict_command() -> anyhow::Result<(
             describe(&out)
         );
 
-        // The kinds the backend takes cross the seam: the same cache writing
-        // with no `credential:` is refused, naming them.
+        // The same cache, writing with no `credential:`, is refused, and the
+        // error names the material kinds the backend takes.
         ws.config(&format!(
             "{BASE_CONFIG}{entry}caches:\n  remote:\n    uri: {uri}\n    read: true\n"
         ))?;
@@ -885,7 +886,7 @@ fn each_cloud_plugin_serves_its_scheme_to_a_strict_command() -> anyhow::Result<(
         assert!(
             stderr.contains(&format!("`{scheme}://`"))
                 && stderr.contains("no configured plugin provides"),
-            "{plugin}: the refusal is not D23's\n{}",
+            "{plugin}: the refusal is not the missing plugin's\n{}",
             describe(&out)
         );
     }

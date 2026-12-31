@@ -1,27 +1,27 @@
 //! The interactive TUI, driven through a real PTY.
 //!
-//! The interactive renderer engages only when stderr is a terminal, so a linked
-//! test — which has no controlling terminal — always takes the CI line backend
-//! and never executes a single line of this code. What is tested here is what
-//! only a terminal can show: that the TUI builds its viewport, renders the run
-//! to actual cells, and hands the terminal back on exit.
+//! The interactive renderer engages only when stderr is a terminal. A linked
+//! test has no controlling terminal, so it always takes the CI line backend and
+//! never executes this code. These tests check what only a terminal can show:
+//! the TUI builds its viewport, renders the run to actual cells, and hands the
+//! terminal back on exit.
 //!
-//! The line is a ratatui *inline* viewport — it draws in place below the
-//! prompt and clears itself on exit — so its signals are the inline handshake
-//! (a cursor-position query the terminal must answer) and the cursor hide/show
-//! pair. The dashboard (`tab`) is a full screen on the alternate screen, and
-//! the tests from [`Step`] on drive it as a person would: wait for a screen,
-//! type, resize, and read the vt100 cells left behind.
+//! The line is a ratatui *inline* viewport: it draws in place below the prompt
+//! and clears itself on exit. Its signals are a cursor-position query, which the
+//! terminal must answer, and the pair of sequences that hide and show the
+//! cursor. The dashboard (`tab`) is a full screen on the alternate screen. The
+//! tests from [`Step`] on drive it as a person would: wait for a screen, type,
+//! resize, and read the vt100 cells left behind.
 //!
-//! Terminal restore is the one that matters most in practice. A TUI that exits
-//! leaving the cursor hidden and the viewport painted leaves the user's shell a
-//! mess, and every non-PTY test in the repo passes while it does.
+//! The most important check is that the terminal is restored. A TUI that exits
+//! with the cursor hidden and the viewport painted breaks the user's shell, and
+//! every test without a PTY still passes.
 
 mod common;
 
-// `DSR_CURSOR` is the cursor-position query. Only the interactive backend ever
-// issues one, which makes it the marker for "the TUI engaged"; answering every
-// occurrence is the harness's job — see `common::take_dsr_queries`.
+// `DSR_CURSOR` is the cursor-position query. Only the interactive backend
+// issues one, so it shows that the TUI engaged. The harness answers every
+// query: see `common::take_dsr_queries`.
 use common::{DSR_CURSOR, Dist};
 use portable_pty::{CommandBuilder, PtySize, native_pty_system};
 use std::io::{Read as _, Write as _};
@@ -32,29 +32,21 @@ use std::time::{Duration, Instant};
 const CURSOR_HIDE: &[u8] = b"\x1b[?25l";
 const CURSOR_SHOW: &[u8] = b"\x1b[?25h";
 
-/// Generous: this spawns a release binary that builds a target, on a shared CI
-/// runner. Long enough never to be the flake, short enough to fail the job
-/// rather than hang it.
+/// How long a test waits. A test spawns a release binary that builds a target on
+/// a shared CI runner, so the limit is long enough for a slow runner, and short
+/// enough that a hang fails the job.
 const DEADLINE: Duration = Duration::from_secs(180);
 
-/// The sleep is in a *dependency*, not in the target the command names, and
-/// that is the whole trick.
+/// The sleep is in a *dependency*, not in the target the command names.
 ///
-/// A run that names one target hands that target the terminal: the engine wraps
-/// its execution in the interactive wrapper, which **pauses the TUI for the
-/// target's entire runtime** so the target owns the terminal. So the box is only
-/// on screen before execution starts — and with the sleep in the named target
-/// itself, that window was "however long discovery, BUILD evaluation and hashing
-/// take", against an 80 ms frame tick. On a warm, fast runner that window closed
-/// before the first tick and the run drew *zero* frames: the terminal received a
-/// viewport, an immediate collapse, the target's own `e2e-ok`, and the final
-/// summary, with nothing rendered in between. That is the flake this shape
-/// removes, and it read as "the target never appeared" because the box carrying
-/// its name was never painted at all.
+/// A run that names one target hands that target the terminal, and **pauses the
+/// TUI for as long as the target runs**. With the sleep in the named target, the
+/// TUI is on screen only during discovery, BUILD evaluation and hashing. A fast
+/// runner finishes those before the first 80 ms frame tick, so the run draws no
+/// frame and the test fails.
 ///
-/// Dependencies never inherit the terminal (`ResultOptions::default()`), so
-/// while `//pkg:slow` runs the TUI stays up and ticking — a guaranteed second of
-/// frames, all of them carrying the run's label in the box footer.
+/// A dependency never inherits the terminal (`ResultOptions::default()`). While
+/// `//pkg:slow` runs, the TUI stays up and draws frames for a full second.
 const BUILD: &str = concat!(
     "target(name = \"slow\", driver = \"bash\", run = \"sleep 1\", cache = False)\n",
     "target(name = \"ok\", driver = \"bash\", run = \"echo e2e-ok\", cache = False,",
@@ -79,23 +71,20 @@ fn tui_renders_the_run_and_restores_the_terminal() {
         "interactive TUI never engaged with a tty attached\n{}",
         session.report()
     );
-    // The vt100-rendered screens, not the raw bytes: this is the assertion the
-    // file exists for — that the viewport put the run into actual cells — and
-    // with the box up for the dependency's whole runtime there are frames enough
-    // to catch it at a read boundary. (It was weakened to a raw-byte scan when
-    // the box was only up for a race-length window; the fix for that was the
-    // window, not the assertion.)
-    // The line: its done count, the one segment that is up for the whole run
-    // (the label shows only while the matcher streams).
+    // Check the vt100-rendered screens, not the raw bytes: only they show that
+    // the viewport put the run into actual cells. The line is up for as long as
+    // the dependency runs, so some read ends on a frame that has it.
+    // The done count is the one segment of the line that is up for the whole
+    // run. The label shows only while the matcher streams.
     assert!(
         session.rendered.contains("/ 1 done"),
         "the line never appeared in the rendered output\n{}",
         session.report()
     );
 
-    // Handed the terminal back: the last thing the TUI does with the cursor is
-    // show it again. A crash or a missing teardown leaves the final hide
-    // unmatched and the user typing blind into an invisible prompt.
+    // The last thing the TUI does with the cursor is show it again. After a
+    // crash or a missing teardown the cursor stays hidden, and the user types
+    // at an invisible prompt.
     let hid = last_index(&session.raw, CURSOR_HIDE);
     let shown = last_index(&session.raw, CURSOR_SHOW);
     assert!(
@@ -155,9 +144,9 @@ fn json_out_keeps_the_tui_and_fills_the_file() {
 }
 
 /// `heph auth status` probes credentials, and a probe under a `runner` builds
-/// that runner — so it runs under the same TUI as `run`. Under a terminal that
-/// TUI must engage, must not swallow the table (it is printed in a pause, onto
-/// the terminal, after the probes), and must hand the cursor back.
+/// that runner. So it runs under the same TUI as `run`. Under a terminal that
+/// TUI must engage and must hand the cursor back. It must not hide the table,
+/// which is printed to the terminal in a pause after the probes.
 #[test]
 fn auth_status_prints_its_table_and_restores_the_terminal() {
     let dist = Dist::locate();
@@ -187,9 +176,9 @@ fn auth_status_prints_its_table_and_restores_the_terminal() {
 }
 
 /// `heph auth login` hands the terminal to each vendor sign-in command and takes
-/// it back afterwards. Two stale credentials, so the TUI goes down, comes back
-/// up between them, and goes down again: a resume that wedged (the crossterm
-/// `EventStream` rebuild has, before) shows here as a child that never exits.
+/// it back afterwards. With two stale credentials the TUI goes down, comes back
+/// up between them, and goes down again. A resume can hang when it rebuilds the
+/// crossterm `EventStream`, and then the child here never exits.
 #[test]
 fn auth_login_lends_the_terminal_to_each_sign_in_and_restores_it() {
     let dist = Dist::locate();
@@ -227,8 +216,8 @@ target(name = "b", driver = "auth.credential",
     assert_cursor_restored(&session);
 }
 
-/// The last thing the TUI does with the cursor is show it again. A crash or a
-/// missing teardown leaves the final hide unmatched and the user typing blind.
+/// The last thing the TUI does with the cursor is show it again. After a crash
+/// or a missing teardown the cursor stays hidden.
 fn assert_cursor_restored(session: &Session) {
     let hid = last_index(&session.raw, CURSOR_HIDE);
     let shown = last_index(&session.raw, CURSOR_SHOW);
@@ -245,10 +234,10 @@ fn assert_cursor_restored(session: &Session) {
 }
 
 /// A run prints its results in a last pause, and nothing is drawn after it, so
-/// the resume that follows must not rebuild the viewport. Rebuilding costs a
-/// cursor query, and the run is over before a slow terminal (a remote box)
-/// answers it. That reply then reached the user's shell as `^[[35;1R`, and on
-/// any terminal the exit waited one round-trip for a box nobody saw.
+/// the resume that follows must not rebuild the viewport. A rebuild sends a
+/// cursor query, and the run is over before a slow terminal (a remote machine)
+/// answers it. The user's shell then receives the reply as `^[[35;1R`. On any
+/// terminal, the exit waits one round trip for a viewport nobody sees.
 #[test]
 fn no_cursor_query_after_the_results_are_printed() {
     let dist = Dist::locate();
@@ -283,9 +272,9 @@ fn no_cursor_query_after_the_results_are_printed() {
 }
 
 /// With `--no-tui` the interactive renderer must stay off even though stderr
-/// *is* a terminal — the escape hatch for users piping through a tool that
-/// allocates a tty, and the only configuration in which the flag can be
-/// observed to do anything at all.
+/// *is* a terminal. Users need the flag when they pipe through a tool that
+/// allocates a tty. Without a terminal the flag changes nothing, so only a PTY
+/// test can check it.
 #[test]
 fn no_tui_flag_wins_over_an_attached_terminal() {
     let dist = Dist::locate();
@@ -312,10 +301,10 @@ fn no_tui_flag_wins_over_an_attached_terminal() {
 }
 
 /// With stdout piped into a reader, the interactive renderer must stay off even
-/// though stderr is a terminal. The reader prints to that same terminal while
-/// the TUI holds it raw, so `heph q //p | grep x` printed its matches as a
-/// staircase with the TUI's redraws interleaved into them. The matches must
-/// still come through, and stderr falls back to the line backend.
+/// though stderr is a terminal. The reader prints to that same terminal. If the
+/// TUI holds it in raw mode, each match of `heph q //p | grep x` starts at the
+/// column where the last one ended, mixed with the TUI's redraws. The matches
+/// must still come through, and stderr falls back to the line backend.
 #[test]
 fn stdout_into_a_pipe_keeps_the_tui_off() {
     let dist = Dist::locate();
@@ -335,8 +324,8 @@ fn stdout_into_a_pipe_keeps_the_tui_off() {
         "a piped stdout still took the cursor\n{}",
         session.report()
     );
-    // Cooked mode: the reader's newlines come back as CRLF, so each address
-    // starts its own line rather than where the last one ended.
+    // In cooked mode the reader's newlines come back as CRLF, so each address
+    // starts at the first column.
     assert!(
         contains(&session.raw, b"//pkg:ok\r\n") && contains(&session.raw, b"//pkg:slow\r\n"),
         "the matches did not reach the terminal as whole lines\n{}",
@@ -344,9 +333,9 @@ fn stdout_into_a_pipe_keeps_the_tui_off() {
     );
 }
 
-/// The named target announces itself, then sleeps far longer than the test can
-/// wait — so "the run ended" can only mean the Ctrl-C ended it. `cache = False`
-/// keeps a second run from short-circuiting to a cache hit.
+/// The named target prints a line, then sleeps far longer than the test waits. So
+/// if the run ends, the Ctrl-C ended it. With `cache = False` a second run is
+/// not a cache hit.
 const SLEEPS_FOREVER: &str = concat!(
     "target(name = \"slow\", driver = \"bash\", cache = False,",
     " run = [\"echo e2e-running\", \"sleep 600\"])\n",
@@ -354,30 +343,26 @@ const SLEEPS_FOREVER: &str = concat!(
 
 /// Ctrl-C must cancel a run whose *named* target holds the terminal.
 ///
-/// Naming a single target hands it the terminal, which pauses the TUI for that
-/// target's entire runtime (see the `BUILD` const at the top of this file, which
-/// leans on the same behaviour for the opposite reason). That pause used to suppress the
-/// shutdown trigger wholesale, and the two producers fail in opposite
-/// directions: the TUI's key handler cannot see the press (the event stream is
-/// dropped while paused) and the kernel SIGINT — which the cooked-mode terminal
-/// does deliver — was thrown away by the suppression. So Ctrl-C was inert for
-/// the whole run, and so was the second-press abort behind it. Suppression is
-/// now scoped to a pause that hands the *keyboard* over (`--shell`,
-/// `PauseFor::Input`), and `shell_pty.rs` owns that side.
+/// A run that names a single target hands it the terminal, which pauses the TUI
+/// for as long as the target runs. The TUI's key handler cannot see the press
+/// then, because a pause drops the event stream. The only signal is the SIGINT
+/// that the kernel sends from the cooked-mode terminal. If the pause suppresses
+/// it, neither Ctrl-C nor the abort on a second press does anything. Only a
+/// pause that hands over the *keyboard* (`--shell`, `PauseFor::Input`)
+/// suppresses it, and `shell_pty.rs` tests that.
 ///
-/// PTY-only by construction, twice over: the interactive backend engages only
-/// on a tty, and a Ctrl-C is only a SIGINT when it comes from a controlling
-/// terminal with a foreground process group. A linked test has neither, so it
-/// would pass on the broken code without executing any of it.
+/// The test needs a PTY for two reasons. The interactive backend engages only
+/// on a tty, and a Ctrl-C is a SIGINT only when it comes from a controlling
+/// terminal with a foreground process group.
 #[test]
 fn ctrl_c_cancels_a_run_whose_target_holds_the_terminal() {
     let dist = Dist::locate();
     let ws = common::Workspace::new().expect("workspace");
     ws.write("pkg/BUILD", SLEEPS_FOREVER).expect("write BUILD");
 
-    // 90s: long enough for a release binary to reach the target on a cold, busy
-    // runner, short enough that an ignored Ctrl-C fails the job rather than
-    // sitting on it for the full 600s sleep.
+    // 90s is long enough for a release binary to reach the target on a cold,
+    // busy runner. It is short enough that an ignored Ctrl-C fails the test
+    // before the 600s sleep ends.
     let session = run_in_pty_typing(
         &dist,
         ws.root(),
@@ -389,8 +374,8 @@ fn ctrl_c_cancels_a_run_whose_target_holds_the_terminal() {
         Duration::from_secs(90),
     );
 
-    // Without this the test could pass on a run that died before it ever
-    // executed the target — no Ctrl-C sent, nothing about cancellation proved.
+    // Without this the test passes on a run that dies before it executes the
+    // target, when no Ctrl-C was sent.
     assert!(
         session.sent_input,
         "the target never reached its sleep, so no ctrl-c was ever sent\n{}",
@@ -402,8 +387,8 @@ fn ctrl_c_cancels_a_run_whose_target_holds_the_terminal() {
         session.report()
     );
 
-    // Cancelling is not licence to wreck the terminal: the TUI resumes out of
-    // the pause on its way out, and must still hand the cursor back.
+    // A cancelled run must restore the terminal too: the TUI resumes from the
+    // pause before it exits, and must still show the cursor again.
     let hid = last_index(&session.raw, CURSOR_HIDE);
     let shown = last_index(&session.raw, CURSOR_SHOW);
     assert!(
@@ -427,13 +412,13 @@ enum Step<'a> {
     Keys(&'a [u8]),
     /// Resize the window, as a terminal emulator does.
     Resize(u16, u16),
-    /// Let a few frame ticks pass: after a resize, so that a check that the
-    /// stale screen already passes is made against a redrawn one.
+    /// Let a few frame ticks pass after a resize. Otherwise a check can pass on
+    /// the old screen, before the TUI has drawn the new one.
     Settle,
     /// Open the gate the build's dependency waits on: the build may finish.
     OpenGate,
-    /// Block until the gate's target is running and ignoring a stop: before
-    /// that, a stop kills it (or it never spawns) and the run ends at once.
+    /// Block until the gate's target runs and ignores a stop. Before that, a
+    /// stop kills it (or it never spawns) and the run ends at once.
     GateHeld,
     /// Keep the rows on screen now, under this name.
     Snapshot(&'a str),
@@ -453,12 +438,14 @@ const FINISHED_HINT: &str = "q or esc leave";
 /// for it.
 const TARGET_OUT: &str = "tty-target-out";
 
-/// A build that waits for the test: `//pkg:gate` loops until its file exists
-/// (ignoring the INT and TERM a stop sends, so the hard abort has something to
-/// abort; it creates [`gate_held`] once it ignores them), and `//pkg:ok`, the
-/// named target, holds the terminal for a second — so every run here also
-/// pauses the TUI for a target and resumes it. `//pkg:bad` fails, once the
-/// gate is open.
+/// A build that waits for the test.
+///
+/// - `//pkg:gate` loops until its file exists. It ignores the INT and TERM that a
+///   stop sends, so the hard abort has something to abort. It creates
+///   [`gate_held`] once it ignores them.
+/// - `//pkg:ok`, the named target, holds the terminal for a second. So every run
+///   here also pauses the TUI for a target and resumes it.
+/// - `//pkg:bad` fails once the gate is open.
 fn gated_build(gate: &std::path::Path) -> String {
     format!(
         concat!(
@@ -587,16 +574,17 @@ fn on_dashboard(s: &vt100::Screen) -> bool {
     s.alternate_screen() && count_rows(s, DASHBOARD_HINT) == 1
 }
 
-/// The dashboard fills the window it has now: its title is the first row,
-/// its hint row the last, and there is one of it.
+/// The dashboard fills the current window: its title is the first row, its hint
+/// row is the last, and there is one of it.
 ///
-/// Both ends, because the terminal reflows on a resize before heph draws
-/// anything: shrinking with the cursor on the bottom row keeps the bottom
-/// rows and pushes the top ones off (xterm, and vt100 from 0.18), so the old
-/// frame's hint row lands on the new last row by itself. Only heph's own
-/// repaint puts the title back on top: ` Running //pkg:ok   1s · 0 / 1 done`,
-/// from its first column. A diff draw over the wreck writes the clock and the
-/// count but not the unchanged words before them.
+/// The check needs both ends, because on a resize the terminal reflows before heph
+/// draws anything. When the window shrinks with the cursor on the bottom row,
+/// xterm (and vt100 from 0.18) keeps the bottom rows and pushes the top ones off.
+/// So the hint row of the old frame is on the new last row without a repaint.
+/// Only a full repaint puts the title back on top, from its first
+/// column: ` Running //pkg:ok   1s · 0 / 1 done`. A diff draw over the reflowed
+/// frame writes the clock and the count, but not the unchanged words before
+/// them.
 fn dashboard_fits(s: &vt100::Screen) -> bool {
     let mut rows = rows_of(s);
     let first = rows.next().unwrap_or_default();
@@ -658,12 +646,11 @@ fn assert_restored(pty: &common::pty::Pty, case: &str) {
 /// and the main screen comes back cell for cell: what was printed above the
 /// line, and the line on the same row.
 ///
-/// It is also the Q11 proof, as far as an emulator goes: the sequence pair is
-/// `?1049h`/`?1049l` (save the cursor and switch; switch back and restore it),
-/// sent while an inline viewport owns the bottom of the main screen. The line
-/// coming back on its own row is what says the inline viewport's idea of where
-/// it is survived the switch. vt100 implements xterm's 1049; tmux and the
-/// macOS Terminal are not emulated here.
+/// The switch must use `?1049h` (save the cursor and switch) and `?1049l`
+/// (switch back and restore it), while an inline viewport owns the bottom of the
+/// main screen. When the line comes back on its own row, the inline viewport
+/// still knows where it is after the switch. vt100 implements xterm's 1049. This
+/// test does not cover tmux or the macOS Terminal.
 #[test]
 fn tab_opens_and_esc_restores_scrollback() {
     let mut g = Gated::start("printf 'scrollback-%s\\n' 1 2 3 4 5; ", &[]);
@@ -689,8 +676,8 @@ fn tab_opens_and_esc_restores_scrollback() {
         before.join("\n"),
         after.join("\n")
     );
-    // Above the line: the prelude, where the shell printed it. Its last row
-    // being found at all says the line anchored below it, not over it.
+    // Above the line is the prelude, where the shell printed it. If its last row
+    // is there, the line is below it and not over it.
     let above = before
         .iter()
         .position(|r| r.contains("scrollback-5"))
@@ -707,8 +694,7 @@ fn tab_opens_and_esc_restores_scrollback() {
         "the line came back on another row\n{report}"
     );
 
-    // Q11: the sequences the switch used. Bytes, not cells, because the
-    // question is which sequence it was.
+    // The cells do not show which sequence made the switch, so check the bytes.
     let out = g.pty.output();
     assert!(
         contains(&out, b"\x1b[?1049h"),
@@ -730,16 +716,17 @@ fn debug_log_numbers(rows: &[String]) -> Vec<u64> {
         .collect()
 }
 
-/// I3 on the screen: heph's lines written while the dashboard is up — an
-/// `INFO`, a `DEBUG` let through by `HEPH_LOG` (the `-v` case) and a
-/// diagnostic, in turn, from a thread writing one every 40 ms from before
-/// `tab` until after `esc` — are printed on return, once each and in order,
-/// with none lost around either key. The backend drops them while the screen
-/// is up, so the only way back is the replay from `events.ndjson`. The same
-/// with `HEPH_NO_SESSION=1`, whose session directory is private.
+/// The log lines that heph writes while the dashboard is up are printed on
+/// return, once each and in order, and none is lost around `tab` or `esc`.
 ///
-/// Not covered here: `events.ndjson` past its cap (the binary has no knob
-/// for a small cap; `LogSink::replay` past the cap is a unit test).
+/// A thread writes a line every 40 ms, from before `tab` until after `esc`: in
+/// turn an `INFO`, a `DEBUG` that `HEPH_LOG` lets through (as `-v` does) and a
+/// diagnostic. The backend drops them while the dashboard is up, so they can
+/// come only from the replay of `events.ndjson`. The same holds with
+/// `HEPH_NO_SESSION=1`, whose session directory is private.
+///
+/// This test does not cover an `events.ndjson` past its cap, because the binary
+/// has no option for a small cap. A unit test of `LogSink::replay` does.
 #[test]
 fn logs_while_dashboard_open_flush_in_order() {
     let run = |name: &str, no_session: bool| {
@@ -800,7 +787,7 @@ fn logs_while_dashboard_open_flush_in_order() {
             "{name}: heph's lines are not each printed once, in order\n{}",
             stopped.join("\n")
         );
-        // The dashboard was up for two settles: lines were written under it.
+        // The dashboard was up for two settles, so lines were written meanwhile.
         assert!(
             last >= before_tab + 10,
             "{name}: too few lines written while the dashboard was up \
@@ -814,7 +801,7 @@ fn logs_while_dashboard_open_flush_in_order() {
                 "{name}: no {kind} line\n{screen}"
             );
         }
-        // Once heph is gone, nothing more and nothing again.
+        // Once heph is gone, no line is added and none is printed again.
         let rows: Vec<String> = screen.lines().map(str::to_owned).collect();
         assert_eq!(
             debug_log_numbers(&rows),
@@ -834,9 +821,9 @@ fn logs_while_dashboard_open_flush_in_order() {
     assert!(failed.is_empty(), "lines lost or repeated with: {failed:?}");
 }
 
-/// The build ends with the dashboard up: it stays, saying how to leave, until
-/// `q` — which exits 0 and prints the summary. On the way, the named target
-/// took the terminal: the dashboard left for it and came back.
+/// When the build ends with the dashboard up, the dashboard stays and says how
+/// to leave. `q` then exits 0 and prints the summary. Before that, the dashboard
+/// leaves while the named target has the terminal, and comes back.
 #[test]
 fn finish_while_dashboard_open_holds() {
     let mut g = Gated::start("", &[]);
@@ -887,9 +874,9 @@ fn on_held_line(s: &vt100::Screen) -> bool {
     on_line_once(s) && count_rows(s, "q to quit") == 1
 }
 
-/// Each case on its own terminal, all at once, so a failing case is named
-/// (its panic message is printed above) rather than only the first. The
-/// result of each, by name.
+/// Runs each case on its own terminal, all at once, and returns their results in
+/// order. It names every failing case, not only the first. The panic message of
+/// each is printed above.
 fn each_case<C: Sync, R: Send>(cases: &[C], name: fn(&C) -> &str, run: fn(&C) -> R) -> Vec<R> {
     let results: Vec<Result<R, &str>> = std::thread::scope(|s| {
         let handles: Vec<_> = cases
@@ -910,15 +897,16 @@ fn each_case<C: Sync, R: Send>(cases: &[C], name: fn(&C) -> &str, run: fn(&C) ->
     results.into_iter().filter_map(Result::ok).collect()
 }
 
-/// Ctrl-c on a full screen takes two presses: the first only arms the stop
-/// (the hint row asks for the second, and the build keeps running), the
-/// second within 3 s stops it with the exit code one press on the line
-/// gives. Another key, or the window lapsing, disarms; a finished build
-/// leaves on one press; `kill -INT` stops at once on either screen. The
-/// terminal is restored every time.
+/// Ctrl-c on a full screen takes two presses. The first only arms the stop: the
+/// hint row asks for the second, and the build keeps running. A second press
+/// within 3 s stops the build, with the same exit code as one press on the line.
+/// Another key, or 3 s without one, disarms the stop.
 ///
-/// Attached (`session attach`), one press detaches and the owner keeps
-/// building: `sessions_pty::attach_detaches_without_stopping`.
+/// A finished build leaves on one press. `kill -INT` stops at once on either
+/// screen. The terminal is restored every time.
+///
+/// Under `session attach` one press detaches and the owner keeps building:
+/// `sessions_pty::attach_detaches_without_stopping` tests that.
 #[test]
 fn ctrl_c_twice_on_full_screens() {
     struct Case {
@@ -1063,10 +1051,10 @@ fn ctrl_c_twice_on_full_screens() {
                 case.name,
                 g.pty.seen()
             );
-            // The final line says why the build ended short, whichever
-            // producer (key or signal) stopped it, even one that lands
-            // before the targets were matched (no counts follow then); no
-            // summary may read as an ordinary `✗ <clock>` failure.
+            // The final line says that the build was stopped, by a key or by a
+            // signal. It says so even for a stop before the targets are matched,
+            // when no counts follow. No summary may look like an ordinary
+            // `✗ <clock>` failure.
             let seen = g.pty.seen();
             assert!(
                 seen.contains("✗ stopped · "),
@@ -1105,7 +1093,7 @@ fn ctrl_c_twice_on_full_screens() {
 }
 
 /// A Ctrl-C key that stops a TUI run exits 130, as a cancel does with no
-/// terminal (error-reporting I6, RUN-22), and the terminal is restored.
+/// terminal, and the terminal is restored.
 #[test]
 fn cancel_exits_130_tui() {
     let mut g = Gated::start("", &[]);
@@ -1134,9 +1122,9 @@ fn waits_for_the_runner(s: &vt100::Screen) -> bool {
         && rows_of(s).any(|r| r.contains("waiting for exec runners") && r.contains(GATED_RUNNER))
 }
 
-/// A plugin's exec runner that takes long to shut down holds up heph's exit,
-/// and nothing else: the terminal is back by then, one line says what heph
-/// waits for, one ctrl-c ends the wait, and the exit code stays the build's
+/// A plugin's exec runner that takes long to shut down delays heph's exit, and
+/// nothing else. The terminal is restored before the wait, and one line says
+/// what heph waits for. One ctrl-c ends the wait. The exit code is the build's
 /// either way. No target names the runner: loading its plugin is enough.
 #[test]
 fn a_slow_runner_shutdown_is_waited_for_after_the_terminal_is_back() {
@@ -1223,7 +1211,7 @@ fn a_slow_runner_shutdown_is_waited_for_after_the_terminal_is_back() {
 
         let started = Instant::now();
         if case.abort {
-            // A terminal that is back sends a signal for it, not a key.
+            // A restored terminal turns ctrl-c into a signal, not a key.
             g.play(&[Step::Keys(CTRL_C)]);
         } else {
             std::fs::write(&runner_gate, b"").expect("let the runner go");
@@ -1252,10 +1240,10 @@ fn a_slow_runner_shutdown_is_waited_for_after_the_terminal_is_back() {
     each_case(&cases, |c| c.name, run);
 }
 
-/// `--dashboard`: the alternate screen is up on the first frame, and the
-/// finished build holds until q — on the dashboard, and on the line Esc
-/// steps back to (mid-run or after the end) — then exits with the build's
-/// code.
+/// With `--dashboard` the alternate screen is up on the first frame. The
+/// finished build holds until q, then exits with the build's code. It holds on
+/// the dashboard, and also on the line that Esc goes back to, during the run or
+/// after its end.
 #[test]
 fn dashboard_flag_opens_and_holds() {
     struct Case {
@@ -1339,8 +1327,8 @@ fn dashboard_flag_opens_and_holds() {
         (case.target, ended)
     };
     let ended = each_case(&cases, |c| c.name, run);
-    // The build's code, however long it was held: what the same build exits
-    // with, without a terminal or -D.
+    // The hold does not change the exit code: the same build without a terminal
+    // or -D exits with the same one.
     let dist = Dist::locate();
     for (target, code) in ended {
         let ws = common::Workspace::new().expect("workspace");
@@ -1359,9 +1347,9 @@ fn dashboard_flag_opens_and_holds() {
     }
 }
 
-/// `-D` on a command other than `run` that builds (`inspect outputs`): the
-/// same dashboard from the first frame, held after the build until q, and the
-/// command's own exit code.
+/// `-D` on a command other than `run` that builds (`inspect outputs`) shows the
+/// same dashboard from the first frame. It holds after the build until q, and
+/// the exit code is the command's own.
 #[test]
 fn dashboard_flag_on_a_non_run_command() {
     let mut g = Gated::start_cmd(gated_build, "", &[], "inspect outputs -D //pkg:gate");
@@ -1395,9 +1383,9 @@ fn dashboard_flag_on_a_non_run_command() {
     );
 }
 
-/// `-D` without a terminal: one warning, then the plain output it would have
-/// shown anyway, no wait for q, and the build's own exit code — on `run` and
-/// on a command other than `run`.
+/// `-D` without a terminal prints one warning, then the same plain output as
+/// without `-D`. It does not wait for q, and the exit code is the build's. This
+/// holds for `run` and for another command.
 #[test]
 fn dashboard_flag_without_tty() {
     const WARNING: &str = "--dashboard needs an interactive terminal";
@@ -1417,8 +1405,8 @@ fn dashboard_flag_without_tty() {
         (&["inspect", "outputs"], "//pkg:ok"),
         (&["inspect", "outputs"], "//pkg:bad"),
     ] {
-        // Both streams piped; stdin is /dev/null, so a wait for q would hang
-        // until the run deadline kills it.
+        // Both streams are pipes and stdin is /dev/null, so a wait for q would
+        // hang until the run deadline kills it.
         let argv = |flag: &[&'static str]| -> Vec<&str> {
             cmd.iter().chain(flag).copied().chain([target]).collect()
         };
@@ -1443,8 +1431,8 @@ fn dashboard_flag_without_tty() {
         );
         assert_eq!(flagged.stdout, plain.stdout, "{target}: stdout");
     }
-    // Stderr a terminal, stdout a pipe: still no TUI, so still the warning,
-    // and no alternate screen.
+    // With stderr a terminal and stdout a pipe there is no TUI either, so the
+    // warning is printed and the alternate screen is not used.
     let session = run_in_pty_piped(&dist, ws.root(), &["run", "-D", "//pkg:ok"]);
     assert!(session.status_success, "{}", session.report());
     assert!(
@@ -1462,10 +1450,10 @@ fn dashboard_flag_without_tty() {
     );
 }
 
-/// Shrink and grow on the line and on the dashboard: each redraw fills the
-/// window it has, once, with nothing left over from the old size — a shrink
-/// and a grow back inside one tick included, which ends at the size heph last
-/// drew at, on a screen the terminal reflowed in between.
+/// After a shrink or a grow, on the line and on the dashboard, each redraw fills
+/// the window once, with nothing left from the old size. This includes a shrink
+/// and a grow back within one tick. The size is then the one heph last drew at,
+/// but the terminal has reflowed the screen in between.
 #[test]
 fn resize_in_each_mode() {
     let mut g = Gated::start("", &[]);
@@ -1500,9 +1488,8 @@ fn resize_in_each_mode() {
     assert_restored(&g.pty, "after resizes");
 }
 
-/// Every way out of a run with the dashboard up hands the terminal back: the
-/// main screen, a visible cursor, no mouse mode, and no dashboard in the
-/// scrollback.
+/// Every way out of a run with the dashboard up restores the terminal: the main
+/// screen, a visible cursor, no mouse mode, and no dashboard in the scrollback.
 #[test]
 fn terminal_restored_on_every_exit() {
     struct Case {
@@ -1514,8 +1501,8 @@ fn terminal_restored_on_every_exit() {
         /// What must be on the main screen once heph is gone.
         shows: &'static [&'static str],
     }
-    // The mouse is captured before any way out is taken, so that "no mouse
-    // mode" afterwards says the exit released it.
+    // Each case captures the mouse first. Otherwise "no mouse mode" after the
+    // exit does not show that the exit released it.
     const OPEN: &[Step<'static>] = &[
         Step::Until("the line", on_line),
         Step::Keys(TAB),
@@ -1570,8 +1557,8 @@ fn terminal_restored_on_every_exit() {
         Case {
             name: "ctrl-c",
             env: &[],
-            // Two presses on a full screen: the first only arms. The gate
-            // ignores the stop; opening it lets the stop finish.
+            // On a full screen the first press only arms the stop. The gate
+            // ignores the stop, so the stop finishes once the gate opens.
             steps: &[Step::Keys(CTRL_C), Step::Keys(CTRL_C), Step::OpenGate],
             code: None,
             shows: &[],
@@ -1579,9 +1566,10 @@ fn terminal_restored_on_every_exit() {
         Case {
             name: "hard abort (ctrl-c past the stop)",
             env: &[],
-            // Arm, stop, then one press past the stop: it goes direct. Only
-            // once the gate ignores the stop: a stop that comes first ends
-            // the run, and the third press finds nothing to abort.
+            // The presses arm, stop, and abort: after the stop, one press is
+            // enough. They come only once the gate ignores the stop. An
+            // earlier stop ends the run, and the third press finds nothing
+            // to abort.
             steps: &[
                 Step::GateHeld,
                 Step::Keys(CTRL_C),
@@ -1595,9 +1583,9 @@ fn terminal_restored_on_every_exit() {
         Case {
             name: "a panic caught elsewhere",
             env: &[("HEPH_DEBUG_TUI_PANIC", "caught")],
-            // The panic lands as the dashboard goes up and is caught; the
-            // screen stays, and Esc is read as one key (raw mode), not held
-            // for a newline.
+            // The panic comes as the dashboard goes up, and it is caught. The
+            // screen stays, and in raw mode: Esc is read as one key, without
+            // a newline after it.
             steps: &[
                 Step::Settle,
                 Step::Until("the dashboard, still up", on_dashboard),
@@ -1611,9 +1599,9 @@ fn terminal_restored_on_every_exit() {
         Case {
             name: "a panic in the app task",
             env: &[("HEPH_DEBUG_TUI_PANIC", "app")],
-            // The panic lands a second after the build: under the dashboard
-            // again, not in the pause for the target (where the hook's own
-            // print is already on the main screen and proves nothing).
+            // The panic comes a second after the build, when the dashboard is
+            // up again. In the pause for the target it would prove nothing,
+            // because the hook prints on the main screen there anyway.
             steps: &[
                 Step::OpenGate,
                 Step::Until("the main screen, for the target", paused_for_target),
@@ -1659,8 +1647,8 @@ fn terminal_restored_on_every_exit() {
             );
         }
     };
-    // Each case on its own terminal, all at once; every failing case is
-    // named (its panic message is printed above), not only the first.
+    // Each case runs on its own terminal, all at once. Every failing case is
+    // named, not only the first. The panic message of each is printed above.
     let failed: Vec<&str> = std::thread::scope(|s| {
         let handles: Vec<_> = cases
             .iter()
@@ -1714,9 +1702,9 @@ fn cell_text(s: &vt100::Screen, row: u16, col: u16) -> String {
 /// The dashboard tab whose label is clicked, and its label's text there.
 const CLICKED_TAB: &str = "Done";
 
-/// Click (SGR press, then release) the dashboard tab labelled [`CLICKED_TAB`]
-/// and wait for the rule under the tab row to mark it active: the bytes a
-/// terminal sends, read by the shipped binary's own input parser.
+/// Click the dashboard tab labelled [`CLICKED_TAB`] and wait for the rule under
+/// the tab row to mark it active. The click is the bytes that a terminal sends
+/// (SGR press, then release), so the shipped binary's own input parser reads it.
 fn click_tab(pty: &common::pty::Pty, case: &str) {
     let found = pty.with_screen(|s| find_cell(s, CLICKED_TAB));
     assert!(
@@ -1746,11 +1734,13 @@ fn click_tab(pty: &common::pty::Pty, case: &str) {
 const CLICKED_TAB_BASE64: &str = "RG9uZQ==";
 
 /// Drag (SGR press, motion with the button down, release) across the
-/// [`CLICKED_TAB`] label. First one a key ends: the highlight goes and the
-/// release copies nothing. Then one that copies: the label is highlighted
-/// while the button is down, the release puts exactly its text on the
-/// clipboard with an OSC 52 and says so on the hint row, and the drag is no
-/// click (the tab is still not active; [`click_tab`] checks).
+/// [`CLICKED_TAB`] label, twice.
+///
+/// A key ends the first drag: the highlight goes and the release copies nothing.
+/// The second drag copies. The label is highlighted while the button is down.
+/// The release puts exactly its text on the clipboard with an OSC 52, and the
+/// hint row says so. The drag is not a click: the tab is still not active, which
+/// [`click_tab`] checks.
 fn drag_copy_tab(pty: &common::pty::Pty, case: &str) {
     let found = pty.with_screen(|s| find_cell(s, CLICKED_TAB));
     assert!(
@@ -1781,7 +1771,7 @@ fn drag_copy_tab(pty: &common::pty::Pty, case: &str) {
         DEADLINE,
         plain,
     );
-    // Its release, with nothing held: no click, no copy.
+    // The release of the ended drag neither clicks nor copies.
     pty.send(format!("\x1b[<0;{x1};{y}m").as_bytes());
     pty.send(press_and_drag.as_bytes());
     pty.wait_screen(
@@ -1840,13 +1830,15 @@ fn finished_dashboard_captured(s: &vt100::Screen) -> bool {
     on_finished_dashboard(s) && mouse_captured(s)
 }
 
-/// The mouse is captured only while a full screen is up: on after Tab
-/// (button events with motion while a button is down, SGR), off on the line,
-/// after esc, while a target holds the terminal, after ctrl-c and once heph
-/// is gone. Any-motion tracking (`?1003h`) is never asked for.
-/// `HEPH_NO_MOUSE=1` keeps it off throughout. A drag over a tab label copies
-/// its text and does not click it; a click on it, as a terminal encodes it,
-/// makes that tab active.
+/// The mouse is captured only while a full screen is up.
+///
+/// It is on after Tab: button events, with motion while a button is down, in the
+/// SGR encoding. It is off on the line, after esc, while a target holds the
+/// terminal, after ctrl-c and once heph is gone. heph never asks for tracking of
+/// all motion (`?1003h`). `HEPH_NO_MOUSE=1` keeps the mouse off throughout.
+///
+/// A drag over a tab label copies its text and does not click it. A click on it,
+/// as a terminal encodes it, makes that tab active.
 #[test]
 fn mouse_capture_only_on_full_screens() {
     struct Case {
@@ -1947,8 +1939,8 @@ fn mouse_capture_only_on_full_screens() {
                 "{}: whether the mouse was ever captured",
                 case.name
             );
-            // Alternate scroll off with the capture, so no terminal turns
-            // the wheel into ↑/↓ on the full screen.
+            // The capture also turns alternate scroll off, so no terminal
+            // turns the wheel into ↑/↓ on the full screen.
             assert_eq!(
                 contains(&out, b"\x1b[?1007l"),
                 case.mouse,
@@ -1960,8 +1952,8 @@ fn mouse_capture_only_on_full_screens() {
 }
 
 /// `//pkg:chatty` prints [`CHATTY_LINES`] numbered lines and waits on the
-/// gate; sixty targets wait on it, so the list is taller than the window and
-/// the Log longer than its pane.
+/// gate. Sixty targets wait on it, so the list is taller than the window. The Log
+/// is longer than its pane.
 fn scrolling_build(gate: &std::path::Path) -> String {
     let mut b = format!(
         concat!(
@@ -2025,9 +2017,9 @@ fn wheel_at(pty: &common::pty::Pty, row: u16, col: u16, down: bool) {
     pty.send(format!("\x1b[<{button};{x};{y}M").as_bytes());
 }
 
-/// The wheel, as a terminal encodes it, scrolls what is under it: on the
-/// list it moves the window and leaves the selection on its row while that
-/// row stays on screen; on the Log tab, up scrolls back and stops following.
+/// The wheel, as a terminal encodes it, scrolls what is under it. On the list it
+/// moves the window, and the selection stays on its row while that row is on
+/// screen. On the Log tab, up scrolls back and stops following.
 #[test]
 fn wheel_scrolls_the_view() {
     let mut g = Gated::start_build(scrolling_build, "", &[], "//pkg:sum");
@@ -2041,8 +2033,8 @@ fn wheel_scrolls_the_view() {
             rows_of(s).any(|r| r.contains(" of ") && r.trim_end().ends_with(" ↓"))
         }),
     ]);
-    // Select a row in the middle of the window: one click selects it (a
-    // second would open it).
+    // Select a row in the middle of the window. One click selects it, and a
+    // second one would open it.
     let pick = g
         .pty
         .with_screen(|s| {
@@ -2083,7 +2075,7 @@ fn wheel_scrolls_the_view() {
         list_range(s) == Some(before)
     });
 
-    // The Log: chatty selected, `l` opens it there, following its end.
+    // With chatty selected, `l` opens its Log, which follows the end.
     let chatty = "//pkg:chatty";
     let (row, col) = g
         .pty
@@ -2096,9 +2088,9 @@ fn wheel_scrolls_the_view() {
         selected_addr(s).as_deref() == Some(chatty)
     });
     g.pty.send(b"l");
-    // The Log pane itself, following: the list's LAST LINE column also
-    // ends with the last line, and a wheel step sent while the list is
-    // still up lands on the pane before it has read anything.
+    // Wait for `● following`, which only the Log pane shows. The list's LAST
+    // LINE column also ends with the last line. A wheel step sent while the
+    // list is still up reaches the pane before it has read anything.
     g.pty.wait_screen("the Log at its end", DEADLINE, |s| {
         rows_of(s).any(|r| r.contains("● following")) && shows_line(s, CHATTY_LINES)
     });
@@ -2121,15 +2113,16 @@ fn wheel_scrolls_the_view() {
 }
 
 const ENTER: &[u8] = b"\r";
-/// What the line says while Y stands.
+/// What the line says while Y stands: Y approves every later request too.
 const AUTO_APPROVING: &str = "auto-approving (Y)";
-/// The line's words while N stands.
+/// What the line says while N stands: N rejects every later request too.
 const AUTO_REJECTING: &str = "auto-rejecting (N)";
 
 /// Three approval-gated dependencies of `//pkg:sum`, the run's named target.
-/// `//pkg:one`'s notice is ready at once and carries control bytes (a colour,
-/// a bell, a screen clear); `//pkg:two`'s takes a second from then, so the two
-/// queue in that order; `//pkg:three` asks only once the gate is open.
+/// The notice of `//pkg:one` is ready at once and carries control bytes (a
+/// colour, a bell, a screen clear). The notice of `//pkg:two` takes a second
+/// more, so the two queue in that order. `//pkg:three` asks only once the gate
+/// is open.
 fn approval_build(gate: &std::path::Path) -> String {
     format!(
         concat!(
@@ -2196,8 +2189,8 @@ fn dashboard_with_requests(s: &vt100::Screen) -> bool {
     on_dashboard(s) && count_rows(s, "awaits approval") == 2
 }
 
-/// The run's scrollback once heph has exited: the rows that record a
-/// decision, which only the run's own log prints.
+/// The rows of the run's scrollback that record a decision, once heph has
+/// exited. Only the run's own log prints them.
 fn decision_lines(pty: &common::pty::Pty) -> Vec<String> {
     pty.rows()
         .into_iter()
@@ -2214,15 +2207,17 @@ fn hold_key(pty: &common::pty::Pty, key: &[u8], for_ms: u64) {
     }
 }
 
-/// The approval view decides what it shows and returns to where it was
-/// opened. y, once the lockout is over, approves the request on screen; the
-/// tab row flashes the decision, then the next request shows with its own
-/// lockout; Y approves it, and the one that arrives after; the view closes
-/// to the screen that opened it, and the line (and the dashboard's title
-/// row) say `auto-approving (Y)` while the build runs. Each decision is one
-/// scrollback line, read notices named, `notices not read` for those Y
-/// decided. A notice's control bytes reach the screen as text, never as a
-/// colour.
+/// The approval view decides the request it shows, and returns to the screen
+/// that opened it.
+///
+/// - y, once the lockout is over, approves the request on screen. The tab row
+///   shows the decision briefly, then the next request with its own lockout.
+/// - Y approves that request, and the one that arrives later. The view closes,
+///   and the line and the dashboard's title row say `auto-approving (Y)` while
+///   the build runs.
+/// - Each decision is one scrollback line. It names the notices that were read,
+///   and says `notices not read` for the ones that Y decided.
+/// - The control bytes of a notice reach the screen as text, never as a colour.
 #[test]
 fn approval_view_decides_and_returns() {
     struct Case {
@@ -2248,7 +2243,7 @@ fn approval_view_decides_and_returns() {
                 Step::Until("the dashboard, with the requests", dashboard_with_requests),
                 Step::Keys(b"v"),
             ],
-            // Its title row says so.
+            // The dashboard's title row says that Y stands.
             origin: |s| on_dashboard(s) && count_rows(s, AUTO_APPROVING) == 1,
             back: &[
                 Step::Keys(ESC),
@@ -2268,8 +2263,8 @@ fn approval_view_decides_and_returns() {
         });
         g.pty
             .wait_screen("the decision keys, armed", DEADLINE, decision_armed);
-        // The notice is on screen as text: its escape drew no colour, and
-        // its bell and screen clear left the row whole.
+        // The notice is on screen as text: its escape draws no colour, and
+        // its bell and screen clear leave the row whole.
         g.pty.with_screen(|s| {
             let (row, col) = find_cell(s, "ALERT").expect("the notice's text on screen");
             let row_text = rows_of(s).nth(usize::from(row)).unwrap_or_default();
@@ -2299,7 +2294,8 @@ fn approval_view_decides_and_returns() {
         g.pty.wait_screen("Y, flashed", DEADLINE, |s| {
             viewing(s, "//pkg:two", "✓ approved //pkg:two")
         });
-        // Nothing left: back where it was opened, saying Y stands.
+        // No request is left, so the view closes to the screen that opened
+        // it, which says that Y stands.
         g.pty
             .wait_screen("the screen that opened it", DEADLINE, case.origin);
         g.play(case.back);
@@ -2310,7 +2306,8 @@ fn approval_view_decides_and_returns() {
             case.name,
             g.pty.screen()
         );
-        // The third asks after Y: approved as it arrives, no prompt.
+        // The third asks after Y, so it is approved as it arrives, without a
+        // prompt.
         g.play(&[Step::OpenGate]);
         let ended = g.exit();
         assert_eq!(
@@ -2365,12 +2362,13 @@ fn approval_view_decides_and_returns() {
     each_case(&cases, |c| c.name, run);
 }
 
-/// Decision keys held down decide nothing: a stream of Y, then of N, as the
-/// view opens on two pending requests leaves both pending, and so does a
-/// stream of y right after a decision — the presses are dropped, not queued
-/// for when the lockout ends. Esc leaves the request pending and the build
-/// waiting for it; N then rejects it, and the build fails with a report
-/// naming the rejection.
+/// A decision key that is held down decides nothing. A stream of Y, then of N,
+/// as the view opens on two pending requests leaves both pending. A stream of y
+/// right after a decision leaves the next request pending. The presses are
+/// dropped, not queued until the lockout ends.
+///
+/// Esc leaves the request pending and the build waiting for it. N then rejects
+/// it, and the build fails with a report that names the rejection.
 #[test]
 fn held_keys_decide_nothing() {
     let mut g = Gated::start_build(approval_build, "", &[], "//pkg:sum");
@@ -2378,9 +2376,9 @@ fn held_keys_decide_nothing() {
         .wait_screen("two requests on the line", DEADLINE, |s| {
             prompted_for(s, "//pkg:one", " · 2 pending")
         });
-    // From before the first frame of the view to 0.25 s after: all of it
-    // inside the 0.5 s lockout, which starts at that frame. The 0.25 s left
-    // over is for a loaded runner reading the presses late.
+    // The presses run from before the first frame of the view to 0.25 s after
+    // it. The 0.5 s lockout starts at that frame, so all of them are inside it.
+    // The other 0.25 s is for a loaded runner that reads the presses late.
     g.pty.send(ENTER);
     hold_key(&g.pty, b"Y", 125);
     hold_key(&g.pty, b"N", 125);
@@ -2394,8 +2392,8 @@ fn held_keys_decide_nothing() {
         "held Y/N decided something\n{}",
         g.pty.screen()
     );
-    // A decision, then y held through its flash: the next request keeps
-    // its own lockout, and nothing pressed before it ends decides it.
+    // Decide one request, then hold y while the tab row shows the decision. The
+    // next request has its own lockout, and no press before its end decides it.
     g.pty.send(b"y");
     g.pty.wait_screen("the decision, flashed", DEADLINE, |s| {
         viewing(s, "//pkg:one", "✓ approved //pkg:one")
@@ -2411,7 +2409,8 @@ fn held_keys_decide_nothing() {
         "a held y was queued for the next request\n{}",
         g.pty.screen()
     );
-    // Esc: back on the line, the request still pending, the build waiting.
+    // Esc goes back to the line. The request is still pending, and the build
+    // waits.
     g.pty.send(ESC);
     g.pty
         .wait_screen("the line, still prompting", DEADLINE, |s| {
@@ -2425,7 +2424,7 @@ fn held_keys_decide_nothing() {
         "the build stopped waiting after esc\n{}",
         g.pty.screen()
     );
-    // Reject it for real with N, which stands: the build fails on it, its
+    // N rejects it, and stands for later requests. The build fails on it, its
     // report names the rejection, and the exit code is a failure's.
     g.pty.send(ENTER);
     g.pty.wait_screen("the view, armed", DEADLINE, |s| {
@@ -2451,9 +2450,9 @@ fn held_keys_decide_nothing() {
         g.pty.seen()
     );
     assert_restored(&g.pty, "held keys");
-    // The keys that were meant, nothing held: y approved //pkg:one (a held N
-    // deciding it would have rejected it), N rejected //pkg:two, and
-    // //pkg:three too if it asked before the build stopped.
+    // Only the single presses decided: y approved //pkg:one, which a held N
+    // would have rejected. N rejected //pkg:two, and also //pkg:three if it
+    // asked before the build stopped.
     let lines = decision_lines(&g.pty);
     let approved: Vec<&String> = lines.iter().filter(|l| l.contains("✓ approved")).collect();
     assert_eq!(approved.len(), 1, "a held key approved: {lines:?}");
@@ -2503,14 +2502,16 @@ const NOTIFIED: [&str; 2] = [
     "heph: approval required: //pkg:two · 2 pending",
 ];
 
-/// Each request that joins the run's approval queue rings the run's
-/// terminal twice, the first ring with a desktop notification naming it
-/// (OSC 9 here: the harness's terminal is no kitty, Ghostty or WezTerm);
-/// one still pending alerts no more, a notice carrying a bell byte rings
-/// nothing as it is read, nor does a request a standing Y decides. A
-/// terminal attached to the session while it runs shows the prompt and
-/// neither rings nor notifies, and neither does one replaying it once it
-/// is over.
+/// Each request that joins the run's approval queue rings the run's terminal
+/// twice. The first ring comes with a desktop notification that names the
+/// request. It is an OSC 9 here, because the harness's terminal is not kitty,
+/// Ghostty or WezTerm.
+///
+/// Nothing else rings: not a request that is still pending, not a notice with a
+/// bell byte as it is read, and not a request that a standing Y decides. A
+/// terminal that is attached to the running session shows the prompt but neither
+/// rings nor notifies. The same holds for one that replays the session after its
+/// end.
 #[test]
 fn approval_requests_ring_only_the_run_terminal() {
     // One HOME for the run and its viewers: where sessions are recorded.
@@ -2529,9 +2530,11 @@ fn approval_requests_ring_only_the_run_terminal() {
     assert_eq!(g.pty.bells(), 4, "two rings per request\n{}", g.pty.seen());
     assert_eq!(g.pty.notifications(), NOTIFIED, "one per request");
 
-    // `exec` made the shell heph: the PTY's child is the run.
+    // The shell replaced itself with heph (`exec`), so the PTY's child is the
+    // run.
     let mut live = attach(&g, &home, &g.pty.pid().to_string());
-    // The viewer is the dashboard: the request is a row, reviewed read-only.
+    // The viewer is the dashboard. The request is a row there, and the viewer
+    // cannot decide it.
     live.wait_screen("the viewer's approval row", DEADLINE, |s| {
         s.alternate_screen()
             && rows_of(s).any(|r| r.contains("//pkg:one") && r.contains("awaits approval"))
@@ -2548,7 +2551,7 @@ fn approval_requests_ring_only_the_run_terminal() {
     g.pty.send(b"Y");
     g.pty
         .wait_screen("the line, Y standing", DEADLINE, line_auto_approving);
-    // The third asks after Y: approved as it arrives, never queued.
+    // The third asks after Y, so it is approved as it arrives and never queued.
     g.play(&[Step::OpenGate]);
     assert_eq!(g.exit(), common::pty::Ended::Code(0), "{}", g.pty.seen());
     assert_eq!(
@@ -2590,15 +2593,15 @@ fn approval_requests_ring_only_the_run_terminal() {
 
 struct Session {
     status_success: bool,
-    /// Whether the [`Interact`] marker was ever seen, and so the keystroke sent.
-    /// Distinguishes "the run ignored Ctrl-C" from "the run never got far
-    /// enough to be sent one".
+    /// Whether the [`Interact`] marker was seen, and so the keystroke sent. It
+    /// tells a run that ignored Ctrl-C from a run that ended before one was
+    /// sent.
     sent_input: bool,
     /// Every byte the child wrote to the pty.
     raw: Vec<u8>,
-    /// Concatenation of the screen as rendered after each read — so an
-    /// assertion sees text that was actually painted into cells at some point,
-    /// not text that merely passed through as bytes.
+    /// The screens as rendered after each read, one after the other. So an
+    /// assertion sees text that was painted into cells at some point, not text
+    /// that only passed through as bytes.
     rendered: String,
 }
 
@@ -2616,10 +2619,9 @@ fn run_in_pty(dist: &Dist, cwd: &std::path::Path, args: &[&str]) -> Session {
     run_in_pty_typing(dist, cwd, args, None, DEADLINE)
 }
 
-/// Type something at the running child: once `marker` shows up in its output,
-/// `send` goes down the pty, once. The marker is what makes it a synchronisation
-/// point rather than a sleep — the keystroke lands when the run has actually
-/// reached the state under test.
+/// Input for the running child: once `marker` shows up in its output, `send` is
+/// written to the pty, one time. With a marker instead of a sleep, the keystroke
+/// comes when the run has reached the state under test.
 struct Interact {
     marker: String,
     send: Vec<u8>,
@@ -2627,9 +2629,8 @@ struct Interact {
 
 /// `run_in_pty`, plus the ability to type at the child and its own deadline.
 ///
-/// The keystroke is written from the reader thread, which already owns the pty
-/// writer (it answers the TUI's cursor queries there) — a second handle would
-/// have to be split off `take_writer`, which hands out exactly one.
+/// The reader thread writes the keystroke. It already owns the pty writer, to
+/// answer the TUI's cursor queries, and `take_writer` gives out only one.
 fn run_in_pty_typing(
     dist: &Dist,
     cwd: &std::path::Path,
@@ -2645,8 +2646,8 @@ fn run_in_pty_typing(
     drive_pty(cmd, cwd, home.path(), interact, deadline)
 }
 
-/// `heph <args> | cat`, run in a pty: heph's stderr is the terminal and its
-/// stdout a pipe into a reader that prints to that same terminal — the shape of
+/// `heph <args> | cat`, run in a pty. heph's stderr is the terminal, and its
+/// stdout is a pipe into a reader that prints to that same terminal, as in
 /// `heph q //p | grep x`.
 fn run_in_pty_piped(dist: &Dist, cwd: &std::path::Path, args: &[&str]) -> Session {
     let home = tempfile::tempdir().expect("home tempdir");
@@ -2690,8 +2691,8 @@ fn drive_pty(
     cmd.env("TERM", "xterm-256color");
 
     let mut child = pair.slave.spawn_command(cmd).expect("spawn under pty");
-    // Drop the slave handle so the reader sees EOF once the child exits;
-    // otherwise this process keeps the write end open forever.
+    // Drop the slave handle so the reader sees EOF once the child exits.
+    // Otherwise this process keeps the write end open.
     drop(pair.slave);
 
     let mut reader = pair.master.try_clone_reader().expect("clone pty reader");
@@ -2704,11 +2705,11 @@ fn drive_pty(
         let mut parser = common::pty::parser(ROWS, COLS);
         let mut buf = [0u8; 8192];
         // A pty is a pipe, not a terminal: nothing on this end answers queries.
-        // The TUI asks where the cursor is (DSR) while setting up its inline
-        // viewport and blocks until the terminal replies, so a harness that only
-        // reads deadlocks the child. `tail` carries bytes across reads in case a
-        // request straddles a chunk boundary — see `take_dsr_queries`, which owns
-        // that rule and the boundary case it used to get wrong.
+        // The TUI asks where the cursor is (DSR) when it sets up its inline
+        // viewport, and blocks until the terminal replies. So a harness that only
+        // reads would deadlock the child. `tail` carries bytes from one read to
+        // the next, because a query can be split between two (see
+        // `take_dsr_queries`).
         let mut tail = Vec::<u8>::new();
         loop {
             match reader.read(&mut buf) {
@@ -2730,8 +2731,8 @@ fn drive_pty(
                     guard.1.push_str(&screen);
                     guard.1.push('\n');
 
-                    // Marker matched against everything captured so far, not just
-                    // this chunk: a read boundary can land in the middle of it.
+                    // Search everything captured so far, not only this chunk,
+                    // because two reads can split the marker.
                     if let Some(it) = interact.as_ref()
                         && !sent_flag.load(std::sync::atomic::Ordering::Relaxed)
                         && contains(&guard.0, it.marker.as_bytes())
@@ -2758,7 +2759,7 @@ fn drive_pty(
         }
     };
 
-    // The child is gone; dropping the master closes the read end so the pump
+    // The child is gone. Dropping the master closes the read end, so the pump
     // thread finishes and every byte it captured is visible here.
     drop(pair.master);
     assert!(pump.join().is_ok(), "pty reader thread panicked");
@@ -2799,8 +2800,8 @@ fn first_index(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 /// How many rows [`long_notice_build`]'s notice has.
 const NOTICE_ROWS: u32 = 100;
 
-/// `//pkg:one`, approval-gated, its notice [`NOTICE_ROWS`] rows `row1`,
-/// `row2`, …: taller than the screen.
+/// `//pkg:one` needs an approval. Its notice has [`NOTICE_ROWS`] rows, `row1`,
+/// `row2`, …, so it is taller than the screen.
 fn long_notice_build(_gate: &std::path::Path) -> String {
     format!(
         concat!(
@@ -2834,13 +2835,14 @@ fn base64(bytes: &[u8]) -> String {
     out
 }
 
-/// A drag in the approval view's notice scrolls it and copies what scrolled
-/// off screen. Pressed on its first row, the wheel turned twice under the
-/// held button scrolls it six rows, the selection kept from `row1`; the
-/// pointer held on the hint row, past the notice's bottom, scrolls it on to
-/// its end. The release copies every row, `row1` to the last, though most
-/// were never on screen with the button down; the notice stays where the
-/// drag left it.
+/// A drag in the approval view's notice scrolls it, and copies also the rows that
+/// scrolled off screen.
+///
+/// The drag starts on the first row. Two steps of the wheel with the button held
+/// scroll the notice six rows, and the selection still starts at `row1`. The
+/// pointer on the hint row, past the notice's bottom, scrolls it on to its end.
+/// The release copies every row, from `row1` to the last, though they never fit
+/// on one screen. The notice stays where the drag left it.
 #[test]
 fn a_drag_scrolls_the_approval_notice_and_copies_all_it_spans() {
     let mut g = Gated::start_build(long_notice_build, "", &[], "//pkg:one");
@@ -2858,8 +2860,8 @@ fn a_drag_scrolls_the_approval_notice_and_copies_all_it_spans() {
     let row_at = |s: &vt100::Screen, row: u16| rows_of(s).nth(usize::from(row)).unwrap_or_default();
     let inverse_at =
         |s: &vt100::Screen, row: u16| s.cell(row, col).is_some_and(vt100::Cell::inverse);
-    // SGR is 1-based: button 0 pressed (M) and released (m), 32 the left
-    // button moving, 65 a wheel step down.
+    // SGR is 1-based. Button 0 is pressed (M) and released (m), 32 is the left
+    // button moving, and 65 is a wheel step down.
     let (x, y) = (col + 1, top + 1);
     g.pty
         .send(format!("\x1b[<0;{x};{y}M\x1b[<32;{};{y}M", x + 3).as_bytes());
@@ -2908,8 +2910,8 @@ fn a_drag_scrolls_the_approval_notice_and_copies_all_it_spans() {
         );
         std::thread::sleep(Duration::from_millis(20));
     }
-    // Left at its end: the last row on the notice's last line, nothing
-    // highlighted, the copy noted.
+    // The notice stays at its end: its last row is on the last line, nothing is
+    // highlighted, and the hint row says that text was copied.
     let shown = u32::from(common::pty::ROWS) - 6;
     let first_shown = format!("row{}", NOTICE_ROWS - shown + 1);
     g.pty.wait_screen(
@@ -2935,15 +2937,14 @@ fn a_drag_scrolls_the_approval_notice_and_copies_all_it_spans() {
 
 // --- Failure boxes: streamed or not, and what a tail does to the terminal ---
 //
-// The error-reporting spec's rule (E1): a failed target's box carries the
-// pointer `(output not shown here: N lines · heph log //t)` instead of its tail
-// exactly when some of the target's bytes reached a terminal, and its tail
-// otherwise. Only a PTY can tell the two apart: a linked test has no terminal,
-// so nothing it runs ever streams.
+// If some of a failed target's bytes reached a terminal, its box has the pointer
+// `(output not shown here: N lines · heph log //t)`. Otherwise the box has the
+// tail of the output. Only a PTY can tell the two apart: a linked test has no
+// terminal, so nothing it runs ever streams.
 
-/// What the tty matrix runs: `//pkg:t` prints to stdout and fails, `//pkg:top`
-/// fails because its dependency `//pkg:dep` did, and `//pkg:empty` fails
-/// having printed nothing.
+/// What the tty matrix runs. `//pkg:t` prints to stdout and fails. `//pkg:top`
+/// fails because its dependency `//pkg:dep` fails. `//pkg:empty` prints nothing
+/// and fails.
 const TTY_BUILD: &str = concat!(
     "target(name = \"t\", driver = \"bash\", cache = False,",
     " run = [\"echo tty-target-line\", \"exit 1\"])\n",
@@ -2969,15 +2970,15 @@ struct Boxed {
 }
 
 /// Run `script` (bash, `$HEPH` the binary) over a workspace whose `pkg/BUILD`
-/// is `build`. The terminal answers cursor queries with where its cursor is,
-/// so the inline viewport anchors below what was printed before it rather
-/// than over it, as on a real terminal.
+/// is `build`. The terminal answers cursor queries with the real position of its
+/// cursor. So the inline viewport is below what was printed before it, as on a
+/// real terminal, and not over it.
 fn boxed(build: &str, script: &str) -> Boxed {
     boxed_while(|_| build.to_owned(), script, |_, _| {})
 }
 
-/// [`boxed`], the BUILD file written from `$OUT`'s path, and `during` run
-/// against the terminal and `$OUT` while the script is still running.
+/// [`boxed`], where `build` gets the path of `$OUT`. `during` runs against the
+/// terminal and `$OUT` while the script is still running.
 fn boxed_while(
     build: impl FnOnce(&std::path::Path) -> String,
     script: &str,
@@ -3073,9 +3074,9 @@ fn count_tail_rows(text: &str, line: &str) -> usize {
 
 /// `//pkg:t` as in [`TTY_BUILD`], and `//pkg:wait`, which runs until the
 /// test creates `$OUT/open` ([`open_live_gate`]). Both are selected by
-/// `-e '//pkg/...'` (an address selects one target). While `//pkg:wait` runs, the
-/// run cannot end, so whatever reaches the terminal before the gate opens
-/// was printed while the run was still going.
+/// `-e '//pkg/...'` (an address selects one target). The run cannot end while
+/// `//pkg:wait` runs. So whatever reaches the terminal before the gate opens was
+/// printed during the run.
 fn live_build(out: &std::path::Path) -> String {
     format!(
         concat!(
@@ -3119,9 +3120,9 @@ fn has_bare_row(rows: &[String], line: &str) -> bool {
     rows.iter().any(|r| r == line)
 }
 
-/// A streamed target whose process failed (D6.1c): its raw line as the
-/// target wrote it, then its one line `✗ //t · exit status 1 · heph log //t`,
-/// and no box anywhere, neither its tail nor the pointer.
+/// A streamed target whose process failed shows its raw line as the target wrote
+/// it, then one line `✗ //t · exit status 1 · heph log //t`. It has no box: no
+/// tail and no pointer.
 fn assert_streamed(b: &Boxed, addr: &str, line: &str) {
     let rows = b.rows();
     let told = format!("✗ {addr} · exit status 1 · heph log {addr}");
@@ -3161,8 +3162,8 @@ fn assert_not_streamed(b: &Boxed, report: &str, addr: &str, line: &str) {
     );
 }
 
-/// No pointer anywhere in what reached the terminal, not only on the final
-/// screen, where a box that scrolled off would make the check vacuous.
+/// No pointer is in anything that reached the terminal. A check of only the final
+/// screen would miss a box that scrolled off.
 fn assert_no_pointer_ever(b: &Boxed) {
     assert!(
         !b.pty.seen().contains("output not shown here"),
@@ -3171,9 +3172,9 @@ fn assert_no_pointer_ever(b: &Boxed) {
     );
 }
 
-/// RUN-STDERR, U6: a requested target writing to stderr under the TUI has the
-/// terminal lent to it, so what it printed is already on screen; its process
-/// failing gets one line pointing at `heph log`, and no box at the end.
+/// Under the TUI a requested target gets the terminal, so what it writes to
+/// stderr is already on screen. When its process fails, the report is one line
+/// that names `heph log`, and there is no box at the end.
 #[test]
 fn streamed_exec_failure_one_line_with_log_pointer() {
     let b = boxed(TTY_BUILD, r#""$HEPH" run //pkg:s"#);
@@ -3182,10 +3183,10 @@ fn streamed_exec_failure_one_line_with_log_pointer() {
     assert_streamed(&b, "//pkg:s", "run-stderr-line");
 }
 
-/// U43: a streamed `in_place` run that wrote fixes and exited 1. Its
-/// streamed line was told as its process exited, before the write-back, so
-/// the fixes get a line of their own below it, and the failure no box. The
-/// terminal is restored after.
+/// A streamed `in_place` run writes fixes and exits 1. The line for the failure
+/// is printed when the process exits, before the write-back. So the fixes get a
+/// line of their own below it, and the failure has no box. The terminal is
+/// restored after.
 #[test]
 fn streamed_in_place_fixes_line_follows_the_streamed_line() {
     let build = concat!(
@@ -3230,8 +3231,8 @@ fn streamed_in_place_fixes_line_follows_the_streamed_line() {
     assert_restored(&b.pty, "streamed in_place fixes");
 }
 
-/// RUN-STDERR: the same target with stderr redirected reaches no terminal,
-/// so the box, in the redirected file, carries its tail.
+/// With stderr redirected, no output of the same target reaches a terminal. So
+/// the box, which is in the redirected file, has its tail.
 #[test]
 fn redirected_output_box_has_tail() {
     let b = boxed(TTY_BUILD, r#""$HEPH" run //pkg:s 2> "$OUT/err""#);
@@ -3244,7 +3245,8 @@ fn redirected_output_box_has_tail() {
     );
 }
 
-/// TTY row "stdout and stderr a TTY, requested target, TUI": streamed.
+/// Under the TUI, with stdout and stderr both a terminal, a requested target
+/// streams.
 #[test]
 fn tty_tui_streamed() {
     let b = boxed(TTY_BUILD, r#""$HEPH" run //pkg:t"#);
@@ -3253,19 +3255,14 @@ fn tty_tui_streamed() {
     assert_streamed(&b, "//pkg:t", "tty-target-line");
 }
 
-/// TTY row "the same in the line backend": not streamed.
+/// In the line backend a requested target does not stream, although stdout and
+/// stderr are a terminal. Only the TUI's pause and `--raw` give a target the
+/// terminal. `--no-tui` picks the line backend; `TERM` does not.
 ///
-/// Corrects the spec row "the same in the line backend (`TERM=dumb`) →
-/// streamed". That row assumed the line backend lends the terminal to the
-/// requested target; it does not (only the TUI's pause and `--raw` do, and
-/// PR 5 makes no stdio change), so none of the target's bytes reach the PTY
-/// and by the spec's own rule it did not stream. `TERM` does not pick the
-/// backend; `--no-tui` does.
-///
-/// U35: not streamed, but the box reaches the terminal as `//pkg:t` fails,
-/// not at the end of the run. `//pkg:wait`, requested beside it, holds the
-/// run open until the box is on screen, so a box printed only at the end
-/// never shows up in time. The end of the run does not print it again.
+/// The box reaches the terminal when `//pkg:t` fails, not at the end of the run.
+/// `//pkg:wait`, requested beside it, holds the run open until the box is on
+/// screen, so a box printed only at the end fails the test. The end of the run
+/// does not print the box again.
 #[test]
 fn tty_no_tui_not_streamed() {
     let b = boxed_while(
@@ -3294,9 +3291,9 @@ fn tty_no_tui_not_streamed() {
     );
 }
 
-/// TTY row "`heph run //t > file`, stderr a TTY": the target prints to
-/// stdout, which is the file, so nothing of it reached the terminal although
-/// the TUI ran there.
+/// With `heph run //t > file` and stderr a terminal, the target prints to stdout,
+/// which is the file. So none of its output reaches the terminal, although the
+/// TUI runs there.
 #[test]
 fn tty_stdout_redirected_not_streamed() {
     let b = boxed(TTY_BUILD, r#""$HEPH" run //pkg:t > "$OUT/out""#);
@@ -3312,16 +3309,13 @@ fn tty_stdout_redirected_not_streamed() {
     );
 }
 
-/// TTY row "stdout a TTY, stderr redirected": not streamed.
+/// With stdout a terminal and stderr redirected, a requested target does not
+/// stream. The TUI is off when stderr is not a terminal, and without the TUI the
+/// CLI does not give the target its stdout. So none of the target's bytes reach
+/// the PTY, and the box in the stderr file has the tail.
 ///
-/// Corrects the spec row "stdout a TTY, stderr redirected → streamed". With
-/// stderr not a terminal the TUI is off, and without it the CLI has no
-/// wrapper to lend the target its stdout (PR 5 makes no stdio change), so
-/// none of the target's bytes reach the PTY: by the spec's own rule it did
-/// not stream, and the box in the stderr file carries the tail.
-///
-/// U35: the box is written to stderr as `//pkg:t` fails, while
-/// `//pkg:wait` still holds the run open, and only then.
+/// The box is written to stderr when `//pkg:t` fails, while `//pkg:wait` still
+/// holds the run open, and only then.
 #[test]
 fn tty_stderr_redirected_not_streamed() {
     let b = boxed_while(
@@ -3353,7 +3347,8 @@ fn tty_stderr_redirected_not_streamed() {
     );
 }
 
-/// TTY row "both redirected": not streamed, the tail in the stderr file.
+/// With both redirected the target does not stream, and its tail is in the stderr
+/// file.
 #[test]
 fn tty_both_redirected_not_streamed() {
     let b = boxed(
@@ -3364,8 +3359,8 @@ fn tty_both_redirected_not_streamed() {
     assert_not_streamed(&b, &b.file("err"), "//pkg:t", "tty-target-line");
 }
 
-/// TTY row "`--raw` on a TTY": the target's bytes go straight to the
-/// terminal, so it streamed.
+/// With `--raw` on a terminal the target's bytes go straight to the terminal, so
+/// it streams.
 #[test]
 fn tty_raw_streamed() {
     let b = boxed(TTY_BUILD, r#""$HEPH" run --raw //pkg:t"#);
@@ -3373,8 +3368,8 @@ fn tty_raw_streamed() {
     assert_streamed(&b, "//pkg:t", "tty-target-line");
 }
 
-/// TTY row "a failing dependency, not requested": a dependency never gets
-/// the terminal, so its tail is in its box.
+/// A dependency that was not requested never gets the terminal. So when it fails,
+/// its tail is in its box.
 #[test]
 fn tty_failing_dependency_not_streamed() {
     let b = boxed(TTY_BUILD, r#""$HEPH" run //pkg:top"#);
@@ -3390,9 +3385,8 @@ fn tty_failing_dependency_not_streamed() {
     );
 }
 
-/// TTY row "requested target that printed nothing": its box has no row
-/// about a log, since it kept none (RUN-19): no `(no output)`, no
-/// `full log:`, no `log:`.
+/// A requested target that prints nothing keeps no log. So its box has no row
+/// about one: no `(no output)`, no `full log:`, no `log:`.
 #[test]
 fn tty_printed_nothing() {
     let b = boxed(TTY_BUILD, r#""$HEPH" run //pkg:empty"#);
@@ -3417,11 +3411,11 @@ fn tty_printed_nothing() {
     );
 }
 
-/// U6, D6.1c "execution went fine, then a later step failed": a requested
-/// target streams its line, exits 0, and never writes the `out` it declared.
-/// Its process did not fail, so there is no one-liner; it gets its box, with
-/// the pointer in place of the tail it already printed. The in-process form
-/// is `crates/e2e` `failure_report::streamed_then_missing_output_box_without_log`.
+/// A requested target streams its line, exits 0, and never writes the `out` it
+/// declared. Its process did not fail, so there is no `✗ … · heph log` line. It
+/// gets its box, with the pointer in place of the tail it already printed. The
+/// in-process form is `crates/e2e`
+/// `failure_report::streamed_then_missing_output_box_without_log`.
 #[test]
 fn streamed_then_missing_output_box_without_log() {
     let build = concat!(
@@ -3465,17 +3459,17 @@ fn streamed_then_missing_output_box_without_log() {
     );
 }
 
-/// U6, D6.1c "failed before it ran": a requested target whose option the
-/// driver refuses never runs, so nothing of it reached the terminal and it
-/// gets the full box: the refusal, no pointer, no one-liner and no `log:`
-/// row (it never had a log). In-process: `crates/e2e`
+/// A requested target whose option the driver refuses never runs, so none of its
+/// output reaches the terminal. It gets the full box with the refusal. There is
+/// no pointer, no `✗ … · heph log` line, and no `log:` row, because it has no
+/// log. The in-process form is `crates/e2e`
 /// `failure_report::streamed_target_bad_option_full_box`.
 #[test]
 fn streamed_target_bad_option_full_box() {
     let build = concat!(
         "target(name = \"badopt\", driver = \"bash\", cache = False,",
-        // The run would print `badopt-42`, text the BUILD line the box
-        // quotes does not hold: only a run can put it on the screen.
+        // A run would print `badopt-42`. The BUILD line that the box quotes
+        // does not have that text, so only a run can put it on the screen.
         " timeout = \"banana\", run = [\"echo badopt-$((6 * 7))\"])\n",
     );
     let b = boxed(build, r#""$HEPH" run //pkg:badopt"#);
@@ -3506,9 +3500,9 @@ fn streamed_target_bad_option_full_box() {
     );
 }
 
-/// GRAPH-07: a target that depends on itself fails, and the TUI never draws
-/// it green: no `✓` on any screen, the end line counts it failed, the box
-/// names the cycle, and heph exits 1. In-process: `crates/e2e`
+/// A target that depends on itself fails, and the TUI never draws it as a
+/// success. No screen has a `✓`, the end line counts it as failed, the box names
+/// the cycle, and heph exits 1. The in-process form is `crates/e2e`
 /// `run_json::self_cycle_counts_as_failed`.
 #[test]
 fn self_cycle_never_drawn_green() {
@@ -3544,8 +3538,9 @@ fn self_cycle_never_drawn_green() {
     );
 }
 
-/// U6/U21's build: `//pkg:bad` fails at once and leaves a marker beside the
-/// gate as it does; `//pkg:gate` holds the run open until the test opens it.
+/// A build that goes on past a failure. `//pkg:bad` fails at once and leaves a
+/// marker beside the gate. `//pkg:gate` holds the run open until the test opens
+/// it.
 fn mid_run_failure_build(gate: &std::path::Path) -> String {
     format!(
         concat!(
@@ -3559,16 +3554,16 @@ fn mid_run_failure_build(gate: &std::path::Path) -> String {
     )
 }
 
-/// U6, U21 (STAGE-19 as kept): while the run goes on past a failure, the TUI
-/// draws no failure rows (no box, no one-liner) for it; the status line,
-/// which carries the spotlight (U24), is the only row that may name it. Once
-/// the run ends, the failure is reported and the end line counts it. The count
-/// is checked at the end only: U21 keeps it moving when the requested target
-/// ends, which under keep-going is late but always right.
+/// While the run goes on past a failure, the TUI draws no failure rows for it: no
+/// box and no `✗` line. Only the status line may name the target. Once the run
+/// ends, the failure is reported and the end line counts it.
+///
+/// The test checks the count only at the end. The count moves when the requested
+/// target ends, which with keep-going is late but always right.
 #[test]
 fn tui_no_failure_rows_mid_run_count_right_at_end() {
-    // Two targets are selected by an expression: a second positional after
-    // an address is a package matcher, which `heph run` refuses (R18).
+    // An expression selects the two targets. A second positional after an
+    // address is a package matcher, which `heph run` refuses.
     let mut g = Gated::start_build(
         mid_run_failure_build,
         "",
@@ -3587,7 +3582,7 @@ fn tui_no_failure_rows_mid_run_count_right_at_end() {
     }
     g.pty
         .wait_screen("the status line is up", DEADLINE, on_line);
-    // Frames for the failure's end: a row drawn for it would be in one.
+    // Leave time for more frames: a row drawn for the failure would be in one.
     std::thread::sleep(Duration::from_millis(1500));
     let mid_run = g.pty.seen();
     let stray: Vec<&str> = mid_run
@@ -3620,11 +3615,11 @@ fn tui_no_failure_rows_mid_run_count_right_at_end() {
     );
 }
 
-/// EVAL-02 / CLI-14 / STAGE-22: a message wider than the terminal wraps
-/// inside the box instead of being cut at its edge, so its end, where the
-/// cause sits, is on screen. heph wraps it, not the terminal: the row that
-/// holds the end carries the box's continuation indent. In-process:
-/// `report_wraps_instead_of_cutting` (`src/commands/errors/report.rs`).
+/// A message wider than the terminal wraps inside the box and is not cut at its
+/// edge. So its end, which has the cause, is on screen. heph wraps it, not the
+/// terminal: the row with the end has the box's continuation indent. The
+/// in-process form is `report_wraps_instead_of_cutting`
+/// (`src/commands/errors/report.rs`).
 #[test]
 fn tui_error_row_wraps_cause_visible() {
     let words: Vec<String> = (0..40).map(|i| format!("wordy{i:02}")).collect();
@@ -3693,14 +3688,14 @@ fn spin_build(n: u64) -> String {
     )
 }
 
-/// How many spins of [`spin_build`] take [`SLOW_EVAL`] here: the wall time
-/// of a run evaluating `PROBE` spins less that of a run evaluating none,
-/// scaled. Bounded both ways, so a noisy probe neither makes the test
-/// vacuous nor runs it for minutes.
+/// How many spins of [`spin_build`] take [`SLOW_EVAL`] on this machine. It scales
+/// the time of a run that evaluates `PROBE` spins, less the time of a run that
+/// evaluates none. The result has a lower and an upper limit. So a noisy probe
+/// makes the test neither too short to prove anything nor minutes long.
 fn calibrated_spins(dist: &Dist, ws: &common::Workspace) -> u64 {
     const PROBE: u64 = 5_000_000;
-    // The floor is half the fixed loop this test had before (40M, seconds
-    // in a release build); the ceiling keeps a bad probe within DEADLINE.
+    // 40M spins take seconds in a release build, and the lower limit is half of
+    // that. The upper limit keeps a bad probe within DEADLINE.
     const SPINS: std::ops::RangeInclusive<u128> = 20_000_000..=400_000_000;
     let timed = |pkg: &str, n: u64| {
         ws.write(format!("{pkg}/BUILD"), &spin_build(n))
@@ -3724,18 +3719,20 @@ fn calibrated_spins(dist: &Dist, ws: &common::Workspace) -> u64 {
     spins
 }
 
-/// STAGE-18: the clock ticks while the requested target's BUILD file is
-/// still evaluating, before any target event. `run` of one address asks
-/// whether it is an entrypoint first; the request's `RequestConfig` now
-/// comes before that lookup, so the clock counts from the request's start,
-/// not from the first target event, and the end line's time covers the
-/// evaluation too. In-process: `tui` `elapsed_ticks_from_request_config`.
+/// The clock ticks while the BUILD file of the requested target is still
+/// evaluating, before any target event.
 ///
-/// The BUILD file loops for about [`SLOW_EVAL`] on this machine: the loop's
-/// length is calibrated first ([`calibrated_spins`]), so the test does not
-/// depend on how fast the runner is (FQ-4). A BUILD file cannot wait on a
-/// gate: `heph.fs.glob` sees the tree as it was when the request started,
-/// and `load` refuses anything but a file or a directory.
+/// `run` of one address first asks whether it is an entrypoint. The request's
+/// `RequestConfig` event comes before that lookup, so the clock counts from the
+/// start of the request, not from the first target event. The time on the end
+/// line covers the evaluation too. The in-process form is `tui`
+/// `elapsed_ticks_from_request_config`.
+///
+/// The BUILD file loops for about [`SLOW_EVAL`]. [`calibrated_spins`] measures
+/// the loop's length first, so the test does not depend on the speed of the
+/// runner. A BUILD file cannot wait on a gate: `heph.fs.glob` sees the tree as it
+/// was when the request started, and `load` refuses anything but a file or a
+/// directory.
 #[test]
 fn tui_clock_ticks_during_slow_get() {
     let dist = Dist::locate();
@@ -3767,19 +3764,17 @@ fn tui_clock_ticks_during_slow_get() {
     let (ms, row) = status_clock_ms(&rows)
         .unwrap_or_else(|| panic!("no end line\n--- screen ---\n{}", pty.screen()));
     assert!(row.starts_with('✓'), "{row}");
-    // The run took at least the second the clock showed, so the end line
-    // must too: before, it counted from the first target event and said
-    // a few milliseconds.
+    // The clock showed a second, so the end line must show at least that. A
+    // clock that counts from the first target event shows a few milliseconds.
     assert!(
         ms >= 1000 && ms <= wall.as_millis(),
         "the end line's time ({ms}ms) does not cover the evaluation (wall {wall:?}): {row}"
     );
 }
 
-/// D6.3: a requested target whose last byte on the terminal is not a line
-/// break leaves the line open. The CLI ends it, so heph's summary starts on
-/// its own line and the TUI coming back does not paint over the target's
-/// last line.
+/// A requested target whose last byte on the terminal is not a line break leaves
+/// the line open. The CLI ends that line. Otherwise heph's summary starts on the
+/// same line, and the TUI that comes back paints over the target's last line.
 #[test]
 fn missing_trailing_newline_summary_on_own_line() {
     let b = boxed(TTY_BUILD, r#""$HEPH" run //pkg:nonl"#);
@@ -3805,8 +3800,8 @@ fn missing_trailing_newline_summary_on_own_line() {
     );
 }
 
-/// The bytes a failing dependency prints in each `teardown_tail_<row>` case,
-/// as a `printf` format inside a Starlark string, and how its box shows them.
+/// The BUILD file of each `teardown_tail_*` test: a failing dependency that prints
+/// `printf`, a `printf` format inside a Starlark string.
 fn teardown_build(printf: &str) -> String {
     format!(
         concat!(
@@ -3822,9 +3817,9 @@ fn teardown_build(printf: &str) -> String {
 /// Printed before heph starts: a screen the tail clears loses it.
 const PRE_RUN: &str = "pre-run-marker";
 
-/// A failing dependency prints `printf` (so its tail is in its box, not
-/// streamed raw) under the TUI; the box must show it as `shown`, and the
-/// terminal must be handed back whole whatever the bytes were.
+/// A failing dependency prints `printf` under the TUI. A dependency does not
+/// stream, so its tail is in its box. The box must show it as `shown`, and the
+/// terminal must be restored, whatever the bytes are.
 fn teardown_tail(printf: &str, shown: &str) -> Boxed {
     let b = boxed(
         &teardown_build(printf),
@@ -3920,11 +3915,11 @@ fn teardown_tail_cr() {
 
 /// Invalid UTF-8 in a tail is shown as U+FFFD.
 ///
-/// vt100 never draws a U+FFFD it is sent: its `print` hands the character
-/// to the `unhandled_char` callback instead of a cell (vt100 0.18
-/// `perform.rs`), so the cells read `td-badutf8-end` whatever heph wrote.
-/// The cells prove the rest of the line reached the box; the bytes heph
-/// wrote to the terminal prove the U+FFFD did.
+/// vt100 never draws a U+FFFD: its `print` gives the character to the
+/// `unhandled_char` callback and writes no cell (vt100 0.18, `perform.rs`). So
+/// the cells read `td-badutf8-end` whatever heph wrote. They prove that the rest
+/// of the line reached the box. The bytes that heph wrote to the terminal prove
+/// that the U+FFFD did.
 #[test]
 fn teardown_tail_invalid_utf8() {
     let b = teardown_tail(r"td-bad\\377utf8-end\\n", "td-badutf8-end");
@@ -3936,13 +3931,13 @@ fn teardown_tail_invalid_utf8() {
     );
 }
 
-/// E9: a target whose output streamed to the PTY and the same target run
-/// redirected have one cache key. The proof is the cache hit: the second
-/// run's output carries a value only a fresh run would change. The `hashin`
-/// comparison is a smoke check only: both `inspect` calls run with the same
-/// stdio and run nothing. That `streamed` reaches no hash is structural
-/// (it exists only after the run, and nothing that hashes or stores takes
-/// it); this test proves the wiring half.
+/// A target has one cache key, whether its output streams to the PTY or is
+/// redirected. The cache hit proves it: the second run gives the same value in
+/// its output, which a fresh run would change.
+///
+/// The comparison of `hashin` proves little, because both `inspect` calls have
+/// the same stdio and run nothing. `streamed` cannot reach a hash: it exists only
+/// after the run, and nothing that hashes or stores takes it.
 #[test]
 fn streamed_and_redirected_same_hashin() {
     let build = concat!(
@@ -3987,9 +3982,9 @@ fn streamed_and_redirected_same_hashin() {
     assert_eq!(h1, h2, "streaming changed the cache key\n{}", b.report());
 }
 
-/// U13: a requested target that succeeds is in no failure report, so what it
-/// wrote to stderr is in neither the TUI's report nor the line backend's; it
-/// is in its log.
+/// A requested target that succeeds is in no failure report. So what it wrote to
+/// stderr is in its log, and in the report of neither the TUI nor the line
+/// backend.
 #[test]
 fn success_stderr_in_neither_report_but_in_log() {
     let build = concat!(

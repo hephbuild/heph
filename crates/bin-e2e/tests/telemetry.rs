@@ -1,12 +1,15 @@
-//! The telemetry hand-off as a process: a command spools its event and exits,
-//! and the detached `heph __telemetry-flush` it started outlives it and sends.
+//! The telemetry hand-off between processes: a command spools its event and
+//! exits. The detached `heph __telemetry-flush` that it started outlives it and
+//! sends the spool.
 //!
-//! Only reachable here: the flusher is the shipped binary re-executing itself
-//! in a new session after the parent exited, and the opt-outs are decided in
-//! `main`, which no linked test runs. Nothing here can reach PostHog: every run
-//! that could send — telemetry on, or opted out with a spool left over (which
-//! is sent once) — points `HEPH_TELEMETRY_ENDPOINT` at a loopback address — a
-//! sink this test serves, or a port nothing listens on.
+//! An in-process test cannot cover this. The flusher is the shipped binary, which
+//! executes itself again in a new session and outlives its parent. The opt-outs are
+//! decided in `main`, which no linked test runs.
+//!
+//! Nothing here can reach PostHog. A run can send when telemetry is on, or when it
+//! is opted out and a spool is left over, which is sent once. Every such run sets
+//! `HEPH_TELEMETRY_ENDPOINT` to a loopback address: a sink that the test serves, or
+//! a port that nothing listens on.
 
 mod common;
 
@@ -18,9 +21,9 @@ use std::process::{Command, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
-/// The env vars heph reads as "this is CI" (`telemetry::CI_ENV_VARS`). CI
-/// itself sets some of them, and on CI telemetry flushes synchronously instead
-/// of handing off, so every run here clears them all.
+/// The env vars that tell heph it runs on CI (`telemetry::CI_ENV_VARS`). On CI,
+/// telemetry flushes synchronously and starts no flusher. The CI that runs these
+/// tests sets some of them, so every run here clears them all.
 const CI_ENV_VARS: &[&str] = &[
     "CI",
     "CONTINUOUS_INTEGRATION",
@@ -78,7 +81,7 @@ fn status(ws: &Workspace, dist: &Dist, endpoint: &str) -> serde_json::Value {
         .expect("status --json prints one JSON object")
 }
 
-/// One HTTP request off `stream`: its body, by `Content-Length`.
+/// Read one HTTP request from `stream` and return its body, by `Content-Length`.
 fn read_request(stream: &mut TcpStream) -> Vec<u8> {
     stream
         .set_read_timeout(Some(Duration::from_secs(30)))
@@ -112,8 +115,8 @@ fn read_request(stream: &mut TcpStream) -> Vec<u8> {
         .to_vec()
 }
 
-/// PostHog capture v1's answer to `body`: an `ok` verdict for every event in
-/// the batch, which is what confirms an event; a bare `200` confirms nothing.
+/// PostHog capture v1's answer to `body`: an `ok` verdict for every event in the
+/// batch. Only the verdict confirms an event; a bare `200` confirms nothing.
 fn persisted_reply(body: &[u8]) -> Vec<u8> {
     let batch: serde_json::Value = serde_json::from_slice(body).expect("batch json");
     let results: serde_json::Map<String, serde_json::Value> = batch
@@ -133,9 +136,9 @@ fn persisted_reply(body: &[u8]) -> Vec<u8> {
     serde_json::to_vec(&serde_json::json!({ "results": results })).expect("reply json")
 }
 
-/// A PostHog stand-in on loopback. Answers every request `200`, every event
-/// persisted, handing each body to the test — except the first, which it
-/// holds unanswered until the test releases it.
+/// A fake PostHog on loopback. It gives each request body to the test and answers
+/// `200` with every event persisted. It holds the first request unanswered until
+/// the test releases it.
 struct Sink {
     url: String,
     bodies: mpsc::Receiver<Vec<u8>>,
@@ -197,10 +200,9 @@ fn processes() -> Vec<(u32, u32, String)> {
         .collect()
 }
 
-/// The whole hand-off: the command that makes the spool due exits without
-/// waiting, and the flusher it started — still running after it, holding a
-/// request this test has not answered — sends the spooled events, starts no
-/// supervisor, and once answered records a successful flush.
+/// The whole hand-off. The command that makes the flush due exits without waiting.
+/// The flusher it started still runs after it, sends the spooled events and starts
+/// no supervisor. Once the test answers its request, it records a successful flush.
 #[test]
 fn the_flusher_outlives_the_command_and_sends_the_spool() {
     let dist = Dist::locate();
@@ -215,8 +217,8 @@ fn the_flusher_outlives_the_command_and_sends_the_spool() {
             .output()
             .expect("spawn heph version");
         assert!(out.status.success(), "run {i}: {}", describe(&out));
-        // The sink holds the flusher's request until after this returns, so a
-        // command that waited on its flusher would sit out the flusher's 30 s
+        // The sink holds the flusher's request until after this loop. So a
+        // command that waited for its flusher would take the flusher's full 30 s
         // deadline here.
         assert!(
             started.elapsed() < Duration::from_secs(15),
@@ -237,9 +239,8 @@ fn the_flusher_outlives_the_command_and_sends_the_spool() {
         assert_eq!(e["properties"]["command"], "version", "{e}");
     }
 
-    // Every command has exited; the flusher is still running, blocked on the
-    // request it is waiting to have answered. It must have started no child of
-    // its own — no `__supervisor` sidecar in particular.
+    // Every command has exited. The flusher still runs and waits for the answer to
+    // its request. It must have started no child, and so no `__supervisor` sidecar.
     let ws_name = ws
         .root()
         .file_name()
@@ -262,10 +263,10 @@ fn the_flusher_outlives_the_command_and_sends_the_spool() {
 
     sink.release_first.send(()).expect("release the flusher");
 
-    // Answered, the flusher deletes what it sent and records the outcome.
-    // Polling `status` spools one event per poll (sent by the same flusher if
-    // it is still draining), so `pending_events` ends at most at the poll
-    // count — never back at the full batch.
+    // Once answered, the flusher deletes what it sent and records the outcome.
+    // Each `status` poll spools one more event, which the same flusher sends if it
+    // is still draining. So `pending_events` ends at the poll count or lower, never
+    // at the full batch.
     let deadline = Instant::now() + Duration::from_secs(30);
     let mut polls = 0;
     let last = loop {
@@ -289,11 +290,10 @@ fn the_flusher_outlives_the_command_and_sends_the_spool() {
     assert_eq!(last["flush_mode"], "detached", "{last:#}");
 }
 
-/// `heph __telemetry-flush` with the kill switch set and nothing spooled is
-/// inert: it exits 0, prints nothing, and leaves nothing under `HOME` — no
-/// config dir, no spool, no lock — because it is dispatched before logging,
-/// clap or the supervisor, and an opted-out flush with no spool on disk
-/// creates nothing.
+/// With `HEPH_DISABLE_TELEMETRY` set and nothing spooled, `heph __telemetry-flush`
+/// exits 0, prints nothing, and leaves no config dir, spool or lock under `HOME`.
+/// `main` dispatches it before logging, clap and the supervisor, and an opted-out
+/// flush with no spool on disk creates nothing.
 #[test]
 fn a_disabled_flusher_does_nothing() {
     let dist = Dist::locate();
@@ -324,8 +324,8 @@ fn a_disabled_flusher_does_nothing() {
     }
 }
 
-/// Spool one event with telemetry on (to a dead loopback endpoint; one event
-/// never makes a flush due).
+/// Spool one event with telemetry on. One event never makes a flush due, and the
+/// endpoint is a dead loopback port.
 fn seed_spool(ws: &Workspace, dist: &Dist) {
     let out = telemetry_cmd(ws, dist, &["version"], DEAD_ENDPOINT)
         .output()
@@ -334,7 +334,7 @@ fn seed_spool(ws: &Workspace, dist: &Dist) {
     assert!(spool(ws).exists(), "no spool after a telemetry-on run");
 }
 
-/// The spool's files (it and its `-wal`/`-shm` sidecars) still on disk.
+/// The spool's files still on disk: the spool and its `-wal`/`-shm` files.
 fn spool_files_left(path: &Path) -> Vec<String> {
     let dir = path.parent().expect("config dir");
     std::fs::read_dir(dir)
@@ -344,8 +344,8 @@ fn spool_files_left(path: &Path) -> Vec<String> {
         .collect()
 }
 
-/// Wait for the detached opt-out flusher to delete the spool — within its 35 s
-/// watchdog, whatever its send did.
+/// Wait for the detached opt-out flusher to delete the spool. It does so within its
+/// 35 s watchdog, whether or not its send succeeded.
 fn await_spool_gone(path: &Path) {
     let deadline = Instant::now() + Duration::from_secs(40);
     loop {
@@ -358,9 +358,9 @@ fn await_spool_gone(path: &Path) {
     }
 }
 
-/// Opting out with the kill switch sends what was spooled before — recorded
-/// while telemetry was on — once, through the detached flusher, then deletes
-/// the spool. The opted-out command does not wait for the send.
+/// After an opt-out with `HEPH_DISABLE_TELEMETRY`, the detached flusher sends once
+/// what was spooled while telemetry was on, then deletes the spool. The opted-out
+/// command does not wait for the send.
 #[test]
 fn the_env_opt_out_sends_the_spool_once_then_deletes_it() {
     let dist = Dist::locate();
@@ -394,8 +394,8 @@ fn the_env_opt_out_sends_the_spool_once_then_deletes_it() {
     await_spool_gone(&spool(&ws));
 }
 
-/// Opting out in the workspace config with the endpoint unreachable: the one
-/// send fails, and the spool is deleted all the same.
+/// After an opt-out in the workspace config with the endpoint unreachable, the one
+/// send fails and the spool is still deleted.
 #[test]
 fn the_config_opt_out_deletes_the_spool_when_the_send_fails() {
     let dist = Dist::locate();

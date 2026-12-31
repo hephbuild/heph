@@ -1,24 +1,23 @@
 //! Agent-mode exec runners, through the shipped binary.
 //!
-//! `crates/execrunner`'s own suite covers the agent *protocol* — the
-//! `SCM_RIGHTS` handoff, `dup2` onto the target's stdio, exit and signal
-//! fidelity, a target dying when its client disconnects. What it structurally
-//! cannot cover is everything between "a `runner.json` says `session`" and "an
-//! agent is running", because that path goes through the heph *binary* twice:
+//! The tests of `crates/execrunner` cover the agent protocol: the `SCM_RIGHTS`
+//! handoff, `dup2` onto the target's stdio, exit and signal fidelity, and a
+//! target dying when its client disconnects. They cannot cover what happens
+//! between "a `runner.json` says `session`" and "an agent is running", because
+//! that path goes through the heph binary twice:
 //!
 //! - `SessionRunner` launches `<current_exe> __runner-agent --socket S`. In an
 //!   in-process test `current_exe()` is the libtest harness, whose `main` never
 //!   dispatches the subcommand, so the agent never starts.
 //! - Each target is spawned as `<current_exe> __runner-exec -- <program> …`,
-//!   dispatched by a raw `args_os` scan before clap. Same problem.
+//!   dispatched by a raw `args_os` scan before clap. The libtest harness does
+//!   not dispatch this one either.
 //!
-//! So the protocol could be perfect and the wiring entirely broken with every
-//! other test green. That is what this file is for.
+//! Without this file, that path could be broken while every other test passes.
 //!
-//! No devenv or docker here on purpose: the *runner* is what is under test, and
-//! `/bin/sh -c 'exec "$@"' sh` is a legitimate environment — one that adds
-//! nothing. A dependency on a nix toolchain would make this a test of the
-//! developer's machine.
+//! These tests use no devenv and no docker on purpose. The runner is under test,
+//! and `/usr/bin/env` is a valid environment that adds nothing. With a nix
+//! toolchain, the result would depend on the developer's machine.
 
 mod common;
 
@@ -27,11 +26,11 @@ use common::{Dist, Workspace, describe};
 /// A runner target emitting a `session` `runner.json` whose "environment" is a
 /// passthrough.
 ///
-/// `/usr/bin/env` runs its arguments as a command, so the agent ends up a
-/// direct child — the same shape `devenv shell --` produces, with no devenv and
-/// no shell quoting. (A `sh -c 'exec "$@"'` launch would need escaped quotes,
-/// and Starlark eats backslash escapes inside a triple-quoted string, which
-/// silently produces malformed JSON.)
+/// `/usr/bin/env` runs its arguments as a command, so the agent is a direct
+/// child, as under `devenv shell --`, with no devenv and no shell quoting. A
+/// `sh -c 'exec "$@"'` launch would need escaped quotes. Starlark processes
+/// backslash escapes inside a triple-quoted string, which silently produces
+/// malformed JSON.
 fn passthrough_runner(name: &str) -> String {
     format!(
         r#"
@@ -53,8 +52,9 @@ JSON""",
 /// The whole path, once: a target names a session runner, an agent starts, the
 /// target runs inside it, and its command really executes.
 ///
-/// If any link is broken — the subcommand dispatch, the launch argv, the
-/// handshake, the descriptor handoff — this fails and the unit suites do not.
+/// This fails, and the unit tests do not, when one step is broken: the
+/// subcommand dispatch, the launch argv, the handshake or the descriptor
+/// handoff.
 ///
 /// The proof is a marker file at an absolute path rather than the target's
 /// declared output: an output is collected into the cache and the sandbox is
@@ -97,9 +97,9 @@ target(
     );
 }
 
-/// The exit status has to survive two process hops — target → agent → client →
-/// heph — and arrive as the target's own. A path that swallowed it would make
-/// every failing target look like it passed.
+/// The exit status passes from the target to the agent, the client and then heph,
+/// and must arrive as the target's own. If a step dropped it, every failing
+/// target would look like it passed.
 #[test]
 fn a_failing_target_under_a_session_runner_fails_the_build() {
     let dist = Dist::locate();
@@ -130,8 +130,8 @@ target(
 /// One session, many targets. The pool is keyed on (address, fingerprint), so
 /// two targets naming one runner share an agent rather than starting two.
 ///
-/// Driven through a third target that depends on both, so they are built in one
-/// heph process — two separate `heph run`s would prove nothing about sharing.
+/// A third target depends on both, so one heph process builds them. Two separate
+/// `heph run`s would prove nothing about sharing.
 #[test]
 fn two_targets_share_one_session() {
     let dist = Dist::locate();
@@ -177,15 +177,13 @@ target(
 
 /// The session agent must not outlive the heph process that started it.
 ///
-/// This is the one that cost a 30-minute CI timeout. The agent used to inherit
-/// heph's stdout and stderr, and the registry that owns the session pool is
-/// reachable from a process-global — which Rust never drops — so nothing killed
-/// the agent at exit. Anything reading heph's output to EOF then waited on the
-/// *agent* rather than on heph, forever, with no error and no obvious culprit.
+/// The registry that owns the session pool is reachable from a process-global,
+/// which Rust never drops, so dropping it does not kill the agent at exit. An
+/// agent that outlives heph and holds heph's stdout and stderr blocks anything
+/// that reads heph's output to EOF, forever and with no error.
 ///
-/// Two things are asserted because either alone would have passed while the bug
-/// was live on the other: that the run returns at all (the EOF half), and that
-/// no agent is left behind (the leak half).
+/// The test asserts two things, because each can fail while the other passes:
+/// the run returns at all, and no agent is left behind.
 #[test]
 fn a_session_agent_does_not_outlive_the_run() {
     let dist = Dist::locate();
@@ -208,7 +206,7 @@ target(
     ws.write("xr/BUILD", &build).expect("write BUILD");
 
     // Returning at all is half the assertion: `run` reads both streams to EOF,
-    // which an agent holding an inherited descriptor would never allow.
+    // which never comes while an agent holds an inherited descriptor.
     let out = ws.run(&dist, &["run", "//xr:hello"]).expect("run");
     assert!(out.status.success(), "{}", describe(&out));
 
@@ -242,12 +240,12 @@ target(
 /// A target that times out under a session runner takes its whole process tree
 /// with it, even when it ignores the cancel and heph exits right after.
 ///
-/// The shape of a hung vitest: a parent that ignores SIGINT and SIGTERM, with
-/// workers that ignore them too and never exit. The agent escalates to SIGKILL
-/// only after its own grace, and heph — done once the timed-out target is
-/// reported — shuts the session down inside that grace. The agent died of the
-/// SIGTERM without a word to the target, which runs in a session of its own,
-/// so the whole tree was reparented and kept running after the build.
+/// The target behaves like a hung vitest: a parent that ignores SIGINT and
+/// SIGTERM, with workers that ignore them too and never exit. The agent sends
+/// SIGKILL only after its own grace. heph is done once it has reported the
+/// timed-out target, so it shuts the session down inside that grace. If the agent
+/// then died of the SIGTERM without killing the target, which runs in a session
+/// of its own, the whole tree would keep running after the build.
 #[test]
 fn a_timed_out_target_under_a_session_runner_leaves_nothing_running() {
     let dist = Dist::locate();
@@ -329,15 +327,15 @@ wait""",
 /// A session runner whose launch script sets up an environment before handing
 /// over to the agent.
 ///
-/// Nothing about the targets' environment is declared in `runner.json` — that
-/// is the point of agent mode; `launch_env` is only what the launch itself starts
-/// with. The script exports variables and extends `PATH`, then
-/// `exec "$@"`s the agent, so the agent's own `environ` *is* the environment,
-/// exactly as `devenv shell --` or `docker run` would leave it.
+/// `runner.json` declares nothing about the targets' environment, because in
+/// agent mode that comes from the agent. `launch_env` is only what the launch
+/// itself starts with. The script exports variables and extends `PATH`, then
+/// `exec "$@"`s the agent. So the agent's own `environ` is the environment, as
+/// with `devenv shell --` or `docker run`.
 ///
-/// The script is written by the runner target rather than inlined into the
-/// launch argv because Starlark eats backslash escapes inside a triple-quoted
-/// string, which silently produces malformed JSON (see `passthrough_runner`).
+/// The runner target writes the script to a file. In the launch argv it would
+/// need backslash escapes, which Starlark processes inside a triple-quoted
+/// string, and that silently produces malformed JSON (see `passthrough_runner`).
 fn env_runner(name: &str, script: &str, setup: &str) -> String {
     format!(
         r#"
@@ -365,10 +363,10 @@ JSON""",
 /// The environment the agent lives in reaches the target, and the target's own
 /// values win where the two disagree.
 ///
-/// `env_clear` + the runner's environment + the target's. Before this, a target
-/// under a session runner started from an empty environment and got only what
-/// the client forwarded — so a devenv session target died on
-/// `APP_CHANNEL: unbound variable` while the identical wrap target passed.
+/// The environment is `env_clear`, then the runner's environment, then the
+/// target's. Without the runner's part, a target gets only what the client
+/// forwards. A devenv session target then fails on `APP_CHANNEL: unbound
+/// variable`, while the same target under a `wrap` runner passes.
 #[test]
 fn the_runners_environment_reaches_the_target_and_the_target_wins_collisions() {
     let dist = Dist::locate();
@@ -410,13 +408,13 @@ target(
 }
 
 /// A variable exported in the shell that runs heph does not reach a target
-/// under a session runner (#580).
+/// under a session runner.
 ///
 /// The launch passes its environment through to the agent, as `devenv shell
 /// --` does, and the agent's environment is every target's base. A launch that
-/// inherited heph's environment therefore leaked the user's exports into every
-/// target, in no cache key: two hosts differing only in an exported `GOFLAGS`
-/// shared one artifact.
+/// inherited heph's environment would leak the user's exports into every target,
+/// in no cache key. Two hosts that differ only in an exported `GOFLAGS` would
+/// share one artifact. See https://github.com/hephbuild/heph/issues/580.
 #[test]
 fn a_host_export_does_not_reach_a_session_target() {
     let dist = Dist::locate();
@@ -461,9 +459,9 @@ target(
 
 /// A tool that exists only on the runner's `PATH` resolves inside the target.
 ///
-/// This is the whole reason the exec driver no longer injects its own
-/// `/usr/local/bin:/usr/bin:/bin` under a runner: that default used to be the
-/// target's entire `PATH`, so nothing the environment provided was reachable.
+/// This is why the exec driver does not inject a default `PATH` of its own, such
+/// as `/usr/local/bin:/usr/bin:/bin`, under a runner. That default would be the
+/// target's entire `PATH`, and nothing the runner provides would be reachable.
 #[test]
 fn a_tool_on_the_runners_path_resolves_in_the_target() {
     let dist = Dist::locate();
@@ -535,9 +533,9 @@ fn the_client_subcommand_run_by_hand_explains_itself() {
 }
 
 /// A runner naming an implementation nobody registered must fail before the
-/// target runs, and say which names exist. Covered in `crates/e2e` against the
-/// engine; repeated here because the registry the *binary* assembles is a
-/// different one — it includes whatever the loaded plugins contributed.
+/// target runs, and say which names exist. `crates/e2e` tests this against the
+/// engine. This test repeats it because the binary assembles a different
+/// registry, which includes what the loaded plugins contribute.
 #[test]
 fn an_unknown_runner_name_fails_the_build_by_name() {
     let dist = Dist::locate();

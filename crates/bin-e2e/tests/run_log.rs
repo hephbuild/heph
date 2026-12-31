@@ -1,12 +1,13 @@
 //! A run's live log, through the shipped binary and a real cdylib driver.
 //!
-//! `crates/e2e/tests/e2e/run_log.rs` covers the engine side in-process; what
-//! only a `dlopen` has is the seam: `ManagedRunRequest.log_capture` reaching a
-//! plugin's own copy of the SDK, and its writes crossing back as frames the
-//! host appends to `<home>/runs/<id>/<n>.log` while the run lasts. The test
-//! cdylib's `stream` driver refuses a run without `log_capture`, writes a
-//! stdout and a stderr line per phase, and waits on a gate file between
-//! phases, so the test reads the live file mid-run.
+//! `crates/e2e/tests/e2e/run_log.rs` covers the engine side in-process. Only a
+//! `dlopen` shows that `log_capture` of the run request reaches the plugin's own
+//! copy of the SDK. The plugin's writes come back to the host, which appends them
+//! to `<home>/runs/<id>/<n>.log` while the run lasts.
+//!
+//! The test cdylib's `stream` driver refuses a run without `log_capture`. It
+//! writes a stdout and a stderr line per phase, and waits on a gate file between
+//! phases, so the test reads the live file during the run.
 
 mod common;
 
@@ -63,10 +64,10 @@ fn workspace(dist: &Dist) -> Workspace {
     ws
 }
 
-/// A `heph log -f` started mid-run. Its stdout is read on the test thread, so
-/// a write it could not make (EPIPE) or a follow that never ends fails the
-/// test instead of hiding in a helper thread. A watchdog SIGKILLs it past
-/// [`common::RUN_DEADLINE`], which ends a blocked read with EOF.
+/// A `heph log -f` started during the run. The test thread reads its stdout, so
+/// a write that fails (EPIPE) or a follow that never ends fails the test. In a
+/// helper thread, the test would not see either. After [`common::RUN_DEADLINE`] a
+/// watchdog sends it SIGKILL, which ends a blocked read with EOF.
 struct Follower {
     child: Child,
     stdout: ChildStdout,
@@ -103,7 +104,8 @@ impl Follower {
         }
     }
 
-    /// Read until it has printed as many bytes as `want`, which they must be.
+    /// Read until it has printed as many bytes as `want` has. They must equal
+    /// `want`.
     fn expect(&mut self, want: &str) {
         let mut buf = [0u8; 256];
         while self.seen.len() < want.len() {
@@ -146,10 +148,11 @@ impl Follower {
     }
 }
 
-/// Run `name` and walk it through its phases: after each, the one live file
-/// holds exactly what was written so far, then its gate opens. With `follow`,
-/// a `heph log -f` started once phase 1 is live must print each phase before
-/// its gate opens. Returns the finished run, and the follower's.
+/// Run `name` through its phases. After each phase, the one live file must hold
+/// exactly what was written so far, and then the gate of the phase opens. With
+/// `follow`, a `heph log -f` starts once phase 1 is live, and must print each
+/// phase before its gate opens. Returns the output of the finished run, and that
+/// of the follower.
 fn run_through_phases(
     ws: &Workspace,
     dist: &Dist,
@@ -183,7 +186,7 @@ fn run_through_phases(
             },
         );
         let logs = live_logs(&home);
-        // The same file across phases: it grew, it was not replaced.
+        // The same file in every phase: it grows and is not replaced.
         if let Some(first) = &live {
             assert_eq!(&logs, std::slice::from_ref(first), "{addr}: one live file");
         }
@@ -208,11 +211,11 @@ fn run_through_phases(
 
 /// **A real cdylib driver given `log_capture` streams its log live.** Its
 /// interleaved stdout and stderr reach one live file under `<home>/runs/` in
-/// write order while the run lasts; the file grows in place, and is gone once
-/// the run ends. A `heph log -f` started mid-run prints each chunk as it lands
-/// and exits 0 when the run ends; after a success, `heph log` prints the same
-/// bytes from the cache entry's `Log`. On failure, the slot's log is the same
-/// bytes.
+/// write order while the run lasts. The file grows in place, and is gone once the
+/// run ends. A `heph log -f` started during the run prints each chunk when it
+/// arrives and exits 0 when the run ends. After a success, `heph log` prints the
+/// same bytes from the cache entry's `Log`. After a failure, the log in the
+/// failure slot holds the same bytes.
 #[test]
 fn log_capture_streams_live() {
     let dist = Dist::locate();

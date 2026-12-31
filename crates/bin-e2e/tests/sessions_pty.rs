@@ -1,9 +1,9 @@
 //! `heph session` on a real terminal: what only a PTY can show.
 //!
-//! `attach` runs the interactive TUI on another process's recording, so its
-//! drawing, its `q` and its terminal restore are a terminal's to see; and a
-//! run whose TUI is paused for a target that holds the terminal keeps
-//! recording, which only a run on a terminal ever does.
+//! `attach` runs the interactive TUI on another process's recording. Only a
+//! terminal shows its drawing, its `q` and its terminal restore. A run also
+//! pauses its TUI for a target that holds the terminal, and must keep recording
+//! meanwhile. Only a run on a terminal does that.
 //!
 //! Every screen assertion reads `vt100` cells (`common::pty`).
 
@@ -14,7 +14,7 @@ use common::session::{Bg, SHORT, list_entry, recorded, sessions_dir};
 use common::{Dist, Workspace};
 use std::time::{Duration, Instant};
 
-/// A release binary on a shared CI runner.
+/// Long enough for a release binary on a shared CI runner.
 const DEADLINE: Duration = Duration::from_secs(120);
 
 /// `slow` keeps a session live long enough to attach and detach; `hold` is a
@@ -77,7 +77,8 @@ echo "after-attach=$?="; read -r _
     assert!(run.wait().success(), "{}", run.stderr());
 }
 
-/// The dashboard's hint row starts with this; nothing on the line says it.
+/// The dashboard's hint row starts with this text. The one-line status never
+/// shows it.
 const DASHBOARD_HINT: &str = "↑/↓ select";
 
 fn on_dashboard(s: &vt100::Screen) -> bool {
@@ -107,23 +108,24 @@ fn gated_workspace() -> (Workspace, std::path::PathBuf, std::path::PathBuf) {
     (ws, open, fail)
 }
 
-/// Wait until the next attach in `pty` has engaged the interactive TUI: it
-/// has sent more cursor queries than the `before` it was started after.
+/// Wait until the next attach in `pty` has started the interactive TUI. By then
+/// `pty` has seen more cursor queries than `before`, the count from before the
+/// attach.
 fn wait_engaged(pty: &Pty, before: usize) {
     common::wait_until("the attached TUI to engage", SHORT, || {
         pty.dsr_queries() > before
     });
 }
 
-/// Attached, the viewer opens on the dashboard with no key pressed, and the
-/// full screens never stop the build: `q` on the dashboard
-/// detaches with 0, and so does one ctrl-c (the attached clause of
-/// `tui_pty::ctrl_c_twice_on_full_screens`: there is no second press to
-/// arm, the viewer owns no build); the run goes on and succeeds. Attached
-/// at a failing build's end, with the dashboard open, the viewer holds with
-/// a notice saying the session failed until `q`, then exits with the
-/// build's code; attached to that session once it is over, it does the
-/// same, and Esc never takes it to a line.
+/// `attach` opens on the dashboard with no key pressed, and never stops the
+/// build. `q` on the dashboard detaches with 0, and so does one ctrl-c. The
+/// viewer owns no build, so it does not ask for the second ctrl-c that
+/// `tui_pty::ctrl_c_twice_on_full_screens` tests. The run continues and succeeds.
+///
+/// When a failing build ends while the dashboard is open, the viewer stays open
+/// with a notice that the session failed. `q` then exits with the build's code.
+/// An `attach` to that session after its end does the same, and Esc does not
+/// leave the dashboard for the one-line status.
 #[test]
 fn attach_detaches_without_stopping() {
     let dist = Dist::locate();
@@ -175,9 +177,9 @@ echo "after-ctrl-c=$?="; read -r _
     std::fs::write(&open, b"").expect("open the gate");
     assert!(run.wait().success(), "{}", run.stderr());
 
-    // Attached when a failing build ends, on the dashboard: the view holds,
-    // saying how the session ended, until `q`. Then attached to the session
-    // already over: the same notice, the same `q`.
+    // The first attach is on the dashboard when the failing build ends. The
+    // second one starts after the session has ended. Both show how the session
+    // ended, and wait for `q`.
     let mut run = Bg::spawn(&ws, &dist, &["run", "//pkg:fails"]);
     run.wait_executing("//pkg:fails");
     let script = format!(
@@ -206,7 +208,7 @@ echo "after-over=$?="; read -r _
         s.alternate_screen()
             && common::pty::screen_rows(s).any(|r| r.contains(&failed) && r.contains("q quit"))
     });
-    // Held, not merely painted on the way out.
+    // The notice stays: it is not only the last frame before an exit.
     std::thread::sleep(Duration::from_millis(500));
     assert!(
         !pty.seen().contains("after-end="),
@@ -236,7 +238,7 @@ echo "after-over=$?="; read -r _
         s.alternate_screen()
             && common::pty::screen_rows(s).any(|r| r.contains(&failed) && r.contains("q quit"))
     });
-    // An ended session has no line: Esc stays on the dashboard.
+    // An ended session has no one-line status, so Esc stays on the dashboard.
     pty.send(b"\x1b");
     std::thread::sleep(Duration::from_millis(500));
     assert!(
@@ -261,16 +263,16 @@ echo "after-over=$?="; read -r _
 /// While a target holds the terminal the TUI is paused, and the run still
 /// records: the target's `ExecuteStart` reaches `events.ndjson` while it runs.
 ///
-/// A lone target sends nothing between its pause and its resume, so this sees
-/// what was queued as the pause began; a run that builds while paused has no
-/// fixture here.
+/// A single target sends nothing between its pause and its resume, so this test
+/// sees only what was queued when the pause began. No test here covers a run that
+/// builds other targets while it is paused.
 #[test]
 fn records_while_paused() {
     let dist = Dist::locate();
     let ws = workspace();
     let home = ws.home().to_string_lossy().into_owned();
     let mut pty = Pty::spawn(&dist, ws.root(), &["run", "//pkg:hold"], &[("HOME", &home)]);
-    // Printed by the target on the terminal: the TUI has stepped aside.
+    // The target prints this on the terminal, so the TUI is paused.
     pty.wait_for("hold-started", DEADLINE);
 
     let dirs: Vec<_> = std::fs::read_dir(sessions_dir(ws.home()))

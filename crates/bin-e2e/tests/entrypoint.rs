@@ -4,10 +4,11 @@
 )]
 
 //! `entrypoint = True` through the shipped binary: what only a real process can
-//! show. A failing program makes heph exit 1 (130 when heph received the
-//! stop), its own status on stderr, and stdin reaches the program untouched.
+//! show. When the program fails, heph exits 1, or 130 when heph received the
+//! stop. The program's own status is on stderr. stdin reaches the program
+//! unchanged.
 //!
-//! Everything about the closure, caching and refusals is in-process, in
+//! The tests of the closure, caching and refusals are in-process, in
 //! `crates/e2e/tests/entrypoint.rs`.
 
 mod common;
@@ -32,7 +33,7 @@ fn workspace() -> anyhow::Result<Workspace> {
     Ok(ws)
 }
 
-/// Run `cmd` to completion with both streams captured, bounded by
+/// Run `cmd` to completion with both streams captured. It is killed after
 /// [`common::RUN_DEADLINE`].
 fn output(mut cmd: std::process::Command) -> anyhow::Result<std::process::Output> {
     let child = cmd
@@ -43,9 +44,9 @@ fn output(mut cmd: std::process::Command) -> anyhow::Result<std::process::Output
     common::wait_output(child, common::RUN_DEADLINE)
 }
 
-/// `heph <args>` started by `/bin/sh -c '<setup>; exec heph …'`: a caller
-/// that changed its own state (a trap, a limit) before running heph, with the
-/// workspace's environment.
+/// `heph <args>` started by `/bin/sh -c '<setup>; exec heph …'`, with the
+/// workspace's environment. It stands for a caller that changed its own state (a
+/// trap, a limit) before it runs heph.
 fn via_shell(ws: &Workspace, dist: &Dist, setup: &str, args: &[&str]) -> std::process::Command {
     let envs: Vec<_> = ws
         .cmd(dist, &[])
@@ -61,9 +62,9 @@ fn via_shell(ws: &Workspace, dist: &Dist, setup: &str, args: &[&str]) -> std::pr
     cmd
 }
 
-/// Arguments on a target whose def does not resolve report why it does not,
-/// exactly as a run without arguments does: "not an entrypoint" is only ever
-/// said of a target that resolved and is not one.
+/// A run with arguments on a target whose def does not resolve reports why, as a
+/// run without arguments does. "not an entrypoint" is only for a target that
+/// resolved and is not one.
 #[test]
 fn args_on_an_unresolved_target_report_the_real_error() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -101,8 +102,8 @@ fn args_on_an_unresolved_target_report_the_real_error() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A program that exits 0 makes heph exit 0; any other code makes it exit 1
-/// (U15), and the program's own code is on stderr, never on stdout.
+/// A program that exits 0 makes heph exit 0. Any other code makes it exit 1, and
+/// the program's own code is on stderr, never on stdout.
 #[test]
 fn entrypoint_tool_exit_5_exits_1() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -128,8 +129,8 @@ fn entrypoint_tool_exit_5_exits_1() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Piped stdin — binary, every byte value — reaches the program exactly, with
-/// its EOF; heph reads none of it.
+/// Piped stdin reaches the program unchanged, with its EOF, for every byte value.
+/// heph reads none of it.
 #[test]
 fn entrypoint_stdin_passes_through() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -164,10 +165,10 @@ fn entrypoint_stdin_passes_through() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An entrypoint with `approval` and no TUI: the answer is `--auto-approve` and
-/// never read from stdin, which is the program's. Refused, the run leaves every
-/// byte for the next reader; approved, the program gets them all. Neither puts
-/// a word of the approval on stdout.
+/// For an entrypoint with `approval` and no TUI, only `--auto-approve` approves.
+/// heph never reads the answer from stdin, which belongs to the program. A
+/// refused run leaves every byte for the next reader. In an approved run the
+/// program gets them all. Neither run writes about the approval on stdout.
 #[test]
 fn approval_never_reads_the_programs_stdin() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -213,9 +214,9 @@ target(name = "cat", driver = "bash", entrypoint = True, deps = {"plan": ":plan"
     Ok(())
 }
 
-/// A descriptor above 2 the caller gave heph reaches the program, on macOS too,
-/// where heph's children are given nothing else of heph's
-/// (`hproc::descriptors`): `heph run //x -- <(cmd)` is one.
+/// A descriptor above 2 that the caller gave heph reaches the program, as in
+/// `heph run //x -- <(cmd)`. This holds on macOS too, where heph's children get
+/// no other descriptor of heph's (`hproc::descriptors`).
 #[test]
 fn entrypoint_gets_a_descriptor_of_the_caller() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -238,10 +239,10 @@ fn entrypoint_gets_a_descriptor_of_the_caller() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A program killed by a signal heph never received — it signals itself —
-/// makes heph exit 1, not die of the signal (U19), even an INT or a TERM:
-/// only a stop heph receives is a cancel. heph dumps no core of its own even
-/// when the caller allows one, and the signal is on stderr.
+/// The program sends itself a signal that heph never receives, and dies of it.
+/// heph then exits 1 and does not die of the signal, even for an INT or a TERM:
+/// only a stop that heph receives is a cancel. heph dumps no core of its own, even
+/// when the caller allows one. The signal is on stderr.
 #[test]
 fn entrypoint_tool_killed_by_signal_exits_1() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -255,8 +256,8 @@ fn entrypoint_tool_killed_by_signal_exits_1() -> anyhow::Result<()> {
         ("PIPE", 13),
         ("TERM", 15),
     ] {
-        // heph under an unlimited core limit; the program lowers its own, so
-        // only a heph core could appear.
+        // heph runs with its core limit raised to the maximum. The program
+        // lowers its own, so only heph could dump a core.
         let out = output(via_shell(
             &ws,
             &dist,
@@ -277,11 +278,12 @@ fn entrypoint_tool_killed_by_signal_exits_1() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Under `--raw` the exit is transparent: heph exits with the program's own
-/// code, and dies of the signal that killed it (without a core of its own),
-/// where a plain run exits 1. A TERM at heph is relayed and kills the tool,
-/// so heph dies of TERM rather than exiting 130. The stderr line still names
-/// the tool's status. Every signal the plain-run test covers is covered here.
+/// Under `--raw` heph ends as the program did, where a plain run exits 1. It
+/// exits with the program's own code, or dies of the signal that killed the
+/// program, without a core of its own. heph relays a TERM that it receives. The
+/// TERM kills the tool, so heph dies of TERM instead of exiting 130. The stderr
+/// line still names the tool's status. This covers the same signals as
+/// `entrypoint_tool_killed_by_signal_exits_1`.
 #[test]
 fn raw_entrypoint_exits_as_the_tool() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -306,11 +308,11 @@ fn raw_entrypoint_exits_as_the_tool() -> anyhow::Result<()> {
             );
         }
     }
-    // ABRT and SEGV dump core by default: heph must not dump one of its own
-    // (a macOS crash report for heph's ABRT is accepted). KILL, which no
-    // disposition can change, needs no reset before the re-raise. PIPE is ignored
-    // by heph from before `main`: only a reset to the default action before the
-    // re-raise makes heph die of it rather than carry on and exit.
+    // ABRT and SEGV dump core by default, and heph must not dump one of its own.
+    // A macOS crash report for heph's ABRT is accepted. KILL needs no reset
+    // before heph raises it again, because no disposition can change it. heph
+    // ignores PIPE from before `main`. So it dies of PIPE only if it resets PIPE
+    // to the default action before it raises it again.
     for (name, number) in [
         ("INT", 2),
         ("QUIT", 3),
@@ -365,22 +367,21 @@ fn raw_entrypoint_exits_as_the_tool() -> anyhow::Result<()> {
 const SIGTERM: i32 = libc::SIGTERM;
 
 /// The tool reports its SIGINT, SIGTTOU, SIGTTIN, SIGQUIT and SIGPIPE
-/// dispositions. heph itself ignores TTOU/TTIN and PIPE (std, before `main`)
-/// and handles INT and QUIT, so a child that merely inherited heph's state
-/// would read `IGNORE IGNORE IGNORE DEFAULT IGNORE` (handlers reset to default
-/// across exec, ignores do not) whatever the caller gave.
+/// dispositions. heph itself handles INT and QUIT, and ignores TTOU, TTIN and
+/// PIPE (std ignores PIPE before `main`). An exec resets handlers to the default
+/// but keeps ignores. So a child that only inherited heph's state would read
+/// `IGNORE IGNORE IGNORE DEFAULT IGNORE`, whatever the caller gave.
 const DISPOSITIONS_BUILD: &str = r#"
 target(name = "disp", driver = "exec", entrypoint = True,
        run = ["/usr/bin/perl", "-e",
               "print join(q( ), map { $SIG{$_} // q(DEFAULT) } qw(INT TTOU TTIN QUIT PIPE)), qq(\n)"])
 "#;
 
-/// The tool starts with the dispositions heph inherited, not heph's own (N4,
-/// E9, R8): under a `nohup`-like caller SIGINT (and here TTOU/TTIN) stay
-/// ignored, as does a SIGPIPE ignored with `trap '' PIPE` — recorded before
-/// std's runtime ignores it, so X6 is no longer a limit; under a plain shell
-/// every one is default, although heph ignores TTOU/TTIN and PIPE and handles
-/// INT/QUIT itself.
+/// The tool starts with the dispositions that heph inherited, not heph's own.
+/// Signals that the caller ignored, as `nohup` does, stay ignored. That includes a
+/// SIGPIPE ignored with `trap '' PIPE`, because heph records it before std's
+/// runtime ignores it. Under a plain shell every disposition is the default,
+/// although heph itself ignores TTOU, TTIN and PIPE and handles INT and QUIT.
 #[test]
 fn entrypoint_keeps_inherited_dispositions() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -433,17 +434,17 @@ target(name = "limits", driver = "exec", entrypoint = True,
               "printf '%s ' \"$(ulimit -n)\"; exec /usr/bin/perl -MPOSIX -e '$s = POSIX::SigSet->new; sigprocmask(SIG_BLOCK, undef, $s) or die; print $s->ismember(SIGUSR1) ? qq(BLOCKED\\n) : qq(OPEN\\n)'"])
 "#;
 
-/// The tool gets the caller's open-file soft limit, not the one heph raised
-/// for itself, and the caller's signal mask, which std clears in every child
-/// (R8, D5).
+/// The tool gets the caller's open-file soft limit, not the one heph raised for
+/// itself. It also gets the caller's signal mask, although std clears the mask in
+/// every child.
 #[test]
 fn entrypoint_keeps_callers_open_file_limit_and_mask() -> anyhow::Result<()> {
     let dist = Dist::locate();
     let ws = Workspace::new()?;
     ws.write("app/BUILD", LIMITS_BUILD)?;
 
-    // Soft only: heph raises its own soft limit towards the hard one, so the
-    // tool must not just be seeing a cap.
+    // Lower only the soft limit. heph raises its own towards the hard limit, so
+    // with a lower hard limit the tool could see 200 only because of that cap.
     let out = output(via_shell(
         &ws,
         &dist,
@@ -472,9 +473,9 @@ fn entrypoint_keeps_callers_open_file_limit_and_mask() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// `shell` (a [`via_shell`] command) started by perl with SIGUSR1 blocked:
-/// perl blocks it, then execs the shell that lowers the limit and execs heph,
-/// and the mask survives both `exec`s.
+/// `shell` (a [`via_shell`] command) started by perl with SIGUSR1 blocked. perl
+/// blocks the signal, then execs the shell, which lowers the limit and execs
+/// heph. The mask survives both `exec`s.
 fn blocking_usr1(ws: &Workspace, shell: std::process::Command) -> std::process::Command {
     let mut blocked = std::process::Command::new("/usr/bin/perl");
     blocked
@@ -495,16 +496,16 @@ fn blocking_usr1(ws: &Workspace, shell: std::process::Command) -> std::process::
     blocked
 }
 
-/// R8 through the self-upgrade path: a launcher heph that re-execs into the
-/// workspace's pinned binary hands it the caller's open-file soft limit and
-/// signal mask, not the limit it raised for itself or the mask std clears, so
-/// an entrypoint the pinned heph runs still sees the caller's.
+/// An entrypoint also gets the caller's open-file soft limit and signal mask when
+/// heph first re-execs into the workspace's pinned binary. The first heph must
+/// pass on the caller's values, not the limit it raised for itself or the mask
+/// that std clears.
 ///
-/// Offline: the pin names a version whose binary is already in the version
-/// cache (`$HOME/.heph/versions/<tag>/heph_<os>_<arch>`, a copy of the binary
-/// under test), so `ensure_binary` finds it and downloads nothing. The tool
-/// printing `HEPH_SELF_UPDATED` proves the run went through `exec_into`, the
-/// only place that sets it.
+/// The test needs no network. The pin names a version whose binary is already in
+/// the version cache (`$HOME/.heph/versions/<tag>/heph_<os>_<arch>`, a copy of
+/// the binary under test), so `ensure_binary` finds it and downloads nothing. The
+/// tool prints `HEPH_SELF_UPDATED`, which only `exec_into` sets. That proves the
+/// run went through the re-exec.
 #[test]
 fn self_upgraded_heph_keeps_callers_open_file_limit_and_mask() -> anyhow::Result<()> {
     const TAG: &str = "v99.0.0";
@@ -537,7 +538,8 @@ target(name = "limits", driver = "exec", entrypoint = True,
     Ok(())
 }
 
-/// A tool that logs every TERM and USR1 it receives and exits 4 once told to.
+/// `trap` logs every TERM and USR1 it receives, and exits 4 once
+/// `$HEPH_E2E_STOP` exists. `hold` writes its pid and sleeps.
 const TRAP_BUILD: &str = r#"
 target(name = "trap", driver = "bash", entrypoint = True, run = """
 trap 'echo term >> "$HEPH_E2E_LOG"' TERM
@@ -564,10 +566,10 @@ fn read_pid(path: &std::path::Path) -> i32 {
         .expect("a pid")
 }
 
-/// SIGTERM and SIGUSR1 sent to heph's pid reach the tool exactly once each
-/// — they are not the terminal's, so only the relay delivers them (E17) — and
-/// heph does not die of them. The TERM it received is a cancel: the tool
-/// then exits 4, and heph exits 130.
+/// SIGTERM and SIGUSR1 sent to heph's pid reach the tool exactly once each, and
+/// heph does not die of them. They do not come from the terminal, so only heph's
+/// relay delivers them. The TERM that heph received is a cancel, so heph exits
+/// 130 although the tool exits 4.
 #[test]
 fn entrypoint_signal_to_heph_is_forwarded() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -597,7 +599,7 @@ fn entrypoint_signal_to_heph_is_forwarded() -> anyhow::Result<()> {
     common::wait_until("USR1 to reach the tool", Duration::from_secs(10), || {
         lines() == "ready\nterm\nusr1\n"
     });
-    // Long enough for a second, duplicate delivery to have landed.
+    // Long enough for a duplicate delivery to arrive.
     std::thread::sleep(Duration::from_millis(300));
     std::fs::write(&stop, b"")?;
     let out = common::wait_output(child, common::RUN_DEADLINE)?;
@@ -611,10 +613,10 @@ fn entrypoint_signal_to_heph_is_forwarded() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A stop heph receives while the tool runs is a cancel, exit 130 (U15), even
-/// when the same signal killed the tool: `timeout`'s shape, one TERM at heph
-/// that the tool does not trap, leaves no tool running and exits 130. A
-/// signal that is no stop (USR1) leaves the tool's failure an exit 1.
+/// A stop that heph receives while the tool runs is a cancel, and heph exits 130.
+/// This holds even when the same signal killed the tool. `timeout` does this: it
+/// sends heph one TERM, which the tool does not trap. No tool is left running.
+/// USR1 is not a stop, so after it the tool's failure still makes heph exit 1.
 #[test]
 fn entrypoint_cancel_exits_130() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -674,10 +676,11 @@ fn entrypoint_cancel_exits_130() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// heph's own failure after the target resolved exits 1 with its box (U15):
-/// a program that does not exist (an error from the driver's run that carries
-/// no exit status), a dependency that fails to build, an argument the target
-/// does not take. Before resolution it is 1 too, as for any command.
+/// When heph itself fails after the target resolved, it exits 1 and reports the
+/// failure. The cases are a program that does not exist (an error from the
+/// driver's run, without an exit status), a dependency that fails to build, and
+/// an argument the target does not take. A failure before the target resolves
+/// exits 1 too, as for any command.
 #[test]
 fn error_frame_without_exit_exits_1_with_box() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -703,8 +706,8 @@ target(name = "noargs", driver = "exec", entrypoint = True, run = ["/bin/true"])
         let out = ws.run(&dist, args)?;
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(1), "{args:?}\n{}", describe(&out));
-        // A failure is reported once: live as `✗ <addr>` when its block
-        // printed as it failed, otherwise as heph's own `error:` line.
+        // heph reports a failure once: as `✗ <addr>` when its block was printed
+        // at the time of the failure, otherwise as an `error:` line.
         assert!(
             stderr.contains("error: ") || stderr.contains('✗'),
             "{args:?}: no failure report\n{}",
@@ -724,9 +727,9 @@ target(name = "noargs", driver = "exec", entrypoint = True, run = ["/bin/true"])
     Ok(())
 }
 
-/// heph SIGKILLed while its tool runs: the supervisor reaps the tool, and the
-/// sandbox the dead invocation left is swept by the next invocation of the
-/// target (E20, R23).
+/// When heph is killed with SIGKILL while its tool runs, the supervisor reaps the
+/// tool. The dead invocation leaves its sandbox, and the next invocation of the
+/// target removes it.
 #[test]
 fn sigkilled_heph_tool_reaped_and_sandbox_swept() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -757,10 +760,10 @@ exec sleep 30
         .stderr(std::fs::File::create(&log_file)?)
         .spawn()?;
     let tool = read_pid(&pid_file);
-    // The pid file only proves the tool started. A SIGKILL between its spawn
-    // and `register_child` orphans it: an accepted race, documented at the top
-    // of `process_supervisor/mod.rs`, and not what this test is about. So kill
-    // heph only once its log says the tool is tracked.
+    // Kill heph only once its log says that the tool is tracked. The pid file only
+    // proves that the tool started, and a SIGKILL between its spawn and
+    // `register_child` orphans it. That race is accepted (see the top of
+    // `process_supervisor/mod.rs`), and this test is not about it.
     let tracked = format!("pid={tool} tracked=true");
     common::wait_until(
         "heph to track the tool with the supervisor",
@@ -794,9 +797,9 @@ exec sleep 30
     Ok(())
 }
 
-/// An entrypoint whose dependency builds until `go` exists (or two minutes
-/// pass), and a tool that marks that it ran and lives a second — long enough
-/// for a signal queued before it existed to reach it.
+/// An entrypoint whose dependency builds until `go` exists, or for two minutes.
+/// The tool records that it ran, then lives for a second. That is long enough to
+/// receive a signal that heph queued before the tool existed.
 struct SlowDep {
     ws: Workspace,
     started: std::path::PathBuf,
@@ -859,9 +862,9 @@ target(name = "tool", driver = "exec", entrypoint = True, deps = {{"s": ":slow"}
     }
 }
 
-/// Ctrl-C (SIGINT at heph) while the entrypoint's dependency is still
-/// building is an ordinary cancel: the tool never starts, and the run exits
-/// 130 (R9, R23).
+/// Ctrl-C (SIGINT at heph) while the entrypoint's dependency still builds is an
+/// ordinary cancel. The tool never starts, the run exits 130, and no invocation
+/// sandbox is left.
 #[test]
 fn ctrl_c_during_dep_build_cancels() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -875,11 +878,10 @@ fn ctrl_c_during_dep_build_cancels() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Before the tool exists heph is an ordinary run (N4a: the relay starts at
-/// the spawn): a TERM or HUP while a dependency builds cancels it at once, as
-/// on any run, exiting 130 (error-reporting I6), rather than waiting in the
-/// relay for a tool that is never spawned. Nothing ran and no invocation
-/// sandbox is left.
+/// heph relays signals only once it has spawned the tool. Before that, a TERM or
+/// HUP while a dependency builds cancels the run at once, as on any run, and heph
+/// exits 130. If the relay started earlier, the signal would wait for a tool that
+/// is never spawned. The tool never runs and no invocation sandbox is left.
 #[test]
 fn term_or_hup_during_dep_build_cancels_heph() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -905,9 +907,9 @@ fn term_or_hup_during_dep_build_cancels_heph() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// A SIGQUIT sent to look at a slow dependency build is heph's diagnostic
-/// dump, as on any run — it is not queued for the tool, which would then die
-/// of it the moment it starts.
+/// A SIGQUIT during a slow dependency build makes heph print its diagnostic dump,
+/// as on any run. heph must not queue it for the tool, which would then die of it
+/// as soon as it starts.
 #[test]
 fn quit_during_dep_build_does_not_reach_the_tool() -> anyhow::Result<()> {
     let dist = Dist::locate();
@@ -922,8 +924,8 @@ fn quit_during_dep_build_does_not_reach_the_tool() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// An S3 endpoint that accepts every connection and never answers: an upload
-/// to it stalls until heph gives up or is told to stop.
+/// An S3 endpoint that accepts every connection and never answers. An upload to it
+/// hangs until heph gives up or is told to stop.
 struct StallingRemote {
     port: u16,
     connections: std::sync::Arc<std::sync::atomic::AtomicUsize>,
@@ -936,7 +938,8 @@ impl StallingRemote {
         let connections = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = std::sync::Arc::clone(&connections);
         std::thread::spawn(move || {
-            // Held, never read from or written to, for the test's life.
+            // Keep every connection open until the test ends, without reading or
+            // writing.
             let mut open = Vec::new();
             for stream in listener.incoming().flatten() {
                 seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -951,20 +954,20 @@ impl StallingRemote {
     }
 }
 
-/// R27: once the tool has exited, signals are heph's again. With the dep's
-/// upload stalled on an unresponsive remote, heph is still finishing after
-/// the tool exits; a Ctrl-C (SIGINT at heph) or a TERM then cancels the
-/// upload, and heph exits promptly, printing no cancellation of its own. The
-/// stop is no cancel of the run: the tool's exit 3 makes it exit 1, not 130.
+/// Once the tool has exited, heph handles signals itself again. Here the upload
+/// of the dependency hangs on a remote that never answers, so heph still works
+/// after the tool exits. A Ctrl-C (SIGINT at heph) or a TERM then cancels the
+/// upload, and heph exits soon after. heph prints no message about a cancel,
+/// because the stop does not cancel the run: the tool's exit 3 makes heph exit 1,
+/// not 130.
 #[test]
 fn signal_after_the_tool_exits_cancels_the_uploads() -> anyhow::Result<()> {
     let dist = Dist::locate();
     for (name, sig) in [("INT", libc::SIGINT), ("TERM", SIGTERM)] {
         let remote = StallingRemote::start()?;
         let ws = Workspace::new()?;
-        // `s3://` is served by the `aws` cdylib's backend, so the workspace
-        // configures it, as a real one must; a cache that writes names a
-        // credential, as it must.
+        // The backend of the `aws` cdylib serves `s3://`, so the workspace must
+        // configure that plugin. A cache that writes must name a credential.
         ws.config(&format!(
             "{}{}caches:\n  stall:\n    uri: s3://bucket/p\n    endpoint: http://127.0.0.1:{}\n    \
              region: us-east-1\n    read: false\n    write: true\n    credential: //auth:cache\n",

@@ -2,7 +2,7 @@
 //! the shipped aws cdylib's source signing in through a fake `aws` CLI, on a
 //! real terminal and with none.
 //!
-//! Here rather than in `crates/e2e` because what these rows prove has no
+//! Here rather than in `crates/e2e` because what these tests prove has no
 //! in-process form: the role prompt reads the terminal heph runs on, Ctrl-C
 //! there is a signal to the process, the sign-in command's device code goes
 //! to heph's own stderr, and the exit codes are the process's. Every screen

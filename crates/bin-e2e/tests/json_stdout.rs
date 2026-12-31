@@ -1,10 +1,10 @@
 //! `--json`, `--fields` and `--jq` at the process boundary: what reaches the
-//! stdout a script reads, and what a closed one does to the walk.
+//! stdout a script reads, and what a closed stdout does to the walk.
 //!
 //! Neither has an in-process form. The TUI engages only when stderr is a
-//! terminal, so a linked test always takes the line backend and could not show
-//! that the JSON route keeps every other byte off stdout (I1); and a broken
-//! pipe is a `head` exiting under a real process (rule 4).
+//! terminal, so a linked test always takes the line backend. It could not show
+//! that the JSON route keeps every other byte off stdout. A broken pipe needs a
+//! real process whose reader, such as `head`, exits.
 
 mod common;
 
@@ -119,9 +119,9 @@ fn json_run(ws: &Workspace, dist: &Dist, args: &[&str]) -> String {
     stdout
 }
 
-/// I1: under each of `--json`, `--fields` and `--jq` alone, with stderr on a
+/// Under each of `--json`, `--fields` and `--jq` alone, with stderr on a
 /// terminal, stdout carries the JSON (or the `--jq` results) and nothing else.
-/// `inspect def` takes no `--fields` (D11).
+/// `inspect def` takes no `--fields`.
 #[test]
 fn stdout_is_only_json() {
     let dist = Dist::locate();
@@ -221,8 +221,8 @@ fn stdout_is_only_json() {
 }
 
 /// Ctrl-C under `heph run --json`: the entries written so far stay on stdout,
-/// the list gets no `]` (D10, error-reporting E7), and the exit is the one
-/// without `--json`: a cancel's 130 (I6).
+/// the list gets no `]`, and the exit is the same as without `--json`: a
+/// cancel's 130.
 #[test]
 fn cancel_json_run_exits_130_unterminated() {
     let dist = Dist::locate();
@@ -313,9 +313,9 @@ target(name = "slow", driver = "bash", run = "sleep 60; echo s > $OUT", out = "s
     // the exit is a race, and the open list already says the run stopped.
 }
 
-/// **U15: Ctrl-C stops a `--jq` filter that never produces, and heph exits
-/// 130** (the spec's `jq_ctrl_c_exits_130`). The filter writes a marker to
-/// stderr first, so the signal lands while it runs, not during the query.
+/// Ctrl-C stops a `--jq` filter that never produces, and heph exits 130. The
+/// filter writes a marker to stderr first, so the signal lands while it runs,
+/// not during the query.
 #[test]
 fn jq_ctrl_c_exits_130() {
     let dist = Dist::locate();
@@ -363,10 +363,10 @@ fn jq_ctrl_c_exits_130() {
     assert_eq!(code, 130, "{stderr}");
 }
 
-/// An entrypoint has no `--json` form: refused once the matcher resolves,
-/// before it runs, naming the target and `--json-out`, the form it does
-/// have; stdout stays empty. A usage error: exit 2, as the flags' parse-time
-/// refusals.
+/// An entrypoint has no `--json` form. heph refuses it once the matcher
+/// resolves, before it runs. The error names the target and `--json-out`, the
+/// form it does have, and stdout stays empty. This is a usage error with exit 2,
+/// like the flags refused at parse time.
 #[test]
 fn run_json_refuses_an_entrypoint() {
     let dist = Dist::locate();
@@ -388,9 +388,9 @@ fn run_json_refuses_an_entrypoint() {
     );
 }
 
-/// D5: `heph query <addr> --json` on a target whose BUILD file does not
-/// evaluate prints an empty list, a document a script can parse, and exits 1
-/// with the file's box on stderr.
+/// When a target's BUILD file does not evaluate, `heph query <addr> --json`
+/// prints an empty list, a document a script can parse. It exits 1 with the
+/// file's box on stderr.
 #[test]
 fn query_json_on_broken_file_prints_empty_list() {
     let dist = Dist::locate();
@@ -489,19 +489,19 @@ fn measured(ws: &Workspace, dist: &Dist, args: &[&str], first_line: bool) -> Mea
     }
 }
 
-/// Rounds of the walk's window the workspace holds: the walk of the whole of it
-/// costs this many windows of package evaluation, a walk cut short after its
-/// first row about one.
+/// How many windows of packages the workspace holds. A walk of the whole
+/// workspace evaluates this many windows, and a walk cut short after its first
+/// row evaluates about one.
 const ROUNDS: usize = 8;
 
-/// Rule 4: a closed stdout (`| head -1`) cancels the request, so the walk stops
-/// instead of evaluating every package, and the exit is 0.
+/// A closed stdout (`| head -1`) cancels the request, so the walk stops instead
+/// of evaluating every package, and the exit is 0.
 ///
 /// Each package's BUILD file spins long enough that evaluating it dominates
-/// what a run costs, and the walk evaluates `2 × cpus` packages at a time
-/// (`discovery_concurrency`). The whole walk is measured first, for scale; the
-/// one cut short must cost a fraction of it. CPU time rather than wall time,
-/// so a loaded runner slows both alike.
+/// what a run costs. The walk evaluates `2 × cpus` packages at a time
+/// (`discovery_concurrency`). The walk cut short must cost less than a third of
+/// the whole walk. The test compares CPU time, not wall time, so a loaded runner
+/// slows both alike.
 #[test]
 fn broken_pipe_stops_the_walk() {
     let dist = Dist::locate();

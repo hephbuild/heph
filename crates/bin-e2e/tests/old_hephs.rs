@@ -1,10 +1,10 @@
-//! **A plugin that is built with this tree's SDK, in a heph that was published once**, the ones of
-//! `fixtures/plugins.lock`: it runs, or it is refused with a message that says to upgrade heph.
-//! Never a crash.
+//! **A plugin that is built with this tree's SDK runs in every published heph** that
+//! `fixtures/plugins.lock` pins, or that heph refuses it with a message that says to upgrade heph.
+//! It never crashes.
 //!
-//! The plugin is the test cdylib, which has every kind of component that an author writes most. That
-//! holds for a plugin whose source is elsewhere too: which numbers it speaks, and how it says a new
-//! thing to an old heph, is the SDK's.
+//! The plugin is the test cdylib, which has the kinds of component that authors write most. The
+//! result also holds for a plugin whose source is elsewhere. The SDK decides which numbers a plugin
+//! speaks, and how it says a new thing to an old heph.
 
 mod common;
 
@@ -19,8 +19,8 @@ fn probe() -> common::NativeProbe {
     probe_native(&lib, Some(r#"{"heard":"nowhere"}"#)).expect("probe the test plugin")
 }
 
-/// The test plugin in a workspace of `heph`'s, with `requires` in place of what the library says,
-/// and `more_kinds` beside those it has.
+/// A workspace in which `heph` runs the test plugin. In the manifest, `requires` replaces what the
+/// library says, and `more_kinds` are added to the kinds it has.
 fn fixture<'a>(heph: &'a Dist, requires: Option<&Value>, more_kinds: &[&str]) -> Fixture<'a> {
     let place = |dir: &Path| -> anyhow::Result<PathBuf> {
         let lib = Dist::locate().test_plugin("entrypoint");
@@ -51,7 +51,8 @@ fn assert_refused(fixture: &Fixture, lowest: u64) {
     }
 }
 
-/// In the heph of every pinned number, the plugin gives what it gives in this tree's.
+/// In the heph of every pinned number, the plugin gives what it gives in this tree's heph. A heph
+/// whose number is below the lowest one the plugin speaks refuses it.
 #[test]
 fn a_new_plugin_runs_in_every_pinned_heph() {
     let lowest = probe().requires;
@@ -60,7 +61,8 @@ fn a_new_plugin_runs_in_every_pinned_heph() {
     let new = Dist::locate();
     let now = fixture(&new, None, &[]);
     let gives = now.observe().expect("it runs in this tree's heph");
-    // Its hook hears of a failure. Which run wrote the log came with number 2.
+    // The plugin's hook hears of a failure. Only from number 2 on does heph tell it which run wrote
+    // the log.
     let hears = |run: &str| format!("//app:fails log=broken run={run}\n");
     assert_eq!(now.hears().expect("the hook"), hears("said"));
 
@@ -82,8 +84,8 @@ fn a_new_plugin_runs_in_every_pinned_heph() {
     }
 }
 
-/// The other end of [`a_new_plugin_runs_in_every_pinned_heph`], which the SDK does not reach as long
-/// as it speaks number 1: a plugin that only speaks a number the pinned heph has not heard of.
+/// A plugin that only speaks numbers the pinned heph does not know is refused.
+/// [`a_new_plugin_runs_in_every_pinned_heph`] does not test this as long as the SDK speaks number 1.
 #[test]
 fn a_plugin_for_a_later_heph_is_refused() {
     let dir = tempfile::tempdir().expect("a folder for the pinned heph");
@@ -92,8 +94,8 @@ fn a_plugin_for_a_later_heph_is_refused() {
     assert_refused(&fixture(&heph, Some(&later), &[]), 1000);
 }
 
-/// A manifest that lists a kind of component which came after the pinned heph: heph loads the
-/// plugin without it, and says so where it lists the plugin.
+/// When a manifest lists a kind of component newer than the pinned heph, heph loads the plugin
+/// without it. `heph tool plugin list` says that it was skipped.
 #[test]
 fn newer_kind_is_skipped() {
     const LATER: &str = "kind_of_a_later_heph";

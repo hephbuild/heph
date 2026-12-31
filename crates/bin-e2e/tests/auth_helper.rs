@@ -2,17 +2,17 @@
 //!
 //! This is here rather than in `crates/e2e` because none of it has an in-process
 //! form. The helper is dispatched *before* the argument parser, from `argv_os`,
-//! so nothing that goes through clap can exercise it; it is invoked by a foreign
-//! tool that owns its argv and its stdin; and its whole contract is about the
-//! process — stdout is somebody else's document, stderr is the diagnostic, and
-//! the exit status is what the calling SDK branches on.
+//! so nothing that goes through clap can exercise it. It is invoked by a foreign
+//! tool that owns its argv and its stdin. Its whole contract is about the
+//! process: another tool parses its stdout, stderr is the diagnostic, and the
+//! calling SDK branches on the exit status.
 //!
 //! It is also the only way to reach the real callback at all: the config heph
 //! writes names `std::env::current_exe()`, which inside an in-process test is the
 //! test harness rather than `heph`.
 //!
 //! The helper answers through the socket of the run it was given to, which
-//! exists only while that target runs (D26). So the fixture target calls the
+//! exists only while that target runs. So the fixture target calls the
 //! helper itself, as the tool it stands in for would, and leaves what the
 //! helper printed in a directory the test reads afterwards.
 
@@ -89,9 +89,10 @@ if [ -n "$hold" ]; then
 fi
 "#;
 
-/// Two credentials over one `printf` source — no network, no vendor CLI, and
-/// material that is the same on every host — presented through the git and the
-/// Docker helper, and a target that presents both and runs [`ANSWERS_SH`].
+/// Two credentials over one `printf` source, presented through the git and the
+/// Docker helper, and a target that presents both and runs [`ANSWERS_SH`]. The
+/// source needs no network and no vendor CLI, and its material is the same on
+/// every host.
 fn fixture(ws: &Workspace, out: &Path, source: &str, hold: bool) -> String {
     let script = ws.root().join("answers.sh");
     std::fs::write(&script, ANSWERS_SH).expect("write the script");
@@ -131,7 +132,8 @@ target(
 /// The Docker presentation, through the `oci` cdylib's BUILD function.
 const DOCKER: &str = r#"heph.oci.docker(["git.example"])"#;
 /// What [`DOCKER`] returns, spelled as a dict: with no `oci` plugin the
-/// function does not exist, and the dict still reaches D7's refusal.
+/// function does not exist, and the dict still reaches the check that refuses a
+/// presenter whose plugin is not configured.
 const DOCKER_DICT: &str =
     r#"{"helper": {"presenter": "oci.docker", "registries": ["git.example"]}}"#;
 
@@ -144,7 +146,7 @@ const EXPIRING: &str = r#"heph.auth.exec(
 
 /// Configure the shipped cdylibs `names`, by manifest, across a real
 /// `dlopen`: the fixture's helpers are `gh`'s `gh.git` and `oci`'s
-/// `oci.docker` presenters (D7).
+/// `oci.docker` presenters.
 fn configure_plugins(ws: &Workspace, dist: &Dist, names: &[&str]) {
     let mut config = BASE_CONFIG.to_string();
     for name in names {
@@ -170,11 +172,10 @@ fn answers(ws: &Workspace, dist: &Dist) -> PathBuf {
     out
 }
 
-/// D7 and O1 across the real seam: `oci.docker` renders through the `oci`
-/// cdylib's presenter, loaded by its manifest. A workspace without that
-/// entry is refused before anything is acquired, naming the entry to add;
-/// with it, the presenter's helper answer reaches the calling tool byte for
-/// byte.
+/// `oci.docker` renders through the presenter of the `oci` cdylib, loaded by
+/// its manifest. A workspace without that plugin entry is refused before
+/// anything is acquired, and the error names the entry to add. With the entry,
+/// the presenter's helper answer reaches the calling tool byte for byte.
 #[test]
 fn a_dlopened_presenter_renders_a_helper_response() {
     let dist = Dist::locate();
@@ -202,7 +203,7 @@ fn a_dlopened_presenter_renders_a_helper_response() {
     }
     assert!(
         !stderr.contains("no registered plugin provides"),
-        "the registry's bare miss, not D7's: {stderr}"
+        "the error must name the missing plugin entry: {stderr}"
     );
     assert!(
         !out.join("git.code").exists(),
@@ -226,8 +227,8 @@ fn call(out: &Path, name: &str) -> (String, String, String) {
     (read("out"), read("err"), read("code").trim().to_string())
 }
 
-/// The calling tool's view of a successful call: exit 0 and no noise on
-/// stderr — a helper's stdout is parsed by somebody else's implementation.
+/// The calling tool's view of a successful call: exit 0 and nothing on stderr.
+/// Returns stdout, which the calling tool parses.
 fn answered(out: &Path, name: &str) -> String {
     let (stdout, stderr, code) = call(out, name);
     assert_eq!(code, "0", "{name}: {stderr}");
@@ -235,8 +236,8 @@ fn answered(out: &Path, name: &str) -> String {
     stdout
 }
 
-/// A helper failure as the calling tool sees it: the protocol's failure code,
-/// 1 (the helper keeps it, U19), nothing on stdout, the reason on stderr.
+/// A helper failure as the calling tool sees it: exit 1, the failure code of
+/// the helper protocols, nothing on stdout, and the reason on stderr.
 fn assert_refused(out: &Output, why: &str) {
     assert_eq!(out.status.code(), Some(1), "{}", describe(out));
     assert!(
@@ -265,9 +266,9 @@ fn the_git_helper_answers_the_protocol_as_a_process() {
 }
 
 /// The helper's stdout, byte for byte, for the git and Docker protocols.
-/// `heph`'s own commands moved to the `--json` output rules; the helper
-/// protocols are somebody else's documents and must not move with them: no
-/// reformatting, no trailing document newline rules, no `--json` flag.
+/// The `--json` output rules of heph's own commands do not apply to them,
+/// because other tools define these protocols: no reformatting, no rule about
+/// the trailing newline, no `--json` flag.
 #[test]
 fn auth_helper_bytes_unchanged() {
     let dist = Dist::locate();
@@ -300,7 +301,7 @@ fn auth_helper_bytes_unchanged() {
     );
 }
 
-/// I9: the helper loads no workspace, no plugin and no engine, and reads no
+/// The helper loads no workspace, no plugin and no engine, and reads no
 /// `HOME`. Called with `HOME` unset from inside a directory whose workspace
 /// config and BUILD file do not parse, it answers exactly as it does anywhere
 /// else.
@@ -314,7 +315,7 @@ fn helper_answers_with_no_home_and_a_broken_workspace() {
     assert_eq!(nohome, answered(&out, "git"));
 }
 
-/// D6: a helper presentation writes no material anywhere. While the target
+/// A helper presentation writes no material anywhere. While the target
 /// runs, after its helper has been answered, no file under its sandbox, the
 /// workspace (and so heph's home in it) or `HOME` holds the material.
 ///
@@ -421,9 +422,9 @@ fn files_holding(root: &Path, needle: &[u8]) -> Vec<PathBuf> {
     found
 }
 
-/// D26: once its run is over, the socket is gone, and a helper still holding
-/// its argv fails on **stderr** with a non-zero status, naming why, rather than
-/// with half a document on stdout.
+/// Once its run is over, the socket is gone. A helper that still holds its argv
+/// then fails with a non-zero status and the reason on **stderr**, and prints
+/// nothing on stdout.
 #[test]
 fn a_helper_after_its_run_fails_on_stderr_and_writes_nothing_to_stdout() {
     let dist = Dist::locate();
@@ -448,10 +449,10 @@ fn a_helper_after_its_run_fails_on_stderr_and_writes_nothing_to_stdout() {
     assert_refused(&after, "has finished");
 }
 
-/// G12: the write half of each protocol reaches the presenter, which accepts
-/// it and changes nothing — a tool must not be able to substitute an identity
-/// into heph's store. Each write exits 0 with nothing on stdout, and the reads
-/// the fixture makes after them still answer heph's material.
+/// The write half of each protocol reaches the presenter, which accepts it and
+/// changes nothing. Otherwise a tool could put another identity into heph's
+/// store. Each write exits 0 with nothing on stdout, and the reads the fixture
+/// makes after them still answer heph's material.
 #[test]
 fn store_and_erase_reach_the_presenter_and_change_nothing() {
     let dist = Dist::locate();
@@ -492,7 +493,7 @@ fn a_write_after_its_run_fails_on_stderr() {
     }
 }
 
-/// D26: never an empty success. A calling tool reads an empty stdout as "no
+/// The helper never succeeds with an empty answer. A calling tool reads an empty stdout as "no
 /// credential", so a helper that names nothing to ask fails, on stderr.
 #[test]
 fn a_helper_with_neither_pin_nor_socket_exits_1_with_nothing_on_stdout() {
@@ -507,8 +508,8 @@ fn a_helper_with_neither_pin_nor_socket_exits_1_with_nothing_on_stdout() {
     }
 }
 
-/// A config an older heph wrote names a pin. Nothing answers it any more, and
-/// the helper says so rather than reading the file.
+/// A config an older heph wrote names a pin. The helper does not read the pin
+/// file: it fails and says that a pin is not answered.
 #[test]
 fn a_pin_from_an_older_heph_is_refused_on_stderr() {
     let dist = Dist::locate();
@@ -539,12 +540,11 @@ fn the_helper_is_not_a_visible_subcommand() {
 }
 
 // ---------------------------------------------------------------------------
-// `heph auth` as a command — the exit status is the contract
+// `heph auth` as a command: the exit status is the contract
 // ---------------------------------------------------------------------------
 
-/// The preflight's whole point: a caller branches on the **exit status** and only
-/// then parses to learn what to run. That is an exit code, so it is only
-/// observable here.
+/// A caller branches on the **exit status** of `heph auth status`, and only then
+/// parses the output to learn what to run.
 #[test]
 fn auth_status_exits_non_zero_when_a_credential_is_unavailable() {
     let dist = Dist::locate();
@@ -570,8 +570,8 @@ target(name = "missing", driver = "auth.credential",
         "one unavailable credential must fail the preflight: {}",
         describe(&out)
     );
-    // …and the JSON is still on stdout, so the same invocation answers both
-    // "is everything fine?" and "what do I do about it?".
+    // The JSON is still on stdout, so one call says both that something is
+    // wrong and what to do about it.
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
     let rows: serde_json::Value = serde_json::from_str(&stdout)
         .unwrap_or_else(|e| panic!("--json must be parseable ({e}): {}", describe(&out)));
@@ -589,8 +589,7 @@ target(name = "missing", driver = "auth.credential",
     assert_eq!(ok["state"], "ok", "{stdout}");
 }
 
-/// Every row available means exit 0, so `heph auth status && heph run …` is a
-/// usable shape.
+/// Every row available means exit 0, so `heph auth status && heph run …` works.
 #[test]
 fn auth_status_exits_zero_when_every_credential_applies() {
     let dist = Dist::locate();
@@ -608,8 +607,8 @@ fn auth_status_exits_zero_when_every_credential_applies() {
     assert!(out.status.success(), "{}", describe(&out));
 }
 
-/// A workspace with no credentials is not a failure — there is nothing
-/// unavailable — and it says so rather than printing an empty table.
+/// A workspace with no credentials is not a failure, because nothing is
+/// unavailable. The command says so instead of printing an empty table.
 #[test]
 fn auth_status_on_a_workspace_with_no_credentials_succeeds() {
     let dist = Dist::locate();
@@ -628,8 +627,8 @@ fn auth_status_on_a_workspace_with_no_credentials_succeeds() {
     );
 }
 
-/// `explain` prints the walk and fails when nothing applies — the same structure
-/// the build failure prints, so the diagnostic and the failure cannot drift.
+/// `explain` prints the walk and fails when nothing applies. A build failure
+/// prints the same structure, so the two cannot say different things.
 #[test]
 fn auth_explain_prints_the_walk_and_fails_when_nothing_applies() {
     let dist = Dist::locate();
@@ -649,8 +648,8 @@ fn auth_explain_prints_the_walk_and_fails_when_nothing_applies() {
         .expect("run");
     assert!(!out.status.success(), "{}", describe(&out));
     let stdout = String::from_utf8_lossy(&out.stdout).into_owned();
-    // `auth.generic`, not `gh.actions`: that one is the `gh` plugin's
-    // `actions_id_token` now (D7), which this workspace does not configure.
+    // The source is `auth.generic`, not GitHub's: that one comes from the `gh`
+    // plugin (`actions_id_token`), which this workspace does not configure.
     assert!(stdout.contains("oidc"), "{stdout}");
     assert!(stdout.contains("skipped:"), "{stdout}");
     assert!(
