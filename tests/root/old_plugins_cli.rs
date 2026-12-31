@@ -185,6 +185,7 @@ impl Ws {
             .env("HEPH_PROFILES", profiles)
             .env("HEPH_NO_SELF_UPDATE", "1")
             .env("HEPH_DISABLE_TELEMETRY", "1")
+            .env("HEPH_ADDED_CAS", "off")
             .env("HEPH_NO_SESSION", "1")
             .stdin(Stdio::null())
             .output()
