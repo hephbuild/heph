@@ -37,6 +37,7 @@ pub mod client;
 pub mod config;
 pub mod foreground;
 pub mod machine;
+pub mod normalize;
 pub mod registry;
 pub mod session;
 
