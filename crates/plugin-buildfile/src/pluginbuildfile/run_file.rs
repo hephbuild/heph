@@ -16,6 +16,7 @@ use hplugin::diagnostic::Span;
 use hplugin::driver::sandbox::{Dep, Env, EnvValue, Mode, Sandbox, SandboxParts, Tool};
 use hplugin::driver::{DriverSchema, TargetAddr};
 use hplugin::function::{FnArgs, FnCallContext, FunctionRegistry, PluginFn};
+use hplugin::htspec::{FromSpecValue as _, KeyedType as _, SpecStruct};
 use hplugin::provider::{Approval, CallArgs, Evaluated, ProvenanceFrame, SpecSource, TargetMeta};
 use hwalk::{CachedWalker, EntryKind};
 use starlark::any::ProvidesStaticType;
@@ -1141,30 +1142,29 @@ fn approval_from(v: htvalue::Value) -> anyhow::Result<Approval> {
             required,
             notice: vec![],
         }),
-        htvalue::Value::Map(mut m) => {
-            let required = match m.remove("required") {
-                Some(htvalue::Value::Bool(b)) => b,
-                None => false,
-                Some(other) => {
-                    anyhow::bail!("approval `required` must be a bool, got {other:?}")
-                }
-            };
-            let notice = match m.remove("notice") {
-                Some(v) => parse_strings(&v).with_context(|| "approval `notice`")?,
-                None => vec![],
-            };
-            if !m.is_empty() {
-                let mut keys: Vec<String> = m.into_keys().collect();
-                keys.sort_unstable();
-                return Err(anyhow::Error::new(hplugin::htspec::UnknownOptions {
-                    keys,
-                    known: &["required", "notice"],
-                })
-                .context("approval"));
-            }
+        htvalue::Value::Map(_) => {
+            let ApprovalDict { required, notice } =
+                ApprovalDict::from_spec_value(&v).context("approval")?;
             Ok(Approval { required, notice })
         }
         other => anyhow::bail!("approval must be a bool or map, got {other:?}"),
+    }
+}
+
+/// The dict form of `approval`.
+#[derive(SpecStruct)]
+struct ApprovalDict {
+    #[spec(parse = parse_required, ty = ParamType::Bool)]
+    required: bool,
+    #[spec(parse = parse_strings, ty = strs())]
+    notice: Vec<String>,
+}
+
+/// `None` is refused: read as `False`, it would turn the gate off.
+fn parse_required(v: &htvalue::Value) -> anyhow::Result<bool> {
+    match v {
+        htvalue::Value::Bool(b) => Ok(*b),
+        other => anyhow::bail!("invalid: expected bool, got: {}", other.render()),
     }
 }
 
@@ -1181,120 +1181,78 @@ fn sorted_groups(m: &HashMap<String, Vec<String>>) -> Vec<(&String, &Vec<String>
     groups
 }
 
-/// The keys [`sandbox_from`] accepts. Any other key is refused before parsing
-/// starts, so the parser cannot accept a key that is missing here. A test checks
-/// that [`transitive_ty`] names the same keys.
-const SANDBOX_KEYS: &[&str] = &["deps", "env", "tools", "pass_env", "runtime_pass_env"];
+/// The `transitive` value. Each field is read by its lenient `parse_*`, which
+/// takes a string holding `${read://…}` as plain text.
+#[derive(SpecStruct)]
+struct TransitiveDict {
+    #[spec(parse = parse_map_string_strings, ty = groups_ty())]
+    deps: HashMap<String, Vec<String>>,
+    #[spec(parse = parse_map_string_strings, ty = groups_ty())]
+    tools: HashMap<String, Vec<String>>,
+    #[spec(parse = parse_map_string_string, ty = ParamType::map(ParamType::String))]
+    env: HashMap<String, String>,
+    #[spec(parse = parse_strings, ty = strs())]
+    pass_env: Vec<String>,
+    #[spec(parse = parse_strings, ty = strs())]
+    runtime_pass_env: Vec<String>,
+}
 
 /// Parse a BUILD-file `sandbox`/`transitive` value, already converted to
 /// `htvalue`, into a [`Sandbox`]. It is a free function because `Sandbox` belongs
 /// to another crate, which rules out an inherent `impl`.
-fn sandbox_from(m: htvalue::Value, pkg: &PkgBuf) -> anyhow::Result<Sandbox> {
-    let m = match m {
-        htvalue::Value::Map(m) => m,
-        htvalue::Value::Null() => {
-            return Ok(Default::default());
-        }
-        _ => anyhow::bail!("Expected map, got {:?}", m),
-    };
-
-    let mut m: HashMap<&str, &htvalue::Value> = m.iter().map(|(k, v)| (k.as_str(), v)).collect();
-    let mut unknown_keys: Vec<String> = m
-        .keys()
-        .filter(|k| !SANDBOX_KEYS.contains(k))
-        .map(|k| (*k).to_owned())
-        .collect();
-    if !unknown_keys.is_empty() {
-        unknown_keys.sort_unstable();
-        anyhow::bail!(hplugin::htspec::UnknownOptions {
-            keys: unknown_keys,
-            known: SANDBOX_KEYS,
-        })
+fn sandbox_from(v: htvalue::Value, pkg: &PkgBuf) -> anyhow::Result<Sandbox> {
+    if matches!(v, htvalue::Value::Null()) {
+        return Ok(Default::default());
     }
+    let TransitiveDict {
+        deps,
+        tools,
+        env,
+        pass_env,
+        runtime_pass_env,
+    } = TransitiveDict::from_spec_value(&v)?;
 
     let mut sandbox = Sandbox::default();
 
-    if let Some(v) = m.remove("deps") {
-        let parsed = parse_map_string_strings(v).with_context(|| "parse `deps`")?;
-        for (k, ss) in sorted_groups(&parsed) {
-            for (i, s) in ss.iter().enumerate() {
-                sandbox.push_dep(Dep {
-                    r#ref: TargetAddr::parse(s, pkg).with_context(|| "parse `deps`")?,
-                    mode: Mode::None,
-                    group: k.to_string(),
-                    runtime: true,
-                    hash: true,
-                    id: format!("dep|{}|{}", k, i),
-                });
-            }
+    for (k, ss) in sorted_groups(&deps) {
+        for (i, s) in ss.iter().enumerate() {
+            sandbox.push_dep(Dep {
+                r#ref: TargetAddr::parse(s, pkg).with_context(|| "parse `deps`")?,
+                mode: Mode::None,
+                group: k.to_string(),
+                runtime: true,
+                hash: true,
+                id: format!("dep|{}|{}", k, i),
+            });
         }
     }
 
-    if let Some(v) = m.remove("env") {
-        sandbox.env = parse_map_string_string(v)
-            .with_context(|| "parse `env`")?
-            .into_iter()
-            .map(|(k, v)| {
-                (
-                    k,
-                    Env {
-                        value: EnvValue::Literal(v),
-                        hash: true,
-                        append: false,
-                        append_prefix: "".to_string(),
-                    },
-                )
-            })
-            .collect::<HashMap<_, _>>();
-    }
-
-    if let Some(v) = m.remove("tools") {
-        let parsed = parse_map_string_strings(v).with_context(|| "parse `tools`")?;
-        for (k, ss) in sorted_groups(&parsed) {
-            for (i, s) in ss.iter().enumerate() {
-                sandbox.push_tool(Tool {
-                    r#ref: TargetAddr::parse(s, pkg).with_context(|| "parse `tools`")?,
-                    group: k.to_string(),
-                    hash: true,
-                    id: format!("tool|{}|{}", k, i),
-                });
-            }
+    for (k, ss) in sorted_groups(&tools) {
+        for (i, s) in ss.iter().enumerate() {
+            sandbox.push_tool(Tool {
+                r#ref: TargetAddr::parse(s, pkg).with_context(|| "parse `tools`")?,
+                group: k.to_string(),
+                hash: true,
+                id: format!("tool|{}|{}", k, i),
+            });
         }
     }
 
-    if let Some(v) = m.remove("pass_env") {
-        for name in parse_strings(v).with_context(|| "parse `pass_env`")? {
-            sandbox.env.insert(
-                name,
-                Env {
-                    value: EnvValue::Pass,
-                    hash: true,
-                    append: false,
-                    append_prefix: "".to_string(),
-                },
-            );
-        }
-    }
-
-    if let Some(v) = m.remove("runtime_pass_env") {
-        for name in parse_strings(v).with_context(|| "parse `runtime_pass_env`")? {
-            sandbox.env.insert(
-                name,
-                Env {
-                    value: EnvValue::Pass,
-                    hash: false,
-                    append: false,
-                    append_prefix: "".to_string(),
-                },
-            );
-        }
-    }
-
-    if !m.is_empty() {
-        // A key in `SANDBOX_KEYS` that no branch above consumed.
-        let unhandled: Vec<&str> = m.into_keys().collect();
-        anyhow::bail!("listed sandbox entries not handled: {:?}", unhandled)
-    }
+    let var = |value, hash| Env {
+        value,
+        hash,
+        append: false,
+        append_prefix: String::new(),
+    };
+    // In this order: a name in two of them is the last one's.
+    let literal = env
+        .into_iter()
+        .map(|(k, v)| (k, var(EnvValue::Literal(v), true)));
+    let pass = pass_env.into_iter().map(|k| (k, var(EnvValue::Pass, true)));
+    let runtime_pass = runtime_pass_env
+        .into_iter()
+        .map(|k| (k, var(EnvValue::Pass, false)));
+    sandbox.env = literal.chain(pass).chain(runtime_pass).collect();
 
     Ok(sandbox)
 }
@@ -1701,19 +1659,10 @@ fn strs() -> ParamType {
     <Vec<String> as hplugin::htspec::FromSpecValue>::spec_param_type()
 }
 
-/// The type of the `transitive` value, with the keys that [`sandbox_from`] accepts:
-/// `deps`/`tools` through `parse_map_string_strings` (a bare address, a list, or
-/// a `{group: addr | [addr]}` map), `env` through `parse_map_string_string`, and
-/// the two pass-through lists through `parse_strings`. Any other key is refused.
-fn transitive_ty() -> ParamType {
-    let groups = || ParamType::union(vec![strs(), ParamType::map(strs())]);
-    ParamType::strukt(vec![
-        ("deps", groups()),
-        ("tools", groups()),
-        ("env", ParamType::map(ParamType::String)),
-        ("pass_env", strs()),
-        ("runtime_pass_env", strs()),
-    ])
+/// What `parse_map_string_strings` takes: a bare address, a list, or a
+/// `{group: addr | [addr]}` map.
+fn groups_ty() -> ParamType {
+    ParamType::union(vec![strs(), ParamType::map(strs())])
 }
 
 /// The driver-independent keyword arguments the `target()` builtin always
@@ -1747,7 +1696,7 @@ pub(crate) fn target_base_fields() -> Vec<hplugin::driver::DriverField> {
         ),
         f(
             "transitive",
-            transitive_ty(),
+            TransitiveDict::keyed_param_type(),
             "Sandbox applied transitively: `deps` and `tools` (an address, a list of them, or a \
              `{group: [addr, …]}` map), `env` (map[string]), and `pass_env`/`runtime_pass_env` \
              (a variable name or a list of them). Refused on an entrypoint, which nothing can \
@@ -1756,10 +1705,7 @@ pub(crate) fn target_base_fields() -> Vec<hplugin::driver::DriverField> {
         ),
         f(
             "approval",
-            ParamType::union(vec![
-                ParamType::Bool,
-                ParamType::strukt(vec![("required", ParamType::Bool), ("notice", strs())]),
-            ]),
+            ParamType::union(vec![ParamType::Bool, ApprovalDict::keyed_param_type()]),
             "Require explicit approval before executing: `True`, or `{required, notice}` where \
              `notice` lists input groups shown to the user. Refused on an entrypoint, which runs \
              without asking: gate a target it depends on.",
@@ -4000,13 +3946,61 @@ pub(crate) mod tests {
         );
     }
 
+    /// `None` too: taken as `False`, it would turn the gate off.
     #[test]
     fn approval_required_wrong_type_is_rejected() {
-        let v = htvalue::Value::Map(HashMap::from([(
-            "required".to_string(),
+        for bad in [
             htvalue::Value::String("yes".to_string()),
+            htvalue::Value::Null(),
+        ] {
+            let v = htvalue::Value::Map(HashMap::from([("required".to_string(), bad)]));
+            approval_from(v).expect_err("not a bool");
+        }
+    }
+
+    /// `transitive` keeps a string with a reference as text; it does not
+    /// refuse it as a driver's own `env` does.
+    #[test]
+    fn transitive_env_keeps_a_reference_as_text() {
+        let env = htvalue::Value::Map(HashMap::from([(
+            "A".to_string(),
+            htvalue::Value::String("${read://a:b}".to_string()),
         )]));
-        assert!(approval_from(v).is_err());
+        let v = htvalue::Value::Map(HashMap::from([("env".to_string(), env)]));
+        let sandbox = sandbox_from(v, &PkgBuf::from("p")).expect("parse");
+        match &sandbox.env["A"].value {
+            EnvValue::Literal(v) => assert_eq!(v, "${read://a:b}"),
+            other => panic!("expected a literal, got {other:?}"),
+        }
+    }
+
+    /// A name in two of the env keys is the later one's: `env`, `pass_env`,
+    /// `runtime_pass_env`. That decides whether its value is in the consumer's
+    /// cache key.
+    #[test]
+    fn transitive_env_precedence() {
+        let s = |v: &str| htvalue::Value::String(v.to_string());
+        let env = HashMap::from([("A".to_string(), s("a")), ("B".to_string(), s("b"))]);
+        let v = htvalue::Value::Map(HashMap::from([
+            ("env".to_string(), htvalue::Value::Map(env)),
+            (
+                "pass_env".to_string(),
+                htvalue::Value::List(vec![s("B"), s("C")]),
+            ),
+            (
+                "runtime_pass_env".to_string(),
+                htvalue::Value::List(vec![s("C"), s("D")]),
+            ),
+        ]));
+        let sandbox = sandbox_from(v, &PkgBuf::from("p")).expect("parse");
+        let of = |name: &str| {
+            let var = &sandbox.env[name];
+            (matches!(var.value, EnvValue::Pass), var.hash)
+        };
+        assert_eq!(
+            ["A", "B", "C", "D"].map(of),
+            [(false, true), (true, true), (true, false), (true, false)]
+        );
     }
 
     /// Two packages that load the same shared file at the same time must evaluate
@@ -4912,19 +4906,20 @@ target(
         assert!(!d.message.contains("-->"), "{}", d.message);
     }
 
-    /// `transitive_ty` lists exactly `SANDBOX_KEYS`, and the parser handles every
-    /// listed key: a map with all of them, each with a value of its schema type,
-    /// parses. A key that is almost right is refused.
+    /// The schema of `transitive` lists its five keys, and `sandbox_from` handles
+    /// every listed key: a map with all of them, each with a value of its schema
+    /// type, parses. A key that is almost right is refused.
     #[test]
     fn transitive_schema_lists_exactly_the_keys_sandbox_from_accepts() {
-        let ParamType::Struct(fields) = transitive_ty() else {
+        let ParamType::Struct(fields) = base_field_ty("transitive") else {
             panic!("transitive is a struct");
         };
         let mut schema: Vec<&str> = fields.iter().map(|f| f.name.as_str()).collect();
         schema.sort_unstable();
-        let mut keys = SANDBOX_KEYS.to_vec();
-        keys.sort_unstable();
-        assert_eq!(schema, keys);
+        assert_eq!(
+            schema,
+            ["deps", "env", "pass_env", "runtime_pass_env", "tools"]
+        );
 
         let address = htvalue::Value::String("//p:x".to_string());
         let env = htvalue::Value::Map(HashMap::from([(
