@@ -21,6 +21,7 @@ pub struct WorkspaceBuilder {
     parallelism: Option<usize>,
     fs_skip: Vec<String>,
     keep_failed_sandboxes: bool,
+    machine: hexecrunner::machine::settings::MachineConfig,
     remote_cache: Option<String>,
     fuse: bool,
     remote_caches: Vec<heph::engine::RemoteCacheDef>,
@@ -72,6 +73,7 @@ impl WorkspaceBuilder {
             parallelism: None,
             fs_skip: vec![],
             keep_failed_sandboxes: false,
+            machine: Default::default(),
             remote_cache: None,
             fuse: false,
             remote_caches: vec![],
@@ -106,6 +108,12 @@ impl WorkspaceBuilder {
 
     pub fn with_parallelism(mut self, p: usize) -> Self {
         self.parallelism = Some(p);
+        self
+    }
+
+    /// The CAs added to the machine, which are none without this.
+    pub fn with_machine(mut self, machine: hexecrunner::machine::settings::MachineConfig) -> Self {
+        self.machine = machine;
         self
     }
 
@@ -212,6 +220,7 @@ impl WorkspaceBuilder {
             parallelism: self.parallelism,
             fs_skip: self.fs_skip,
             keep_failed_sandboxes: self.keep_failed_sandboxes,
+            machine: self.machine,
             remote_caches,
             remote_cache_allow_http: true,
             // Per-user state (sign-in) under the test's own directory, never

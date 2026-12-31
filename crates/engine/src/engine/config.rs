@@ -163,6 +163,10 @@ pub struct Config {
     /// reads `HOME` when a state is first needed; a test points it at its own
     /// directory.
     pub user_home: Option<PathBuf>,
+    /// The CAs that this machine adds to the public ones, for the commands of
+    /// targets. Nothing of it reaches a cache key. Off by default; the front end
+    /// turns it on.
+    pub machine: hexecrunner::machine::settings::MachineConfig,
 }
 
 /// Resolved scratch-lineage policy. The config's `${git:branch}` is already
@@ -219,6 +223,7 @@ impl Config {
             keep_failed_sandboxes: false,
             resources: BTreeMap::new(),
             user_home: None,
+            machine: Default::default(),
         }
     }
 
@@ -341,6 +346,7 @@ impl ConfigYamlExt for ConfigYaml {
             keep_failed_sandboxes: defaults.keep_failed_sandboxes,
             // Not workspace policy: the user's own `HOME`.
             user_home: defaults.user_home,
+            machine: defaults.machine,
             lock_backend: self
                 .lock
                 .and_then(|l| l.backend)

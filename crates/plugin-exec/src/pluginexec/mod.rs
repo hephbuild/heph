@@ -2814,7 +2814,6 @@ impl Driver {
         if shell {
             add_shell_env(&mut env_pairs, &rreq.sandbox_dir.join("init.sh"));
         }
-        let spawn_size = SpawnSize::of(&program, &args_os, &env_pairs);
 
         let cwd = match options.cwd {
             Some(cwd) => {
@@ -2831,6 +2830,18 @@ impl Driver {
             }
             None => req.sandbox_pkg_dir.clone(),
         };
+
+        // Before the ways to spawn part, so that a build, a `--shell` and an
+        // entrypoint all get what this machine's network needs.
+        let command =
+            hexecrunner::SpecRewrite::new(PathBuf::from(&program), args_os, env_pairs, cwd);
+        let hexecrunner::SpecRewrite {
+            program: program_path,
+            args: args_os,
+            env: env_pairs,
+            cwd,
+        } = hexecrunner::prepare_local(rreq.run_id, command, ctoken).await?;
+        let spawn_size = SpawnSize::of(&program, &args_os, &env_pairs);
 
         // The runner was resolved at parse and is already a hashed input, so
         // the host's lookup here is a memoizer hit.
@@ -2904,7 +2915,7 @@ impl Driver {
             // the run look cancelled.
             let on_exit = fg.on_exit.take();
             let cmd = hexecrunner::foreground::ForegroundCommand::new(
-                PathBuf::from(program),
+                program_path,
                 args_os,
                 env_pairs,
                 cwd,
@@ -2987,7 +2998,7 @@ impl Driver {
             // becomes its controlling terminal. The supervisor's `killpg`
             // reaps the whole tree on hard-shutdown.
             proc_exec::Spec {
-                program: PathBuf::from(program),
+                program: program_path,
                 args: args_os,
                 env: env_pairs,
                 cwd: cwd.clone(),
@@ -3012,7 +3023,7 @@ impl Driver {
                 proc_exec::StdioSpec::Null
             };
             proc_exec::Spec {
-                program: PathBuf::from(program),
+                program: program_path,
                 args: args_os,
                 env: env_pairs,
                 cwd: cwd.clone(),

@@ -328,6 +328,39 @@ A target that declares a variable gets the value that it declared, even when the
 environment also sets it. A runner can therefore never replace a credential or
 scratch variable after the collision check of rows 10 and 11.
 
+### The CAs added to this machine
+
+A corporate network can sign every connection with a CA of its own, which an
+admin adds to each machine. A target starts from an empty environment, so its
+tools would not learn of that CA. heph finds the CAs added to the machine, and
+the CA files that its own environment names, and merges them with the public
+ones into `<heph home>/machine/<hash>.pem`. It points `SSL_CERT_FILE`,
+`REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`,
+`NODE_EXTRA_CA_CERTS`, `AWS_CA_BUNDLE` and
+`CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE` of an `exec` or `bash` target at it, and
+of an entrypoint.
+
+- A machine with nothing to add sees no change. `HEPH_ADDED_CAS=off` turns
+  it off, and `on` applies it even when heph finds nothing to add.
+- **No key holds any of it**, whatever is found or set.
+- What the target declares, or a credential presents, wins. A target that
+  declares `SSL_CERT_FILE` gets none of the others that replace a tool's list.
+- A variable of any name that has heph's own value, and names a list of CAs, was
+  copied from the host: it names the bundle instead, which has those CAs too.
+- heph looks when the first command starts, and once. If it cannot find out, it
+  warns, and targets run without.
+
+**Which runners.** Without a runner and under `wrap`. The CA files that a
+`wrap` config names join the bundle for the targets of that runner. A runner
+answers for itself with `ExecRunner::network`; under one that does not, which is
+every other today (`session` too), targets get nothing.
+
+**`runner.json` must hold none of it.** It is in the key of every target of the
+runner. heph refuses one that names a file under `<heph home>/machine/`, and warns
+once of one that holds a proxy. A runner target that records its environment has
+to leave these variables out. heph cannot see a *hash* of a whole environment:
+such a runner has another key on each machine.
+
 ### `PATH`
 
 `PATH` is the exception everywhere, because it is a *list* and several sources

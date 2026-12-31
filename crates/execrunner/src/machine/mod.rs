@@ -19,6 +19,7 @@ pub mod attempts;
 pub mod bundle;
 pub mod certs;
 pub mod inherit;
+mod runner_json;
 pub mod settings;
 pub mod store;
 pub mod table;

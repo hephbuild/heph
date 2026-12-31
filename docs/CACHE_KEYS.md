@@ -251,6 +251,9 @@ runs. This holds also when the target itself is cached from a time when it had
 another `key_on`. Remove the variables from the runner, or set
 `"key_on": "output"` in the target's `cache`.
 
+[The CAs added to a machine](EXEC_RUNNERS.md#the-cas-added-to-this-machine) are
+exempt: heph gives them to such a target too, and no key holds them.
+
 heph does not check the `path:` option of the `exec` and `bash` drivers. The
 host directories it names are on the target's `PATH`, and what is in them
 reaches no key. Do not use `"inputs"` on a target whose output depends on a

@@ -1,3 +1,4 @@
+use hexecrunner::machine::settings::MachineConfig;
 use std::sync::{Arc, Weak};
 use std::thread::available_parallelism;
 
@@ -812,6 +813,13 @@ fn engine_config_of(
     // like the kill switch above, so the engine never looks at the environment.
     // Parsed against the config's units, which is why they wait until now.
     apply_run_overrides(&mut config.resources, vars, global, bad_env)?;
+
+    // The CAs added to this machine. Outside every cache key.
+    let machine = MachineConfig::of_process(global.inherited.as_ref().clone());
+    config.machine = match bad_env {
+        BadEnv::Refuse => machine?,
+        BadEnv::Ignore => machine.unwrap_or_default(),
+    };
     Ok(config)
 }
 

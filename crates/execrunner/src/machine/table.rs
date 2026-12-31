@@ -38,10 +38,15 @@ pub const CA_VARS: [CaVar; 7] = [
     var("CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE", CaVarKind::Replaces),
 ];
 
+/// The variables that hold a proxy, in upper or lower case.
+pub(super) const PROXY_VARS: [&str; 3] = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"];
+
 /// The systems' own bundles, from the root folder. A variable that names one of
 /// them, with links followed, adds nothing.
-pub(super) const PUBLIC_FILES: [&str; 4] = [
+pub(super) const PUBLIC_FILES: [&str; 5] = [
     "etc/ssl/cert.pem",
+    // SUSE
+    "etc/ssl/ca-bundle.pem",
     "etc/ssl/certs/ca-certificates.crt",
     "etc/ssl/certs/ca-bundle.crt",
     "etc/pki/tls/certs/ca-bundle.crt",

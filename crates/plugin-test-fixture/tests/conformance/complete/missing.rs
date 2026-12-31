@@ -355,6 +355,17 @@ pub const MEMBERS: &[Missing] = &[
          since heph does it there; `prepare_exec` records what comes of it",
     ),
     ("RunnerHost", "owns", ONLY_IN_PLUGIN),
+    (
+        "RunnerHost",
+        "prepare_local",
+        "the protocol has no op for it: a loaded driver's command stays as it is",
+    ),
+    (
+        "ExecRunner",
+        "network",
+        "the protocol has no op for it: of a loaded runner heph has the default of execrunner \
+         `registry.rs`, no answer",
+    ),
 ];
 
 /// The scenario `runner_panics` records what heph gets for each of these. It runs

@@ -992,7 +992,9 @@ impl Engine {
             (rs, self => engine, sandbox_dir)
             move |stdin, stdout, stderr, winsize| {
                 Box::pin(async move {
-                    let registered = engine.begin_run(&rs, &target, &driver);
+                    let presented = credential_mounts.iter().flat_map(|m| m.env.keys());
+                    let presented = presented.cloned().collect();
+                    let registered = engine.begin_run(&rs, &target, &driver, presented);
                     let mut req = RunRequest::new(rs.request_id(), &target, sandbox_dir);
                     req.run_id = registered.id();
                     req.tree_root_path = engine.cfg.root.clone();

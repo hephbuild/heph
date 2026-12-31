@@ -391,6 +391,21 @@ pub trait RunnerHost: Send + Sync {
         let outcome = self.prepare(run_id, addr, command, tty, ctoken).await?;
         Ok(finish(path, declared, outcome))
     }
+
+    /// `command` of the run `run_id`, before its runner is asked to rewrite it,
+    /// with what this machine's network needs in its environment
+    /// ([`machine`]). A host that knows nothing of it changes nothing.
+    ///
+    /// Fails only where the spawn would: a runner that cannot be read. To find
+    /// no CAs fails no target.
+    async fn prepare_local(
+        &self,
+        _run_id: &str,
+        command: SpecRewrite,
+        _ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<SpecRewrite> {
+        Ok(command)
+    }
 }
 
 /// What a runner did, beyond the rewrite itself.
@@ -491,6 +506,26 @@ pub async fn prepare_command(
     let host = host_of_plugins(run_id, addr)?;
     host.prepare_command(run_id, addr, command, path, tty, ctoken)
         .await
+}
+
+/// The command of a target, before it is spawned under its runner, with what this
+/// machine's network needs in its environment ([`RunnerHost::prepare_local`]).
+///
+/// Call it once for a run, however the run is then spawned. A command that no
+/// host here knows the run of stays as it is.
+pub async fn prepare_local(
+    run_id: &str,
+    command: SpecRewrite,
+    ctoken: &(dyn Cancellable + Send + Sync),
+) -> anyhow::Result<SpecRewrite> {
+    let Some(host) = host_for(run_id) else {
+        return Ok(command);
+    };
+    tokio::select! {
+        biased;
+        () = ctoken.cancelled() => anyhow::bail!("cancelled"),
+        prepared = host.prepare_local(run_id, command, ctoken) => prepared,
+    }
 }
 
 /// Resolve the runner and rewrite the spec in place.

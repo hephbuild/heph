@@ -136,12 +136,12 @@ mod tests {
         let home = tempfile::tempdir().expect("tempdir");
         let own = OwnEnv::from([
             ("SSL_CERT_FILE".into(), "/corp.pem".into()),
-            ("NIX_SSL_CERT_FILE".into(), "/public.pem".into()),
+            ("SOME_TOOL_CERT_FILE".into(), "/public.pem".into()),
         ]);
-        let path = bundle(home.path(), &own, &["NIX_SSL_CERT_FILE"], &[5]);
+        let path = bundle(home.path(), &own, &["SOME_TOOL_CERT_FILE"], &[5]);
         let (changes, inherited) = changes_of(&[
             ("SSL_CERT_FILE", path.as_os_str()),
-            ("NIX_SSL_CERT_FILE", path.as_os_str()),
+            ("SOME_TOOL_CERT_FILE", path.as_os_str()),
             ("REQUESTS_CA_BUNDLE", path.as_os_str()),
             ("CURL_CA_BUNDLE", OsStr::new("/my-own.pem")),
             // Copied by somebody inside: the bundle says nothing of it.
@@ -151,7 +151,7 @@ mod tests {
             changes,
             [
                 change("SSL_CERT_FILE", Some("/corp.pem")),
-                change("NIX_SSL_CERT_FILE", Some("/public.pem")),
+                change("SOME_TOOL_CERT_FILE", Some("/public.pem")),
                 change("REQUESTS_CA_BUNDLE", None),
             ]
         );

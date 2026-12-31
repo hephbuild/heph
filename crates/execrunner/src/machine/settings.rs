@@ -4,9 +4,11 @@
 use super::attempts::Attempts;
 use super::certs::{CertSet, NamedFile, Sha, read_named, read_source_or_skip};
 use super::inherit::Inherited;
+use super::runner_json::RunnerJsonCheck;
 use super::store::{OsCas, OsStore, SystemStore};
 use super::table::{CA_VARS, CaVarKind, PUBLIC_FILES};
 use super::{OwnEnv, bundle};
+use crate::config::RunnerConfig;
 use anyhow::Context as _;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
@@ -140,6 +142,16 @@ pub struct Machine {
     bundles: Mutex<HashMap<BundleKey, Arc<Attempts<PathBuf>>>>,
     /// The files that variables with heph's own values name, each looked at once.
     files: Mutex<HashMap<OsString, NamedFile>>,
+    runner_json: RunnerJsonCheck,
+}
+
+/// What a runner has of CAs: see [`Machine::of_runner`].
+#[derive(Clone, Default)]
+pub struct RunnerCas {
+    /// In the files that its [`CA_VARS`] name.
+    cas: CertSet,
+    /// Its other variables that have heph's own values.
+    copied: Vec<(OsString, OsString)>,
 }
 
 impl std::fmt::Debug for Machine {
@@ -160,7 +172,67 @@ impl Machine {
             cas: Attempts::default(),
             bundles: Mutex::default(),
             files: Mutex::default(),
+            runner_json: RunnerJsonCheck::new(home),
         }
+    }
+
+    /// Refuse the config of the runner at `addr` if it names a file in
+    /// [`dir`](Self::dir), and warn once if it holds a proxy: it is in the keys
+    /// of the runner's targets.
+    pub fn check_runner_json(&self, addr: &str, cfg: &RunnerConfig) -> anyhow::Result<()> {
+        self.runner_json.check(addr, cfg)
+    }
+
+    /// What of `env`, that a runner adds to its targets' environment, is about
+    /// CAs. Reads the files, so ask once for a runner.
+    pub async fn of_runner(&self, env: Vec<(OsString, OsString)>) -> anyhow::Result<RunnerCas> {
+        let (known, mut copied): (Vec<_>, Vec<_>) = env
+            .into_iter()
+            .filter(|(_, v)| !v.is_empty())
+            .partition(|(k, _)| CA_VARS.iter().any(|var| k == var.name));
+        copied.retain(|(k, v)| self.cfg.env.get(k) == Some(v) && Path::new(v).is_absolute());
+        if known.is_empty() {
+            return Ok(RunnerCas {
+                cas: CertSet::default(),
+                copied,
+            });
+        }
+        let cas = on_a_thread("read a runner's CA files", move || {
+            let files = known.iter();
+            Ok(files
+                .flat_map(|(k, v)| read_source_or_skip(&k.to_string_lossy(), Path::new(v)))
+                .collect())
+        });
+        let cas = cas.await?;
+        Ok(RunnerCas { cas, copied })
+    }
+
+    /// [`apply`](Self::apply) to a command that a runner with `runner` runs.
+    ///
+    /// A variable that the runner copied from heph, and the target does not set,
+    /// counts as the target's: it would come below the others otherwise, and
+    /// some tools prefer it.
+    pub async fn apply_under(
+        &self,
+        env: &mut Vec<(OsString, OsString)>,
+        runner: &RunnerCas,
+        presented: &BTreeSet<String>,
+    ) -> Result<Applied, Nothing> {
+        let declared = env.len();
+        for (name, value) in &runner.copied {
+            if !env.iter().any(|(k, _)| k == name) {
+                env.push((name.clone(), value.clone()));
+            }
+        }
+        let applied = self.apply(env, &runner.cas, presented).await;
+        // Only what names the bundle now is not the runner's to say any more.
+        let bundle = applied.as_ref().ok().map(|a| a.bundle.as_os_str());
+        let mut at = 0;
+        env.retain(|(_, value)| {
+            at += 1;
+            at <= declared || Some(value.as_os_str()) == bundle
+        });
+        applied
     }
 
     /// The folder of the bundles.
@@ -418,7 +490,7 @@ mod tests {
 
     const SSL: &str = "SSL_CERT_FILE";
     /// One that heph knows nothing of.
-    const UNKNOWN: &str = "NIX_SSL_CERT_FILE";
+    const UNKNOWN: &str = "SOME_TOOL_CERT_FILE";
 
     #[derive(Default)]
     struct Fake {
@@ -542,6 +614,66 @@ mod tests {
         assert_eq!(got.env.len(), 2, "{:?}", got.env);
     }
 
+    /// The runner's CAs join the bundle, and a list that it copied from heph
+    /// becomes the bundle. All else that it sets is left to it.
+    #[tokio::test]
+    async fn a_runners_cas_join_and_the_rest_stays_its_own() {
+        let dir = files(&[
+            ("host.pem", pem(&der(7))),
+            ("runner.pem", pem(&der(5))),
+            ("notes", "no certificate".to_string()),
+        ]);
+        let path = |f: &str| dir.path().join(f);
+        let world = world(
+            store(&[1], &[]),
+            &[(UNKNOWN, &path("host.pem")), ("NOTES", &path("notes"))],
+        );
+        let os = |k: &str, v: &Path| (OsString::from(k), OsString::from(v));
+        let runner = world.machine.of_runner(vec![
+            os(SSL, &path("runner.pem")),
+            os(UNKNOWN, &path("host.pem")),
+            os("NOTES", &path("notes")),
+            os("ITS_OWN", &path("runner.pem")),
+        ]);
+        let runner = runner.await.expect("runner");
+        let none = BTreeSet::new();
+
+        let mut env = vec![os("A", Path::new("1"))];
+        let got = world.machine.apply_under(&mut env, &runner, &none).await;
+        let bundle = got.expect("applied").bundle;
+        let names: BTreeSet<_> = env.iter().filter_map(|(k, _)| k.to_str()).collect();
+        let mut expected: BTreeSet<_> = CA_VARS.iter().map(|v| v.name).collect();
+        expected.extend(["A", UNKNOWN]);
+        assert_eq!(names, expected);
+        assert!(env.iter().all(|(k, v)| k == "A" || v == bundle.as_os_str()));
+        let certs: CertSet = read_source(&bundle).expect("read").into_iter().collect();
+        assert_eq!(certs, set(&[1, 5, 7, 100]));
+
+        // What the target sets stays, and another runner has none of it.
+        let mut env = vec![os(UNKNOWN, Path::new("/mine"))];
+        let another = RunnerCas::default();
+        let got = world.machine.apply_under(&mut env, &another, &none).await;
+        let other = got.expect("applied").bundle;
+        assert_eq!(env.first(), Some(&os(UNKNOWN, Path::new("/mine"))));
+        let certs: CertSet = read_source(&other).expect("read").into_iter().collect();
+        assert!(!certs.iter().any(|c| set(&[5]).contains(c.0)));
+    }
+
+    #[tokio::test]
+    async fn a_failure_leaves_nothing_of_the_runner_behind() {
+        let dir = files(&[("host.pem", pem(&der(7)))]);
+        let host = dir.path().join("host.pem");
+        let mut broken = store(&[1], &[]);
+        broken.fails = true;
+        let world = world(broken, &[(UNKNOWN, &host)]);
+        let copied = vec![(OsString::from(UNKNOWN), host.into_os_string())];
+        let runner = world.machine.of_runner(copied).await.expect("runner");
+        let (mut env, none) = (Vec::new(), BTreeSet::new());
+        let got = world.machine.apply_under(&mut env, &runner, &none).await;
+        assert!(matches!(got, Err(Nothing::Failed(_))));
+        assert!(env.is_empty(), "{env:?}");
+    }
+
     #[tokio::test]
     async fn another_variable_stands_for_itself_only() {
         let got = world(store(&[1], &[]), &[])
@@ -663,9 +795,10 @@ mod tests {
             find(&cfg, root.path()).expect("find").map(|m| m.all)
         };
         let system = put("etc/ssl/cert.pem");
+        let suse = put("etc/ssl/ca-bundle.pem");
         let linked = root.path().join("linked.pem");
         std::os::unix::fs::symlink(&system, &linked).expect("link");
-        for path in [&system, &linked] {
+        for path in [&system, &suse, &linked] {
             assert_eq!(look(&[], path), None, "{path:?}");
             // It is in the bundle all the same, once something else is to add.
             assert_eq!(look(&[1], path), Some(set(&[1, 9, 100])));

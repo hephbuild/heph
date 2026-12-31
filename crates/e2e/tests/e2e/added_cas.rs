@@ -1,0 +1,248 @@
+//! The CAs added to this machine, for the commands of targets
+//! (`docs/EXEC_RUNNERS.md`, "The CAs added to this machine").
+//!
+//! What a command gets is unit-tested in `execrunner`'s `machine`. Here: that it
+//! arrives, with no runner and under `wrap`, and that no key moves.
+
+#![expect(
+    clippy::panic_in_result_fn,
+    reason = "restriction/style lints scoped to production code; tests are exempt"
+)]
+
+use heph::{pluginbuildfile, pluginexec};
+use hexecrunner::machine::settings::{MachineConfig, Mode};
+use hexecrunner::machine::store::{OsCas, OsStore};
+use htestkit::{Workspace, WorkspaceBuilder, artifact_string};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU32, Ordering};
+
+/// Two self-signed CAs, "heph test 1" and "heph test 2".
+const CA_1: &str = "-----BEGIN CERTIFICATE-----
+MIIBgTCCASigAwIBAgITPSg6NMdrap1xGdx8TA+k+UB48TAKBggqhkjOPQQDAjAW
+MRQwEgYDVQQDDAtoZXBoIHRlc3QgMTAgFw0yNjEyMzExMTE0MjJaGA8yMTI2MTIw
+NzExMTQyMlowFjEUMBIGA1UEAwwLaGVwaCB0ZXN0IDEwWTATBgcqhkjOPQIBBggq
+hkjOPQMBBwNCAARL7tYUbBwR+waD2/w5UVvmpqciw7voQq2mJUgb7AgxvtGbh1Je
+xBQD41r8gNR4uf5T7vbyPYD6lvMg05eBv+m+o1MwUTAdBgNVHQ4EFgQU+Gj/eNjE
+3ipe1WomXdwS6zQZFwMwHwYDVR0jBBgwFoAU+Gj/eNjE3ipe1WomXdwS6zQZFwMw
+DwYDVR0TAQH/BAUwAwEB/zAKBggqhkjOPQQDAgNHADBEAiAHTPjUm1lxmKr1U/Hj
+VRVhzVo5W0ZKVueQlkPXTrdtAQIgEWigSyrvEeVhw9J0v8HQRRMkq5bKUbh0Wj5p
+s8fnf2o=
+-----END CERTIFICATE-----
+";
+const CA_2: &str = "-----BEGIN CERTIFICATE-----
+MIIBgzCCASmgAwIBAgIUSFVk4GUFCEoHdYkfwYYXGj7jK40wCgYIKoZIzj0EAwIw
+FjEUMBIGA1UEAwwLaGVwaCB0ZXN0IDIwIBcNMjYxMjMxMTExNDIyWhgPMjEyNjEy
+MDcxMTE0MjJaMBYxFDASBgNVBAMMC2hlcGggdGVzdCAyMFkwEwYHKoZIzj0CAQYI
+KoZIzj0DAQcDQgAERGzOqBBsKrYjp8hb6OoKY7hpgIRvmk28fVaIa7F+5FEq1kkX
+ck17AfrRB4OWqcOF48UrSyo/pRCob2i4GDSp4KNTMFEwHQYDVR0OBBYEFHzb0bAs
+yNlhUFTj71uIRgggVE6rMB8GA1UdIwQYMBaAFHzb0bAsyNlhUFTj71uIRgggVE6r
+MA8GA1UdEwEB/wQFMAMBAf8wCgYIKoZIzj0EAwIDSAAwRQIgaQbAhbyTyAQW0A54
+8rAyscBh1Ahkm8v7DWMCtfXe5iYCIQDQnDbP38GnLsdyq3tP9fNTYnjeA07Ur2N4
+IlZ5BQjv3w==
+-----END CERTIFICATE-----
+";
+
+/// The store of a machine to which nothing is added, and how often heph looked.
+#[derive(Default)]
+struct Empty(AtomicU32);
+
+impl OsStore for Empty {
+    fn read(&self) -> anyhow::Result<OsCas> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(OsCas::default())
+    }
+}
+
+/// heph with `SSL_CERT_FILE` naming `ca`.
+fn machine(store: &Arc<Empty>, ca: &Path) -> MachineConfig {
+    MachineConfig {
+        mode: Mode::Auto,
+        store: Arc::clone(store) as _,
+        env: [("SSL_CERT_FILE".into(), ca.into())].into(),
+        ..MachineConfig::default()
+    }
+}
+
+fn builder(machine: MachineConfig) -> anyhow::Result<WorkspaceBuilder> {
+    Ok(WorkspaceBuilder::new()?
+        .with_machine(machine)
+        .with_provider(|init| {
+            Box::new(pluginbuildfile::Provider::new(
+                init.root.to_path_buf(),
+                init.runtime.clone(),
+                Arc::clone(&init.functions),
+            ))
+        })
+        .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path())))
+}
+
+/// A folder outside the workspace with the two CAs.
+fn cas() -> anyhow::Result<(tempfile::TempDir, PathBuf, PathBuf)> {
+    let dir = tempfile::tempdir()?;
+    let (one, two) = (dir.path().join("1.pem"), dir.path().join("2.pem"));
+    std::fs::write(&one, CA_1)?;
+    std::fs::write(&two, CA_2)?;
+    Ok((dir, one, two))
+}
+
+/// The second line of the PEM: what the bundle has if it has the CA.
+fn mark(ca: &str) -> &str {
+    ca.lines().nth(1).expect("a line")
+}
+
+/// A `bash` target that writes down the variable and the file it names.
+const SHOW: &str = r#"echo "at ${SSL_CERT_FILE:-none}" > $OUT; [ -z "${SSL_CERT_FILE:-}" ] || cat "$SSL_CERT_FILE" >> $OUT"#;
+
+fn target(name: &str, extra: &str) -> String {
+    format!(
+        "target(name = \"{name}\", driver = \"bash\", out = \"{name}.txt\", run = '''{SHOW}''', {extra})\n"
+    )
+}
+
+/// A `wrap` runner target with this `env`, as JSON.
+fn wrap(name: &str, env: &str) -> String {
+    let json = format!(
+        r#"{{"version": 1, "fingerprint": "fp", "runner": "wrap", "config": {{"env": {env}}}}}"#
+    );
+    format!(
+        "target(name = \"{name}\", driver = \"bash\", out = \"runner.json\", run = '''cat > $OUT <<'JSON'\n{json}\nJSON''')\n"
+    )
+}
+
+async fn show(ws: &Workspace, addr: &str) -> anyhow::Result<String> {
+    Ok(artifact_string(&*ws.run(addr).await?))
+}
+
+#[tokio::test]
+async fn a_target_gets_the_bundle_and_heph_looks_once() -> anyhow::Result<()> {
+    let (_dir, one, _) = cas()?;
+    let store = Arc::new(Empty::default());
+    let ws = builder(machine(&store, &one))?.build()?;
+    ws.write_build_file("p", &(target("a", "") + &target("b", "")));
+
+    ws.get_spec("//p:a").await?;
+    assert_eq!(
+        store.0.load(Ordering::SeqCst),
+        0,
+        "a query looks for no CAs"
+    );
+    for addr in ["//p:a", "//p:b"] {
+        let got = show(&ws, addr).await?;
+        assert!(
+            got.contains("/machine/") && got.contains(mark(CA_1)),
+            "{got}"
+        );
+    }
+    assert_eq!(store.0.load(Ordering::SeqCst), 1);
+    Ok(())
+}
+
+/// R2: with the settings off, on and changed, the keys are equal. A cache hit
+/// shows it: each engine gives back what the first one's run wrote.
+#[tokio::test]
+async fn no_setting_reaches_a_key() -> anyhow::Result<()> {
+    let (_dir, one, two) = cas()?;
+    let store = Arc::new(Empty::default());
+    let ws = builder(MachineConfig::default())?.build()?;
+    ws.write_build_file(
+        "p",
+        &[
+            wrap("runner", "{}"),
+            target("plain", ""),
+            target("wrapped", r#"runner = "//p:runner""#),
+            target("inputs", r#"cache = {"remote": False, "key_on": "inputs"}"#),
+            // Another key than `inputs` has would run it again.
+            target("dependent", r#"deps = ["//p:inputs"]"#),
+        ]
+        .concat(),
+    );
+    const ADDRS: [&str; 4] = ["//p:plain", "//p:wrapped", "//p:inputs", "//p:dependent"];
+    for addr in ADDRS {
+        assert_eq!(show(&ws, addr).await?, "at none\n", "{addr}");
+    }
+    for ca in [&one, &two] {
+        let engine = builder(machine(&store, ca))?.build_beside(&ws)?;
+        let ws = Beside { engine };
+        for addr in ADDRS {
+            assert_eq!(ws.show(addr).await?, "at none\n", "{addr}: not a cache hit");
+        }
+    }
+    assert_eq!(
+        store.0.load(Ordering::SeqCst),
+        0,
+        "all cached: heph never looks"
+    );
+    Ok(())
+}
+
+/// Another heph in the same workspace.
+struct Beside {
+    engine: Arc<heph::engine::Engine>,
+}
+
+impl Beside {
+    async fn show(&self, addr: &str) -> anyhow::Result<String> {
+        let rs = self.engine.new_state();
+        let addr = hmodel::htaddr::parse_addr(addr)?;
+        let result = Arc::clone(&self.engine)
+            .result_addr(
+                rs,
+                &addr,
+                heph::engine::OutputMatcher::All,
+                &Default::default(),
+            )
+            .await?;
+        Ok(artifact_string(&result))
+    }
+}
+
+/// The runner's own CA is still trusted, and under another runner it is not.
+#[tokio::test]
+async fn a_wrap_runners_ca_joins_for_its_targets_only() -> anyhow::Result<()> {
+    let (_dir, one, two) = cas()?;
+    let ws = builder(machine(&Arc::default(), &one))?.build()?;
+    let env = format!(r#"{{"SSL_CERT_FILE": "{}"}}"#, two.display());
+    ws.write_build_file("r", &wrap("with", &env));
+    ws.write_build_file("s", &wrap("without", "{}"));
+    ws.write_build_file(
+        "p",
+        &(target("a", r#"runner = "//r:with""#) + &target("b", r#"runner = "//s:without""#)),
+    );
+    let with = show(&ws, "//p:a").await?;
+    assert!(
+        with.contains(mark(CA_1)) && with.contains(mark(CA_2)),
+        "{with}"
+    );
+    let without = show(&ws, "//p:b").await?;
+    assert!(
+        without.contains(mark(CA_1)) && !without.contains(mark(CA_2)),
+        "{without}"
+    );
+    Ok(())
+}
+
+/// A runner target that writes its environment into `runner.json` would put the
+/// path into every key.
+#[tokio::test]
+async fn a_runner_that_records_the_bundle_is_refused() -> anyhow::Result<()> {
+    let (_dir, one, _) = cas()?;
+    let ws = builder(machine(&Arc::default(), &one))?.build()?;
+    ws.write_build_file(
+        "p",
+        &format!(
+            "target(name = \"runner\", driver = \"bash\", out = \"runner.json\", run = '''{}''')\n{}",
+            r#"cat > $OUT <<JSON
+{"version": 1, "fingerprint": "fp", "runner": "wrap", "config": {"env": {"SSL_CERT_FILE": "$SSL_CERT_FILE"}}}
+JSON"#,
+            target("a", r#"runner = "//p:runner""#),
+        ),
+    );
+    let err = ws.run("//p:a").await.err().expect("refused");
+    let err = format!("{err:#}");
+    assert!(
+        err.contains("runner //p:runner: ") && err.contains("`config.env.SSL_CERT_FILE`"),
+        "{err}"
+    );
+    Ok(())
+}

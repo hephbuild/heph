@@ -17,12 +17,14 @@ use crate::engine::result::ResultOptions;
 use anyhow::Context as _;
 use hcore::hasync::Cancellable;
 use hexecrunner::config::{RUNNER_JSON, RunnerConfig};
-use hexecrunner::registry::RunnerRegistry;
+use hexecrunner::machine::attempts::Attempts;
+use hexecrunner::machine::settings::RunnerCas;
+use hexecrunner::registry::{Network, RunnerRegistry};
 use hexecrunner::{PrepareOutcome, RunnerHost, SpecRewrite};
 use hmodel::htaddr::Addr;
 use hplugin::eresult::EResult;
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, Weak};
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// Resolves runner addresses against the live engine and dispatches through the
 /// registry.
@@ -45,6 +47,8 @@ pub struct EngineRunnerHost {
     /// memoizer instead of failing with a typed `CycleError`. See
     /// `ProviderExecutor::result`.
     parsed: Mutex<HashMap<String, RunnerConfig>>,
+    /// Each runner target's answer, asked once for the config beside it.
+    networks: Mutex<HashMap<Addr, (RunnerConfig, NetworkAnswer)>>,
 }
 
 /// The runs in progress in an engine, by [`RunRequest::run_id`]. The engine
@@ -62,7 +66,13 @@ pub(crate) struct LiveRun {
     /// not expanded.
     target: Arc<TargetDef>,
     driver: Arc<crate::engine::engine::Driver>,
+    /// The variables that the run's credentials set.
+    presented: BTreeSet<String>,
 }
+
+/// What a runner answered of its network ([`RunnerRegistry::network`]): `None`
+/// when it does not say.
+type NetworkAnswer = Arc<Attempts<Option<Arc<RunnerCas>>>>;
 
 /// Holds a run in [`LiveRuns`], until the driver's `run` returned or was
 /// dropped.
@@ -124,7 +134,53 @@ impl EngineRunnerHost {
             engine,
             registry,
             parsed: Mutex::new(HashMap::new()),
+            networks: Mutex::default(),
         }
+    }
+
+    /// What the runner at `addr`, which the run `run_id` declares, has of CAs.
+    /// `None`: its targets get nothing of this machine's network.
+    async fn runner_cas(
+        &self,
+        engine: &Engine,
+        run_id: &str,
+        addr: &TargetAddr,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<Option<Arc<RunnerCas>>> {
+        let (cfg, _) = self.resolve(run_id, addr).await?;
+        let answer = {
+            let mut networks = self.networks.lock().unwrap_or_else(PoisonError::into_inner);
+            match networks.get(&addr.r#ref) {
+                Some((of, answer)) if *of == cfg => Arc::clone(answer),
+                _ => {
+                    let answer = NetworkAnswer::default();
+                    let asked = (cfg.clone(), Arc::clone(&answer));
+                    networks.insert(addr.r#ref.clone(), asked);
+                    answer
+                }
+            }
+        };
+        let answer = answer.get(|| async {
+            let runner = addr.r#ref.format();
+            let cas = async {
+                match self.registry.network(&runner, &cfg, ctoken).await? {
+                    Network::ThisMachine { env } => {
+                        Ok(Some(Arc::new(engine.machine.of_runner(env).await?)))
+                    }
+                    Network::Unanswered => Ok(None),
+                }
+            };
+            cas.await.inspect_err(|e: &anyhow::Error| {
+                tracing::warn!(
+                    runner,
+                    error = %format!("{e:#}"),
+                    "could not tell which CAs the exec runner has; its targets run without \
+                     those added to this machine"
+                );
+            })
+        });
+        // Why it failed is in the warning.
+        Ok(answer.await.unwrap_or_default())
     }
 
     /// The live run this exec belongs to.
@@ -213,6 +269,17 @@ impl EngineRunnerHost {
         run_id: &str,
         addr: &TargetAddr,
     ) -> anyhow::Result<(RunnerConfig, Arc<LiveRun>)> {
+        // The config is the whole output, so every group is read. A `|group`
+        // would put only one of them in the consumer's key. It is refused
+        // before anything is resolved, however the driver labelled the input.
+        if addr.output.is_some() {
+            return Err(RunnerGroupSelection {
+                consumer: None,
+                runner: addr.clone(),
+                at: None,
+            }
+            .into());
+        }
         let (engine, run) = self.live_run(run_id)?;
         run.refuse_undeclared(addr)?;
         // A spawn reports a runner failure as text, because only the callers of
@@ -386,6 +453,7 @@ async fn resolve_config(
 
     let cfg = RunnerConfig::parse(&bytes, &formatted)?;
     registry.validate(&formatted, &cfg)?;
+    engine.machine.check_runner_json(&formatted, &cfg)?;
 
     if !hashout.is_empty()
         && let Some(parsed) = parsed
@@ -407,6 +475,7 @@ impl Engine {
         rs: &Arc<RequestState>,
         target: &Arc<TargetDef>,
         driver: &Arc<crate::engine::engine::Driver>,
+        presented: BTreeSet<String>,
     ) -> RunRegistration {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -415,6 +484,7 @@ impl Engine {
             rs: Arc::clone(rs),
             target: Arc::clone(target),
             driver: Arc::clone(driver),
+            presented,
         });
         self.live_runs.lock().insert(id.clone(), run);
         RunRegistration {
@@ -582,7 +652,9 @@ impl Engine {
         refuse_hashin_runner(self, rs, addr).await?;
         let bytes = EngineRunnerHost::read_config(&res, &formatted)?;
         drop(res);
-        RunnerConfig::parse(&bytes, &formatted)
+        let cfg = RunnerConfig::parse(&bytes, &formatted)?;
+        self.machine.check_runner_json(&formatted, &cfg)?;
+        Ok(cfg)
     }
 
     /// How a process inside a target run through the runner target at
@@ -639,22 +711,43 @@ impl RunnerHost for EngineRunnerHost {
         tty: bool,
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<PrepareOutcome> {
-        // The config is the whole output, so every group is read. A `|group`
-        // would put only one of them in the consumer's key. It is refused
-        // before anything is resolved, however the driver labelled the input.
-        if addr.output.is_some() {
-            return Err(RunnerGroupSelection {
-                consumer: None,
-                runner: addr.clone(),
-                at: None,
-            }
-            .into());
-        }
         let (cfg, run) = self.resolve(run_id, addr).await?;
         let request_id = Some(run.rs.request_id().as_str());
         self.registry
             .prepare(request_id, &addr.r#ref.format(), &cfg, rewrite, tty, ctoken)
             .await
+    }
+
+    async fn prepare_local(
+        &self,
+        run_id: &str,
+        mut command: SpecRewrite,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<SpecRewrite> {
+        let (engine, run) = self.live_run(run_id)?;
+        // First, so that a machine with nothing to add asks no runner.
+        if engine.machine.check().await.is_err() {
+            return Ok(command);
+        }
+        let mut inputs = run.target.inputs.iter();
+        let cas = match inputs.find(|i| i.origin == InputOrigin::Runner) {
+            Some(runner) => {
+                let cas = self.runner_cas(&engine, run_id, &runner.r#ref, ctoken);
+                let Some(cas) = cas.await? else {
+                    return Ok(command);
+                };
+                cas
+            }
+            None => Arc::default(),
+        };
+        let applied = engine
+            .machine
+            .apply_under(&mut command.env, &cas, &run.presented);
+        // Without: the command is as it was, and `machine` has warned if it failed.
+        if let Ok(applied) = applied.await {
+            tracing::debug!(target_addr = %run.target.addr, ?applied, "added this machine's CAs");
+        }
+        Ok(command)
     }
 }
 

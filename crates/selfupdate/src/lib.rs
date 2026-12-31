@@ -110,8 +110,12 @@ enum Decision {
 /// Outside a workspace the error is [`SelfUpgradeError::NoConfig`], which the
 /// caller tolerates for commands that need no workspace. Any other error is
 /// fatal: `main` logs it and exits with a failure.
+///
+/// `handover` is a variable to start the pinned version with.
 #[cfg(unix)]
-pub fn maybe_self_upgrade() -> Result<(), SelfUpgradeError> {
+pub fn maybe_self_upgrade(
+    handover: Option<(&'static str, std::ffi::OsString)>,
+) -> Result<(), SelfUpgradeError> {
     if env_opts_out() {
         return Ok(());
     }
@@ -133,7 +137,7 @@ pub fn maybe_self_upgrade() -> Result<(), SelfUpgradeError> {
         Decision::Upgrade { target } => {
             let binary = imp::ensure_binary(&target, pin_flavour(&pin))?;
             // Replaces the process image; only returns on failure.
-            imp::exec_into(&binary)?;
+            imp::exec_into(&binary, handover)?;
             Ok(())
         }
     }
@@ -182,7 +186,9 @@ fn plan(pin: &hconfig::VersionPin, current: &str, current_flavour: &str) -> Deci
 }
 
 #[cfg(not(unix))]
-pub fn maybe_self_upgrade() -> Result<(), SelfUpgradeError> {
+pub fn maybe_self_upgrade(
+    _handover: Option<(&'static str, std::ffi::OsString)>,
+) -> Result<(), SelfUpgradeError> {
     // Self-upgrade relies on `execv`/`flock`; heph only ships on unix.
     Ok(())
 }
@@ -436,10 +442,13 @@ mod imp {
     /// Replace the current process with `binary`, forwarding the original CLI
     /// arguments and marking the child so it won't self-upgrade again. Returns
     /// only if `execv` fails.
-    pub(super) fn exec_into(binary: &Path) -> anyhow::Result<()> {
+    pub(super) fn exec_into(
+        binary: &Path,
+        handover: Option<(&'static str, std::ffi::OsString)>,
+    ) -> anyhow::Result<()> {
         let args: Vec<std::ffi::OsString> = std::env::args_os().skip(1).collect();
         let mut cmd = std::process::Command::new(binary);
-        cmd.args(&args).env(UPGRADED_ENV, "1");
+        cmd.args(&args).env(UPGRADED_ENV, "1").envs(handover);
         // At this point `main` has ignored SIGTTOU/SIGTTIN and raised the
         // open-file limit. Put back what this process inherited, so the pinned
         // binary records the caller's dispositions and limit, not ours. An
