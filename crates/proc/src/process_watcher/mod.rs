@@ -12,7 +12,9 @@
 //! Callers must register the pid **immediately** after `Command::spawn`,
 //! before any other code can reap it. If the child has already exited when the
 //! watcher's `EV_ADD` runs, the backend reaps it inline with
-//! `waitpid(WNOHANG)` and resolves the receiver at once.
+//! `waitpid(WNOHANG)` and resolves the receiver at once. A child that
+//! `waitpid` cannot collect yet waits with the pending ones, and the backend
+//! asks for it again every 2 ms.
 //!
 //! This module is macOS-only. Linux uses plain `tokio::process` through
 //! `proc_exec::imp_linux`, because it does not have the `EVFILT_USER`
