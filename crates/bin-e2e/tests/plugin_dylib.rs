@@ -12,7 +12,8 @@ mod common;
 use std::process::{Output, Stdio};
 
 use common::{
-    BASE_CONFIG, Dist, RUN_DEADLINE, Workspace, describe, sha256_file, wait_output, write_manifest,
+    BASE_CONFIG, Dist, RUN_DEADLINE, Workspace, clear_actions_env, describe, host_go, sha256_file,
+    wait_output, walk_files, write_manifest,
 };
 
 /// The k8s plugin has a presenter and a function, and its library has the SDK's code for those two
@@ -451,34 +452,6 @@ target(
     );
 }
 
-/// The host's `go`, as an absolute path into its GOROOT, or `None` without one.
-fn host_go() -> Option<std::path::PathBuf> {
-    let out = std::process::Command::new("go")
-        .args(["env", "GOROOT"])
-        .output()
-        .ok()?;
-    let root = String::from_utf8(out.stdout).ok()?;
-    let go = std::path::Path::new(root.trim()).join("bin/go");
-    (out.status.success() && go.is_file()).then_some(go)
-}
-
-/// Every file under `dir`, recursively.
-fn walk_files(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
-    let mut files = Vec::new();
-    let mut stack = vec![dir.to_path_buf()];
-    while let Some(d) = stack.pop() {
-        for entry in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else {
-                files.push(path);
-            }
-        }
-    }
-    files
-}
-
 /// (Re)write `ws`'s config to enable the shipped `gh` cdylib with `options`
 /// (YAML lines already indented under the entry's `options:`, or empty).
 fn configure_gh(ws: &Workspace, dist: &Dist, options: &str) {
@@ -520,14 +493,7 @@ fn gh_options(top: &str, hook_enabled: bool) -> String {
 /// config's `hook.enable`, never this environment.
 fn run_gh(ws: &Workspace, dist: &Dist, args: &[&str]) -> Output {
     let mut cmd = ws.cmd(dist, args);
-    for (key, _) in std::env::vars_os() {
-        let actions = key
-            .to_str()
-            .is_some_and(|k| k.starts_with("GITHUB_") || k.starts_with("RUNNER_"));
-        if actions {
-            cmd.env_remove(&key);
-        }
-    }
+    clear_actions_env(&mut cmd);
     cmd.env("GITHUB_ACTIONS", "true")
         .env("GITHUB_STEP_SUMMARY", step_summary(ws));
     let child = cmd

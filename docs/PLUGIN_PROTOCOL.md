@@ -144,6 +144,14 @@ The commands of `cargo run -p protogen --`: `check` checks the schema, the marks
 
 To see what a plugin does with an older heph, start heph with `HEPH_PROTOCOL_MAX=2`, or with `HEPH_PROTOCOL_WITHOUT=run.attached`. heph reads both once, before it loads any plugin, and does not start with a value it cannot use.
 
+## Pinning a published build
+
+`crates/bin-e2e/fixtures/plugins.lock` names published builds, one file per line: `r<N> <url> sha256=<hex>`, where N is the newest number that the build speaks. `old_plugins` runs the pinned plugins in this tree's heph, and `old_hephs` runs this tree's plugins in the pinned heph.
+
+A number is pinned in a pull request of its own, after it is merged: take the release that `master` published for it in `hephbuild/heph-artifacts-v1`, never one of a pull request's build, and wait until it says "complete". Add the lines for heph and for each plugin (the manifest once, the library for every platform), with the hash of what you downloaded; it must be the one that the manifest states. Then add the number to `PINNED` in `crates/bin-e2e/tests/common/pins.rs`, and a test `r<N>_runs` and `v<N>_runs`. Lines are never changed or removed, and a pinned release must stay: don't delete it, and don't re-run the CI run that made it, which would replace its files.
+
+If a plugin's driver gives another key on purpose, `r<N>_runs` fails for its target. Say so in the pull request, and leave that target's key out of the comparison with the builds from before.
+
 ## Cache keys
 
 **Never in a key:** the protocol's number, a digest, the hello, which features are on, how old the plugin is. Rebuilding a plugin moves no key, unless its driver computes another `def_hash`. Nor does the host that a plugin runs on: a guest's driver answers for its own `def_hash`, as every driver does.
