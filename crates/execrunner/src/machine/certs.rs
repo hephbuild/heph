@@ -182,8 +182,8 @@ fn says_it_is_a_ca(der: &[u8]) -> bool {
 pub struct NamedFile {
     pub certs: CertSet,
     /// Whether the file says which CAs to trust. A file can also hold a client's
-    /// own certificate, which heph must not replace. That file has no CA in it, or
-    /// it has a private key too.
+    /// or a server's own certificate, which heph must not replace. That file starts
+    /// with a certificate that is no CA, or it has a private key too.
     pub is_ca_list: bool,
 }
 
@@ -199,7 +199,8 @@ pub fn read_named(path: &Path) -> NamedFile {
     const KEY: &[u8] = b"PRIVATE KEY-----";
     let has_key = bytes.windows(KEY.len()).any(|w| w == KEY);
     NamedFile {
-        is_ca_list: !has_key && certs.iter().any(|c| says_it_is_a_ca(c)),
+        // The CAs that signed a certificate can follow it in its file.
+        is_ca_list: !has_key && certs.first().is_some_and(|c| says_it_is_a_ca(c)),
         certs: certs.into_iter().collect(),
     }
 }
@@ -263,13 +264,14 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_clients_own_certificate_is_no_list_of_cas() {
+    fn a_clients_or_servers_own_certificate_is_no_list_of_cas() {
         let dir = tempfile::tempdir().expect("tempdir");
         let file = dir.path().join("x.pem");
         let key = "-----BEGIN PRIVATE KEY-----\nc2VjcmV0\n-----END PRIVATE KEY-----\n";
         for (text, is_ca_list) in [
             (pem(&der(1)), true),
-            (pem(&leaf(1)) + &pem(&der(2)), true),
+            (pem(&der(1)) + &pem(&leaf(2)), true),
+            (pem(&leaf(1)) + &pem(&der(2)), false),
             (pem(&leaf(1)), false),
             (pem(&der(1)) + key, false),
             ("#!/bin/sh\n".to_string(), false),
