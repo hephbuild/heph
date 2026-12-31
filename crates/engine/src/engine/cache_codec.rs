@@ -21,8 +21,9 @@
 //! or one bucket.
 //!
 //! Why zstd at level 1: on Go package archives, Rust rlibs and native
-//! binaries it compresses as well as gzip -6 (2.5–4.6x), about 3.5x faster than
-//! gzip -1, and decodes at about 1 GB/s. The numbers are in `docs/CACHE_COMPRESSION.md`.
+//! binaries it compresses as well as gzip -6 (2.5–4.6x), is several times as fast
+//! as gzip -1, and decodes at 1 GB/s or more. The numbers are in
+//! `docs/CACHE_COMPRESSION.md`.
 //!
 //! The format is the zstd *seekable format* (zstd's
 //! `contrib/seekable_format`): the decoded bytes are cut into frames of
