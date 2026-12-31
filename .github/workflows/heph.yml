@@ -897,8 +897,8 @@ jobs:
       # The token is in this step's env only. It shares a job with the build,
       # whose build scripts could in principle tamper with later steps; that
       # risk is accepted at the level of the R2 write secret this job already
-      # holds (accepted exemption E4). `--clobber`, so a re-run replaces rather
-      # than fails.
+      # holds (accepted exemption E4). A re-run replaces the files of a partial
+      # release, and never those of a complete one.
       - name: Publish to the pre-release
         if: needs.prerelease_create.outputs.publish == 'true'
         env:
@@ -915,7 +915,7 @@ jobs:
             files+=("$f" "$f.zst")
           done
           if [ "$BUILD_BENCH" = "true" ]; then files+=("heph-bench_${OS}_${ARCH}"); fi
-          gh release upload "$VERSION" -R "$REPO" --clobber "${files[@]}"
+          bash scripts/release-upload.sh "${files[@]}"
 
       # Last, deliberately. This is the only job with steps after its compile,
       # and the drain must not sit in front of them: it would still be correct
@@ -1057,11 +1057,7 @@ jobs:
           GH_TOKEN: ${{ secrets.HEPH_ARTIFACTS_PAT }}
           VERSION: ${{ needs.gen.outputs.version }}
           REPO: hephbuild/heph-artifacts-v1
-        run: |
-          set -euo pipefail
-          gh release upload "$VERSION" -R "$REPO" --clobber dist/plugins/*
-          gh release edit "$VERSION" -R "$REPO" \
-            --notes "$(printf 'Artifacts automatically published from source-repo (rust).\n\nStatus: complete.')"
+        run: bash scripts/release-upload.sh --complete dist/plugins/*
 
   # The plugin interface's C programs under the sanitizers (`tools/c-layer/run.sh`),
   # natively on every platform: the same source meets three C libraries and two
