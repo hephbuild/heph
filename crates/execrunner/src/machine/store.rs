@@ -147,9 +147,12 @@ mod tests {
     /// Reads the store of the machine that runs the test. A prompt would hang it.
     #[test]
     fn the_real_store_has_public_roots() {
-        let read = SystemStore.read().expect("read the store");
-        if cfg!(target_os = "macos") || Path::new("/etc/ssl/certs/ca-certificates.crt").exists() {
-            assert!(read.public.len() > 20, "{read:?}");
+        let mut bundles = SYSTEM_BUNDLES.iter().map(|b| Path::new("/").join(b));
+        if !cfg!(target_os = "macos") && !bundles.any(|b| b.is_file()) {
+            eprintln!("skipped: this machine has none of {SYSTEM_BUNDLES:?}");
+            return;
         }
+        let read = SystemStore.read().expect("read the store");
+        assert!(read.public.len() > 20, "{read:?}");
     }
 }

@@ -337,6 +337,72 @@ impl ExecRunner for Asked {
     }
 }
 
+/// The target `runner`, whose `runner.json` names the exec runner `runs_in`.
+fn runner_target(runs_in: &str) -> String {
+    format!(
+        "target(name = \"runner\", driver = \"bash\", out = \"runner.json\", run = '''echo '{{\"version\": 1, \"fingerprint\": \"fp\", \"runner\": \"{runs_in}\", \"config\": {{}}}}' > $OUT''')\n"
+    )
+}
+
+/// A runner that does not say whose network its targets are on, like any runner
+/// that keeps the default `network`.
+struct Silent;
+
+#[async_trait::async_trait]
+impl ExecRunner for Silent {
+    fn name(&self) -> &str {
+        "silent"
+    }
+
+    async fn prepare(
+        &self,
+        _ctx: &RunnerCtx<'_>,
+        rewrite: hexecrunner::SpecRewrite,
+    ) -> anyhow::Result<hexecrunner::SpecRewrite> {
+        Ok(rewrite)
+    }
+}
+
+/// Such a runner can be a container, which does not see the bundle's file. A
+/// variable that names a missing file breaks every download there.
+#[tokio::test]
+async fn a_runner_that_does_not_say_its_network_gives_its_targets_nothing() -> anyhow::Result<()> {
+    let ws = builder(machine(&[CA_1])?)?
+        .with_exec_runner(Arc::new(Silent))
+        .build()?;
+    let build = [
+        runner_target("silent"),
+        target("silent", r#"runner = "//p:runner""#),
+        target("plain", ""),
+    ];
+    ws.write_build_file("p", &build.concat());
+    assert_eq!(artifact_string(&*ws.run("//p:silent").await?), "at none\n");
+    let plain = artifact_string(&*ws.run("//p:plain").await?);
+    assert!(plain.contains(mark(CA_1)), "{plain}");
+    Ok(())
+}
+
+/// The store of a machine whose settings cannot be read.
+struct Broken;
+
+impl OsStore for Broken {
+    fn read(&self) -> anyhow::Result<OsCas> {
+        anyhow::bail!("the store is broken")
+    }
+}
+
+#[tokio::test]
+async fn a_target_runs_without_the_bundle_if_the_store_fails() -> anyhow::Result<()> {
+    let machine = MachineConfig {
+        store: Arc::new(Broken),
+        ..machine(&[])?
+    };
+    let ws = builder(machine)?.build()?;
+    ws.write_build_file("p", &target("a", ""));
+    assert_eq!(artifact_string(&*ws.run("//p:a").await?), "at none\n");
+    Ok(())
+}
+
 /// heph asks a runner once for its network, however many targets the runner has.
 /// If the runner fails to answer, heph asks at most once more, and the targets run.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -353,10 +419,7 @@ async fn a_runner_is_asked_once_for_all_its_targets() -> anyhow::Result<()> {
         let names: Vec<String> = (0..40).map(|i| format!("t{i}")).collect();
         let targets = names.iter().map(|n| target(n, r#"runner = "//r:runner""#));
         ws.write_build_file("p", &targets.collect::<String>());
-        ws.write_build_file(
-            "r",
-            "target(name = \"runner\", driver = \"bash\", out = \"runner.json\", run = '''echo '{\"version\": 1, \"fingerprint\": \"fp\", \"runner\": \"asked\", \"config\": {}}' > $OUT''')\n",
-        );
+        ws.write_build_file("r", &runner_target("asked"));
         let addrs: Vec<String> = names.iter().map(|n| format!("//p:{n}")).collect();
         let all = futures::future::try_join_all(addrs.iter().map(|a| ws.run(a))).await?;
         for got in all {

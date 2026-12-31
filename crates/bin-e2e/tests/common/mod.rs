@@ -515,16 +515,29 @@ const ADDED_CAS_ENV: &str = "HEPH_ADDED_CAS";
 /// Makes `cmd` behave the same on every network. Removes each variable that names a CA file or a
 /// proxy, for any tool, and sets [`ADDED_CAS_ENV`] to `off`. [`with_cas`] turns it on again.
 pub fn clear_network_env(cmd: &mut Command) {
-    for (key, _) in std::env::vars_os() {
-        let network = key.to_str().map(str::to_ascii_uppercase).is_some_and(|k| {
-            let cas = ["CERT_FILE", "CA_BUNDLE", "CA_CERTS", "CAINFO", "_PROXY"];
-            cas.iter().any(|part| k.contains(part))
-        });
-        if network {
-            cmd.env_remove(&key);
-        }
+    for key in network_vars() {
+        cmd.env_remove(key);
     }
     cmd.env(ADDED_CAS_ENV, "off");
+}
+
+/// [`clear_network_env`] for a command on a PTY.
+pub fn clear_pty_network_env(cmd: &mut portable_pty::CommandBuilder) {
+    for key in network_vars() {
+        cmd.env_remove(key);
+    }
+    cmd.env(ADDED_CAS_ENV, "off");
+}
+
+/// The variables of this process that name a CA file or a proxy.
+fn network_vars() -> impl Iterator<Item = std::ffi::OsString> {
+    let names = std::env::vars_os().map(|(key, _)| key);
+    names.filter(|key| {
+        key.to_str().map(str::to_ascii_uppercase).is_some_and(|k| {
+            let cas = ["CERT_FILE", "CA_BUNDLE", "CA_CERTS", "CAINFO", "_PROXY"];
+            cas.iter().any(|part| k.contains(part))
+        })
+    })
 }
 
 /// Lets targets get the CAs of this machine, and those in the files that `vars` name for heph.

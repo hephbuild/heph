@@ -2192,6 +2192,7 @@ dependencies = [
  "base64 0.23.1",
  "core",
  "core-foundation",
+ "futures",
  "libc",
  "model",
  "plugin",

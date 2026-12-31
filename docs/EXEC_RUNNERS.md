@@ -430,6 +430,12 @@ If the agent cannot see the bundle at its path, it gives no answer, and the
 targets do not get the bundle. On a machine with nothing to add, the launch gets
 only `launch_env`.
 
+**A heph that runs inside a runner** gives the CAs of that runner to all of its own
+targets, not only to those under a runner. If one of its targets names
+`SSL_CERT_FILE` in `pass_env`, the key holds the value that the outer heph has, not
+the value that the runner sets. So the target has the same key inside and outside
+the runner.
+
 **`runner.json` must not depend on the network.** It is in the key of every target
 of the runner. heph refuses a `runner.json` that names a bundle, in its `config` or
 its `fingerprint`, and warns once about a `config` that holds a proxy. A bundle is

@@ -97,6 +97,26 @@ mod tests {
         assert_eq!(tries.load(Ordering::SeqCst), 2);
     }
 
+    /// If each caller that shares a failure counted as an attempt, the first
+    /// failure would be the last, and a second look could not succeed.
+    #[tokio::test]
+    async fn a_failure_that_callers_share_is_one_attempt() {
+        let (cell, tries) = (Attempts::<u32>::default(), AtomicU32::new(0));
+        for expected in [1, 2, 2] {
+            // `join_all` starts every caller before the first attempt fails.
+            let asking = (0..10).map(|_| {
+                cell.get(|| async {
+                    tries.fetch_add(1, Ordering::SeqCst);
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                    anyhow::bail!("no answer")
+                })
+            });
+            let answers = futures::future::join_all(asking).await;
+            assert!(answers.iter().all(Result::is_err));
+            assert_eq!(tries.load(Ordering::SeqCst), expected);
+        }
+    }
+
     #[tokio::test]
     async fn a_dropped_attempt_does_not_count() {
         let cell: Attempts<u32> = Attempts::default();

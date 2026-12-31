@@ -69,6 +69,13 @@ pub(crate) struct LiveRun {
     driver: Arc<crate::engine::engine::Driver>,
     /// The variables that the run's credentials set.
     presented: BTreeSet<String>,
+    /// The runners that this run resolved. Each spawn needs its runner's config
+    /// twice: for the runner's CAs and to prepare the command.
+    ///
+    /// This is no memo on the address, which [`EngineRunnerHost::parsed`]
+    /// forbids. The first resolution of the run is on `rs` too, so it already
+    /// made the edge that shows a cycle.
+    resolved: Mutex<HashMap<TargetAddr, RunnerConfig>>,
 }
 
 /// The CAs of a runner that is on this machine's network
@@ -174,7 +181,14 @@ impl EngineRunnerHost {
                     Network::ThisMachine { env } => {
                         Ok(Some(Arc::new(engine.machine.of_runner(env).await?)))
                     }
-                    Network::Unanswered => Ok(None),
+                    Network::Unanswered => {
+                        tracing::debug!(
+                            runner,
+                            "the exec runner does not say which network it is on; its targets run \
+                             without the CAs added to this machine"
+                        );
+                        Ok(None)
+                    }
                 }
             };
             cas.await.inspect_err(|e: &anyhow::Error| {
@@ -289,6 +303,11 @@ impl EngineRunnerHost {
         }
         let (engine, run) = self.live_run(run_id)?;
         run.refuse_undeclared(addr)?;
+        let resolved = || run.resolved.lock().unwrap_or_else(PoisonError::into_inner);
+        let known = resolved().get(addr).cloned();
+        if let Some(cfg) = known {
+            return Ok((cfg, run));
+        }
         // A spawn reports a runner failure as text, because only the callers of
         // `prepare_runner` read its causes.
         let cfg = resolve_config(
@@ -303,6 +322,7 @@ impl EngineRunnerHost {
         )
         .await
         .map_err(|e| anyhow::anyhow!("{e:#}"))?;
+        resolved().insert(addr.clone(), cfg.clone());
         Ok((cfg, run))
     }
 }
@@ -492,6 +512,7 @@ impl Engine {
             target: Arc::clone(target),
             driver: Arc::clone(driver),
             presented,
+            resolved: Mutex::default(),
         });
         self.live_runs.lock().insert(id.clone(), run);
         RunRegistration {
@@ -898,6 +919,67 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    /// The spawn of a target reads its runner's config twice. Only the first read
+    /// may walk the runner's result again, and a memo must not let in a runner
+    /// that the target does not declare.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_resolves_its_runner_once() -> anyhow::Result<()> {
+        use hbuiltins::pluginstatictarget::{Provider, Target};
+        use hcore::htvalue::Value;
+
+        let json = r#"{"version": 1, "fingerprint": "fp", "runner": "wrap", "config": {}}"#;
+        let runner = |name: &str| Target {
+            addr: format!("//t:{name}"),
+            driver: "bash".to_string(),
+            run: Some(format!("echo '{json}' > $OUT")),
+            out: HashMap::from([(String::new(), vec![RUNNER_JSON.to_string()])]),
+            ..Default::default()
+        };
+        let consumer = Target {
+            addr: "//t:c".to_string(),
+            driver: "bash".to_string(),
+            run: Some("true".to_string()),
+            raw_config: HashMap::from([("runner".to_string(), Value::String("//t:r".to_string()))]),
+            ..Default::default()
+        };
+        let provider = Provider::new(vec![runner("r"), runner("other"), consumer])?;
+        let root = hcore::fsutil::tempdir()?;
+        let mut engine = Engine::new(crate::engine::Config::for_tests(root.path()))?;
+        engine.register_managed_driver(|_| {
+            Box::new(hplugin_exec::pluginexec::Driver::new_bash().with_host_path())
+        })?;
+        engine.register_provider(move |_| Box::new(provider))?;
+        let engine = Arc::new(engine);
+        let at = |addr: &str| anyhow::Ok(TargetAddr::from(hmodel::htaddr::parse_addr(addr)?));
+        let host = EngineRunnerHost::new(
+            Arc::downgrade(&engine),
+            Arc::new(RunnerRegistry::with_builtins()),
+        );
+
+        let consumer = at("//t:c")?.r#ref;
+        let rs = engine.new_state().with_parent(consumer.clone());
+        let def = Arc::clone(&engine)
+            .get_def_no_track(Arc::clone(&rs), &consumer)
+            .await?;
+        let driver = Arc::clone(&engine.drivers_by_name["bash"]);
+        let registered = engine.begin_run(&rs, &def.target_def, &driver, BTreeSet::new());
+
+        let declared = at("//t:r")?;
+        let (mut cfg, run) = host.resolve(registered.id(), &declared).await?;
+        assert_eq!(cfg.fingerprint, "fp");
+        // The second read gives this config back only if it resolves nothing.
+        cfg.fingerprint = "kept".to_string();
+        let kept = HashMap::from([(declared.clone(), cfg)]);
+        *run.resolved.lock().expect("lock") = kept;
+        let (again, _) = host.resolve(registered.id(), &declared).await?;
+        assert_eq!(again.fingerprint, "kept");
+
+        let other = host.resolve(registered.id(), &at("//t:other")?).await;
+        let refused = format!("{:#}", other.err().context("an undeclared runner")?);
+        assert!(refused.contains("does not cover"), "{refused}");
         Ok(())
     }
 

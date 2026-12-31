@@ -200,6 +200,7 @@ impl Pty {
             cmd.arg(arg);
         }
         cmd.cwd(cwd);
+        super::clear_pty_network_env(&mut cmd);
         cmd.env("HOME", home.path());
         cmd.env("HEPH_CWD", cwd);
         cmd.env("HEPH_NO_SELF_UPDATE", "1");

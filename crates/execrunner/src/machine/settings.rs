@@ -145,7 +145,7 @@ pub struct Machine {
     cas: Attempts<Option<Machine>>,
     bundles: Mutex<HashMap<BundleKey, Arc<Attempts<PathBuf>>>>,
     /// The files that heph's own variables name. heph reads each one once.
-    files: Mutex<HashMap<OsString, NamedFile>>,
+    files: Mutex<HashMap<OsString, Arc<Attempts<NamedFile>>>>,
     runner_json: RunnerJsonCheck,
 }
 
@@ -246,10 +246,22 @@ impl Machine {
     /// The bundle replaces a declared value here, unlike for a target. Otherwise
     /// the command would not have this machine's CAs. The session's targets get
     /// the declared value back.
-    pub(crate) async fn launch(
-        &self,
-        declared: &BTreeMap<String, String>,
-    ) -> Result<Handoff, Nothing> {
+    ///
+    /// After a failure the command gets no variable, but the agent still has to
+    /// answer. A later look at this machine can succeed, and the session's
+    /// targets then get its CAs. `None` if there is nothing to add.
+    pub(crate) async fn launch(&self, declared: &BTreeMap<String, String>) -> Option<Handoff> {
+        match self.launch_bundle(declared).await {
+            Ok(handoff) => Some(handoff),
+            Err(Nothing::Failed(_)) => Some(Handoff {
+                bundle: self.dir.parent().unwrap_or(&self.dir).to_path_buf(),
+                was: Vec::new(),
+            }),
+            Err(Nothing::ToAdd | Nothing::Off) => None,
+        }
+    }
+
+    async fn launch_bundle(&self, declared: &BTreeMap<String, String>) -> Result<Handoff, Nothing> {
         self.check().await?;
         let own = declared.iter().map(|(k, v)| (k.into(), v.into()));
         let runner = self.of_runner(own.clone().collect()).await.map_err(|e| {
@@ -296,7 +308,8 @@ impl Machine {
     /// - The value of a variable in `stays` stays, also if heph has the same one.
     /// - Any other variable with the same value as in heph's environment is a copy
     ///   of it. If it names a list of CAs, it gets the bundle, and the bundle gets
-    ///   those CAs.
+    ///   those CAs. If heph cannot read its file, it keeps its value and does not
+    ///   count as the target's own.
     /// - Any other value is the target's own and stays. A target that declares
     ///   the [`CaVarKind::Main`] variable has chosen its list. It gets no variable
     ///   that replaces a tool's list.
@@ -307,12 +320,13 @@ impl Machine {
         stays: &BTreeSet<String>,
     ) -> Result<Applied, Nothing> {
         let machine = self.cas().await?;
-        let copied = self.copied(env, stays).await;
+        let (copied, unread) = self.copied(env, stays).await;
         let bundle = self.bundle(&machine, runner, &copied).await?;
 
         let declared: Vec<_> = CA_VARS
             .iter()
-            .filter(|v| !copied.contains_key(v.name) && env.iter().any(|(k, _)| k == v.name))
+            .filter(|v| !copied.contains_key(v.name) && !unread.contains(v.name))
+            .filter(|v| env.iter().any(|(k, _)| k == v.name))
             .collect();
         let chose_its_list = declared.iter().any(|v| v.kind == CaVarKind::Main);
         for (_, value) in env
@@ -353,44 +367,56 @@ impl Machine {
 
     /// The variables of `env` that name a list of CAs, have the same value as in
     /// heph's environment, and are not in `stays`.
-    async fn copied(&self, env: &[(OsString, OsString)], stays: &BTreeSet<String>) -> Copied {
-        let same: Vec<(&str, &OsString)> = env
+    ///
+    /// The second result names the variables whose file heph could not read this
+    /// time. Nobody knows whether those name a list of CAs.
+    async fn copied(
+        &self,
+        env: &[(OsString, OsString)],
+        stays: &BTreeSet<String>,
+    ) -> (Copied, BTreeSet<String>) {
+        let same = env
             .iter()
             .filter(|(k, v)| self.cfg.env.get(k) == Some(v) && Path::new(v).is_absolute())
             .filter_map(|(k, v)| Some((k.to_str()?, v)))
-            .filter(|(k, _)| bundle::is_plain_name(k) && !stays.contains(*k))
+            .filter(|(k, _)| bundle::is_plain_name(k) && !stays.contains(*k));
+        // Together, so that files on a disk that hangs cost one limit and not one
+        // limit each.
+        let read: Vec<_> = same
+            .map(|(name, value)| async move { (name, self.named_file(value).await) })
             .collect();
-        let new: BTreeSet<OsString> = {
-            let files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-            same.iter()
-                .filter(|(_, v)| !files.contains_key(*v))
-                .map(|(_, v)| (*v).clone())
-                .collect()
-        };
-        if !new.is_empty() {
-            let paths = new.clone();
-            let read = on_a_thread("read the files that variables name", move || {
-                Ok(paths.iter().map(|p| read_named(Path::new(p))).collect())
-            });
-            let read: Vec<NamedFile> = read.await.unwrap_or_else(|e| {
-                warn_no_settings(&e);
-                // From now on these files count as no lists of CAs, so that no
-                // other target waits for them.
-                vec![NamedFile::default(); new.len()]
-            });
-            let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-            files.extend(new.into_iter().zip(read));
+        let (mut copied, mut unread) = (Copied::new(), BTreeSet::new());
+        for (name, file) in futures::future::join_all(read).await {
+            let Ok(file) = file else {
+                unread.insert(name.to_string());
+                continue;
+            };
+            // The name of a known variable says that its file lists CAs.
+            let known = CA_VARS.iter().any(|v| v.name == name);
+            if file.is_ca_list || (known && !file.certs.is_empty()) {
+                copied.insert(name.to_string(), file.certs);
+            }
         }
-        let files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
-        same.into_iter()
-            .filter_map(|(name, value)| {
-                let file = files.get(value)?;
-                // The name of a known variable says that its file lists CAs.
-                let known = CA_VARS.iter().any(|v| v.name == name);
-                (file.is_ca_list || (known && !file.certs.is_empty()))
-                    .then(|| (name.to_string(), file.certs.clone()))
-            })
-            .collect()
+        (copied, unread)
+    }
+
+    /// What is in the file at `path`, which a variable of heph's own names.
+    async fn named_file(&self, path: &OsStr) -> Result<NamedFile, Arc<str>> {
+        let file = {
+            let mut files = self.files.lock().unwrap_or_else(PoisonError::into_inner);
+            match files.get(path) {
+                Some(file) => Arc::clone(file),
+                None => Arc::clone(files.entry(path.to_owned()).or_default()),
+            }
+        };
+        let read = file.get(|| async {
+            let path = PathBuf::from(path);
+            let read = on_a_thread("read a file that a variable names", move || {
+                read_named(&path).with_context(|| format!("read {}", path.display()))
+            });
+            read.await.inspect_err(warn_no_settings)
+        });
+        read.await
     }
 
     /// The path of the bundle for a command that has the variables `copied`, under
@@ -729,7 +755,22 @@ mod tests {
         let runner = dir.path().join("runner.pem").display().to_string();
         let declared = BTreeMap::from([(SSL.to_string(), runner)]);
         let world = world(store(&[], &[]), &[]);
-        assert_eq!(world.machine.launch(&declared).await, Err(Nothing::ToAdd));
+        assert_eq!(world.machine.launch(&declared).await, None);
+    }
+
+    /// Without a handoff the agent says nothing about its CAs, and no target of the
+    /// session gets this machine's CAs, also after a later look succeeded.
+    #[tokio::test]
+    async fn a_launch_after_a_failure_still_asks_the_agent() {
+        let mut broken = store(&[1], &[]);
+        broken.fails = true;
+        let world = world(broken, &[]);
+        let got = world.machine.launch(&BTreeMap::new()).await;
+        let expected = Handoff {
+            bundle: world.home.path().to_path_buf(),
+            was: Vec::new(),
+        };
+        assert_eq!(got, Some(expected));
     }
 
     #[tokio::test]
@@ -802,6 +843,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_first_bundle_sweeps_the_folder() {
+        let world = world(store(&[1], &[]), &[]);
+        std::fs::create_dir(world.machine.dir()).expect("mkdir");
+        let old = world.machine.dir().join(format!("{}.pem", "0".repeat(64)));
+        std::fs::File::create(&old)
+            .and_then(|f| f.set_modified(SystemTime::UNIX_EPOCH))
+            .expect("write");
+        world.run(&[], &[], &[]).await;
+        assert!(!old.exists());
+    }
+
+    #[tokio::test]
     async fn a_copied_file_is_read_once() {
         let dir = files(&[("ca.pem", pem(&der(7)))]);
         let ca = dir.path().join("ca.pem");
@@ -810,6 +863,43 @@ mod tests {
         let first = world.run(&env, &[], &[]).await;
         std::fs::remove_file(&ca).expect("remove");
         assert_eq!(world.run(&env, &[], &[]).await.bundle, first.bundle);
+    }
+
+    /// One failed read must not decide for the whole process that a variable names
+    /// no CAs. Its target must not look like one that declares its own list.
+    #[tokio::test]
+    async fn a_copied_file_that_cannot_be_read_is_tried_once_more() {
+        let dir = files(&[]);
+        let path = |f: &str| dir.path().join(f);
+        // A link to itself gives an I/O error that is not "no such file".
+        for f in ["later.pem", "never.pem"] {
+            std::os::unix::fs::symlink(path(f), path(f)).expect("symlink");
+        }
+        let (later, never) = (path("later.pem"), path("never.pem"));
+        let world = world(store(&[1], &[]), &[(SSL, &later), (UNKNOWN, &never)]);
+        let text = |p: &Path| p.to_str().expect("utf-8").to_string();
+        let (later_text, never_text) = (text(&later), text(&never));
+        let env = [(SSL, later_text.as_str()), (UNKNOWN, &never_text)];
+
+        let got = world.run(&env, &[], &[]).await;
+        assert_eq!(
+            (&got.env[SSL], &got.env[UNKNOWN]),
+            (&later_text, &never_text)
+        );
+        assert!(got.overridden.is_empty(), "{:?}", got.overridden);
+        assert_eq!(got.env["CURL_CA_BUNDLE"], got.bundle);
+
+        std::fs::remove_file(&later).expect("remove");
+        std::fs::write(&later, pem(&der(7))).expect("write");
+        let got = world.run(&env, &[], &[]).await;
+        assert_eq!(got.env[SSL], got.bundle);
+        assert_eq!(got.env[UNKNOWN], never_text);
+        assert_eq!(got.certs, set(&[1, 7, 100]));
+
+        // After the second failure heph does not read the file again.
+        std::fs::remove_file(&never).expect("remove");
+        std::fs::write(&never, pem(&der(8))).expect("write");
+        assert_eq!(world.run(&env, &[], &[]).await.env[UNKNOWN], never_text);
     }
 
     #[tokio::test]

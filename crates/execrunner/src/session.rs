@@ -388,9 +388,9 @@ impl SessionRunner {
     }
 
     /// The CAs of this machine for the launch, or `None` if there is nothing to
-    /// add. After a failure this is `None` too, and `machine` has already warned.
+    /// add.
     async fn handoff(&self, cfg: &SessionConfig) -> Option<Handoff> {
-        self.machine.as_ref()?.launch(&cfg.launch_env).await.ok()
+        self.machine.as_ref()?.launch(&cfg.launch_env).await
     }
 
     /// Reap a half-started environment rather than leaving it behind for the

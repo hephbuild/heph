@@ -14,6 +14,7 @@
 mod common;
 
 use anyhow::{Context as _, Result};
+use common::pty::{Ended, Pty};
 use common::{Dist, RUN_DEADLINE, Workspace, describe, wait_output, with_cas};
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
@@ -163,6 +164,70 @@ fn a_session_that_fails_to_start_is_launched_once() -> Result<()> {
     Ok(())
 }
 
+/// The shell has the bundle's path in a variable that a target passes on, which is
+/// in that target's key. If heph hashed the path, each target would run again there.
+#[test]
+fn what_is_cached_outside_a_shell_is_cached_inside() -> Result<()> {
+    let w = World::new()?;
+    let passes = r#"pass_env = ["SSL_CERT_FILE"]"#;
+    let build = w.target("passes", SHOW, passes) + &w.target("sh", "true", "cache = False");
+    w.ws.write("p/BUILD", &build)?;
+    let one = w.path("1.pem").display().to_string();
+    let outside = w.written("//p:passes", "passes.txt")?;
+    assert!(outside.contains("/machine/"), "{outside}");
+    std::fs::remove_file(w.path("passes.txt"))?;
+
+    let nested = w.path("nested.sh");
+    let script = format!(
+        "echo \"at $SSL_CERT_FILE\" > {told}\n\
+         HOME={home} HEPH_CWD={root} HEPH_NO_SELF_UPDATE=1 HEPH_DISABLE_TELEMETRY=1 \
+         {heph} run //p:passes 2> {log}\n\
+         echo \"exit $?\" >> {told}\n",
+        told = w.path("told.txt").display(),
+        home = w.ws.home().display(),
+        root = w.ws.root().display(),
+        heph = w.dist.heph().display(),
+        log = w.path("log.txt").display(),
+    );
+    w.ws.write("nested.sh", &script)?;
+    // An empty value turns the CAs on again, like a variable that is not set.
+    let env = [("SSL_CERT_FILE", one.as_str()), ("HEPH_ADDED_CAS", "")];
+    let mut shell = Pty::spawn(&w.dist, w.ws.root(), &["run", "--shell", "//p:sh"], &env);
+    shell.wait_for("Shell mode, to exit", RUN_DEADLINE);
+    shell.type_line(&format!("exec /bin/sh {}", nested.display()));
+    assert_eq!(shell.wait_exit(RUN_DEADLINE), Ended::Code(0));
+
+    let told = std::fs::read_to_string(w.path("told.txt"))?;
+    let log = std::fs::read_to_string(w.path("log.txt"))?;
+    assert!(
+        told.contains("/machine/"),
+        "the shell has no bundle: {told}"
+    );
+    assert!(told.ends_with("exit 0\n"), "{told}\n{log}");
+    assert!(!w.path("passes.txt").exists(), "it ran again: {log}");
+    Ok(())
+}
+
+/// Reading the store of the system takes time, and `--help` starts no command.
+#[test]
+fn help_does_not_look_for_cas() -> Result<()> {
+    let w = World::new()?;
+    w.ws.write("p/BUILD", &w.target("a", "true", ""))?;
+    // heph warns about this path when it looks for CAs.
+    let folder = w.ws.root();
+    for (args, looks) in [(&["--help"][..], false), (&["run", "//p:a"], true)] {
+        let mut cmd = w.ws.cmd(&w.dist, args);
+        with_cas(&mut cmd, &[("SSL_CERT_FILE", folder)]);
+        let cmd = cmd.stdin(Stdio::null()).stdout(Stdio::piped());
+        let child = cmd.stderr(Stdio::piped()).spawn().context("spawn heph")?;
+        let out = wait_output(child, RUN_DEADLINE)?;
+        let shown = describe(&out);
+        assert!(out.status.success(), "{shown}");
+        assert_eq!(shown.contains("skipped a CA file"), looks, "{shown}");
+    }
+    Ok(())
+}
+
 /// `env` is heph itself. If `main` put the CA variables back before it starts a
 /// utility, the program that `env` runs would lose the bundle.
 #[test]
@@ -173,7 +238,7 @@ fn a_builtin_utility_keeps_the_bundle() -> Result<()> {
     let script = r#"IFS=:
 for dir in $PATH; do
   case $dir in /usr/bin|/bin) continue;; esac
-  [ ! -x "$dir/env" ] || exec "$dir/env" /bin/sh -c '/bin/cat "$SSL_CERT_FILE"'
+  [ ! -x "$dir/env" ] || exec "$dir/env" /bin/sh -c 'echo "at $SSL_CERT_FILE"; /bin/cat "$SSL_CERT_FILE"'
 done
 exit 9
 "#;
@@ -187,7 +252,11 @@ exit 9
     w.ws.write("p/BUILD", &build.concat())?;
     for name in ["plain", "session"] {
         let got = w.written(&format!("//p:{name}"), &format!("{name}.txt"))?;
-        assert!(got.contains(CA_1), "{name}: {got}");
+        // The file that heph's own variable names has the CA too, so the path counts.
+        assert!(
+            got.contains("/machine/") && got.contains(CA_1),
+            "{name}: {got}"
+        );
     }
     Ok(())
 }

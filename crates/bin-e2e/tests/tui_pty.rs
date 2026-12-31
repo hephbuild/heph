@@ -2681,6 +2681,7 @@ fn drive_pty(
         .expect("open pty");
 
     cmd.cwd(cwd);
+    common::clear_pty_network_env(&mut cmd);
     cmd.env("HOME", home);
     cmd.env("HEPH_CWD", cwd);
     cmd.env("HEPH_NO_SELF_UPDATE", "1");

@@ -24,7 +24,8 @@ type Entry = (OsString, Option<OsString>);
 /// What the command that opens a session gets.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Handoff {
-    /// The value that heph gives each variable in `was`.
+    /// The value that heph gives each variable in `was`. If heph has no bundle,
+    /// this is heph's home and `was` is empty.
     pub(crate) bundle: PathBuf,
     /// The variables that name the bundle, with the values that it replaced.
     pub(crate) was: Vec<Entry>,
@@ -104,9 +105,10 @@ pub(crate) unsafe fn take_over(socket: &Path) -> anyhow::Result<()> {
             None => unsafe { std::env::remove_var(&name) },
         }
     }
-    // If the agent cannot see the bundle at its path, neither can a target. A
-    // missing answer tells heph this.
-    if !Path::new(&bundle).is_file() {
+    // If the agent cannot see the bundle at its path, neither can a target. The
+    // same is true for heph's home and a later bundle. A missing answer tells
+    // heph this.
+    if !Path::new(&bundle).exists() {
         return Ok(());
     }
     // heph finds out which of these name CAs.
@@ -188,6 +190,26 @@ mod tests {
         assert_eq!(got.collect::<Vec<_>>(), was);
         drop(files);
         assert_eq!(std::fs::read_dir(dir.path()).expect("list").count(), 0);
+    }
+
+    #[test]
+    fn the_agent_answers_without_a_bundle_if_it_sees_hephs_home() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let socket = dir.path().join("x.sock");
+        let files = Files::beside(&socket);
+        for (home, answers) in [
+            (dir.path().to_path_buf(), true),
+            (dir.path().join("elsewhere"), false),
+        ] {
+            let handoff = Handoff {
+                bundle: home,
+                was: Vec::new(),
+            };
+            files.hand_over(&handoff).expect("hand over");
+            // SAFETY: the handoff has no variable, so the environment stays as it is.
+            unsafe { take_over(&socket) }.expect("take over");
+            assert_eq!(files.answer().is_ok(), answers);
+        }
     }
 
     #[test]

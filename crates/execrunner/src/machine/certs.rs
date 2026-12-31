@@ -187,22 +187,42 @@ pub struct NamedFile {
     pub is_ca_list: bool,
 }
 
-/// What is in the file at `path`. The result is empty if heph cannot read the
-/// file or finds no certificate in it.
-pub fn read_named(path: &Path) -> NamedFile {
-    let Ok(bytes) = read_bytes(path) else {
-        return NamedFile::default();
+/// What is in the file at `path`. The result is empty if no file that heph may
+/// read is there, or if the file holds no certificate.
+///
+/// Any other I/O error is an error here, because a later read can succeed. One
+/// example is a process that has too many open files.
+pub fn read_named(path: &Path) -> anyhow::Result<NamedFile> {
+    let bytes = match read_bytes(path) {
+        Ok(bytes) => bytes,
+        Err(e) if can_pass(&e) => return Err(e),
+        Err(_) => return Ok(NamedFile::default()),
     };
     let Ok(certs) = parse(&bytes) else {
-        return NamedFile::default();
+        return Ok(NamedFile::default());
     };
     const KEY: &[u8] = b"PRIVATE KEY-----";
     let has_key = bytes.windows(KEY.len()).any(|w| w == KEY);
-    NamedFile {
+    Ok(NamedFile {
         // The CAs that signed a certificate can follow it in its file.
         is_ca_list: !has_key && certs.first().is_some_and(|c| says_it_is_a_ca(c)),
         certs: certs.into_iter().collect(),
-    }
+    })
+}
+
+/// Whether a read that failed with `e` can succeed later.
+fn can_pass(e: &anyhow::Error) -> bool {
+    use std::io::ErrorKind;
+    e.downcast_ref::<std::io::Error>().is_some_and(|e| {
+        !matches!(
+            e.kind(),
+            ErrorKind::NotFound
+                | ErrorKind::PermissionDenied
+                | ErrorKind::NotADirectory
+                // A long value that is no path, such as a list of folders.
+                | ErrorKind::InvalidFilename
+        )
+    })
 }
 
 /// The certificates in the file at `path`. The path must be absolute. The file
@@ -277,9 +297,30 @@ pub(crate) mod tests {
             ("#!/bin/sh\n".to_string(), false),
         ] {
             std::fs::write(&file, &text).expect("write");
-            assert_eq!(read_named(&file).is_ca_list, is_ca_list, "{text}");
+            let named = read_named(&file).expect("read");
+            assert_eq!(named.is_ca_list, is_ca_list, "{text}");
         }
-        assert!(!read_named(dir.path()).is_ca_list);
+    }
+
+    #[test]
+    fn a_value_that_names_no_file_is_no_failure() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let file = dir.path().join("x");
+        std::fs::write(&file, "").expect("write");
+        let folders = "/some/folder:".repeat(1000);
+        for path in [
+            dir.path(),
+            &dir.path().join("missing"),
+            &file.join("below-a-file"),
+            Path::new(&folders),
+        ] {
+            let named = read_named(path).expect("no failure");
+            assert!(!named.is_ca_list, "{}", path.display());
+        }
+        // A link to itself gives an I/O error on every system.
+        let link = dir.path().join("link");
+        std::os::unix::fs::symlink(&link, &link).expect("symlink");
+        read_named(&link).expect_err("a failure");
     }
 
     pub(crate) fn pem(cert: &[u8]) -> String {

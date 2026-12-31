@@ -445,4 +445,19 @@ mod tests {
         assert!(used.exists());
         assert!(mine.exists(), "heph did not write this file");
     }
+
+    #[test]
+    fn a_temporary_file_is_deleted_once_no_heph_can_still_write_it() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let dir = machine(home.path());
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let file = dir.join(format!("{TEMP_PREFIX}x"));
+        std::fs::write(&file, "half a bundle").expect("write");
+        let written = std::fs::metadata(&file).and_then(|m| m.modified());
+        let written = written.expect("date");
+        sweep(&dir, written + ABANDONED_FOR);
+        assert!(file.exists());
+        sweep(&dir, written + ABANDONED_FOR + Duration::from_secs(1));
+        assert!(!file.exists());
+    }
 }

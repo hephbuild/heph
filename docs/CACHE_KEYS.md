@@ -254,6 +254,12 @@ another `key_on`. Remove the variables from the runner, or set
 [The CAs added to a machine](EXEC_RUNNERS.md#the-cas-added-to-this-machine) are
 exempt: heph gives them to such a target too, and no key holds them.
 
+With any `key_on`, do not copy a CA file from the host into an output. If a target
+gets `SSL_CERT_FILE` through `pass_env`, its key holds the path that the variable
+has for heph, and never the content of the file. An output with the file's content
+has the CAs of the machine that built it. Every machine with the same path then
+gets this output from a shared cache.
+
 heph does not check the `path:` option of the `exec` and `bash` drivers. The
 host directories it names are on the target's `PATH`, and what is in them
 reaches no key. Do not use `"inputs"` on a target whose output depends on a
