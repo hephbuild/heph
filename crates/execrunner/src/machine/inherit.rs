@@ -52,6 +52,10 @@ struct Change {
 /// What to change in `env`. This opens a file only if a variable names it and its
 /// path has the form of a bundle's. It changes only such a variable, back to the
 /// value in the bundle's header.
+///
+/// If the header does not name the variable, or the bundle is gone, this removes
+/// the variable. Otherwise the path could get into a cache key, for example
+/// through `pass_env`.
 fn changes(env: impl IntoIterator<Item = (OsString, OsString)>) -> (Vec<Change>, Inherited) {
     let mut changes = Vec::new();
     let mut inherited = Inherited::default();
@@ -73,16 +77,12 @@ fn changes(env: impl IntoIterator<Item = (OsString, OsString)>) -> (Vec<Change>,
         let found = opened
             .entry(path.clone())
             .or_insert_with(|| bundle::open(&path));
-        let Some(found) = found else {
-            continue;
-        };
-        inherited.take(&path, &found.runner);
-        if let Some((_, was)) = found.env.iter().find(|(n, _)| name == n.as_str()) {
-            changes.push(Change {
-                name,
-                value: was.clone(),
-            });
-        }
+        let value = found.as_ref().and_then(|found| {
+            inherited.take(&path, &found.runner);
+            let (_, was) = found.env.iter().find(|(n, _)| name == n.as_str())?;
+            was.clone()
+        });
+        changes.push(Change { name, value });
     }
     (changes, inherited)
 }
@@ -143,7 +143,7 @@ mod tests {
             ("SOME_TOOL_CERT_FILE", path.as_os_str()),
             ("REQUESTS_CA_BUNDLE", path.as_os_str()),
             ("CURL_CA_BUNDLE", OsStr::new("/my-own.pem")),
-            // A target set this one itself, so the header does not name it.
+            // A program copied this one, so the header does not name it.
             ("MY_CA", path.as_os_str()),
         ]);
         assert_eq!(
@@ -152,6 +152,7 @@ mod tests {
                 change("SSL_CERT_FILE", Some("/corp.pem")),
                 change("SOME_TOOL_CERT_FILE", Some("/public.pem")),
                 change("REQUESTS_CA_BUNDLE", None),
+                change("MY_CA", None),
             ]
         );
         assert_eq!(inherited.runner, [der(5)].into_iter().collect());
@@ -189,15 +190,21 @@ mod tests {
     }
 
     #[test]
-    fn a_bundle_that_does_not_match_its_hash_says_nothing() {
+    fn no_variable_keeps_the_path_of_a_bundle_that_is_gone_or_changed() {
         let home = tempfile::tempdir().expect("tempdir");
         let path = bundle(home.path(), &OwnEnv::new(), &[], &[5]);
         let text = std::fs::read_to_string(&path).expect("read");
         let forged = text.replace("# env SSL_CERT_FILE", "# env SSL_CERT_FILE L2V2aWw=");
         assert_ne!(forged, text);
+        let check = || {
+            let env = ["SSL_CERT_FILE", "MY_CA", HANDOVER_ENV];
+            let (changes, inherited) = changes_of(&env.map(|name| (name, path.as_os_str())));
+            assert_eq!(changes, env.map(|name| change(name, None)));
+            assert_eq!(inherited, Inherited::default());
+        };
         std::fs::write(&path, forged).expect("write");
-        let nothing = (Vec::new(), Inherited::default());
-        assert_eq!(changes_of(&[("SSL_CERT_FILE", path.as_os_str())]), nothing);
-        assert_eq!(changes_of(&[(HANDOVER_ENV, path.as_os_str())]).1, nothing.1);
+        check();
+        std::fs::remove_file(&path).expect("remove");
+        check();
     }
 }
