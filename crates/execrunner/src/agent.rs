@@ -914,6 +914,10 @@ async fn handle_conn(conn: UnixStream, fds: [OwnedFd; 3], in_flight: Arc<InFligh
     }
 }
 
+/// The variable with the user's id and language that macOS adds to a process by
+/// itself.
+const MACOS_USER_ENV: &str = "__CF_USER_TEXT_ENCODING";
+
 /// `env_clear` + the runner's environment + the target's.
 ///
 /// The runner's half is this process's own `environ`: the environment the
@@ -958,6 +962,8 @@ fn agent_environment(request: Vec<(OsString, OsString)>) -> Vec<(OsString, OsStr
     if let Some(path) = crate::join_path(target_path.into_iter().chain(runner_path).chain(suffix)) {
         env.push((OsString::from("PATH"), path));
     }
+    // Both this process and the client can have it.
+    env.retain(|(name, _)| name != MACOS_USER_ENV);
     env
 }
 
@@ -1243,6 +1249,17 @@ mod tests {
         env.iter()
             .find(|(k, _)| k == "PATH")
             .map(|(_, v)| v.clone())
+    }
+
+    /// macOS adds this variable to the client, which sends its environment. Without
+    /// the filter, each target of a session gets the id of the user, which is in no
+    /// cache key.
+    #[test]
+    fn a_target_does_not_get_the_variable_that_macos_adds_for_the_user() {
+        let var = |name: &str, value: &str| (OsString::from(name), OsString::from(value));
+        let env = agent_environment(vec![var(MACOS_USER_ENV, "0x1F5:0:2"), var("OUT", "a.txt")]);
+        assert!(env.contains(&var("OUT", "a.txt")));
+        assert!(!env.iter().any(|(name, _)| name == MACOS_USER_ENV));
     }
 
     /// The order a devenv or nix runner must produce: the target's own entries,
