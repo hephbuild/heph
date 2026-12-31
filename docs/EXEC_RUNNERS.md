@@ -430,9 +430,10 @@ targets do not get the bundle. On a machine with nothing to add, the launch gets
 only `launch_env`.
 
 **`runner.json` must not depend on the network.** It is in the key of every target
-of the runner. heph refuses a `runner.json` that names a file under
-`<heph home>/machine/`, and warns once about one that holds a proxy. A runner target
-that records its environment must leave these variables out. heph cannot detect a
+of the runner. heph refuses a `runner.json` that names a bundle, in its `config` or
+its `fingerprint`, and warns once about a `config` that holds a proxy. A bundle is
+any path that ends in `/machine/<64 hex digits>.pem`, also in the home of another
+heph. A runner target that records its environment must leave these variables out. heph cannot detect a
 hash of a whole environment: such a runner has another key on each machine.
 
 ### `PATH`

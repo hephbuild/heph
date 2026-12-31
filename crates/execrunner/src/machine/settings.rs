@@ -176,13 +176,13 @@ impl Machine {
             cas: Attempts::default(),
             bundles: Mutex::default(),
             files: Mutex::default(),
-            runner_json: RunnerJsonCheck::new(home),
+            runner_json: RunnerJsonCheck::default(),
         }
     }
 
-    /// Refuse the config of the runner at `addr` if it names a file in
-    /// [`dir`](Self::dir), and warn once if it holds a proxy. The config is in
-    /// the keys of the runner's targets, and both differ between machines.
+    /// Refuse the config of the runner at `addr` if it names a bundle, and warn
+    /// once if it holds a proxy. The config is in the keys of the runner's
+    /// targets, and both differ between machines.
     pub fn check_runner_json(&self, addr: &str, cfg: &RunnerConfig) -> anyhow::Result<()> {
         self.runner_json.check(addr, cfg)
     }

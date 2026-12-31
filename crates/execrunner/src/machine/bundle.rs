@@ -31,6 +31,8 @@ const FIRST_LINE: &str = "# heph CA bundle 1";
 const ENV_LINE: &str = "# env ";
 const RUNNER_CA_LINE: &str = "# runner-ca ";
 const EXTENSION: &str = "pem";
+/// The length of a SHA-256 in hex digits.
+const HASH_LEN: usize = 64;
 
 /// heph deletes a bundle that no heph used for this long.
 const UNUSED_FOR: Duration = Duration::from_secs(30 * 24 * 60 * 60);
@@ -108,10 +110,27 @@ pub(crate) fn is_bundle_path(path: &Path) -> bool {
             .parent()
             .and_then(Path::file_name)
             .is_some_and(|d| d == MACHINE_DIR)
-        && path.file_stem().and_then(|s| s.to_str()).is_some_and(|s| {
-            s.len() == 64
-                && s.bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        && path.file_stem().is_some_and(|s| is_hash(s.as_bytes()))
+}
+
+/// Whether `text` is a hash as [`hex`] writes it.
+fn is_hash(text: &[u8]) -> bool {
+    text.len() == HASH_LEN
+        && text
+            .iter()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(b))
+}
+
+/// Whether the path of a bundle is anywhere in `text`, in the home of any heph.
+pub(crate) fn names_a_bundle(text: &str) -> bool {
+    let folder = format!("/{MACHINE_DIR}/");
+    let extension = format!(".{EXTENSION}");
+    text.as_bytes()
+        .windows(folder.len() + HASH_LEN + extension.len())
+        .any(|at| {
+            at.strip_prefix(folder.as_bytes())
+                .and_then(|at| at.strip_suffix(extension.as_bytes()))
+                .is_some_and(is_hash)
         })
 }
 
@@ -301,6 +320,29 @@ mod tests {
             "/h/machine/corp.pem".to_string(),
         ] {
             assert!(!is_bundle_path(Path::new(&path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_bundle_is_found_anywhere_in_a_text() {
+        let sha = "a".repeat(64);
+        for text in [
+            format!("/h/machine/{sha}.pem"),
+            format!("A=/h/machine/{sha}.pem"),
+            format!("/corp.pem:/h/machine/{sha}.pem:/x"),
+            format!("/h/machine/corp.pem /machine/machine/{sha}.pem"),
+        ] {
+            assert!(names_a_bundle(&text), "{text}");
+        }
+        for text in [
+            String::new(),
+            format!("/h/machines/{sha}.pem"),
+            format!("/h/machine/{sha}.crt"),
+            format!("/h/machine/{sha}a.pem"),
+            format!("/h/machine/{}é.pem", "a".repeat(62)),
+            format!("/h/machine/{}.pem", "A".repeat(64)),
+        ] {
+            assert!(!names_a_bundle(&text), "{text}");
         }
     }
 
