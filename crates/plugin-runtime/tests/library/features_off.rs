@@ -110,6 +110,24 @@ async fn without_artifact_local_path_the_build_is_the_same() {
     assert!(at.split(' ').all(|file| on.contains(file)), "{on}");
 }
 
+/// Nothing of a number is in a key: what a plugin of number 1 has built is there for one of today, and
+/// the other way round.
+#[tokio::test(flavor = "multi_thread")]
+async fn with_an_older_plugin_the_build_is_the_same() {
+    let engine = |root: &Path, ran: &Path, newest: bool| {
+        let file = ran.to_str().expect("a path");
+        let user = [("says", "user: "), ("needs", "//a:dep"), ("file", file)];
+        let targets = vec![
+            target("//a:dep", &[("says", "from dep"), ("file", file)]),
+            target("//a:user", &user),
+        ];
+        let engine = || engine_with(root, targets, &["makes"], Vec::new());
+        saying(if newest { "" } else { "older" }, engine).expect("a library")
+    };
+    let texts = same_key_either_way("//a:user", engine, "dep user", |_| &[]).await;
+    assert_eq!(texts, ["user: from dep"; 2]);
+}
+
 /// Only a target with a credential that it gets by a connection to heph asks the runner for a route.
 /// Without the feature there is none, and every other target runs as with it.
 #[tokio::test(flavor = "multi_thread")]
@@ -189,8 +207,16 @@ pub(super) const REFUSED: [(&Feature, &str, &str); 7] = [
     ),
     (&f::RUN_ATTACHED, HELD_BACK, "unset it"),
 ];
-/// The features without which a build is the same, each with a test of its own here.
-const SAME: [&Feature; 2] = [&f::ARTIFACT_LOCAL_PATH, &f::RUNNER_HOST_ROUTE];
+/// The features without which a build is the same, each with a test of its own here. That of
+/// `failure.log_id` is in `hooks.rs`.
+const SAME: [&Feature; 3] = [
+    &f::ARTIFACT_LOCAL_PATH,
+    &f::FAILURE_LOG_ID,
+    &f::RUNNER_HOST_ROUTE,
+];
+/// The features of a later number than the first that have a test in which heph speaks only up to the
+/// number before.
+const WITH_AN_OLDER_HEPH: [&Feature; 1] = [&f::FAILURE_LOG_ID];
 
 /// A new feature is not in these tests until somebody says what a build is without it.
 #[test]
@@ -211,15 +237,15 @@ fn every_feature_has_a_row() {
          build is the same without it"
     );
     assert_eq!(rows, all, "each has one row");
-    assert_eq!(all.len(), 17);
+    assert_eq!(all.len(), 18);
     for feature in f::ALL {
         let Feature { name, since, .. } = feature;
         assert_eq!(
-            *since,
-            1,
+            *since > 1,
+            WITH_AN_OLDER_HEPH.contains(feature),
             "`{name}` is of number {since}: a side that is older does not know its name, which no row \
-             here has. Its row needs a run in which heph speaks up to {} only (`HEPH_PROTOCOL_MAX`, the \
-             first argument of `Switches::parse`) too",
+             here has. It needs a test in which heph speaks up to {} only (`HEPH_PROTOCOL_MAX`, the \
+             first argument of `Switches::parse`), and is then in `WITH_AN_OLDER_HEPH`",
             since - 1
         );
     }

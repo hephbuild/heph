@@ -3,6 +3,7 @@
 
 use super::*;
 use hmodel::plugin_path::PluginPath;
+use plugin_abi::agree::Switches;
 use plugin_runtime::assets::{HostAssetFile, HostAssetTree, HostAssets};
 use plugin_runtime::components::host::RemoteHost;
 use plugin_runtime::host::HostedEntry;
@@ -66,8 +67,14 @@ fn of(library: &Path, given: &Load) -> Load {
 
 /// The host `name` of the plugin of `fixture/passes.rs`, and the rest of that plugin.
 pub(super) fn relay(name: &str, runtime: &Handle) -> (RemoteHost, Loaded) {
+    relay_by(name, &Switches::default(), runtime)
+}
+
+/// [`relay`], in a heph with `switches`.
+pub(super) fn relay_by(name: &str, switches: &Switches, runtime: &Handle) -> (RemoteHost, Loaded) {
     let home = tempfile::tempdir().expect("a home");
-    let passes = given("passes", home.path());
+    let mut passes = given("passes", home.path());
+    passes.switches = switches.clone();
     let passes = plugin_runtime::load::load(&built("relay_fixture"), &passes, runtime.clone());
     let mut passes = passes.expect("the relay");
     let mut hosts = passes.hosts.drain(..);

@@ -115,6 +115,7 @@ fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
         "asks_what_heph_has" => {
             let asked = [
                 heph::ARTIFACT_LOCAL_PATH,
+                heph::FAILURE_LOG_ID,
                 heph::PLUGIN_ASSETS,
                 heph::RUN_ATTACHED,
             ];

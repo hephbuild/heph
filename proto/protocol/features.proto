@@ -166,4 +166,13 @@ option (heph.declare) = {
   }
   effect: "a target cannot be started in the caller's place, with its terminal, arguments and environment"
 };
+option (heph.declare) = {
+  name: "failure.log_id"
+  since: 2
+  side: HEPH
+  absent: {
+    drop: {old_meaning: "a hook shows the log that is there, as it always did"}
+  }
+  effect: "a hook cannot tell whether a failed target's log is a newer run's"
+};
 option (heph.unused_op) = 43;

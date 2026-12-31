@@ -1,0 +1,11 @@
+{
+  "got": [
+    5
+  ],
+  "sent": [
+    29,
+    -1,
+    {"at":"hook.events all","req":{"at_unix_ms":38,"kind":{"entry":"//p:t","error":"é","failure":{"causes":["c"],"diagnostic":{"hints":[{"kind":"see_log","text":"h"}],"location":{"col":2,"file":"p/f","line":1,"stale":false},"message":"é","plugin":"x","restates_source":true,"snippet":"x","stage":"run","truncated":true},"entry":"//p:t","exit":{"signal":9,"status":"s"},"failed_in":"exec","file":"f","left_behind":{"fixes":null,"log_path":"l","log_readable":null,"outputs":"o","sandbox":null},"log":{"fill_id":"f","path":"l"},"more_causes":1,"path":["//p:t"],"timed_out":{"abandoned":true,"timeout_ms":1}},"file":"f","path":["//p:t"],"type":"FileFailed"}}},
+    27
+  ]
+}

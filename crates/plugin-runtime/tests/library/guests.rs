@@ -3,17 +3,18 @@
 
 use super::drivers::until as until_it_ends_with;
 use super::engine::{engine_with, made, target};
-use super::features::{loaded_without, saying};
+use super::features::{loaded_without, saying, saying_in};
+use super::hooks::told_of_my_log;
 use super::hosted::{
     Gone, Known, called, entries, hosts, known_as, provider_of, text, until_gone, whose,
 };
-use super::relayed::{on, relay, through};
+use super::relayed::{on, relay, relay_by, through};
 use super::runs::{Sink, ran_by, run_by, until};
 use super::*;
 use hdriver_support::driver_managed::ManagedDriver;
 use hplugin::driver::RunOptions;
-use plugin_abi::agree::{OffReason, Reason, Refused};
-use plugin_abi::protocol::features as f;
+use plugin_abi::agree::{OffReason, Reason, Refused, Switches};
+use plugin_abi::protocol::{features as f, heph_hello};
 use plugin_runtime::components::host::RemoteHost;
 use serde_json::{Value as Json, json};
 
@@ -206,6 +207,70 @@ async fn a_relay_changes_no_hello() {
         let why = host.runs(&library(), "guest", &json!({"wrong": change}));
         let why = format!("{:#}", why.expect_err(change));
         assert!(why.contains("agree"), "{change}: {why}");
+    }
+}
+
+/// Host and guest each agree with heph on a number of their own, and what a guest hears is as of its own:
+/// a host of number 1 withholds nothing of number 2 from it, and one of number 2 adds nothing. `true`:
+/// the id of a failed run's log, which is of number 2, is there.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_guests_number_is_not_its_hosts() {
+    let heph = |max: Option<&str>| {
+        let own = heph_hello("heph").expect("its hello");
+        Switches::parse(max.map(AsRef::as_ref), None, &own).expect("switches")
+    };
+    let (relays, adapts, now) = ("passes", "hosts", None);
+    for (host, of_host, of_guest, of_heph, numbers, id) in [
+        (relays, "", "", now, (2, 2), true),
+        (relays, "older", "", now, (1, 2), true),
+        (relays, "", "older", now, (2, 1), false),
+        (relays, "older", "older", now, (1, 1), false),
+        (relays, "", "", Some("1"), (1, 1), false),
+        // The guest's side is the adapter's own, so one of number 1 is made by hand: `tests/guests.rs`.
+        (adapts, "", "", now, (2, 2), true),
+        (adapts, "older", "", now, (1, 2), true),
+        (adapts, "", "", Some("1"), (1, 1), false),
+    ] {
+        let at = format!("{host} {of_host:?}, guest {of_guest:?}, heph {of_heph:?}");
+        let gone = Gone::default();
+        let switches = heph(of_heph);
+        let dir = tempfile::tempdir().expect("a directory");
+        let file = dir.path().join("heard");
+        std::fs::write(&file, "").expect("the hook's file");
+        let known = |name: &str| {
+            let (mut load, all) = known_as(name, "runs", &gone);
+            load.switches = switches.clone();
+            let path = file.to_str().expect("its path").to_owned();
+            load.options.insert("file".to_owned(), path.into());
+            (load, all)
+        };
+        let runtime = Handle::current();
+        let (own, guest, _all) = if host == relays {
+            let relay = || relay_by(host, &switches, &runtime);
+            let (host, own) = saying_in(&built("relay_fixture"), of_host, relay).expect(&at);
+            let (load, all) = known("hooks");
+            let says = json!({"says": of_guest});
+            (own, on(&host, &library(), &load, &says, runtime), all)
+        } else {
+            let own = saying(of_host, || {
+                load(&library(), &known(host).0, runtime.clone())
+            });
+            let mut own = own.expect(&at).expect(&at);
+            let (load, all) = known("guest");
+            let guest = own.hosts[0].guest(&load, &json!(1), &entries(), runtime);
+            own.hosts.clear();
+            (own, guest, all)
+        };
+        let mut guest = guest.expect(&at);
+        let picked = |it: &Loaded| it.connection.as_ref().expect(&at).spoken.picked;
+        assert_eq!((picked(&own), picked(&guest)), numbers, "{at}");
+
+        let (_, hook) = guest.hooks.remove(0);
+        let told = told_of_my_log(&*hook, &file, &dir.path().join("log.txt")).await;
+        assert_eq!(told.fill_id.as_deref(), id.then_some("mine"), "{at}");
+        // It writes to its file until then.
+        drop((hook, guest, own));
+        until_it_ends_with(&file, "gone\n").await;
     }
 }
 

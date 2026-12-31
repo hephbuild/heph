@@ -90,7 +90,7 @@ fn laws(dir: &Path, number: u32, wrong: &mut Problems) -> anyhow::Result<()> {
         if !lines().zip(lines().skip(1)).any(tested) {
             wrong.add(
                 &file,
-                format_args!("number {number}'s converter has no test `{law}`: {what}"),
+                format_args!("number {number}'s converter has no test `{law}`: {what}; `r0002.rs` has one to copy from"),
             );
         }
     }

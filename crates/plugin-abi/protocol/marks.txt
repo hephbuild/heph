@@ -29,6 +29,7 @@ display_only ExecuteEnd
 display_only ExecuteStart
 display_only ExpiryExplanation
 display_only Failure
+display_only FailureLog
 display_only FamiliesSkipped
 display_only FileFailed
 display_only Hint

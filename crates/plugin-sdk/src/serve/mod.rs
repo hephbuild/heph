@@ -264,6 +264,8 @@ pub mod heph {
     pub const ARTIFACT_LOCAL_PATH: Need = Need(&features::ARTIFACT_LOCAL_PATH);
     /// Runs in the place of the caller, with its terminal.
     pub const RUN_ATTACHED: Need = Need(&features::RUN_ATTACHED);
+    /// Which run wrote a failed target's log.
+    pub const FAILURE_LOG_ID: Need = Need(&features::FAILURE_LOG_ID);
 }
 
 /// What [`export!`](crate::export) makes of a library.

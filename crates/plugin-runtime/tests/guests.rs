@@ -3,12 +3,15 @@
 //!
 //! A binary of its own: a plugin that is linked in shares heph's statics.
 
+use hcore::events::BuildEvent;
 use hcore::htvalue::signature::{FnSignature, ParamType};
 use hmodel::plugin_path::PluginPath;
 use hplugin::function::{FnArgs, FnCallContext, FnOutcome, FunctionSlot, PluginFn, PluginFnDef};
 use plugin_abi::agree::{OffReason, PluginId, Refused, Switch, Switches};
+use plugin_abi::limits::DIGEST_BYTES;
 use plugin_abi::link::{self, Link, PortFns};
-use plugin_abi::protocol::ops::{host, plugin};
+use plugin_abi::protocol::ops::{hook, host, plugin};
+use plugin_abi::protocol::pb::{build_event::Kind, target_end::outcome::Kind as Outcome};
 use plugin_abi::protocol::{PluginProtocol, heph_hello, pb, plugin_hello};
 use plugin_abi::session::{self, Cx, Limits, Own, Refs, Remote};
 use plugin_runtime::assets::{HostAssetFile, HostAssetTree, HostAssets};
@@ -322,8 +325,8 @@ impl host::Host for Silent {
         mut refs: Refs,
         _: Cx,
     ) -> anyhow::Result<(pb::OpenReply, Refs)> {
-        if request.plugin.as_deref() == Some("older") {
-            return older(&request, refs.take(request.heph)?);
+        if let Some("older" | "first") = request.plugin.as_deref() {
+            return connected(&request, refs.take(request.heph)?);
         }
         let root = match request.plugin.as_deref() {
             Some("rootless") => None,
@@ -338,10 +341,16 @@ impl host::Host for Silent {
     }
 }
 
-/// A guest whose side of the connection was built without functions.
-fn older(request: &pb::OpenRequest, heph: Remote) -> anyhow::Result<(pb::OpenReply, Refs)> {
+/// A guest by hand: the side of `older` was built without functions, and that of `first` with protocol
+/// number 1 only.
+fn connected(request: &pb::OpenRequest, heph: Remote) -> anyhow::Result<(pb::OpenReply, Refs)> {
     let mut own = plugin_hello("guest 1", &[])?;
-    own.provides.retain(|name| name != "function");
+    if request.plugin.as_deref() == Some("first") {
+        own.max = own.min;
+        own.digests.truncate(DIGEST_BYTES);
+    } else {
+        own.provides.retain(|name| name != "function");
+    }
     let theirs = request.hello.as_deref().unwrap_or_default();
     let (id, limits) = (PluginId::default(), Limits::default());
     let root = Arc::new(ByHand);
@@ -356,7 +365,31 @@ fn older(request: &pb::OpenRequest, heph: Remote) -> anyhow::Result<(pb::OpenRep
     Ok((reply, refs))
 }
 
-/// The plugin that has it, and the guest [`older`], which has nothing.
+/// The logs of failed runs that the guest `first` was told of.
+static TOLD: Mutex<Vec<pb::FailureLog>> = Mutex::new(Vec::new());
+
+struct Hears;
+
+impl hook::Hook for Hears {
+    type Abilities = ();
+
+    async fn events(&self, request: pb::EventsRequest, _: Cx) -> anyhow::Result<pb::EventsReply> {
+        for event in request.events {
+            if let Some(Kind::TargetEnd(end)) = event.kind
+                && let Some(Outcome::Failed(failure)) = &end.outcome.kind
+            {
+                TOLD.lock().expect("the logs").push((*failure.log).clone());
+            }
+        }
+        Ok(pb::EventsReply::default())
+    }
+
+    async fn close(&self, _: pb::CloseRequest, _: Cx) -> anyhow::Result<pb::CloseReply> {
+        Ok(pb::CloseReply::default())
+    }
+}
+
+/// The plugin that has it, and the guests of [`connected`]: `older` has nothing, `first` a hook.
 struct ByHand;
 
 impl plugin::Plugin for ByHand {
@@ -368,16 +401,26 @@ impl plugin::Plugin for ByHand {
         let name = request.config.name.as_deref();
         let nameless = name == Some("nameless");
         let line = cx.line();
-        if name == Some("older") {
-            let reply = pb::CreateReply {
+        let mut refs = Refs::default();
+        if let Some("older" | "first") = name {
+            let mut reply = pb::CreateReply {
                 agreed: Some(line.agreed().into()),
                 ..Default::default()
             };
-            return Ok((reply, Refs::default()));
+            if name == Some("first") {
+                let served = hook::Entry::new("hears", Hears).serve(&cx.terms().features);
+                let own = line.serve_component(&hook::ABILITIES, &served.implements, served.route);
+                reply.components.push(pb::Component {
+                    name: Some(served.name),
+                    object: Some(refs.push(own?)),
+                    kind: Some(pb::HookDecl::default().into()),
+                    ..Default::default()
+                });
+            }
+            return Ok((reply, refs));
         }
         let served = host::Entry::new("silent", Silent).serve(&cx.terms().features);
         let own = line.serve_component(&host::ABILITIES, &served.implements, served.route)?;
-        let mut refs = Refs::default();
         let answers = name == Some("adapts");
         let some = pb::host_decl::KindList {
             names: vec!["function".to_owned()],
@@ -536,6 +579,36 @@ async fn an_adapters_guest_asks_for_a_newer_host() {
         let help = format!("; install a newer release of {newer}");
         assert!(why.ends_with(&help), "{why}");
     }
+}
+
+/// Its host is at the newest number, and it hears of a failed run's log what number 1 has: no id.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_adapters_guest_of_number_1_hears_what_that_has() {
+    let home = tempfile::tempdir().expect("a home");
+    let (host, own) = by_hand("adapts", home.path()).expect("a plugin");
+    let picked = |it: &Loaded| it.connection.as_ref().expect("it").spoken.picked;
+    let failed: BuildEvent = serde_json::from_value(json!({"at_unix_ms": 1, "kind": {
+        "type": "ResultEnd", "addr": "//a:t", "error": "m", "failure": {
+            "diagnostic": {"stage": "run", "message": "m"},
+            "log": {"path": "log.txt", "fill_id": "mine"},
+        },
+    }}))
+    .expect("an event");
+    let mut entries = entries();
+    entries[0].kind = ComponentKind::Hooks;
+    let load = load("by_hand", "first", home.path());
+    let guest = host.guest(&load, &json!(1), &entries, Handle::current());
+    let guest = guest.expect("a guest");
+    assert_eq!((picked(&own), picked(&guest)), (2, 1));
+    let (_, hook) = guest.hooks.first().expect("its hook");
+    hook.on_event(&failed);
+    let drained = tokio::time::timeout(LONG, hook.drain()).await;
+    drained.expect("it is drained");
+    let log = pb::FailureLog {
+        path: Some("log.txt".to_owned()),
+        ..Default::default()
+    };
+    assert_eq!(*TOLD.lock().expect("the logs"), [log]);
 }
 
 /// Nobody could name it.

@@ -137,8 +137,8 @@ fn failure_texts(failure: &mut pb::Failure) -> Vec<&mut String> {
         exit: _,
         exit_text,
         timed_out: _,
-        log_file: _,
         outputs_dir: _,
+        log: _,
     }) = failure;
     let mut texts: Vec<_> = causes.iter_mut().chain(exit_text).collect();
     if let Some(diagnostic) = diagnostic.as_option_mut() {

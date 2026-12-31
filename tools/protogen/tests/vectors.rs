@@ -63,7 +63,9 @@ fn a_converter_without_its_laws_is_refused() {
         wrong
     };
     let says = |law: &str, what: &str| {
-        format!("r0005.rs: number 5's converter has no test `{law}`: {what}")
+        format!(
+            "r0005.rs: number 5's converter has no test `{law}`: {what}; `r0002.rs` has one to copy from"
+        )
     };
     let down_up = says(
         "down_up_is_identity",

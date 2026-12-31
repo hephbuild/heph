@@ -110,6 +110,7 @@ pub(super) fn target_end_from_pb(e: pb::TargetEnd) -> Option<Event> {
         Outcome::Succeeded(_) => end.event(),
         Outcome::Failed(failure) => {
             let failure = failure_from_pb(*failure, &end.addr);
+            let fill_id = failure.log.as_ref().and_then(|log| log.fill_id.clone());
             End {
                 error: Some(failure.diagnostic.message.clone()),
                 path: failure.path.clone(),
@@ -117,7 +118,12 @@ pub(super) fn target_end_from_pb(e: pb::TargetEnd) -> Option<Event> {
                 exit_code: failure.exit.as_ref().and_then(|e| e.code),
                 timed_out: failure.timed_out.clone(),
                 // The end's own names the run too; a record's has it in `log`.
-                left_behind: failure.left_behind.clone().map(Box::new),
+                left_behind: failure.left_behind.clone().map(|left| {
+                    Box::new(LeftBehindData {
+                        log_fill_id: fill_id,
+                        ..left
+                    })
+                }),
                 failure: Some(Box::new(FailureRecord {
                     addr: Some(end.addr.format()),
                     ..failure
@@ -328,8 +334,8 @@ fn failure_to_pb(t: Told<'_>) -> pb::Failure {
             exit: exit.into(),
             exit_text: exit_text.map(str::to_owned),
             timed_out: timed_out.map(timed_out_to_pb).into(),
-            log_file: beside.log,
             outputs_dir: beside.outputs,
+            log: beside.log.into(),
         });
     };
     let FailureRecord {
@@ -382,13 +388,13 @@ fn failure_to_pb(t: Told<'_>) -> pb::Failure {
             .or(timed_out)
             .map(timed_out_to_pb)
             .into(),
-        log_file: own.log.or(beside.log),
         outputs_dir: own.outputs.or(beside.outputs),
+        log: own.log.or(beside.log).into(),
     })
 }
 
 /// `culprit` is the target that failed.
-fn failure_from_pb(f: pb::Failure, culprit: &Addr) -> FailureRecord {
+pub(super) fn failure_from_pb(f: pb::Failure, culprit: &Addr) -> FailureRecord {
     let fields!(pb::Failure {
         diagnostic,
         causes,
@@ -398,9 +404,18 @@ fn failure_from_pb(f: pb::Failure, culprit: &Addr) -> FailureRecord {
         exit,
         exit_text,
         timed_out,
-        log_file,
-        outputs_dir
+        outputs_dir,
+        log
     }) = f;
+    let log = log.into_option().and_then(|log| {
+        let fields!(pb::FailureLog { path, fill_id }) = log;
+        // An id alone names nothing that can be read.
+        path.is_some().then(|| LogRef {
+            path,
+            fill_id,
+            ..LogRef::default()
+        })
+    });
     let mut diagnostic = diagnostic
         .into_option()
         .and_then(diagnostic_from_pb)
@@ -418,8 +433,8 @@ fn failure_from_pb(f: pb::Failure, culprit: &Addr) -> FailureRecord {
         },
         status: exit_text.unwrap_or_default(),
     });
-    let left_behind = (log_file.is_some() || outputs_dir.is_some()).then(|| LeftBehindData {
-        log_path: log_file.clone(),
+    let left_behind = (log.is_some() || outputs_dir.is_some()).then(|| LeftBehindData {
+        log_path: log.as_ref().and_then(|log| log.path.clone()),
         outputs: outputs_dir,
         ..LeftBehindData::default()
     });
@@ -432,25 +447,29 @@ fn failure_from_pb(f: pb::Failure, culprit: &Addr) -> FailureRecord {
         exit,
         timed_out: timed_out.into_option().and_then(timed_out_from_pb),
         left_behind,
-        // Without a `fill_id`: the message has no place for it, so a reader shows
-        // the log that is there, be it a newer run's.
-        log: log_file.map(|path| LogRef {
-            path: Some(path),
-            ..LogRef::default()
-        }),
+        log,
         ..FailureRecord::new(diagnostic)
     }
 }
 
-/// The two paths of a failed run that a hook is told.
+/// The files of a failed run that a hook is told of.
 #[derive(Default)]
 struct Files {
-    log: Option<String>,
+    log: Option<pb::FailureLog>,
     outputs: Option<String>,
 }
 
 impl Files {
     fn of(left_behind: Option<&LeftBehindData>, log: Option<&LogRef>) -> Self {
+        // Only a log that is there has an id.
+        let log_to_pb = |path: &Option<String>, fill_id: &Option<String>| {
+            path.is_some().then(|| {
+                msg!(pb::FailureLog {
+                    path: path.clone(),
+                    fill_id: fill_id.clone(),
+                })
+            })
+        };
         let (kept, outputs) = match left_behind {
             Some(LeftBehindData {
                 log_path,
@@ -461,19 +480,19 @@ impl Files {
                 log_readable: _,
                 kept: _,
                 kept_more: _,
-                log_fill_id: _,
-            }) => (log_path.clone(), outputs.clone()),
+                log_fill_id,
+            }) => (log_to_pb(log_path, log_fill_id), outputs.clone()),
             None => (None, None),
         };
         let log = log.and_then(|log| {
             let LogRef {
                 path,
-                fill_id: _,
+                fill_id,
                 lines: _,
                 // A credential's own text can be in it: it never leaves heph.
                 memory_tail: _,
             } = log;
-            path.clone()
+            log_to_pb(path, fill_id)
         });
         Self {
             log: log.or(kept),

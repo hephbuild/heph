@@ -36,7 +36,7 @@ Each addition goes the same way. Only the first and the last step differ:
 5. `gen`. It refuses a ledger that is not sealed, so it comes after `seal`. In a shell that is older than the checkout it is an old `gen`: use `devenv shell -- gen`.
 6. `cargo check --workspace --all-targets --keep-going` lists what has to know about it. Fix each place.
 7. Run the tests of `protogen`, `plugin-abi`, `plugin-runtime`, `plugin-sdk` and `plugin-test-fixture`. Some fail until they know your addition:
-   - any feature: a row in `REFUSED` or `SAME` of `crates/plugin-runtime/tests/library/features_off.rs`, and the counts there and in `all_off.rs`;
+   - any feature: a row in `REFUSED` or `SAME` of `crates/plugin-runtime/tests/library/features_off.rs`, and the counts there and in `all_off.rs`. Also a test in which heph speaks only the number before, and one in which the plugin does (`older` in `fixture/says.rs` is a plugin of number 1): `a_newer_runs_log_is_known_where_both_have_the_id` in `hooks.rs` has both. Then the feature is in `WITH_AN_OLDER_HEPH`;
    - a feature of heph's: a line in `protocol/heph.txt`, a constant in `plugin_sdk::heph`, and the names in `features.rs`;
    - an op: a scenario in `crates/plugin-test-fixture/tests/conformance` that calls it (`every_op.rs`), and one where its answer comes late (`late.rs`);
    - anything a scenario there says differently now: `HEPH_FIXTURE_UPDATE=1 cargo test -p plugin-test-fixture --test conformance` records it in `recorded/2/`, only the lines that differ from the number before. Read them. The scenarios are played at every number, and the recordings of the older ones never change: if one of those fails, heph does something else for plugins that are built.
@@ -118,13 +118,15 @@ Only for what bytes cannot carry, such as an open file descriptor. Add one line 
 What the converter does is recorded beside it, in `r0004.vectors`: messages, and what each becomes. The number's digest has the hash of that file, so nobody can change by accident how a merged number is converted. After steps 1 to 3 above, in place of 4 and 5:
 
 1. `cargo run -p protogen -- seal`, then `gen`. `seal` says `left:` for the vectors and the tests of the converter, which are not there yet. Now `src/protocol/generated/reshapes.rs` has the trait, with the functions that you have to write.
-2. Write `r0004.rs`, with `use crate::protocol::{reshapes::Reshape0004, wire};`, and add `pub mod r0004;` and `pub use r0004::R0004;` to `revs/mod.rs`. The first converter also adds that file, and declares it in `src/protocol/mod.rs`: `#[path = "../revs/mod.rs"] mod revs;`, on two lines. In `r0004.rs`, write its examples too: `#[cfg(test)] pub fn examples(to: &mut Recording)`. For a changed message, `to.message(older, newer)`; for an op, `to.inbound`, `to.outbound` or `to.removed` (`src/vectors/record.rs`; `crates/plugin-abi/tests/toy/vectors.rs` has one of each). Give each old value, the field left out, and each thing that the converter refuses. What no example shows can still change unnoticed. An example has only features of the numbers before. Its two tests are in the file too: `down_up_is_identity` and `up_down_is_identity`. The examples record what the converter does, and these say that nothing is lost on the way.
+2. Write `r0004.rs`, with `use crate::protocol::{reshapes::Reshape0004, wire};`, and add `pub mod r0004;` and `pub use r0004::R0004;` to `revs/mod.rs`. In the same file, write its examples: `#[cfg(test)] pub fn examples(to: &mut Recording)`. For a changed message, `to.message(older, newer)`; for an op, `to.inbound`, `to.outbound` or `to.removed` (`src/vectors/record.rs`; `crates/plugin-abi/tests/toy/vectors.rs` has one of each). Give each old value, the field left out, and each thing that the converter refuses. What no example shows can still change unnoticed. An example has only features of the numbers before. Its two tests are in the file too: `down_up_is_identity` and `up_down_is_identity`, as in `r0002.rs`. The examples record what the converter does, and these say that nothing is lost on the way.
 3. List it in `CONVERTERS` of `src/protocol/converters_tests.rs`: `(4, revs::r0004::examples)`.
 4. Fix what does not compile any more, as in step 6 above: heph's own code goes over to the new shape.
 5. `HEPH_VECTORS_UPDATE=1 cargo test -p plugin-abi --lib converters` writes `r0004.vectors`. Read it: this is what stays forever.
 6. `cargo run -p protogen -- seal` once more, for the hash, and `gen`. Commit the vectors with the rest, and go on with step 7 above.
 
 If you change the converter or its examples before the merge, repeat 5 and 6.
+
+A new shape may bring one feature of the same number, such as `FailureLog.fill_id` of number 2. Below the number that feature is off, and its fallback takes the field out before `down` runs. So let `down` refuse a message that still has it. No example can show this, so give it a test of its own: `r0002.rs` has one.
 
 ## What is never allowed
 

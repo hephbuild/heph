@@ -30,6 +30,8 @@ impl Switch {
 pub struct Switches {
     max: Option<u32>,
     without: BTreeSet<String>,
+    #[cfg(feature = "test-support")]
+    min: Option<u32>,
 }
 
 /// How much of a value is shown back.
@@ -114,11 +116,27 @@ impl Switches {
         Ok(switches)
     }
 
+    /// For tests: a heph that speaks no number below `min`, as one will once heph's own lowest number
+    /// goes up. No variable asks for it.
+    #[cfg(feature = "test-support")]
+    #[must_use]
+    pub fn needing(self, min: u32) -> Self {
+        let min = Some(min);
+        Self { min, ..self }
+    }
+
     /// What heph says with them: the hello of a build that ends at the lower
     /// number, less the features taken out by name.
     #[must_use]
     pub fn apply(&self, full: &Hello, features: &[&Feature]) -> Hello {
         let mut hello = full.clone();
+        #[cfg(feature = "test-support")]
+        if let Some(min) = self.min {
+            let below = min.saturating_sub(full.min) as usize;
+            let gone = below.saturating_mul(DIGEST_BYTES).min(hello.digests.len());
+            hello.digests.drain(..gone);
+            hello.min = min;
+        }
         if let Some(max) = self.max {
             let there = |side: Side, name: &String| {
                 let mut known = features.iter().filter(|f| f.side == side);

@@ -17,7 +17,7 @@ const ROOT: &str = env!("CARGO_MANIFEST_DIR");
 
 /// What of `plugin-abi` may change without the job: what only describes or
 /// converts messages, which shares no state between threads.
-const NOT_LISTED: [&str; 14] = [
+const NOT_LISTED: [&str; 15] = [
     "protocol/",
     "src/ability",
     "src/chain.rs",
@@ -28,6 +28,7 @@ const NOT_LISTED: [&str; 14] = [
     "src/positions.rs",
     "src/records.rs",
     "src/reshape",
+    "src/revs/",
     "src/secret.rs",
     "src/vectors/",
     "tests/protocol.rs",

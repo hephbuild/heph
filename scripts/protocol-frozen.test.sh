@@ -115,7 +115,7 @@ EOF
 }
 
 mkdir "$tmp/repo" "$tmp/files"
-tar -cf - buf.yaml proto/protocol $abi/include $abi/protocol \
+tar -cf - buf.yaml proto/protocol $abi/include $abi/protocol $abi/src/revs \
   tools/protogen/tests/number-*.lines tools/protogen/tests/toy/toy.lines scripts/protocol-frozen.sh |
   tar -xf - -C "$tmp/files"
 cd "$tmp/repo"
@@ -347,7 +347,7 @@ branch revert
 git revert --no-edit HEAD >/dev/null
 fails "a revert" "$ledger:$next: the line of a merged number" "a merged change is not undone by a revert" "stop using what it added"
 branch late
-mkdir -p $abi/src/revs && echo 'heph-vectors 1' >"$abi/src/revs/$next_vectors" && commit
+echo 'heph-vectors 1' >"$abi/src/revs/$next_vectors" && commit
 fails "a converter for a merged number" "$next_vectors:1: a merged number gets no converter later"
 merge
 branch converter

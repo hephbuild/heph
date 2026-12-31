@@ -18,7 +18,10 @@ use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tokio::sync::watch;
 
-plugin_sdk::export!(PluginDef::new(build));
+// What this plugin says of itself. What a guest says is changed in the guest's library.
+mod says;
+
+plugin_sdk::export!(PluginDef::new(build).says(says::edit));
 
 fn build(_: CreateCx) -> anyhow::Result<Plugin> {
     let relay = |name, carries| {
