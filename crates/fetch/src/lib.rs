@@ -174,7 +174,14 @@ impl Fetcher {
             req = req.basic_auth(&auth.username, Some(&auth.password));
         }
         let resp = req.send().await.map_err(scrub).with_context(get)?;
-        check_status(&resp, ranged).with_context(get)?;
+        if let Err(mut err) = check_status(&resp, ranged) {
+            // With basic auth, the server may repeat the password in the body.
+            if opts.refusal_code && basic.is_none() && matches!(err.status(), 401 | 403) {
+                let mut got = per_url::Followed { resp, sent: None };
+                err.code = per_url::error_code(&mut got, per_url::CODE_TIMEOUT).await;
+            }
+            return Err(err).with_context(get);
+        }
         Ok(Body { url, resp })
     }
 
@@ -210,6 +217,10 @@ pub struct RequestOptions<'a> {
     /// Extra request headers, each already accepted by [`check_header`]. One
     /// named `User-Agent` replaces [`user_agent`].
     pub headers: &'a [(String, String)],
+    /// Whether to read [`StatusError::code`] from the body of a 401 or 403, when
+    /// the request has no `auth`. It is off by default, because the caller then
+    /// waits for that body.
+    pub refusal_code: bool,
 }
 
 /// How a request authenticates. See [`RequestOptions::auth`].
@@ -329,8 +340,9 @@ impl StatusError {
         self.reason
     }
 
-    /// The error code from the server's answer, if it is a plain word. Only a
-    /// request with [`Auth::PerUrl`] has one.
+    /// The error code from the server's answer, if it is a plain word. A request
+    /// with [`Auth::PerUrl`] reads it from any answer. For a request with no
+    /// auth, [`RequestOptions::refusal_code`] reads it from a 401 or 403.
     pub fn code(&self) -> Option<&str> {
         self.code.as_deref()
     }

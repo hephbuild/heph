@@ -463,7 +463,7 @@ pub fn id_token_url(audience: Option<&str>) -> String {
         None => format!("${ID_TOKEN_URL_ENV}"),
         Some(a) => format!(
             "${ID_TOKEN_URL_ENV}&audience={}",
-            utf8_percent_encode(a, crate::release::SEGMENT)
+            utf8_percent_encode(a, fetch_declare::SEGMENT)
         ),
     }
 }

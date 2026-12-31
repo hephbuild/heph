@@ -378,7 +378,8 @@ with a unit test, not a nicety.
 `heph.gh.release_asset(...)` (`crates/plugin-gh/src/release.rs`) declares an
 `http_fetch` of a release asset's download URL and, with `extract = True`, an
 `archive.extract` that unpacks it (the builtin, named rather than linked into
-the gh cdylib; see "Archives").
+the gh cdylib; see "Archives"). `crates/fetch-declare` declares both targets.
+`heph.aws.s3_object` uses that crate too, so it must name no vendor.
 With `credentials` (a private repository) it goes through the API instead: an
 uncached `http_fetch` of the release JSON, a `gh.asset_url` picking the asset's
 API URL out of it, and an `http_fetch` whose `url` reads it (`${read://…}`).

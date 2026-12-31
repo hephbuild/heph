@@ -8,9 +8,9 @@ workspace = true
 
 [features]
 default = ["codec"]
-# `unpack`, `write` and `decode`, and the codecs they need. With it off, the crate
-# is only `Format` and `Limits`, for a crate that only names a format (the `gh`
-# plugin).
+# `unpack` and `write`, and the codecs they need. Without this feature the crate
+# has only `Format` and `Limits`. A crate that only names a format
+# (`fetch-declare`) needs no more.
 codec = ["dep:hcore", "dep:tar", "dep:flate2", "dep:zstd", "dep:zip", "dep:lzma-rust2", "dep:wax", "dep:sha2"]
 
 [dependencies]

@@ -1,35 +1,41 @@
-//! GKE and EKS through their vendors' exec plugins, as processes.
+//! The shipped `gcp` and `aws` cdylibs, loaded by the shipped binary: GKE and
+//! EKS through their vendors' exec plugins, and a signed S3 download.
 //!
-//! No heph function makes the cluster's token here. The vendor's kubeconfig
-//! names an exec plugin (`gke-gcloud-auth-plugin`, `aws eks get-token`), and the
-//! consumer has it as a tool. The plugin reads the gcp or aws credential that
-//! heph presents.
+//! GKE and EKS need no heph function. The vendor's kubeconfig names an exec
+//! plugin (`gke-gcloud-auth-plugin`, `aws eks get-token`), and the consumer
+//! carries it as a tool. The plugin reads the gcp or aws credential that heph
+//! presents.
 //!
-//! In the first two tests the presentation is a helper: the plugin gets the
-//! material through `heph __auth-helper` and the run's socket. A target that
-//! outlives its material gets new material there, because heph runs the CLI again
-//! in the credential's kept sandbox. So each of these tests makes two calls, the
-//! second after the first material has expired.
+//! Both presentations are helpers, so the plugin gets the material through
+//! `heph __auth-helper` and the run's socket. A target that outlives its
+//! material gets fresh material there: heph runs the CLI again in the
+//! credential's kept sandbox. So a test of a helper makes two calls, the second
+//! after the first material has expired.
 //!
-//! The last test is GKE on a laptop through `heph.gcp.token_env(adc = False)`,
-//! which never calls heph back. It makes one call, before the token expires.
-//! `crates/e2e/tests/e2e/credential_refresh_ahead.rs` tests how heph refreshes
-//! that token file ahead of its expiry.
+//! The test of `heph.gcp.token_env(adc = False)` makes one call, because that
+//! presentation calls nothing back. `credential_refresh_ahead.rs` in
+//! `crates/e2e` covers how heph refreshes its token file ahead of time.
+//!
+//! In `s3_object_through_the_plugin`, heph's own `http_fetch` asks the `aws`
+//! cdylib to sign its request.
 //!
 //! These tests are not in `crates/e2e` because the helper is a process. The
-//! presentation names `std::env::current_exe()`, which in-process is the test
-//! harness and not `heph` (see `auth_helper.rs`). The vendor functions and
-//! presenters come from the shipped `gcp` and `aws` cdylibs, by manifest.
+//! presentation names `std::env::current_exe()`, which in process is the test
+//! harness and not `heph`.
 //!
-//! Every CLI is a fake tool target, so there is no network and no vendor binary.
-//! A fake CLI writes one file per run, with the `HOME` it saw and the path it ran
-//! from. The first run's material expires a few seconds after it is minted. That
-//! run writes the expiry, in Unix seconds, to a file that the consumer reads.
+//! Every CLI is a fake tool target, so the tests need no network and no vendor
+//! binary. Each run of a fake CLI appends a file that names the `HOME` it saw
+//! and where it ran from. The material of the first run expires after a few
+//! seconds. The CLI writes that expiry, in Unix seconds, where the consumer
+//! waits for it.
 
 mod common;
+#[path = "../../plugin-aws/src/s3_verifier.rs"]
+mod s3_verifier;
 
 use common::{BASE_CONFIG, Dist, Workspace, describe, sha256_file, write_manifest};
 use std::fmt::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 /// The lifetime of the first run's material. The skew margin is
@@ -328,6 +334,59 @@ esac
 
     let calls = f.deploy(&dist);
     f.assert_refreshed_in_the_kept_sandbox(&calls, |n| format!("k8s-aws-v1.AKIA{n}\""));
+}
+
+/// The shipped `aws` cdylib declares the fetch, and its presenter gives heph's
+/// `http_fetch` a signature that the store accepts.
+#[test]
+fn s3_object_through_the_plugin() {
+    // The example keys of AWS's documentation.
+    const KEY_ID: &str = "AKIAIOSFODNN7EXAMPLE";
+    const SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let host = listener.local_addr().expect("addr");
+    let (tx, seen) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        while let Ok((mut sock, _)) = listener.accept() {
+            let mut head = Vec::new();
+            let mut byte = [0u8; 1];
+            while !head.ends_with(b"\r\n\r\n") && matches!(sock.read(&mut byte), Ok(1)) {
+                head.extend(byte);
+            }
+            let head = String::from_utf8_lossy(&head);
+            let checked = s3_verifier::verify(&head, KEY_ID, SECRET, "us-east-1");
+            let status = if checked.is_ok() {
+                "200 OK"
+            } else {
+                "403 Forbidden"
+            };
+            drop(tx.send(checked));
+            let resp =
+                format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            drop(sock.write_all(resp.as_bytes()));
+        }
+    });
+
+    let dist = Dist::locate();
+    let f = Fixture::new();
+    f.configure(&dist, &["aws"]);
+    f.ws.write(
+        "dl/BUILD",
+        &format!(
+            r#"target(name = "s3", driver = "auth.credential",
+       sources = [heph.auth.exec(
+           ["sh", "-c", "printf '{{\"id\":\"{KEY_ID}\",\"secret\":\"{SECRET}\"}}'"],
+           fields = {{"access_key_id": "id", "secret_access_key": "secret"}})],
+       present = heph.aws.s3_auth(endpoint = "http://{host}"))
+heph.aws.s3_object(name = "f", uri = "s3://assets/tool", endpoint = "http://{host}",
+       credentials = [":s3"], cache = False)
+"#
+        ),
+    )
+    .expect("write dl BUILD");
+    let run = f.ws.run(&dist, &["run", "//dl:f"]).expect("run");
+    assert!(run.status.success(), "{}", describe(&run));
+    assert_eq!(seen.try_iter().collect::<Vec<_>>(), [Ok(())]);
 }
 
 /// GKE's exec plugin on a laptop: `heph.gcp.access_token` over a fake gcloud

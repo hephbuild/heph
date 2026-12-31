@@ -148,6 +148,7 @@ mod run_json;
 mod run_log;
 mod run_timeout;
 mod runtime_read;
+mod s3_object;
 mod sandbox_pool;
 mod scratch;
 mod source_location;

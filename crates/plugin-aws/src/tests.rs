@@ -215,15 +215,24 @@ fn an_aws_config_value_cannot_end_its_line() {
 /// checks the declaration itself, and what a render writes.
 #[test]
 fn the_declaration_and_a_render_pass_the_host_check() {
-    let cfg = serde_json::json!({"profile": "ecr", "default": true});
     let m = material(&[("token", "t")], None);
-    for p in presenters() {
-        assert_eq!(p.name(), PLUGIN, "the plugin's unnamed component");
+    // The presenter `aws` has the plugin's own name, and `aws.s3` has a local
+    // name.
+    let configs = [
+        (
+            PLUGIN,
+            serde_json::json!({"profile": "ecr", "default": true}),
+        ),
+        ("s3", serde_json::json!({"region": "eu-west-1"})),
+    ];
+    assert_eq!(presenters().len(), configs.len());
+    for (p, (name, cfg)) in presenters().into_iter().zip(configs) {
+        assert_eq!(p.name(), name);
         let decl = p.declaration();
         let res = Reservations::of([(PLUGIN, &decl)]).expect("reservations");
         hplugin::credential::check_declaration(PLUGIN, &decl, &res).expect("declaration");
         assert!(decl.responds);
-        let req = present_req("//auth:c", cfg.clone(), &m);
+        let req = present_req("//auth:c", cfg, &m);
         let rendered = hcore::blocking::block_on(p.present(&req)).expect("present");
         hplugin::credential::check_rendered(PLUGIN, &decl, &res, &rendered).expect("in bounds");
     }

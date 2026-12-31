@@ -2,17 +2,19 @@
 
 The `aws` plugin holds everything heph knows about AWS credentials:
 
-- The `aws` presenter. It presents an AWS credential process or a web identity,
-  and merges all of them into one generated config per target.
-- The `aws` material kind: `access_key_id`, `secret_access_key` and an optional
-  `session_token`.
-- The `aws.sso_account` source: an IAM Identity Center account that heph signs
-  in to itself.
-- The BUILD functions `heph.aws.sso_account`, `heph.aws.sso_profile`,
-  `heph.aws.ecr_login`, `heph.aws.process` and `heph.aws.web_identity`.
+- The `aws` presenter presents an AWS credential process or a web identity. It
+  writes one generated config per target.
+- The `aws.s3` presenter signs S3 downloads.
+- The `aws` material kind has the fields `access_key_id`, `secret_access_key`
+  and, optionally, `session_token`.
+- The `aws.sso_account` source is an IAM Identity Center account. heph signs in
+  to it itself.
+- The BUILD functions are `heph.aws.sso_account`, `heph.aws.sso_profile`,
+  `heph.aws.ecr_login`, `heph.aws.process`, `heph.aws.web_identity`,
+  `heph.aws.s3_auth` and [`heph.aws.s3_object`](#downloading-s3-objects).
 
-[docs/CREDENTIALS.md](../CREDENTIALS.md) describes the credential model under
-them: the chain, the generic sources and the shapes of a presentation.
+[docs/CREDENTIALS.md](../CREDENTIALS.md) describes the credential model: the
+chain, the generic sources and the presentation shapes.
 
 ## Setup
 
@@ -81,15 +83,16 @@ Other ways:
 
 When a target has one AWS credential, that credential is also `[default]`,
 whatever its `profile`, and `AWS_PROFILE` is `default`. So a tool that names no
-profile reaches it: `aws ecr get-login-password`, a kubeconfig's
-`aws eks get-token`, or an SDK with no `profile` setting.
+profile reaches it: `aws ecr get-login-password`, a kubeconfig's `aws eks
+get-token`, or an SDK with no `profile` setting.
 
 With several AWS credentials, `AWS_PROFILE` is `default` only when one of them
 is `[default]` (`default = True` beside `profile`). Otherwise it is
 `heph:no-default`.
 
 The region is not a credential. Set `AWS_REGION` in the consumer's `env`, where
-it is hashed.
+it is hashed. The `region` of [`s3_auth`](#hephawss3_auth) is different: it only
+scopes a signature.
 
 ## Credentials
 
@@ -743,6 +746,211 @@ AWS credential, that credential is `[default]`. With several, make this one
 Through `heph.aws.process`, `get-token` makes a new token when the old one
 expires, so a long rollout continues to work. [The `k8s` page](k8s.md) says more
 about kubeconfigs.
+
+## Downloading S3 objects
+
+`heph.aws.s3_object(...)` declares the download of one object. For a private
+object, `heph.aws.s3_auth(...)` presents the credential that signs the request.
+
+Private downloads need a heph release that has
+[`heph.http_fetch.bearer`](../CREDENTIALS.md#hephhttp_fetchbearer). An older
+heph loads the plugin, but its `http_fetch` cannot ask for a signature. Its
+error suggests a netrc credential, which cannot sign either. Upgrade heph.
+
+<!-- tested: which url and targets it declares, crates/plugin-aws/src/s3_object_tests.rs; which hosts are signed for, crates/plugin-aws/src/s3_tests.rs -->
+```python
+# //auth/BUILD
+AWS_SOURCES = [
+    # CI: the keys that aws-actions/configure-aws-credentials exports.
+    heph.auth.env(
+        fields = {
+            "access_key_id": "AWS_ACCESS_KEY_ID",
+            "secret_access_key": "AWS_SECRET_ACCESS_KEY",
+            "session_token": "AWS_SESSION_TOKEN",
+        },
+    ),
+    # Laptop: the SSO login.
+    heph.aws.sso_account(
+        account_id = "111111111111",
+        start_url = "https://acme.awsapps.com/start",
+        sso_region = "eu-west-1",
+        tools = "//tools:aws",
+    ),
+]
+
+# For targets that run the aws CLI.
+target(
+    name = "aws",
+    driver = "auth.credential",
+    sources = AWS_SOURCES,
+    present = heph.aws.process(),
+)
+
+# For downloads.
+target(
+    name = "s3",
+    driver = "auth.credential",
+    sources = AWS_SOURCES,
+    present = heph.aws.s3_auth(),
+)
+
+# //third_party/BUILD
+heph.aws.s3_object(
+    name = "model",
+    uri = "s3://acme-artifacts/models/v7/model.bin",
+    region = "eu-west-1",
+    sha256 = "<sha256>",
+    credentials = ["//auth:s3"],
+)
+```
+
+Downloads need a credential target of their own, because a credential has one
+presentation. `heph.aws.process` writes a config for the aws CLI, and heph's own
+download does not read that config. The two targets share the source list, so
+you sign in once. [The `aws` tool target](#the-aws-tool-target) declares
+`//tools:aws`.
+
+The identity needs `s3:GetObject` on the object. With `version_id` it needs
+`s3:GetObjectVersion`. For an object encrypted with a KMS key it also needs
+`kms:Decrypt` on that key.
+
+### `heph.aws.s3_object`
+
+It declares an `http_fetch` and, with `extract = True`, an `archive.extract`. It
+returns the main target's address. These arguments are its own:
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `uri` | required | `s3://bucket/key`. Write the key as S3 lists it, not percent-encoded. A `%` is a `%`. |
+| `region` | none | The bucket's AWS region. Required without `endpoint`, refused with it. |
+| `endpoint` | none | The address of an [S3-compatible store](#an-s3-compatible-store). |
+| `addressing` | `"path"` | With `endpoint` only. `"path"` puts the bucket in the path. `"virtual"` makes it the first label of the host. |
+| `version_id` | none | One version of the object. `"null"` is refused, because S3 can replace that version. |
+| `unpinned` | `False` | Says that the content cannot be pinned. This silences the warning about a missing `sha256` ([what that asserts](../CREDENTIALS.md#every-fetch)). |
+
+It also takes these arguments of `heph.gh.release_asset`: `name`, `sha256`,
+`extract`, `format`, `strip_components`, `include`, `support_files`,
+`executable`, `max_bytes`, `max_entries`, `out`, `credentials` and `cache`.
+[GH_RELEASES.md](../GH_RELEASES.md) and `heph inspect functions` describe them.
+
+The file's own name is the last segment of the key. `credentials` takes one
+credential. Without it the request is anonymous, and heph uses no identity of
+the machine.
+
+**Pin a private object with `sha256`.** `version_id` alone does not pin. It says
+which bytes to ask for, and only `sha256` checks them. Without `sha256`, heph
+caches what one identity received and gives it to all the others. If you do not
+know the hash, leave `sha256` out on the first run. The warning prints it.
+
+**A pinned private object goes to the remote cache.** Everyone who can read that
+cache can read the object. `cache = {"remote": False}` keeps it on the machine.
+
+### `heph.aws.s3_auth`
+
+`heph.aws.s3_auth(endpoint = None, region = None)` is a presentation: put it in
+`present`. Each request gets a signature of its own. heph never sends the secret
+key and never writes it to a file. `s3_auth` also works for a plain `http_fetch`
+of an S3 URL. It gives a target no variable and no file, so an `exec` or `bash`
+target cannot use it.
+
+- **Without `endpoint`** it signs for AWS's own S3 hosts, over `https`:
+  `<bucket>.s3.<region>.amazonaws.com`, `s3.<region>.amazonaws.com/<bucket>`,
+  and their `dualstack` and `s3-fips` forms. The host names the region. Only
+  `s3.amazonaws.com` names none. For that host, set `region` when it is not
+  `us-east-1`, the default.
+- **With `endpoint`** it signs for that scheme, host and port. It also signs for
+  that host with one more label before it, the bucket's name. `region` is the one
+  the store signs for (default `us-east-1`).
+  - Give the store a host of its own. An endpoint on an apex domain
+    (`https://acme.dev`) also signs for each direct subdomain
+    (`https://www.acme.dev`).
+  - Only a loopback host may use `http`, and only with the bucket in the path.
+
+A URL on any other host fails. heph never fetches it without the credential.
+
+`region` and `endpoint` are in no cache key here, because they only scope the
+signature ([the rule and this exception](../CREDENTIALS.md#the-rule-that-is-easiest-to-get-wrong)).
+The object's URL is in the key.
+
+### An S3-compatible store
+
+On `s3_object`, `endpoint` says where the object is. On `s3_auth`, it says which
+server the credential may sign for. When the store signs for a named region,
+pass that region as `s3_auth(region = "...")`.
+
+<!-- tested: crates/e2e/tests/e2e/s3_object.rs::s3_object_from_a_compatible_store -->
+```python
+# //auth/BUILD
+target(
+    name = "store",
+    driver = "auth.credential",
+    sources = [
+        heph.auth.env(
+            fields = {
+                "access_key_id": "STORE_ACCESS_KEY_ID",
+                "secret_access_key": "STORE_SECRET_ACCESS_KEY",
+            },
+        ),
+    ],
+    present = heph.aws.s3_auth(endpoint = "https://objects.acme.dev"),
+)
+
+# //third_party/BUILD
+heph.aws.s3_object(
+    name = "tool",
+    uri = "s3://releases/tool.tar.gz",
+    endpoint = "https://objects.acme.dev",
+    sha256 = "<sha256>",
+    credentials = ["//auth:store"],
+    extract = True,
+)
+```
+
+Export `STORE_ACCESS_KEY_ID` and `STORE_SECRET_ACCESS_KEY` in your shell on a
+laptop. In CI, set them from the CI system's secrets.
+
+**Pin with `sha256` here too.** On some stores the key pair or the signing
+region selects the tenant, so one URL can name two objects. Neither is in the
+cache key. With `sha256`, the wrong object fails.
+
+| How stores differ | What to use |
+|---|---|
+| The bucket is in the path or in the host. | `addressing = "path"` (default with `endpoint`) or `"virtual"`. |
+| The API is under a path (`https://host/storage/s3`). | `endpoint` may hold a path. The credential covers its origin. |
+| The signing region is a fixed word or a real region, or the store ignores it. | `s3_auth(region = ...)`. With `endpoint` the default is `us-east-1`. |
+| The store has a port, or uses plain http on loopback in development. | `endpoint` may hold a port. `http://` works on loopback only. |
+| The store has no session token. | Leave `session_token` out: it is optional. |
+
+### Limits
+
+- **`cn-*`, `eusc-*` and the `iso` regions (`us-iso-*`, `us-isob-*`, …) need
+  `endpoint`.** They are on other domains. Give both functions S3's address in
+  that region, and give `s3_auth` the region. For `cn-north-1` the address is
+  `https://s3.cn-north-1.amazonaws.com.cn`. For the others, take it from AWS's
+  documentation.
+- **Transfer Acceleration, VPC endpoint and access point hosts** are not
+  supported, with or without `endpoint`.
+- **An OIDC token cannot be the source.** Signing needs a key pair, and heph does
+  not exchange the token for one. In CI, use the login step
+  `aws-actions/configure-aws-credentials`, as above.
+- **Do not set `x-amz-*` headers by hand** in the `headers` of an `http_fetch`
+  that has an `s3_auth` credential. The signature does not cover them, so S3
+  refuses the request.
+
+### Troubleshooting S3 downloads
+
+| What you see | What to do |
+|---|---|
+| `HTTP 403 AccessDenied`, and ``the target names no `credentials` `` | The object is private: add `credentials`. Check `uri` too: S3 also answers 403 for a missing key when the caller may not list the bucket. |
+| `HTTP 403 AccessDenied` with a credential | The identity [may not read the object](#downloading-s3-objects), or the object does not exist. `heph auth explain //auth:s3` shows which source won. |
+| `HTTP 403 InvalidAccessKeyId` | The server does not know the access key. The key was deleted, or it belongs to another store. `heph auth explain //auth:s3` shows which source won. |
+| `HTTP 403 SignatureDoesNotMatch` | The secret key is wrong. With `endpoint`, the store may also sign for another region: set `s3_auth(region = ...)`. |
+| `HTTP 403 RequestTimeTooSkewed` | The machine's clock is wrong. Correct it. |
+| `HTTP 400 ExpiredToken` | The session expired. Sign in again with `heph auth login //auth:s3`. In CI, rerun the login step. |
+| `HTTP 301 PermanentRedirect` or another 3xx | The bucket is in another region. Correct `region` on `s3_object`. |
+| ``the credential's `region` is …, but the url's host … is in …`` | Remove `region` from `s3_auth`. The host names the region. |
+| `the credential signs for …, not for …` | The credential does not cover the URL. Correct the URL, or the `endpoint` of `s3_auth`. |
+| ``the credential did not answer with HTTP headers. A credential made for another tool cannot authenticate a fetch …`` | The credential is presented for the aws CLI. Declare a second one with the same `sources` and `present = heph.aws.s3_auth()`. |
 
 ## Remote cache
 

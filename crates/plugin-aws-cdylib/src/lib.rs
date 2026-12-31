@@ -1,18 +1,22 @@
 //! The aws plugin as a loadable library.
 //!
-//! It has a credential presenter (`aws`, the AWS credential-process contract
-//! and web identity), an `s3://`/`s3a://` cache backend (`aws.s3`), a
-//! credential source (`aws.sso_account`) and BUILD functions
-//! (`heph.aws.sso_profile`, `heph.aws.sso_account`, `heph.aws.ecr_login`,
-//! `heph.aws.process`, `heph.aws.web_identity`). No provider, no driver, no
-//! hook. The host registers them exactly as a builtin's, under the same
-//! declaration and render checks.
+//! It has:
 //!
-//! At create, none of them spawns anything, reads the environment, or reads
-//! anything of the configuration but the plugin's name. So this create cannot
-//! fail on the host. The functions are pure. The backend builds a cache's
-//! client only when the host opens the cache, from the environment that the
-//! host hands it. Its requests run on this library's own runtime.
+//! - two credential presenters: `aws` (the AWS credential-process contract and
+//!   web identity) and `aws.s3`, which signs S3 downloads
+//! - a cache backend for `s3://` and `s3a://`: `aws.s3`
+//! - a credential source: `aws.sso_account`
+//! - the BUILD functions `heph.aws.*`. Only `heph.aws.s3_object` declares
+//!   targets.
+//!
+//! The host registers them as it does a builtin's, with the same checks of what
+//! they declare and render.
+//!
+//! Creating the plugin cannot fail on the host. It reads only the plugin's name
+//! from the configuration, spawns nothing and does not read the environment.
+//! The backend builds the client of a cache only when the host opens that
+//! cache, from the environment that the host gives it. The requests run on this
+//! library's own runtime.
 
 use plugin_sdk::{CreateCx, Plugin, PluginDef};
 
@@ -49,7 +53,10 @@ mod tests {
                 "function ecr_login",
                 "function process",
                 "function web_identity",
+                "function s3_auth",
+                "function s3_object",
                 "presenter aws",
+                "presenter s3",
                 "source sso_account",
                 "backend s3",
             ]

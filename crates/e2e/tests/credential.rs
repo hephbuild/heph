@@ -7899,6 +7899,50 @@ async fn gh_app_token_is_in_no_build_event() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `heph.aws.s3_object` without `credentials` is anonymous, even when the machine
+/// has an identity. Otherwise the content cached under one key would depend on
+/// who fetched it.
+#[tokio::test]
+async fn no_credentials_reads_no_ambient_identity() -> anyhow::Result<()> {
+    use std::io::{Read as _, Write as _};
+    // The example keys of AWS's documentation.
+    let _id = EnvVar::set("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE");
+    let _secret = EnvVar::set(
+        "AWS_SECRET_ACCESS_KEY",
+        "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY",
+    );
+    let _token = EnvVar::set("AWS_SESSION_TOKEN", "ambient-session-token");
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").context("bind the store")?;
+    let host = listener.local_addr().context("the store's address")?;
+    let store = std::thread::spawn(move || -> std::io::Result<String> {
+        let (mut sock, _) = listener.accept()?;
+        let mut head = Vec::new();
+        let mut byte = [0u8; 1];
+        while !head.ends_with(b"\r\n\r\n") && sock.read(&mut byte)? == 1 {
+            head.extend(byte);
+        }
+        sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\npublic")?;
+        Ok(String::from_utf8_lossy(&head).to_lowercase())
+    });
+    let ws = Workspace::new();
+    ws.write_build_file(
+        "dl",
+        &format!(
+            r#"heph.aws.s3_object(name = "f", uri = "s3://assets/tool",
+       endpoint = "http://{host}", cache = False)"#
+        ),
+    );
+    let result = ws.run("//dl:f").await?;
+    assert_eq!(common::artifact_string(&result), "public");
+    let head = store.join().expect("the store's thread")?;
+    assert!(head.starts_with("get /assets/tool http/1.1"), "{head}");
+    assert!(
+        !head.contains("authorization") && !head.contains("x-amz-"),
+        "{head}"
+    );
+    Ok(())
+}
+
 /// When the app cannot be used, the error that the consumer's author reads holds the
 /// source's own message, which crosses the plugin interface, and never a secret.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

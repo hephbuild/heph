@@ -41,8 +41,8 @@ const NETRC_ENV: &str = "NETRC";
 
 /// What to do about a credential that another tool can use and a fetch cannot.
 pub(crate) const OTHER_TOOL: &str = "A credential made for another tool cannot authenticate a \
-    fetch: declare a second one with the same `sources`, presented for HTTP requests, such as \
-    `present = heph.http_fetch.bearer([\"<host>\"])`";
+    fetch: declare a second one with the same `sources`, presented for downloads by its plugin \
+    (`heph inspect functions` lists them) or with `heph.http_fetch.bearer([\"<host>\"])`";
 
 /// The netrc file with the entries of the credential `m`.
 ///
@@ -192,6 +192,14 @@ fn select(mounts: &[CredentialMount], host: &str) -> anyhow::Result<Selected> {
     if let Some(selected) = found.pop() {
         return Ok(selected);
     }
+    if covers.is_empty() && !without_netrc.is_empty() {
+        anyhow::bail!(
+            "no credential in `credentials` can authenticate GET to {host:?}. Presented for \
+             another tool, so not consulted: {}. {OTHER_TOOL}. heph never falls back to an \
+             anonymous request or to `~/.netrc`",
+            without_netrc.join(", ")
+        );
+    }
     let mut msg = format!(
         "no credential in `credentials` can authenticate GET to {host:?}. Add the host to one \
          presented with `heph.http_fetch.bearer([...])` (bearer token) or `heph.auth.netrc([...])` \
@@ -211,9 +219,6 @@ fn select(mounts: &[CredentialMount], host: &str) -> anyhow::Result<Selected> {
             ". Not a netrc presentation (no `{NETRC_ENV}`), so not consulted: {}",
             without_netrc.join(", ")
         ));
-        if covers.is_empty() {
-            msg.push_str(&format!(". {OTHER_TOOL}"));
-        }
     }
     anyhow::bail!(msg)
 }

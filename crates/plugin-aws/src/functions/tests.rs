@@ -533,6 +533,15 @@ fn convenience_functions_are_pure() {
                 ),
                 ("process", vec![("profile", s("ecr"))]),
                 ("sso_account", sso_account_args(&[])),
+                ("s3_auth", vec![]),
+                (
+                    "s3_object",
+                    vec![
+                        ("name", s("m")),
+                        ("uri", s("s3://b-1/m")),
+                        ("region", s("eu-west-1")),
+                    ],
+                ),
                 (
                     "web_identity",
                     vec![("role", s("arn:aws:iam::123:role/deployer"))],
@@ -812,4 +821,37 @@ fn json_value(v: &serde_json::Value) -> Value {
         }
         other => panic!("not needed here: {other}"),
     }
+}
+
+/// `heph.aws.s3_auth` returns the helper dict. It refuses a setting that its
+/// presenter refuses, so the error comes at the declaration.
+#[test]
+fn s3_auth_expands_to_the_signing_helper() -> anyhow::Result<()> {
+    let endpoint = "https://objects.acme.dev:8443/storage/s3";
+    let cases: Vec<Expansion<'_>> = vec![
+        (
+            "s3_auth",
+            vec![],
+            json!({"helper": {"presenter": "aws.s3"}}),
+        ),
+        (
+            "s3_auth",
+            vec![("endpoint", s(endpoint)), ("region", s("auto"))],
+            json!({
+                "helper": {"presenter": "aws.s3", "endpoint": endpoint, "region": "auto"},
+            }),
+        ),
+    ];
+    for (name, args, want) in cases {
+        assert_eq!(expand(name, &args)?, want, "{args:?}");
+    }
+    // One case is enough: `s3_tests.rs` covers the settings that the presenter
+    // refuses.
+    let e = expand("s3_auth", &[("region", s("a b"))]).expect_err("not a region");
+    let e = format!("{e:#}");
+    assert!(
+        e.contains("heph.aws.s3_auth") && e.contains("`region` is not a region name"),
+        "{e}"
+    );
+    Ok(())
 }

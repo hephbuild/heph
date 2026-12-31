@@ -29,18 +29,13 @@
 
 use anyhow::{Context as _, bail};
 use async_trait::async_trait;
-use harchive::Format;
+use fetch_declare::{Fetch, FetchArgs, HTTP_FETCH, NonEmpty, SEGMENT, cache_value, headers};
 use hcore::htvalue::Value;
-use hcore::htvalue::signature::{FnSignature, ParamType};
+use hcore::htvalue::signature::ParamType;
 use hplugin::driver::targetdef::DependentsKey;
-use hplugin::function::{
-    DeclaredTarget, FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef, spec_params,
-    spec_params_doc,
-};
-use hplugin::htspec::{FromSpecValue, KEY_ON_INPUTS, Spec, TargetSpecCache};
-use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
-use std::collections::HashMap;
-use std::num::NonZeroU64;
+use hplugin::function::{DeclaredTarget, FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
+use hplugin::htspec::{Spec, TargetSpecCache};
+use percent_encoding::utf8_percent_encode;
 use std::sync::Arc;
 
 /// Where releases are downloaded from when `server_url` is not passed.
@@ -83,19 +78,6 @@ pub const URL_SUFFIX: &str = "_url";
 
 /// The API version the release lookup asks for.
 const GITHUB_API_VERSION: &str = "2022-11-28";
-
-/// The builtin driver the asset is fetched with. Named, not imported: the gh
-/// plugin is a cdylib and `http_fetch` lives in the host.
-const HTTP_FETCH: &str = "http_fetch";
-
-/// The builtin driver an archive is unpacked with (the `archive` plugin's, see
-/// `docs/ARCHIVE.md`). Named, not imported, for the same reason: linking it
-/// would put the unpacker and its codecs into the gh cdylib.
-const ARCHIVE_EXTRACT: &str = "archive.extract";
-
-/// Suffix of the fetch target's name when the asset is extracted: the
-/// extracted tree takes `name`, the archive `<name>_archive`.
-pub const ARCHIVE_SUFFIX: &str = "_archive";
 
 /// The server one `release_asset` call downloads from, and its API, from the
 /// call's `server_url` and `api_url` arguments.
@@ -190,15 +172,6 @@ pub(crate) fn base_url(arg: &str, url: &str) -> anyhow::Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// Every character but RFC 3986's unreserved set is percent-encoded in a path
-/// segment, so a tag or asset name reaches the server as written whatever it
-/// contains.
-pub(crate) const SEGMENT: &AsciiSet = &NON_ALPHANUMERIC
-    .remove(b'-')
-    .remove(b'.')
-    .remove(b'_')
-    .remove(b'~');
-
 /// `owner/name`: exactly one `/`, each side GitHub's own charset.
 fn check_repo(repo: &str) -> anyhow::Result<()> {
     let valid_side = |s: &str| {
@@ -290,21 +263,16 @@ pub fn release_json_url(
 /// The BUILD-file functions of the release half, for `plugin`'s name. They
 /// read no plugin option: everything a call depends on is its arguments.
 pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
-    let mut named = spec_params::<ReleaseAssetArgs>();
-    named.sort_by(|a, b| a.name.cmp(&b.name));
     vec![PluginFnDef {
         name: "release_asset".to_string(),
-        signature: FnSignature {
-            positional: vec![],
-            named,
-            variadic: None,
-            returns: ParamType::String,
-        },
+        signature: fetch_declare::signature::<ReleaseAssetArgs>(),
         doc: format!(
             "Declare a target fetching a GitHub release asset (`http_fetch`), and with \
              `extract = True` one unpacking it; returns the main target's address. With \
-             `credentials` (a private repository) the asset is fetched through the API.\n\n{}",
-            spec_params_doc(&ReleaseAssetArgs::schema())
+             `credentials` (a private repository) the asset is fetched through the API, by way \
+             of the release's JSON: that takes `enabled` and `history` from `cache`, but is \
+             local-only unless `cache` is a dict saying `\"remote\": True`.\n\n{}",
+            fetch_declare::args_doc::<ReleaseAssetArgs>()
         ),
         func: Arc::new(ReleaseAsset {
             plugin: plugin.to_string(),
@@ -324,19 +292,11 @@ impl PluginFn for ReleaseAsset {
     }
 }
 
-/// The arguments of `release_asset`. The function's signature is derived from
-/// this struct's schema ([`spec_params`]) and its hover doc lists the field
-/// docs below, so a name, type or doc is written once. An omitted optional
-/// argument arrives as `None`, which every optional field decodes as its
-/// default.
-///
-/// The per-argument rules are the field types'; the rules between arguments
-/// (what applies only with or without `extract`) are [`release_asset`]'s.
+/// The arguments of `release_asset` that name the asset. The others are
+/// [`FetchArgs`]. The function's signature and the documentation that users read
+/// come from the fields of both.
 #[derive(Spec)]
 struct ReleaseAssetArgs {
-    /// The target name; the function returns `//<pkg>:<name>`.
-    #[spec(required)]
-    name: NonEmpty,
     /// The repository, `owner/name`.
     #[spec(required)]
     repo: NonEmpty,
@@ -346,51 +306,6 @@ struct ReleaseAssetArgs {
     /// The asset's file name.
     #[spec(required)]
     asset: NonEmpty,
-    /// The asset's SHA-256, forwarded to `http_fetch`. Without it the fetch is
-    /// unverified and `http_fetch` warns.
-    #[spec(ty = ParamType::String)]
-    sha256: Option<String>,
-    /// Unpack the asset (default `False`).
-    extract: bool,
-    /// With `extract` only: the archive format, `tar`, `tar.gz`, `tar.xz`,
-    /// `tar.zst`, `zip`, or `gz` (one gzipped file). Inferred from `asset`'s
-    /// suffix by default.
-    #[spec(ty = FormatArg::spec_param_type())]
-    format: Option<FormatArg>,
-    /// With `extract` only: leading path components dropped, as `tar
-    /// --strip-components` (default 0).
-    #[spec(ty = ParamType::Int)]
-    strip_components: Option<u32>,
-    /// With `extract` only: the most bytes the archive may decode to for its
-    /// entries, written or (in a tar, an entry `include` leaves out) read
-    /// past (default 4 GiB).
-    #[spec(ty = ParamType::Int)]
-    max_bytes: Option<NonZeroU64>,
-    /// With `extract` only: the most entries the archive may hold (default
-    /// 1,000,000).
-    #[spec(ty = ParamType::Int)]
-    max_entries: Option<NonZeroU64>,
-    /// With `extract` only: glob patterns (a string or a list, the syntax of
-    /// `relocate`'s `include`) over the unpacked paths; only the files that
-    /// match one are extracted, and each must match one. Default: every
-    /// entry.
-    include: Vec<String>,
-    /// With `extract` only: glob patterns (`include`'s syntax) naming the
-    /// unpacked files that are support files, staged beside the output but
-    /// never on `PATH`: one binary as the tool, the rest of its release
-    /// carried with it. Each is extracted whether or not `include` matches
-    /// it, and must match one. Needs `include`, whose files are the output;
-    /// the extract refuses a file both match. Default: none.
-    support_files: Vec<String>,
-    /// `True` marks the fetched file executable, or with `extract` every
-    /// unpacked file (default `False`). With `extract` only: a list of glob
-    /// patterns naming the unpacked files to make executable instead.
-    #[spec(ty = ExecutableArg::spec_param_type())]
-    executable: ExecutableArg,
-    /// Without `extract`: the fetched file's name (default `asset`). With it:
-    /// the output directory (default `name`).
-    #[spec(ty = ParamType::String)]
-    out: Option<String>,
     /// The GitHub server the release is on (default `https://github.com`): a
     /// GitHub Enterprise server's URL, for one.
     #[spec(ty = ParamType::String)]
@@ -400,162 +315,6 @@ struct ReleaseAssetArgs {
     /// github.com and `{server_url}/api/v3` for any other server.
     #[spec(ty = ParamType::String)]
     api_url: Option<String>,
-    /// Credential targets for a private repository: the asset is then fetched
-    /// through the API.
-    #[spec(ty = ParamType::list(ParamType::String))]
-    credentials: Addrs,
-    /// Caching for what this declares: the asset (fetched, and with `extract`
-    /// unpacked) and, with `credentials`, the release JSON. The shape every
-    /// driver's `cache` takes: `False` turns off both tiers,
-    /// `{"remote": False}` keeps it local-only. Default: local and remote,
-    /// except the release JSON, which takes `enabled` and `history` from this
-    /// but is local-only unless this is a dict saying `"remote": True`.
-    #[spec(ty = TargetSpecCache::spec_param_type())]
-    cache: Option<TargetSpecCache>,
-}
-
-/// A string argument that may not be empty.
-struct NonEmpty(String);
-
-impl FromSpecValue for NonEmpty {
-    fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
-        let s = String::from_spec_value(v)?;
-        if s.is_empty() {
-            bail!("must be a non-empty string");
-        }
-        Ok(Self(s))
-    }
-
-    fn spec_param_type() -> ParamType {
-        ParamType::String
-    }
-}
-
-/// A list of target addresses: a list (a bare string is refused, unlike
-/// `Vec<String>`), of non-empty strings. `None` is the empty list.
-#[derive(Default)]
-struct Addrs(Vec<String>);
-
-impl FromSpecValue for Addrs {
-    fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
-        match v {
-            Value::Null() => Ok(Self::default()),
-            Value::List(items) => items
-                .iter()
-                .map(|item| match NonEmpty::from_spec_value(item) {
-                    Ok(addr) => Ok(addr.0),
-                    Err(e) => {
-                        Err(e.context(format!("must be a list of target addresses, got {item:?}")))
-                    }
-                })
-                .collect::<anyhow::Result<_>>()
-                .map(Self),
-            other => bail!("must be a list of target addresses, got {other:?}"),
-        }
-    }
-
-    fn spec_param_type() -> ParamType {
-        ParamType::list(ParamType::String)
-    }
-}
-
-/// The `format` argument: one of [`Format`]'s spellings, checked at the call
-/// so a typo fails in the BUILD file rather than at the declared extract. A
-/// newtype because both `Format` and [`FromSpecValue`] are other crates'.
-#[derive(Clone, Copy, Debug)]
-struct FormatArg(Format);
-
-impl FromSpecValue for FormatArg {
-    fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
-        Format::parse(&String::from_spec_value(v)?).map(Self)
-    }
-
-    fn spec_param_type() -> ParamType {
-        ParamType::one_of(Format::ALL.iter().map(|f| f.as_str()))
-    }
-}
-
-/// The `executable` argument: a bool, or glob patterns (a string or a list)
-/// naming the unpacked files to make executable. An empty list is `False`.
-/// The patterns are the extract's to check: this crate links no glob engine,
-/// and the declared `archive.extract` refuses a bad one at its parse.
-#[derive(Debug, Default)]
-enum ExecutableArg {
-    #[default]
-    No,
-    All,
-    Patterns(Vec<String>),
-}
-
-impl FromSpecValue for ExecutableArg {
-    fn from_spec_value(v: &Value) -> anyhow::Result<Self> {
-        match v {
-            Value::Null() | Value::Bool(false) => Ok(Self::No),
-            Value::Bool(true) => Ok(Self::All),
-            Value::String(_) | Value::List(_) => {
-                let patterns = Vec::<String>::from_spec_value(v)?;
-                Ok(if patterns.is_empty() {
-                    Self::No
-                } else {
-                    Self::Patterns(patterns)
-                })
-            }
-            other => bail!("{EXECUTABLE_TYPE_ERROR}, got {other:?}"),
-        }
-    }
-
-    fn spec_param_type() -> ParamType {
-        ParamType::union(vec![
-            ParamType::Bool,
-            ParamType::String,
-            ParamType::list(ParamType::String),
-        ])
-    }
-}
-
-/// The error for an `executable` value of the wrong type. It has the same
-/// words as the error of `archive.extract`
-/// (`crates/plugin-archive/src/extract.rs`), because the option is the same.
-const EXECUTABLE_TYPE_ERROR: &str =
-    "`executable` must be a bool, a glob pattern or a list of glob patterns";
-
-/// A pattern list as the extract's option.
-fn patterns_value(patterns: Vec<String>) -> Value {
-    Value::List(patterns.into_iter().map(Value::String).collect())
-}
-
-/// The `cache` argument as the declared targets' own `cache` option: the dict
-/// form, so each of them parses exactly what was passed.
-fn cache_value(c: TargetSpecCache) -> Value {
-    // Destructured, so a field added to `TargetSpecCache` fails to compile
-    // here instead of being dropped on the way to the declared targets.
-    let TargetSpecCache {
-        local,
-        remote,
-        history,
-        max_age_local,
-        dependents_key,
-    } = c;
-    let mut map: std::collections::HashMap<String, Value> = [
-        ("enabled".to_string(), Value::Bool(local)),
-        ("remote".to_string(), Value::Bool(remote)),
-        ("history".to_string(), Value::Int(i64::from(history))),
-    ]
-    .into();
-    // Only when it is not the default: a host that predates it refuses the
-    // unknown key.
-    if dependents_key == DependentsKey::Hashin {
-        map.insert(
-            "key_on".to_string(),
-            Value::String(KEY_ON_INPUTS.to_owned()),
-        );
-    }
-    // Exact as declared: a parsed max age is whole seconds, which the duration
-    // grammar reads back. `remote` is already false beside it.
-    if let Some(age) = max_age_local {
-        map.insert("max_age_local".to_string(), Value::String(age.to_string()));
-    }
-    Value::Map(map)
 }
 
 /// The release JSON's `cache` when the call passes none: local only (see
@@ -572,64 +331,41 @@ fn writes_remote(cache: Option<&Value>) -> bool {
     matches!(cache, Some(Value::Map(m)) if matches!(m.get("remote"), Some(Value::Bool(true))))
 }
 
-/// A count argument (`max_bytes`, `max_entries`), forwarded to the extract as
-/// passed: an `Int` unless it does not fit one.
-fn count_value(n: NonZeroU64) -> Value {
-    let n = n.get();
-    i64::try_from(n).map_or(Value::Uint(n), Value::Int)
-}
-
-/// A target name the returned address can carry: what the address grammar
-/// stops at (`@`, `:`, `|`, whitespace, `"`) cannot appear in it.
-fn check_name(name: &str) -> anyhow::Result<()> {
-    if name
-        .chars()
-        .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '@' | ':' | '|' | '"' | '/'))
-    {
-        bail!("`name` {name:?} is not a valid target name");
-    }
-    Ok(())
-}
-
 fn s(v: &str) -> Value {
     Value::String(v.to_string())
-}
-
-fn headers(pairs: &[(&str, &str)]) -> Value {
-    Value::Map(
-        pairs
-            .iter()
-            .map(|(k, v)| ((*k).to_string(), s(v)))
-            .collect(),
-    )
 }
 
 /// The function's body, separated from the trait so it is a plain function of
 /// its inputs.
 fn release_asset(plugin: &str, pkg: &str, args: &FnArgs) -> anyhow::Result<FnOutcome> {
+    let (fetch_args, own) = FetchArgs::parse(&args.named)?;
     let ReleaseAssetArgs {
-        name: NonEmpty(name),
         repo: NonEmpty(repo),
         tag: NonEmpty(tag),
         asset: NonEmpty(asset),
-        sha256,
-        extract,
-        format,
-        strip_components,
-        max_bytes,
-        max_entries,
-        include,
-        support_files,
-        executable,
-        out,
         server_url,
         api_url,
-        credentials: Addrs(credentials),
-        cache,
-    } = ReleaseAssetArgs::from(&args.named)?;
-    // The release JSON's: the caller's `enabled` and `history`, but remote only
-    // when written (see `RELEASE_SUFFIX`).
-    let release_cache = cache.map_or_else(release_json_cache, |c| {
+    } = ReleaseAssetArgs::from(&own)?;
+    let cfg = &ReleaseConfig::new(
+        server_url.as_deref().unwrap_or(DEFAULT_SERVER_URL),
+        api_url.as_deref(),
+    )?;
+    if fetch_args.credentials().is_empty() {
+        let fetch = Fetch {
+            url: asset_url(cfg, &repo, &tag, &asset)?,
+            file_name: &asset,
+            ..Fetch::default()
+        };
+        return fetch_args.declare(pkg, fetch);
+    }
+
+    let release_url = release_json_url(cfg, &repo, &tag, &asset)?;
+    let release = format!("{}{RELEASE_SUFFIX}", fetch_args.name());
+    let url_target = format!("{}{URL_SUFFIX}", fetch_args.name());
+    let creds = Value::List(fetch_args.credentials().iter().map(|c| s(c)).collect());
+    // The release JSON takes the caller's `enabled` and `history`. It goes to the
+    // remote cache only when the caller writes `remote` (see `RELEASE_SUFFIX`).
+    let release_cache = fetch_args.cache().map_or_else(release_json_cache, |c| {
         cache_value(TargetSpecCache {
             remote: writes_remote(args.named.get("cache")),
             // Whatever the call says: the release JSON changes under one
@@ -638,201 +374,60 @@ fn release_asset(plugin: &str, pkg: &str, args: &FnArgs) -> anyhow::Result<FnOut
             ..c
         })
     });
-    // Forwarded only when passed. A call without it declares the same asset and
-    // extract targets as a plugin version that does not have the argument.
-    let cache = cache.map(cache_value);
-    let cfg = &ReleaseConfig::new(
-        server_url.as_deref().unwrap_or(DEFAULT_SERVER_URL),
-        api_url.as_deref(),
-    )?;
-    let (name, repo, tag, asset) = (name.as_str(), repo.as_str(), tag.as_str(), asset.as_str());
-    let out = out.as_deref();
-    check_name(name)?;
-    let strip = strip_components.unwrap_or(0);
-    // The extract driver's limits, forwarded only when passed.
-    let limits: Vec<_> = [("max_bytes", max_bytes), ("max_entries", max_entries)]
-        .into_iter()
-        .filter_map(|(key, count)| Some((key, count_value(count?))))
-        .collect();
-
-    let mut outcome = FnOutcome::from(Value::String(format!("//{pkg}:{name}")));
-
-    // The asset fetch's url and auth: the public download URL, or (with
-    // credentials) the API URL `<name>_url` resolves at run, fetched as bytes.
-    let mut asset_fetch: HashMap<String, Value> = if credentials.is_empty() {
-        [("url".to_string(), s(&asset_url(cfg, repo, tag, asset)?))].into()
-    } else {
-        let creds = Value::List(credentials.into_iter().map(Value::String).collect());
-        let release = format!("{name}{RELEASE_SUFFIX}");
-        let url_target = format!("{name}{URL_SUFFIX}");
-        outcome.declare_target(DeclaredTarget {
-            name: release.clone(),
-            driver: HTTP_FETCH.to_string(),
-            config: [
-                (
-                    "url".to_string(),
-                    s(&release_json_url(cfg, repo, tag, asset)?),
-                ),
-                ("out".to_string(), s(&format!("{release}.json"))),
-                (
-                    "headers".to_string(),
-                    headers(&[
-                        ("Accept", "application/vnd.github+json"),
-                        ("X-GitHub-Api-Version", GITHUB_API_VERSION),
-                    ]),
-                ),
-                ("credentials".to_string(), creds.clone()),
-                // See `RELEASE_SUFFIX`.
-                ("unpinned".to_string(), Value::Bool(true)),
-                ("cache".to_string(), release_cache),
-            ]
-            .into(),
-            ..Default::default()
-        });
-        outcome.declare_target(DeclaredTarget {
-            name: url_target.clone(),
-            driver: format!("{plugin}.{}", crate::asset_url::DRIVER_NAME),
-            config: [
-                ("src".to_string(), s(&format!(":{release}"))),
-                ("asset".to_string(), s(asset)),
-                ("api".to_string(), s(&cfg.api_url)),
-            ]
-            .into(),
-            ..Default::default()
-        });
-        [
-            (
-                "url".to_string(),
-                s(&format!("${{read://{pkg}:{url_target}}}")),
-            ),
-            (
-                "headers".to_string(),
-                headers(&[("Accept", "application/octet-stream")]),
-            ),
-            ("credentials".to_string(), creds),
-            // A 404 here means the cached release JSON is stale, not the
-            // uncached `<name>_url` derived from it: name the one to force.
-            (
-                "refresh".to_string(),
-                Value::List(vec![s(&format!(":{release}"))]),
-            ),
-        ]
-        .into()
+    // `<name>_url` finds the asset's API URL when it runs.
+    let fetch = Fetch {
+        url: format!("${{read://{pkg}:{url_target}}}"),
+        file_name: &asset,
+        headers: &[("Accept", "application/octet-stream")],
+        // On a 404 the cached release JSON is stale, so the error names it as the
+        // target to force. `<name>_url` is not cached.
+        refresh: vec![format!(":{release}")],
+        ..Fetch::default()
     };
-    if let Some(sha) = sha256 {
-        asset_fetch.insert("sha256".to_string(), Value::String(sha));
-    }
-    if let Some(cache) = &cache {
-        asset_fetch.insert("cache".to_string(), cache.clone());
-    }
-    let fetch_config = |out: &str| {
-        asset_fetch.insert("out".to_string(), s(out));
-        asset_fetch
-    };
-    if !extract {
-        if format.is_some()
-            || strip != 0
-            || !include.is_empty()
-            || !support_files.is_empty()
-            || !limits.is_empty()
-        {
-            bail!(
-                "`format`, `strip_components`, `include`, `support_files`, `max_bytes` and \
-                 `max_entries` apply only with `extract = True`"
-            );
-        }
-        let mut config = fetch_config(out.unwrap_or(asset));
-        match executable {
-            ExecutableArg::No => {}
-            ExecutableArg::All => {
-                config.insert("executable".to_string(), Value::Bool(true));
-            }
-            ExecutableArg::Patterns(_) => bail!(
-                "`executable` as glob patterns applies only with `extract = True`; without it \
-                 the asset is one file: set `executable = True`"
-            ),
-        }
-        outcome.declare_target(DeclaredTarget {
-            name: name.to_string(),
-            driver: HTTP_FETCH.to_string(),
-            config,
-            ..Default::default()
-        });
-        return Ok(outcome);
-    }
-
-    let format = match format {
-        Some(FormatArg(f)) => f,
-        None => Format::infer(asset).with_context(|| {
-            format!(
-                "cannot tell the archive format of {asset:?} from its name; set `format =` \
-                 (one of: {})",
-                Format::spellings().join(", ")
-            )
-        })?,
-    };
-    if format == Format::Gz && strip != 0 {
-        bail!(
-            "`strip_components` with a `gz` asset would remove its one file, which has no \
-             directory to strip; drop it"
-        );
-    }
-    if out == Some(asset) || (out.is_none() && name == asset) {
-        bail!(
-            "the extracted directory and the fetched archive would both be {asset:?} in the \
-             package; set `out` to another directory name"
-        );
-    }
-
-    let archive = format!("{name}{ARCHIVE_SUFFIX}");
+    let mut outcome = fetch_args.declare(pkg, fetch)?;
     outcome.declare_target(DeclaredTarget {
-        name: archive.clone(),
-        driver: HTTP_FETCH.to_string(),
-        config: fetch_config(asset),
+        name: url_target,
+        driver: format!("{plugin}.{}", crate::asset_url::DRIVER_NAME),
+        config: [
+            ("src".to_string(), s(&format!(":{release}"))),
+            ("asset".to_string(), s(&asset)),
+            ("api".to_string(), s(&cfg.api_url)),
+        ]
+        .into(),
         ..Default::default()
     });
-    let mut config: HashMap<String, Value> = [
-        ("src".to_string(), s(&format!(":{archive}"))),
-        ("format".to_string(), s(format.as_str())),
-    ]
-    .into();
-    if strip != 0 {
-        config.insert("strip_components".to_string(), Value::Int(i64::from(strip)));
-    }
-    if !include.is_empty() {
-        config.insert("include".to_string(), patterns_value(include));
-    }
-    if !support_files.is_empty() {
-        config.insert("support_files".to_string(), patterns_value(support_files));
-    }
-    match executable {
-        ExecutableArg::No => {}
-        ExecutableArg::All => {
-            config.insert("executable".to_string(), Value::Bool(true));
-        }
-        ExecutableArg::Patterns(p) => {
-            config.insert("executable".to_string(), patterns_value(p));
-        }
-    }
-    config.extend(limits.into_iter().map(|(k, v)| (k.to_string(), v)));
-    if let Some(out) = out {
-        config.insert("out".to_string(), s(out));
-    }
-    if let Some(cache) = cache {
-        config.insert("cache".to_string(), cache);
-    }
     outcome.declare_target(DeclaredTarget {
-        name: name.to_string(),
-        driver: ARCHIVE_EXTRACT.to_string(),
-        config,
+        driver: HTTP_FETCH.to_string(),
+        config: [
+            ("url".to_string(), s(&release_url)),
+            ("out".to_string(), s(&format!("{release}.json"))),
+            (
+                "headers".to_string(),
+                headers(&[
+                    ("Accept", "application/vnd.github+json"),
+                    ("X-GitHub-Api-Version", GITHUB_API_VERSION),
+                ]),
+            ),
+            ("credentials".to_string(), creds),
+            // See `RELEASE_SUFFIX`.
+            ("unpinned".to_string(), Value::Bool(true)),
+            ("cache".to_string(), release_cache),
+        ]
+        .into(),
+        name: release,
         ..Default::default()
     });
     Ok(outcome)
 }
 
 #[cfg(test)]
+#[path = "release_pin_tests.rs"]
+mod pin_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
+    use hplugin::htspec::{FromSpecValue, SpecFields};
 
     fn gh() -> ReleaseConfig {
         ReleaseConfig::new(DEFAULT_SERVER_URL, None).unwrap()
@@ -1157,25 +752,6 @@ mod tests {
         );
     }
 
-    /// `archive.extract` declares `executable` with its own type, and says
-    /// the same: the two are pinned to the same literal.
-    #[test]
-    fn executable_accepts_and_refuses_as_the_extract_does() {
-        assert_eq!(
-            ExecutableArg::spec_param_type(),
-            ParamType::union(vec![
-                ParamType::Bool,
-                ParamType::String,
-                ParamType::list(ParamType::String),
-            ])
-        );
-        let e = ExecutableArg::from_spec_value(&Value::Int(1)).unwrap_err();
-        assert_eq!(
-            format!("{e:#}"),
-            "`executable` must be a bool, a glob pattern or a list of glob patterns, got Int(1)"
-        );
-    }
-
     /// A `.tar.xz` and a bare `.gz` asset infer their format from the name;
     /// `executable` holds for either, and reaches the extract, not the fetch.
     #[test]
@@ -1221,10 +797,7 @@ mod tests {
             vec![strip.clone(), ("format", s("gz"))],
         ] {
             let msg = format!("{:#}", asset("tool-linux.gz", &extra).unwrap_err());
-            assert!(
-                msg.contains("`strip_components` with a `gz` asset"),
-                "{msg}"
-            );
+            assert!(msg.contains("`strip_components` with a `gz` file"), "{msg}");
         }
         let out = asset("tool-linux.tar.xz", &[strip]).unwrap();
         assert_eq!(
@@ -1858,7 +1431,7 @@ mod tests {
         }
         // Exactly the decoding struct's fields, so an argument the signature
         // accepts is one the call decodes, and the other way round.
-        let mut keys = <ReleaseAssetArgs as hplugin::htspec::SpecFields>::KEYS.to_vec();
+        let mut keys = [FetchArgs::KEYS, ReleaseAssetArgs::KEYS].concat();
         keys.sort_unstable();
         assert_eq!(names, keys);
         let required: Vec<_> = def

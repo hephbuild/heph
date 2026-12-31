@@ -205,9 +205,11 @@ impl std::fmt::Display for Refused {
                 ": the server rejected the credential: check that it is current and meant for \
                  this server; if it comes from a login, run `heph auth login {credential}`"
             ),
-            403 => f.write_str(
-                ": the credential has no access to it, or it does not exist (a server may \
-                 answer 403 rather than say so)",
+            403 => write!(
+                f,
+                ": the server refused the request: the key or signature was rejected, the \
+                 credential has no access, or nothing is there (the code, when shown, says \
+                 which). `heph auth explain {credential}` shows which source won"
             ),
             404 => f.write_str(
                 ": nothing exists at this url, or nothing the credential may see; check the url, \

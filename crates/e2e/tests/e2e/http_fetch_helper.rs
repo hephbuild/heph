@@ -106,7 +106,8 @@ target(name = "uncovered", driver = "http_fetch", url = "http://{host}/tool",
     let msg = failure("//dl:anonymous").await;
     assert!(
         msg.contains("answered HTTP 401")
-            && msg.contains(&format!("`present = heph.http_fetch.bearer([\"{host}\"])`")),
+            && msg.contains("Its `present` is")
+            && msg.contains(&format!("`heph.http_fetch.bearer([\"{host}\"])`")),
         "{msg}"
     );
     let msg = failure("//dl:uncovered").await;

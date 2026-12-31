@@ -33,11 +33,9 @@ serde = { version = "1", features = ["derive"] }
 xxhash-rust = { version = "0.8.21", features = ["xxh3", "std"] }
 # Path segments of a release download URL (already in the tree through `url`).
 percent-encoding = "2.3"
-# `Format` only: `release_asset` checks and infers `format` at the call. The
-# unpacker and its codecs are the host's `archive.extract`: plugin-gh does not
-# request the codec feature (cargo may still unify it on when built alongside
-# heph), and the linker drops the codecs from the cdylib since nothing calls them.
-harchive = { package = "archive", path = "../archive", default-features = false }
+# The fetch and extract targets of `release_asset`, and the arguments it shares
+# with every function that downloads a file.
+fetch-declare = { path = "../fetch-declare" }
 # `gh.app_token` signs the app's JWT. Both are what reqwest's rustls already
 # links here: the RS256 signature, and the PEM the key comes in.
 aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys"] }
