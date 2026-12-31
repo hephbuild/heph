@@ -176,8 +176,8 @@ fn nothing_sets_gomaxprocs_or_gomemlimit() {
     assert!(scanned > 100, "scanned only {scanned} files");
     assert!(
         offenders.is_empty(),
-        "heph sets neither GOMAXPROCS nor GOMEMLIMIT (docs/RESOURCES.md, U7), but these \
-         name one in non-test code:\n  {}",
+        "heph sets neither GOMAXPROCS nor GOMEMLIMIT (docs/RESOURCES.md, \"Reading the \
+         allotment\"), but these name one in non-test code:\n  {}",
         offenders.join("\n  ")
     );
 }
