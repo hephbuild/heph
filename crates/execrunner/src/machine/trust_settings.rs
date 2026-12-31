@@ -22,7 +22,7 @@ enum Domain {
 enum Answer {
     Trust,
     Deny,
-    /// The entry decides nothing, so macOS looks further.
+    /// The entry applies, but gives no trust. macOS then reads no later entry.
     Open,
 }
 
@@ -37,9 +37,8 @@ struct Entry {
     answer: Answer,
 }
 
-/// The entries of one certificate, in the order in which macOS asks the domains.
-/// A domain without settings for the certificate is not in here. That is not the
-/// same as a domain with an empty list, which trusts it for everything.
+/// The entries of one certificate, for each domain that has settings for it. A
+/// domain with an empty list trusts the certificate for everything.
 type Settings = Vec<(Domain, Vec<Entry>)>;
 
 #[derive(Debug, PartialEq, Eq)]
@@ -60,14 +59,22 @@ fn decide(settings: &[(Domain, Vec<Entry>)]) -> Option<Verdict> {
     {
         return Some(Verdict::Denied);
     }
-    let trusts = |e: &Entry| e.tls && !e.limited && e.answer == Answer::Trust;
-    settings
-        .iter()
-        .find(|(_, entries)| entries.is_empty() || entries.iter().any(trusts))
-        .map(|(domain, _)| match domain {
-            Domain::User | Domain::Admin => Verdict::Added,
-            Domain::System => Verdict::Public,
-        })
+    let of = |domain| settings.iter().find(|(d, _)| *d == domain);
+    let trusts = |(_, entries): &(Domain, Vec<Entry>)| {
+        // The first entry that applies decides, as in macOS.
+        let first = entries.iter().find(|e| e.tls && !e.limited);
+        entries.is_empty() || first.is_some_and(|e| e.answer == Answer::Trust)
+    };
+    // In macOS, the settings of an admin replace those of the user.
+    if of(Domain::Admin)
+        .or_else(|| of(Domain::User))
+        .is_some_and(trusts)
+    {
+        return Some(Verdict::Added);
+    }
+    of(Domain::System)
+        .is_some_and(trusts)
+        .then_some(Verdict::Public)
 }
 
 /// Sort the certificates by what their settings say.
@@ -123,6 +130,7 @@ mod keychain {
 
     // The keys of an entry, from `SecTrustSettings.h`.
     const POLICY: &str = "kSecTrustSettingsPolicy";
+    const POLICY_NAME: &str = "kSecTrustSettingsPolicyName";
     const POLICY_STRING: &str = "kSecTrustSettingsPolicyString";
     const APPLICATION: &str = "kSecTrustSettingsApplication";
     const KEY_USAGE: &str = "kSecTrustSettingsKeyUsage";
@@ -176,9 +184,15 @@ mod keychain {
         let field = |name: &'static str| get(fields, &CFString::from_static_string(name));
         let number = |name| Some(as_a::<CFNumber>(&field(name)?).and_then(|n| n.to_i64()));
         let is = |value: i64, result: u32| value == i64::from(result);
+        // The policy that macOS returns does not say whether it is for clients or
+        // servers. Only its name does. An entry can also have a name and no policy,
+        // if macOS does not know the policy.
+        let named_for_servers = field(POLICY_NAME)
+            .is_none_or(|n| as_a::<CFString>(&n).is_some_and(|n| n == "sslServer"));
         Entry {
-            tls: field(POLICY)
-                .is_none_or(|p| as_a::<SecPolicy>(&p).is_some_and(|p| is_for_servers(&p))),
+            tls: named_for_servers
+                && field(POLICY)
+                    .is_none_or(|p| as_a::<SecPolicy>(&p).is_some_and(|p| is_for_servers(&p))),
             limited: field(POLICY_STRING).is_some()
                 || field(APPLICATION).is_some()
                 || number(KEY_USAGE)
@@ -271,6 +285,11 @@ mod keychain {
             assert_eq!(verdict(&[&[(KEY_USAGE, number(-1))]]), added);
             assert_eq!(verdict(&[&[(POLICY, tls()), (RESULT, number(3))]]), denied);
 
+            let name = |n| (POLICY_NAME, CFString::from_static_string(n).as_CFType());
+            assert_eq!(verdict(&[&[(POLICY, tls()), name("sslServer")]]), added);
+            assert_eq!(verdict(&[&[(POLICY, tls()), name("sslClient")]]), None);
+            assert_eq!(verdict(&[&[name("SMIME")]]), None);
+
             assert_eq!(verdict(&[&[(POLICY, clients)]]), None);
             assert_eq!(verdict(&[&[(POLICY, other)]]), None);
             assert_eq!(verdict(&[&[(POLICY, host.clone())]]), None);
@@ -321,6 +340,8 @@ mod tests {
             (vec![ONE_HOST], None),
             (vec![MAIL_ONLY, ONE_HOST], None),
             (vec![OPEN], None),
+            (vec![OPEN, TLS], None),
+            (vec![TLS, OPEN], Some(Verdict::Added)),
             (vec![DENY], Some(Verdict::Denied)),
             (vec![TLS, DENY], Some(Verdict::Denied)),
             (vec![TLS, DENY_ONE_HOST], Some(Verdict::Denied)),
@@ -333,16 +354,13 @@ mod tests {
     }
 
     #[test]
-    fn a_domain_that_does_not_decide_leaves_it_to_the_next_and_a_deny_always_wins() {
+    fn an_admins_settings_replace_a_users_and_a_deny_always_wins() {
         use Domain::{Admin, System, User};
         for (settings, verdict) in [
             (vec![], None),
             (vec![(System, vec![])], Some(Verdict::Public)),
             (vec![(System, vec![MAIL_ONLY])], None),
-            (
-                vec![(User, vec![TLS]), (Admin, vec![MAIL_ONLY])],
-                Some(Verdict::Added),
-            ),
+            (vec![(User, vec![TLS]), (Admin, vec![MAIL_ONLY])], None),
             (
                 vec![(User, vec![MAIL_ONLY]), (Admin, vec![TLS])],
                 Some(Verdict::Added),

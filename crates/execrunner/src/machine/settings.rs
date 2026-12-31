@@ -308,8 +308,8 @@ impl Machine {
     /// - The value of a variable in `stays` stays, also if heph has the same one.
     /// - Any other variable with the same value as in heph's environment is a copy
     ///   of it. If it names a list of CAs, it gets the bundle, and the bundle gets
-    ///   those CAs. If heph cannot read its file, it keeps its value and does not
-    ///   count as the target's own.
+    ///   those CAs. If heph cannot read its file, or finds no CA in it, the
+    ///   variable keeps its value and does not count as the target's own.
     /// - Any other value is the target's own and stays. A target that declares
     ///   the [`CaVarKind::Main`] variable has chosen its list. It gets no variable
     ///   that replaces a tool's list.
@@ -320,12 +320,12 @@ impl Machine {
         stays: &BTreeSet<String>,
     ) -> Result<Applied, Nothing> {
         let machine = self.cas().await?;
-        let (copied, unread) = self.copied(env, stays).await;
+        let (copied, without_cas) = self.copied(env, stays).await;
         let bundle = self.bundle(&machine, runner, &copied).await?;
 
         let declared: Vec<_> = CA_VARS
             .iter()
-            .filter(|v| !copied.contains_key(v.name) && !unread.contains(v.name))
+            .filter(|v| !copied.contains_key(v.name) && !without_cas.contains(v.name))
             .filter(|v| env.iter().any(|(k, _)| k == v.name))
             .collect();
         let chose_its_list = declared.iter().any(|v| v.kind == CaVarKind::Main);
@@ -368,8 +368,8 @@ impl Machine {
     /// The variables of `env` that name a list of CAs, have the same value as in
     /// heph's environment, and are not in `stays`.
     ///
-    /// The second result names the variables whose file heph could not read this
-    /// time. Nobody knows whether those name a list of CAs.
+    /// The second result names the copies that give no CAs: heph could not read
+    /// the file, or a variable of [`CA_VARS`] names a file without any.
     async fn copied(
         &self,
         env: &[(OsString, OsString)],
@@ -385,19 +385,21 @@ impl Machine {
         let read: Vec<_> = same
             .map(|(name, value)| async move { (name, self.named_file(value).await) })
             .collect();
-        let (mut copied, mut unread) = (Copied::new(), BTreeSet::new());
+        let (mut copied, mut without_cas) = (Copied::new(), BTreeSet::new());
         for (name, file) in futures::future::join_all(read).await {
             let Ok(file) = file else {
-                unread.insert(name.to_string());
+                without_cas.insert(name.to_string());
                 continue;
             };
             // The name of a known variable says that its file lists CAs.
             let known = CA_VARS.iter().any(|v| v.name == name);
             if file.is_ca_list || (known && !file.certs.is_empty()) {
                 copied.insert(name.to_string(), file.certs);
+            } else if known {
+                without_cas.insert(name.to_string());
             }
         }
-        (copied, unread)
+        (copied, without_cas)
     }
 
     /// What is in the file at `path`, which a variable of heph's own names.
@@ -863,6 +865,20 @@ mod tests {
         let first = world.run(&env, &[], &[]).await;
         std::fs::remove_file(&ca).expect("remove");
         assert_eq!(world.run(&env, &[], &[]).await.bundle, first.bundle);
+    }
+
+    /// The host can have a variable that names a deleted file. Tools with their own
+    /// variable must still work.
+    #[tokio::test]
+    async fn a_copied_variable_whose_file_is_missing_is_not_the_targets_own() {
+        let dir = files(&[]);
+        let gone = dir.path().join("gone.pem");
+        let env = [(SSL, gone.to_str().expect("utf-8"))];
+        let world = world(store(&[1], &[]), &[(SSL, &gone)]);
+        let got = world.run(&env, &[], &[]).await;
+        assert_eq!(got.env[SSL], env[0].1);
+        assert_eq!(got.env["CURL_CA_BUNDLE"], got.bundle);
+        assert!(got.overridden.is_empty(), "{:?}", got.overridden);
     }
 
     /// One failed read must not decide for the whole process that a variable names
