@@ -202,8 +202,17 @@ pub(crate) fn open(path: &Path) -> Option<Opened> {
 /// An intact bundle only gets a new date, so that [`sweep`] keeps it. Otherwise
 /// heph writes a temporary file and renames it. So nobody reads half a bundle,
 /// and heph never writes to a bundle that a target has open.
+///
+/// This holds a lock on `dir`. Without it, the [`sweep`] of another heph could
+/// see the old date and then delete the bundle that this returns.
 pub(crate) fn ensure(dir: &Path, text: &str) -> anyhow::Result<PathBuf> {
     let path = dir.join(format!("{}.{EXTENSION}", hex(&sha256(text.as_bytes()))));
+    std::fs::create_dir_all(dir).with_context(|| format!("create {dir:?}"))?;
+    let folder = std::fs::File::open(dir).with_context(|| format!("open {dir:?}"))?;
+    if let Err(e) = folder.lock() {
+        // Not every filesystem has locks. There, no heph sweeps the folder.
+        tracing::debug!(dir = %dir.display(), error = %e, "could not lock the CA bundles");
+    }
     if read_intact(&path).is_some()
         && std::fs::File::open(&path)
             .and_then(|f| f.set_modified(SystemTime::now()))
@@ -211,7 +220,6 @@ pub(crate) fn ensure(dir: &Path, text: &str) -> anyhow::Result<PathBuf> {
     {
         return Ok(path);
     }
-    std::fs::create_dir_all(dir).with_context(|| format!("create {dir:?}"))?;
     // A container may run as another user. A user who cannot enter heph's home
     // still cannot read the bundles.
     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755))
@@ -232,7 +240,17 @@ pub(crate) fn ensure(dir: &Path, text: &str) -> anyhow::Result<PathBuf> {
 
 /// Delete the bundles in `dir` that no heph used for [`UNUSED_FOR`], and the
 /// temporary files of a killed heph. A failure is only logged.
+///
+/// This does nothing if it cannot lock `dir` at once (see [`ensure`]). A later
+/// heph sweeps the folder then.
 pub(crate) fn sweep(dir: &Path, now: SystemTime) {
+    let Ok(folder) = std::fs::File::open(dir) else {
+        return;
+    };
+    if let Err(e) = folder.try_lock() {
+        tracing::debug!(dir = %dir.display(), error = %e, "did not look for old CA bundles");
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
@@ -360,17 +378,59 @@ mod tests {
         assert_eq!(std::fs::read_dir(&dir).expect("ls").count(), 1);
     }
 
+    /// Give the file the date of one that no heph used for too long.
+    fn age(path: &Path) {
+        let long_ago = SystemTime::now() - UNUSED_FOR - Duration::from_secs(60);
+        std::fs::File::open(path)
+            .and_then(|f| f.set_modified(long_ago))
+            .expect("age");
+    }
+
+    fn lock(dir: &Path) -> std::fs::File {
+        let folder = std::fs::File::open(dir).expect("open");
+        folder.lock().expect("lock");
+        folder
+    }
+
+    #[test]
+    fn a_sweep_leaves_the_folder_to_a_heph_that_uses_it() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let dir = machine(home.path());
+        let path = ensure(&dir, "text").expect("write");
+        age(&path);
+        let used = lock(&dir);
+        sweep(&dir, SystemTime::now());
+        assert!(path.exists());
+        drop(used);
+        sweep(&dir, SystemTime::now());
+        assert!(!path.exists());
+    }
+
+    /// Without the lock, a target gets the path of a bundle that the sweep of
+    /// another heph deletes.
+    #[test]
+    fn a_bundle_that_a_sweep_deletes_is_written_again() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let dir = machine(home.path());
+        let path = ensure(&dir, "text").expect("write");
+        let sweeping = lock(&dir);
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::scope(|threads| {
+            threads.spawn(|| tx.send(ensure(&dir, "text").expect("ensure")));
+            let early = rx.recv_timeout(Duration::from_millis(100));
+            assert!(early.is_err(), "it did not wait for the sweep");
+            std::fs::remove_file(&path).expect("delete");
+            drop(sweeping);
+            assert_eq!(rx.recv().expect("a path"), path);
+        });
+        assert!(path.exists());
+    }
+
     #[test]
     fn an_unused_bundle_is_deleted_and_a_used_one_kept() {
         let home = tempfile::tempdir().expect("tempdir");
         let dir = machine(home.path());
         let text = |n| render(&OwnEnv::new(), [], &set(&[n]), &set(&[]));
-        let long_ago = SystemTime::now() - UNUSED_FOR - Duration::from_secs(60);
-        let age = |path: &Path| {
-            std::fs::File::open(path)
-                .and_then(|f| f.set_modified(long_ago))
-                .expect("age");
-        };
         let unused = ensure(&dir, &text(1)).expect("write");
         let used = ensure(&dir, &text(2)).expect("write");
         let mine = dir.join("mine.pem");
