@@ -18,6 +18,7 @@
 pub mod attempts;
 pub mod bundle;
 pub mod certs;
+pub(crate) mod handoff;
 pub mod inherit;
 mod runner_json;
 pub mod settings;

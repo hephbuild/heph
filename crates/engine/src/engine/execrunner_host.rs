@@ -140,6 +140,9 @@ impl EngineRunnerHost {
 
     /// What the runner at `addr`, which the run `run_id` declares, has of CAs.
     /// `None`: its targets get nothing of this machine's network.
+    ///
+    /// Fails only where the spawn would: the runner cannot be read, or does not
+    /// start.
     async fn runner_cas(
         &self,
         engine: &Engine,
@@ -148,6 +151,9 @@ impl EngineRunnerHost {
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<Option<Arc<RunnerCas>>> {
         let (cfg, _) = self.resolve(run_id, addr).await?;
+        // Not in the attempt below, which targets share, and which only warns.
+        let runner = addr.r#ref.format();
+        self.registry.start(&runner, &cfg, ctoken).await?;
         let answer = {
             let mut networks = self.networks.lock().unwrap_or_else(PoisonError::into_inner);
             match networks.get(&addr.r#ref) {
@@ -161,7 +167,6 @@ impl EngineRunnerHost {
             }
         };
         let answer = answer.get(|| async {
-            let runner = addr.r#ref.format();
             let cas = async {
                 match self.registry.network(&runner, &cfg, ctoken).await? {
                     Network::ThisMachine { env } => {

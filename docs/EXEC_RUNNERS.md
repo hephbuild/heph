@@ -350,10 +350,20 @@ of an entrypoint.
 - heph looks when the first command starts, and once. If it cannot find out, it
   warns, and targets run without.
 
-**Which runners.** Without a runner and under `wrap`. The CA files that a
-`wrap` config names join the bundle for the targets of that runner. A runner
-answers for itself with `ExecRunner::network`; under one that does not, which is
-every other today (`session` too), targets get nothing.
+**Which runners.** Without a runner, and under `wrap` and `session`. The CA files
+that the runner's own environment names join the bundle, for the targets of that
+runner only. A runner answers for itself with `ExecRunner::network`; under one
+that does not, which is every other today, targets get nothing.
+
+**A session's launch gets the bundle too**, so that the downloads of an
+environment tool work. There it takes the place of a CA file that `launch_env`
+names, and has the CAs of that file. The targets do not inherit it: heph writes
+what it replaced into a file beside the agent's socket that only the user can
+read, and the agent puts each value back, or removes the variable, unless the
+launch has set it to something else. Then, before it opens the socket, the agent
+tells heph which variables of its environment can name a CA file. Where the
+bundle's path does not exist for the agent, it says nothing, and targets get
+nothing. On a machine with nothing to add, the launch gets `launch_env` alone.
 
 **`runner.json` must hold none of it.** It is in the key of every target of the
 runner. heph refuses one that names a file under `<heph home>/machine/`, and warns

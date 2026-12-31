@@ -3,6 +3,7 @@
 
 use super::attempts::Attempts;
 use super::certs::{CertSet, NamedFile, Sha, read_named, read_source_or_skip};
+use super::handoff::Handoff;
 use super::inherit::Inherited;
 use super::runner_json::RunnerJsonCheck;
 use super::store::{OsCas, OsStore, SystemStore};
@@ -233,6 +234,37 @@ impl Machine {
             at <= declared || Some(value.as_os_str()) == bundle
         });
         applied
+    }
+
+    /// What the command that opens a session gets over the environment
+    /// `declared`: the bundle, with the CAs in the files that `declared` names,
+    /// in place of those files too.
+    ///
+    /// Unlike a target's, a declared value does not win here. The command would
+    /// lose this machine's CAs, and the session's targets get the value back.
+    pub(crate) async fn launch(
+        &self,
+        declared: &BTreeMap<String, String>,
+    ) -> Result<Handoff, Nothing> {
+        self.check().await?;
+        let own = declared.iter().map(|(k, v)| (k.into(), v.into()));
+        let runner = self.of_runner(own.clone().collect()).await.map_err(|e| {
+            warn_no_settings(&e);
+            Nothing::Failed(format!("{e:#}").into())
+        })?;
+        let mut env: Vec<(OsString, OsString)> = own
+            .filter(|(k, _): &(OsString, _)| CA_VARS.iter().all(|var| k != var.name))
+            .collect();
+        let applied = self.apply(&mut env, &runner.cas, &BTreeSet::new()).await?;
+        let given = env.into_iter().filter(|(_, v)| *v == applied.bundle);
+        let was = given.map(|(name, _)| {
+            let was = name.to_str().and_then(|name| declared.get(name));
+            (name, was.map(OsString::from))
+        });
+        Ok(Handoff {
+            was: was.collect(),
+            bundle: applied.bundle,
+        })
     }
 
     /// The folder of the bundles.
@@ -657,6 +689,39 @@ mod tests {
         assert_eq!(env.first(), Some(&os(UNKNOWN, Path::new("/mine"))));
         let certs: CertSet = read_source(&other).expect("read").into_iter().collect();
         assert!(!certs.iter().any(|c| set(&[5]).contains(c.0)));
+    }
+
+    #[tokio::test]
+    async fn a_launch_gets_the_bundle_even_where_it_names_a_file() {
+        let dir = files(&[("host.pem", pem(&der(7))), ("runner.pem", pem(&der(5)))]);
+        let text = |f: &str| dir.path().join(f).to_str().expect("utf-8").to_string();
+        let world = world(store(&[1], &[]), &[(UNKNOWN, &dir.path().join("host.pem"))]);
+        let declared = BTreeMap::from([
+            ("PATH".to_string(), "/bin".to_string()),
+            (SSL.to_string(), text("runner.pem")),
+            (UNKNOWN.to_string(), text("host.pem")),
+        ]);
+        let got = world.machine.launch(&declared).await.expect("a handoff");
+        let was: BTreeMap<_, _> = got.was.into_iter().collect();
+        let mut expected: BTreeMap<OsString, Option<OsString>> =
+            CA_VARS.iter().map(|v| (v.name.into(), None)).collect();
+        expected.insert(SSL.into(), Some(text("runner.pem").into()));
+        expected.insert(UNKNOWN.into(), Some(text("host.pem").into()));
+        assert_eq!(was, expected);
+        let certs: CertSet = read_source(&got.bundle)
+            .expect("read")
+            .into_iter()
+            .collect();
+        assert_eq!(certs, set(&[1, 5, 7, 100]));
+    }
+
+    #[tokio::test]
+    async fn a_launch_with_nothing_to_add_gets_nothing() {
+        let dir = files(&[("runner.pem", pem(&der(5)))]);
+        let runner = dir.path().join("runner.pem").display().to_string();
+        let declared = BTreeMap::from([(SSL.to_string(), runner)]);
+        let world = world(store(&[], &[]), &[]);
+        assert_eq!(world.machine.launch(&declared).await, Err(Nothing::ToAdd));
     }
 
     #[tokio::test]

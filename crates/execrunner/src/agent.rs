@@ -642,6 +642,14 @@ fn finish(outcome: ExecOutcome) -> ! {
 /// ([`on_sigterm`]). Like the client it is dispatched before clap, so `main`
 /// parses its `--socket` flag by hand.
 pub fn agent_main(socket: PathBuf) -> ! {
+    // Before the threads below, and before `serve` opens the socket: heph reads
+    // the answer once it can connect.
+    // SAFETY: `main` starts no thread before it gets here.
+    if let Err(e) = unsafe { crate::machine::handoff::take_over(&socket) } {
+        // Never a reason not to serve. heph reports what the launch prints only
+        // if it fails, and warns that there is no answer.
+        eprintln!("heph {AGENT_SUBCOMMAND}: take over the CA variables: {e:#}");
+    }
     // Only here, never in `serve`: `serve_for_test` runs that loop in the test's
     // process. A test harness's stdin is closed, so watching it there would read
     // EOF immediately and kill the test runner's own process group.

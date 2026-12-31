@@ -306,7 +306,7 @@ pub struct Engine {
     /// it runs only once. Shared with each
     /// [`EngineEnding`](crate::engine::EngineEnding).
     pub(crate) end: Arc<crate::engine::engine_end::EngineEnd>,
-    pub(crate) machine: hexecrunner::machine::settings::Machine,
+    pub(crate) machine: Arc<hexecrunner::machine::settings::Machine>,
     /// The workspace's heph home, as resolved into the [`Config`].
     pub home: crate::engine::HomeDir,
     /// The runtime every request's memoizers spawn their computations on.
@@ -1111,6 +1111,8 @@ impl Engine {
         );
 
         let requests = crate::engine::request_state::RequestRegistry::default();
+        let machine = hexecrunner::machine::settings::Machine::new(cfg.machine.clone(), &home);
+        let machine = Arc::new(machine);
         let mut engine = Engine {
             cfg: cfg.clone(),
             home: home.clone(),
@@ -1149,10 +1151,11 @@ impl Engine {
             request_ctokens: Mutex::new(HashMap::new()),
             live_runs: Default::default(),
             end: Default::default(),
-            machine: hexecrunner::machine::settings::Machine::new(cfg.machine.clone(), &home),
+            machine: Arc::clone(&machine),
             exec_runners: Arc::new({
                 let mut registry = hexecrunner::registry::RunnerRegistry::with_builtins();
                 let session = hexecrunner::session::SessionRunner::new(cfg.root.clone());
+                let session = session.with_machine(machine);
                 registry
                     .register(Arc::new(session))
                     .context("register the builtin session exec runner")?;

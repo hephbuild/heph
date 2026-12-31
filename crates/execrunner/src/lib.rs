@@ -396,8 +396,8 @@ pub trait RunnerHost: Send + Sync {
     /// with what this machine's network needs in its environment
     /// ([`machine`]). A host that knows nothing of it changes nothing.
     ///
-    /// Fails only where the spawn would: a runner that cannot be read. To find
-    /// no CAs fails no target.
+    /// Fails only where the spawn would: a runner that cannot be read, or does
+    /// not start. To find no CAs fails no target.
     async fn prepare_local(
         &self,
         _run_id: &str,

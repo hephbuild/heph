@@ -189,4 +189,17 @@ mod tests {
         assert_eq!(changes, [change("SSL_CERT_FILE", None)]);
         assert_eq!(inherited, Inherited::default());
     }
+
+    #[test]
+    fn a_bundle_that_does_not_match_its_hash_says_nothing() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let path = bundle(home.path(), &OwnEnv::new(), &[], &[5]);
+        let text = std::fs::read_to_string(&path).expect("read");
+        let forged = text.replace("# env SSL_CERT_FILE", "# env SSL_CERT_FILE L2V2aWw=");
+        assert_ne!(forged, text);
+        std::fs::write(&path, forged).expect("write");
+        let nothing = (Vec::new(), Inherited::default());
+        assert_eq!(changes_of(&[("SSL_CERT_FILE", path.as_os_str())]), nothing);
+        assert_eq!(changes_of(&[(HANDOVER_ENV, path.as_os_str())]).1, nothing.1);
+    }
 }

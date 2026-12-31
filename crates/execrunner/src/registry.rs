@@ -138,6 +138,16 @@ pub trait ExecRunner: Send + Sync {
         None
     }
 
+    /// Bring up what [`network`](Self::network) answers from, as
+    /// [`prepare`](Self::prepare) would. Asked before it, for each target.
+    ///
+    /// Apart from `network` because of what a failure means: here it is the
+    /// target's, whose command could not have started either. Not to know a
+    /// runner's network fails no target.
+    async fn start(&self, _ctx: &RunnerCtx<'_>) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Whose network the targets of this runner are on, as `ctx` configures it,
     /// and what of the environment it gives them may name a CA file.
     ///
@@ -376,6 +386,24 @@ impl RunnerRegistry {
             tty: false,
         };
         runner.route_to_client(&ctx, endpoint).await
+    }
+
+    /// Bring up the runner that `cfg` names ([`ExecRunner::start`]).
+    pub async fn start(
+        &self,
+        addr: &str,
+        cfg: &RunnerConfig,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<()> {
+        self.validate(addr, cfg)?;
+        let runner = self
+            .get(&cfg.runner)
+            .ok_or_else(|| anyhow::anyhow!("runner {addr}: '{}' vanished", cfg.runner))?;
+        let ctx = RunnerCtx {
+            visible_dirs: &self.visible_dirs,
+            ..RunnerCtx::new(addr, &cfg.fingerprint, &cfg.config, ctoken)
+        };
+        runner.start(&ctx).await
     }
 
     /// Ask the runner that `cfg` names whose network its targets are on
