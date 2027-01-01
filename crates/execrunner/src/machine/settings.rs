@@ -438,7 +438,7 @@ impl Machine {
         };
         let written = bundle.get(|| async {
             let machine = machine.clone();
-            // The header lists only the CAs that the machine itself does not have.
+            // Only the CAs that the machine itself does not have count as a runner's.
             // Nobody can add a CA that the machine denies.
             let runner = runner
                 .union(&self.cfg.inherited.runner)
@@ -452,7 +452,7 @@ impl Machine {
                     .fold(machine.all.union(&runner), |all, file| all.union(file))
                     .without(&machine.denied);
                 let names = copied.keys().map(String::as_str);
-                let path = bundle::ensure(&dir, &bundle::render(&own, names, &all, &runner))?;
+                let path = bundle::Bundle::new(&own, names, all, runner).write(&dir)?;
                 if first {
                     bundle::sweep(&dir, SystemTime::now());
                 }

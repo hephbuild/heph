@@ -2195,6 +2195,7 @@ dependencies = [
  "futures",
  "libc",
  "model",
+ "pem",
  "plugin",
  "proc",
  "rustix",

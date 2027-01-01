@@ -51,9 +51,9 @@ struct Change {
 
 /// What to change in `env`. This opens a file only if a variable names it and its
 /// path has the form of a bundle's. It changes only such a variable, back to the
-/// value in the bundle's header.
+/// value that the bundle replaced.
 ///
-/// If the header does not name the variable, or the bundle is gone, this removes
+/// If the bundle does not name the variable, or the bundle is gone, this removes
 /// the variable. Otherwise the path could get into a cache key, for example
 /// through `pass_env`.
 fn changes(env: impl IntoIterator<Item = (OsString, OsString)>) -> (Vec<Change>, Inherited) {
@@ -79,8 +79,7 @@ fn changes(env: impl IntoIterator<Item = (OsString, OsString)>) -> (Vec<Change>,
             .or_insert_with(|| bundle::open(&path));
         let value = found.as_ref().and_then(|found| {
             inherited.take(&path, &found.runner);
-            let (_, was) = found.env.iter().find(|(n, _)| name == n.as_str())?;
-            was.clone()
+            found.replaced.get(name.to_str()?)?.clone()
         });
         changes.push(Change { name, value });
     }
@@ -115,8 +114,9 @@ mod tests {
     fn bundle(home: &Path, own: &OwnEnv, copied: &[&str], runner: &[u8]) -> PathBuf {
         let runner: CertSet = runner.iter().map(|n| der(*n)).collect();
         let all = runner.union(&[der(100)].into_iter().collect());
-        let text = bundle::render(own, copied.iter().copied(), &all, &runner);
-        bundle::ensure(&home.join(bundle::MACHINE_DIR), &text).expect("write")
+        bundle::Bundle::new(own, copied.iter().copied(), all, runner)
+            .write(&home.join(bundle::MACHINE_DIR))
+            .expect("write")
     }
 
     fn changes_of(env: &[(&str, &OsStr)]) -> (Vec<Change>, Inherited) {
@@ -143,7 +143,7 @@ mod tests {
             ("SOME_TOOL_CERT_FILE", path.as_os_str()),
             ("REQUESTS_CA_BUNDLE", path.as_os_str()),
             ("CURL_CA_BUNDLE", OsStr::new("/my-own.pem")),
-            // A program copied this one, so the header does not name it.
+            // A program copied this one, so the bundle does not name it.
             ("MY_CA", path.as_os_str()),
         ]);
         assert_eq!(
@@ -194,7 +194,7 @@ mod tests {
         let home = tempfile::tempdir().expect("tempdir");
         let path = bundle(home.path(), &OwnEnv::new(), &[], &[5]);
         let text = std::fs::read_to_string(&path).expect("read");
-        let forged = text.replace("# env SSL_CERT_FILE", "# env SSL_CERT_FILE L2V2aWw=");
+        let forged = text.replace(r#""SSL_CERT_FILE":null"#, r#""SSL_CERT_FILE":"L2V2aWw=""#);
         assert_ne!(forged, text);
         let check = || {
             let env = ["SSL_CERT_FILE", "MY_CA", HANDOVER_ENV];

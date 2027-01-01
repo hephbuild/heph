@@ -29,6 +29,7 @@ base64 = "0.23"
 rustls-pki-types = "1.16"
 sha2 = "0.11"
 tempfile = "3"
+pem = { version = "4", default-features = false, features = ["std"] }
 x509-parser = "0.18"
 
 [target.'cfg(target_os = "macos")'.dependencies]
