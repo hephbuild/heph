@@ -163,17 +163,7 @@ pub fn parse(bytes: &[u8]) -> anyhow::Result<Vec<CertificateDer<'static>>> {
 /// Whether `der` says that it may sign other certificates: it has the basic
 /// constraints extension, with `CA` set to true.
 fn says_it_is_a_ca(der: &[u8]) -> bool {
-    const BASIC_CONSTRAINTS: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x13];
-    const TRUE: [u8; 3] = [0x01, 0x01, 0xff];
-    der.windows(BASIC_CONSTRAINTS.len())
-        .position(|w| w == BASIC_CONSTRAINTS)
-        .and_then(|at| der.get(at + BASIC_CONSTRAINTS.len()..))
-        // The extension can be marked critical.
-        .map(|rest| rest.strip_prefix(&TRUE).unwrap_or(rest))
-        .is_some_and(|value| match value {
-            [0x04, _, 0x30, _, value @ ..] => value.starts_with(&TRUE),
-            _ => false,
-        })
+    x509_parser::parse_x509_certificate(der).is_ok_and(|(_, cert)| cert.is_ca())
 }
 
 /// What is in the file that a variable names. The variable's name does not say
@@ -270,17 +260,67 @@ pub(crate) mod tests {
     use super::*;
     use base64::Engine as _;
 
-    /// Bytes with the shape of a CA's certificate, another one for each `n`.
+    /// The basic constraints extension of a CA, without its outer sequence.
+    const IS_A_CA: [u8; 15] = [
+        0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff,
+    ];
+
+    /// A DER value. Its length has one byte, so `parts` has less than 128.
+    fn value(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
+        let body = parts.concat();
+        assert!(body.len() < 0x80, "{} bytes", body.len());
+        let len = u8::try_from(body.len()).expect("one byte");
+        [vec![tag, len], body].concat()
+    }
+
+    /// The smallest certificate that a parser accepts. Nobody signed it.
+    fn certificate(serial: &[u8], extension: Option<&[u8]>) -> CertificateDer<'static> {
+        let ed25519 = value(0x30, &[&value(0x06, &[&[0x2b, 0x65, 0x70]])]);
+        let no_bits = value(0x03, &[&[0]]);
+        let no_name = value(0x30, &[]);
+        let date = value(0x17, &[b"260101000000Z"]);
+        let extensions = extension.map(|e| value(0xa3, &[&value(0x30, &[&value(0x30, &[e])])]));
+        let to_sign = value(
+            0x30,
+            &[
+                &value(0xa0, &[&value(0x02, &[&[2]])]),
+                &value(0x02, &[serial]),
+                &ed25519,
+                &no_name,
+                &value(0x30, &[&date, &date]),
+                &no_name,
+                &value(0x30, &[&ed25519, &no_bits]),
+                &extensions.unwrap_or_default(),
+            ],
+        );
+        CertificateDer::from(value(0x30, &[&to_sign, &ed25519, &no_bits]))
+    }
+
+    /// The certificate of a CA, another one for each `n`.
     pub(crate) fn der(n: u8) -> CertificateDer<'static> {
-        let mut der = vec![0x30, 0x14, 0x30, 0x12, 0x02, 0x01, n];
-        der.extend([0x06, 0x03, 0x55, 0x1d, 0x13, 0x01, 0x01, 0xff]);
-        der.extend([0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0xff]);
-        CertificateDer::from(der)
+        certificate(&[1, n], Some(&IS_A_CA))
     }
 
     /// Like [`der`], but for a certificate that is no CA.
     pub(crate) fn leaf(n: u8) -> CertificateDer<'static> {
-        CertificateDer::from(vec![0x30, 0x05, 0x30, 0x03, 0x02, 0x01, n])
+        certificate(&[1, n], None)
+    }
+
+    #[test]
+    fn only_the_extension_of_a_certificate_says_that_it_is_a_ca() {
+        let says_no = [
+            0x06, 0x03, 0x55, 0x1d, 0x13, 0x04, 0x05, 0x30, 0x03, 0x01, 0x01, 0x00,
+        ];
+        for (cert, is_a_ca) in [
+            (der(1), true),
+            (leaf(1), false),
+            (certificate(&[1], Some(&says_no)), false),
+            // The same bytes as in the extension, but in the serial number.
+            (certificate(&IS_A_CA, None), false),
+            (CertificateDer::from(vec![0x30, 0x02, 0x30, 0x00]), false),
+        ] {
+            assert_eq!(says_it_is_a_ca(&cert), is_a_ca, "{cert:?}");
+        }
     }
 
     #[test]
