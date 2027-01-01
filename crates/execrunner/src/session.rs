@@ -1296,12 +1296,16 @@ mod tests {
     }
 
     /// Run a launch that stands in for one with an agent. `then` gets the path
-    /// of the socket. The sockets are below `root`.
+    /// of the socket after the script calls `up`. `refuse` ends the launch, so a
+    /// script calls `up` first. The sockets are below `root`.
     async fn launch_checked_in(root: &Path, script: &str, then: impl FnOnce(&Path)) -> String {
         let up = root.join("up");
         _ = std::fs::remove_file(&up);
         let script = format!(
-            r#"{script}; echo "$HEPH_RUNNER_SOCK" > "$UP.new"; /bin/mv "$UP.new" "$UP"
+            r#"put() {{ echo "$1" > "$2.new"; /bin/mv "$2.new" "$2"; }}
+               up() {{ put "$HEPH_RUNNER_SOCK" "$UP"; }}
+               refuse() {{ put "$1" "${{HEPH_RUNNER_SOCK%.sock}}.refusal"; }}
+               {script}
                exec /bin/sleep 60"#
         );
         let cfg = SessionConfig {
@@ -1331,15 +1335,14 @@ mod tests {
     /// its agent.
     #[tokio::test]
     async fn a_refusal_ends_a_launch_that_outlives_its_agent() {
-        let script = r#"echo "extra: A" > "${HEPH_RUNNER_SOCK%.sock}.refusal""#;
-        let err = launch_checked(script, |_| {}).await;
+        let err = launch_checked("up; refuse 'extra: A'", |_| {}).await;
         assert_eq!(err, "runner //r:r: extra: A\n");
     }
 
     #[tokio::test]
     async fn an_agent_that_leaves_the_plan_unread_is_refused() {
         let mut listener = None;
-        let err = launch_checked(":", |socket| {
+        let err = launch_checked("up", |socket| {
             listener = Some(std::os::unix::net::UnixListener::bind(socket).expect("bind"));
         })
         .await;
@@ -1350,7 +1353,7 @@ mod tests {
     #[tokio::test]
     async fn an_agent_that_says_nothing_of_a_missing_plan_is_refused() {
         let mut listener = None;
-        let script = r#"/bin/rm "${HEPH_RUNNER_SOCK%.sock}.plan""#;
+        let script = r#"/bin/rm "${HEPH_RUNNER_SOCK%.sock}.plan"; up"#;
         let err = launch_checked(script, |socket| {
             listener = Some(std::os::unix::net::UnixListener::bind(socket).expect("bind"));
         })
@@ -1358,7 +1361,7 @@ mod tests {
         assert!(err.contains("did not check its environment"), "{err}");
     }
 
-    const REFUSE: &str = r#"echo no > "${HEPH_RUNNER_SOCK%.sock}.refusal""#;
+    const REFUSE: &str = "up; refuse no";
 
     /// With one name, the end of the first launch deletes the plan of the second. Two
     /// containers can share `/tmp` and have equal process numbers, so the number is
