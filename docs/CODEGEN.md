@@ -245,6 +245,38 @@ from `copy` to `in_place`, heph refuses it. The error names
 `heph tool codegen keep`: keep the file first, then build. `--frozen` skips the
 same paths and writes nothing.
 
+**A built file is refused.** An `in_place` target updates the files it reads
+from the tree. If one of its outputs also collects a file that another target
+built, at the path where the dep brought it, the run fails and writes nothing,
+even when the tool itself failed. In the tree, that file would be a source, and
+later runs would find it twice: there, and from the target that builds it. The
+error names the file and that target. Then do one of these:
+
+- If the file belongs in the tree, set `codegen = "copy"` on the output that
+  builds it. A file that its builder declares as a `copy` output is never
+  refused: it is left to that target.
+- If the target does not need the file, take the builder out of its deps.
+- Narrow the `in_place` output so that it does not match the file.
+
+Each path or pattern in `out` is judged on its own. It counts as read from the
+tree when one of these holds:
+
+- One of the target's inputs, `runtime_deps` included, is exactly that path or
+  pattern, even if no file matches it yet. Listing
+  `//@heph/introspect:outputs` does this for every `in_place` output.
+- It matches a source file that a `glob()` or `file()` input gives the target,
+  however that input is written, also through a `group` or a `relocate`.
+
+A file that a `relocate` gives the path it has in the tree is still that source
+file, and is written back. One that it gives another path counts as built: in
+the tree, it would be a second copy.
+
+An `in_place` output that the target does not read may copy a built file into
+the tree.
+
+The check belongs to the run. A cached result is written back unchecked, even
+one cached before the target became `in_place`, or by an older heph.
+
 ### Go
 
 - The `format` target reads its package's sources through an fs glob target

@@ -1197,7 +1197,7 @@ impl ResultArtifact {
     /// that the write-back of a failed `in_place` run carries
     /// ([`hplugin::error::FailureWriteBack`]). They are written to the tree
     /// while the failed sandbox still holds them.
-    fn from_run(a: outputartifact::OutputArtifact) -> Self {
+    pub(crate) fn from_run(a: outputartifact::OutputArtifact) -> Self {
         Self {
             group: a.group.clone(),
             r#type: ManifestArtifactType::from(&a.r#type),
@@ -1490,7 +1490,7 @@ pub(crate) fn codegen_modes(target: &crate::engine::driver::targetdef::TargetDef
 /// This is the only test for a target that rewrites its own inputs. It doubles
 /// the GC history, turns on the write-back guard and registers the fixpoint, and
 /// those three must agree.
-fn has_in_place_output(outputs: &[crate::engine::driver::targetdef::Output]) -> bool {
+pub(crate) fn has_in_place_output(outputs: &[crate::engine::driver::targetdef::Output]) -> bool {
     use crate::engine::driver::targetdef::path::CodegenMode;
 
     outputs
@@ -1595,11 +1595,13 @@ fn codegen_landings(
     Ok(out)
 }
 
-/// A target's current `copy` outputs, as a matcher over root-relative paths.
-/// The settle step asks it before it deletes a leftover file that heph wrote.
-/// The codegen commands ask it before they keep or discard a path.
-#[derive(Debug)]
-pub struct CopyOutputs {
+/// Some of a target's outputs, as a matcher over root-relative paths.
+///
+/// The settle step asks for the current `copy` outputs ([`Self::copy_of`])
+/// before it deletes a leftover file that heph wrote. The codegen commands ask
+/// for them before they keep or discard a path.
+#[derive(Debug, Default)]
+pub struct OutputPaths {
     /// Output group names, indexed by the entries below.
     groups: Vec<String>,
     files: rustc_hash::FxHashMap<Vec<u8>, usize>,
@@ -1616,69 +1618,72 @@ pub struct CopyOutputs {
 
 /// Matches as the output collector's `glob::glob` walk does: one component at a
 /// time, so `*` and `?` never cross a `/`. Dotfiles are not special.
-const COPY_GLOB_MATCH: glob::MatchOptions = glob::MatchOptions {
+const OUTPUT_GLOB_MATCH: glob::MatchOptions = glob::MatchOptions {
     case_sensitive: true,
     require_literal_separator: true,
     require_literal_leading_dot: false,
 };
 
-impl CopyOutputs {
-    pub fn of(target: &crate::engine::driver::targetdef::TargetDef) -> anyhow::Result<Self> {
-        use crate::engine::driver::targetdef::path::{CodegenMode, Content};
+impl OutputPaths {
+    pub fn copy_of(target: &crate::engine::driver::targetdef::TargetDef) -> anyhow::Result<Self> {
+        use crate::engine::driver::targetdef::path::CodegenMode;
 
-        let mut out = Self {
-            groups: Vec::new(),
-            files: rustc_hash::FxHashMap::default(),
-            dirs: Vec::new(),
-            globs: Vec::new(),
-            glob_roots: Vec::new(),
-        };
+        let mut out = Self::default();
         for output in &target.outputs {
-            let group = out.groups.len();
-            let mut any = false;
-            for path in output
-                .paths
-                .iter()
-                .filter(|p| matches!(p.codegen_tree, CodegenMode::Copy))
-            {
-                any = true;
-                match &path.content {
-                    Content::FilePath(p) => {
-                        out.files.entry(p.as_bytes().to_vec()).or_insert(group);
-                    }
-                    Content::DirPath(p) => {
-                        let mut d = p.trim_end_matches('/').as_bytes().to_vec();
-                        d.push(b'/');
-                        out.dirs.push((d, group));
-                    }
-                    Content::Glob(p) => {
-                        let glob = glob::Pattern::new(p)
-                            .with_context(|| format!("compile copy output glob {p}"))?;
-                        // The literal prefix, unescaped, because `below_root`
-                        // gets paths that are not escaped.
-                        let (prefix, _) = crate::engine::matcher_target::glob_split(p);
-                        let mut root = prefix.into_owned().into_bytes();
-                        if !root.is_empty() {
-                            root.push(b'/');
-                        }
-                        out.glob_roots.push(root);
-                        out.globs.push((glob, group));
-                    }
+            for path in &output.paths {
+                if matches!(path.codegen_tree, CodegenMode::Copy) {
+                    out.add(&output.group, &path.content)?;
                 }
-            }
-            if any {
-                out.groups.push(output.group.clone());
             }
         }
         Ok(out)
     }
 
-    /// Whether the target declares any `copy` output at all.
+    /// Match `content` too, a path of the output `group`. The paths of one
+    /// output are added one after the other.
+    pub(crate) fn add(
+        &mut self,
+        group: &str,
+        content: &crate::engine::driver::targetdef::path::Content,
+    ) -> anyhow::Result<()> {
+        use crate::engine::driver::targetdef::path::Content;
+
+        if self.groups.last().is_none_or(|last| last != group) {
+            self.groups.push(group.to_owned());
+        }
+        let group = self.groups.len() - 1;
+        match content {
+            Content::FilePath(p) => {
+                self.files.entry(p.as_bytes().to_vec()).or_insert(group);
+            }
+            Content::DirPath(p) => {
+                let mut d = p.trim_end_matches('/').as_bytes().to_vec();
+                d.push(b'/');
+                self.dirs.push((d, group));
+            }
+            Content::Glob(p) => {
+                let glob =
+                    glob::Pattern::new(p).with_context(|| format!("compile output glob {p}"))?;
+                // The literal prefix, unescaped, because `below_root` gets
+                // paths that are not escaped.
+                let (prefix, _) = crate::engine::matcher_target::glob_split(p);
+                let mut root = prefix.into_owned().into_bytes();
+                if !root.is_empty() {
+                    root.push(b'/');
+                }
+                self.glob_roots.push(root);
+                self.globs.push((glob, group));
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether there is none.
     pub fn is_empty(&self) -> bool {
         self.groups.is_empty()
     }
 
-    /// The output group whose `copy` paths cover `rel`, if any.
+    /// The output group whose paths cover `rel`, if any.
     pub fn output_of(&self, rel: &[u8]) -> Option<&str> {
         let group = self
             .files
@@ -1694,7 +1699,7 @@ impl CopyOutputs {
                 let s = std::str::from_utf8(rel).ok()?;
                 self.globs
                     .iter()
-                    .find(|(g, _)| g.matches_with(s, COPY_GLOB_MATCH))
+                    .find(|(g, _)| g.matches_with(s, OUTPUT_GLOB_MATCH))
                     .map(|(_, g)| *g)
             })?;
         self.groups.get(group).map(String::as_str)
@@ -1884,6 +1889,16 @@ impl WriteBackOnFailure {
             )),
         }
     }
+
+    /// Nothing was written because a check refused, `why`: `e` is what it said.
+    fn refused(why: hplugin::error::FixesNotWritten, e: &anyhow::Error) -> Self {
+        Self {
+            fixes: Some(hplugin::error::FailureFixes::NotWritten(why)),
+            error: Some(hplugin::error::FixesNotWrittenWhy::Refused(
+                hplugin::error::error_frames(e),
+            )),
+        }
+    }
 }
 
 /// An `in_place` source changed while the run read it, so the write-back is
@@ -1948,12 +1963,7 @@ impl FailureWriteBackRan {
                     error: None,
                 }
             }
-            Self::Refused(e) => WriteBackOnFailure {
-                fixes: Some(FailureFixes::NotWritten(FixesNotWritten::MovedSource)),
-                error: Some(hplugin::error::FixesNotWrittenWhy::Refused(
-                    hplugin::error::error_frames(e),
-                )),
-            },
+            Self::Refused(e) => WriteBackOnFailure::refused(FixesNotWritten::MovedSource, e),
             Self::Failed(e) => {
                 log_write_back_failed(addr, e, scrub);
                 WriteBackOnFailure::write_failed(e)
@@ -7494,7 +7504,7 @@ impl Engine {
                     snapshot: Some(&snap),
                 },
             )?;
-            let outputs = CopyOutputs::of(&target)?;
+            let outputs = OutputPaths::copy_of(&target)?;
             let report = wb
                 .settle_with(&|p| outputs.contains(p), &|d| outputs.below_root(d))
                 .with_context(|| format!("recording {addr}'s codegen write-back"))?;
@@ -7598,10 +7608,13 @@ impl Engine {
     /// Never fails. When the guard refuses because a source changed, the result
     /// is [`FixesNotWritten::MovedSource`] plus the guard's message in
     /// [`WriteBackOnFailure::error`], which the caller joins to the tool's
-    /// error. A write error, or a guard that could not run, gives a `warn!`,
-    /// [`FixesNotWritten::WriteFailed`] and the same error line.
+    /// error. A file that `built` refuses gives
+    /// [`FixesNotWritten::BuiltFile`] in the same way. A write error, or a guard
+    /// that could not run, gives a `warn!`, [`FixesNotWritten::WriteFailed`] and
+    /// the same error line.
     ///
     /// [`FailureWriteBack`]: hplugin::error::FailureWriteBack
+    /// [`FixesNotWritten::BuiltFile`]: hplugin::error::FixesNotWritten::BuiltFile
     /// [`FixesNotWritten::MovedSource`]: hplugin::error::FixesNotWritten::MovedSource
     /// [`FixesNotWritten::WriteFailed`]: hplugin::error::FixesNotWritten::WriteFailed
     pub(crate) async fn materialize_codegen_on_failure(
@@ -7610,6 +7623,7 @@ impl Engine {
         def: &LinkedTargetDef,
         shell: bool,
         err: &anyhow::Error,
+        built: Option<&Arc<crate::engine::in_place_built::BuiltInputs>>,
     ) -> WriteBackOnFailure {
         use hplugin::error::{FailureFixes, FixesNotWritten};
 
@@ -7666,6 +7680,19 @@ impl Engine {
             .cloned()
             .map(ResultArtifact::from_run)
             .collect();
+
+        // As for a passing run, before anything is written.
+        if let Some(built) = built
+            && let Err(e) = built.refuse(cached.iter().cloned()).await
+        {
+            if e.downcast_ref::<crate::engine::in_place_built::BuiltFileError>()
+                .is_some()
+            {
+                return WriteBackOnFailure::refused(FixesNotWritten::BuiltFile, &e);
+            }
+            log_write_back_failed(&def.target.addr, &e, &rs.scrub_for(&[&def.target.addr]));
+            return WriteBackOnFailure::write_failed(&e);
+        }
 
         // Set by this frame's closure, when it is the one that ran.
         let ran: Arc<std::sync::OnceLock<FailureWriteBackRan>> = Arc::default();
@@ -21045,7 +21072,7 @@ pub(super) mod tests {
         );
     }
 
-    /// `CopyOutputs` matches a glob in the collector's dialect: an escaped
+    /// `OutputPaths` matches a glob in the collector's dialect: an escaped
     /// package is literal, and `*` stays inside one component.
     #[test]
     fn copy_outputs_match_a_metachar_package_glob() -> anyhow::Result<()> {
@@ -21063,7 +21090,7 @@ pub(super) mod tests {
             }],
             ..Default::default()
         };
-        let outs = CopyOutputs::of(&def)?;
+        let outs = OutputPaths::copy_of(&def)?;
         assert_eq!(outs.output_of(b"app/[slug]/page.gen.txt"), Some("gen"));
         assert_eq!(outs.output_of(b"app/s/page.gen.txt"), None);
         assert_eq!(outs.output_of(b"app/[slug]/sub/page.gen.txt"), None);
@@ -21089,7 +21116,7 @@ pub(super) mod tests {
             }],
             ..Default::default()
         };
-        let outs = CopyOutputs::of(&def)?;
+        let outs = OutputPaths::copy_of(&def)?;
         assert!(outs.below_root(b"app/[slug]/gen/sub/"));
         assert!(!outs.below_root(b"app/[slug]/gen"));
         assert!(!outs.below_root(b"app/[slug]/"));
@@ -22821,7 +22848,7 @@ pub(super) mod tests {
     async fn a_guard_that_cannot_run_is_not_a_moved_source() -> anyhow::Result<()> {
         let (root, engine, def, err) = failed_in_place_run()?;
         let got = engine
-            .materialize_codegen_on_failure(&engine.new_state(), &def, false, &err)
+            .materialize_codegen_on_failure(&engine.new_state(), &def, false, &err, None)
             .await;
         assert_eq!(
             got.fixes,
@@ -23978,7 +24005,7 @@ pub(super) mod tests {
             abandoned_after: None,
         });
         let got = engine
-            .materialize_codegen_on_failure(&engine.new_state(), &def, false, &err)
+            .materialize_codegen_on_failure(&engine.new_state(), &def, false, &err, None)
             .await;
         assert_eq!(got.fixes, None, "{got:?}");
         assert!(got.error.is_none(), "{got:?}");

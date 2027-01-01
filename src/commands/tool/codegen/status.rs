@@ -12,7 +12,7 @@ use crate::commands::GlobalOptions;
 use crate::engine::gitignore::{self, CopyTargets};
 use crate::engine::query::skip_unresolvable;
 use crate::engine::request_state::RequestState;
-use crate::engine::{CopyOutputs, Discovery, Engine, Gaps};
+use crate::engine::{Discovery, Engine, Gaps, OutputPaths};
 use crate::htmatcher::Matcher;
 use crate::htpkg::PkgBuf;
 use crate::tui::LogSink;
@@ -168,7 +168,7 @@ impl Report for StatusReport {
 #[derive(Debug)]
 pub(super) enum AddrState {
     /// The target exists; its current `copy` outputs (maybe none).
-    Live(CopyOutputs),
+    Live(OutputPaths),
     /// No such target.
     Missing,
     /// Its package failed to resolve.
@@ -188,7 +188,7 @@ pub(super) async fn resolve_addrs(
     for a in addrs {
         match copy.get(&a) {
             Some(def) => {
-                out.insert(a, AddrState::Live(CopyOutputs::of(def)?));
+                out.insert(a, AddrState::Live(OutputPaths::copy_of(def)?));
             }
             None => pending.push(a),
         }
@@ -204,7 +204,7 @@ pub(super) async fn resolve_addrs(
                 Ok(addr) => {
                     let res = Arc::clone(&engine).get_def(rs, &addr).await;
                     match skip_unresolvable(&addr, res) {
-                        Ok(Some(def)) => AddrState::Live(CopyOutputs::of(&def.target_def)?),
+                        Ok(Some(def)) => AddrState::Live(OutputPaths::copy_of(&def.target_def)?),
                         Ok(None) => AddrState::Missing,
                         Err(e) => AddrState::Unresolved {
                             package: format!("//{}", addr.package),

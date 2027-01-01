@@ -19,7 +19,7 @@ use super::{
 use crate::commands::GlobalOptions;
 use crate::engine::gitignore::{self, CopyTargets, GitignoreEntry};
 use crate::engine::request_state::RequestState;
-use crate::engine::{CopyOutputs, Discovery, Engine};
+use crate::engine::{Discovery, Engine, OutputPaths};
 use crate::htmatcher::Matcher;
 use crate::htpkg::PkgBuf;
 use crate::tui::LogSink;
@@ -208,7 +208,7 @@ pub struct Options {
 
 /// Every current target's copy outputs, with where it is declared.
 struct Declared {
-    targets: Vec<(String, String, CopyOutputs)>,
+    targets: Vec<(String, String, OutputPaths)>,
 }
 
 impl Declared {
@@ -221,7 +221,7 @@ impl Declared {
             } else {
                 format!("{pkg}/BUILD")
             };
-            targets.push((addr.format(), build, CopyOutputs::of(def)?));
+            targets.push((addr.format(), build, OutputPaths::copy_of(def)?));
         }
         Ok(Self { targets })
     }

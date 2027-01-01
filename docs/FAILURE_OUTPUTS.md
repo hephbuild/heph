@@ -240,7 +240,8 @@ These lines come at the end of the run, where a box would have been:
   keeps files never hides the failure itself.
 - `fixes written` or `fixes not written` is an `in_place` run's write-back on
   failure.
-  - A refusal (the moved-source guard) has its details under its reason.
+  - A refusal (a source that changed, or a file that another target built) has
+    its details under its reason.
   - A write that failed is told on the line itself, as `the write failed: <its
     error>`. The error's first line goes on the line, and any further lines
     go under it.
@@ -301,7 +302,7 @@ written:
 
 - `detail` is a list of frames.
 - `cause` is the typed reason: `signal`, `high_exit`, `moved_source`,
-  `frozen` or `write_failed`. heph chooses the line `the write failed: <its error>`
+  `built_file`, `frozen` or `write_failed`. heph chooses the line `the write failed: <its error>`
   by `cause`, never by the words of the reason.
 - `detail` and `cause` are left out when absent. A record written before `cause` existed
   has none. A cause from a newer heph that this one does not know reads as `unknown`. Both
@@ -701,8 +702,10 @@ macOS.
 
 The write-back on failure goes through the same guard as a passing one. If an
 `in_place` source changed while the target ran, heph writes nothing, and
-reports the guard's error together with the tool's. If the fixer did not produce a
-declared output, heph skips that output and still writes back the fixes it did make.
+reports the guard's error together with the tool's. It does the same for a file
+that another target built ("In-place targets" in `docs/CODEGEN.md`). If the
+fixer did not produce a declared output, heph skips that output and still
+writes back the fixes it did make.
 
 The box names what was written, and how to undo it:
 
@@ -732,12 +735,13 @@ When nothing was written, the box says why:
   fixes not written: killed by signal 9; nothing was written, re-run
   fixes not written: exit 137 (128+, treated as a signal); nothing was written, re-run
   fixes not written: an in_place source changed while the target ran; nothing was written, re-run
+  fixes not written: it would write a file that another target built
   fixes not written: --frozen checks the tree, it never writes it
   fixes not written: the write failed: the error says why
 ```
 
-The last one is a write-back that failed: a write error, or a moved-source
-guard that could not run. The failure's message carries why, as
+The last one is a write-back that failed: a write error, or a check for a
+moved source or a built file that could not run. The failure's message carries why, as
 `in_place fixes not written: <error>`. A failure whose output streamed has no
 box, and its line drops that prefix: `fixes not written: the write failed:
 <error>` (see "A failure whose output streamed to the terminal gets no box").

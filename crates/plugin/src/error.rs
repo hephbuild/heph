@@ -1210,8 +1210,9 @@ pub fn error_frames(e: &anyhow::Error) -> Vec<String> {
 /// ([`error_frames`]): `Display` joins them only to print.
 #[derive(Debug, Clone)]
 pub enum FixesNotWrittenWhy {
-    /// The moved-source guard's refusal: an `in_place` source changed while the
-    /// run read it. A sentence of its own, which `Display` says as it is.
+    /// A refusal: an `in_place` source changed while the run read it, or
+    /// another target built a file that the run would write. A sentence of its
+    /// own, which `Display` says as it is.
     Refused(Vec<String>),
     /// Why the write, or the managed layer's collect of the fixes, failed.
     /// `Display` says it as `in_place fixes not written: <why>`, so the box's
@@ -1495,6 +1496,9 @@ pub enum FixesNotWritten {
     /// discard the newer bytes. A guard that could not run at all is not
     /// this; it is [`WriteFailed`](Self::WriteFailed).
     MovedSource,
+    /// A file that another target built matches an `in_place` output the
+    /// target also reads from the tree: written, it would become a source.
+    BuiltFile,
     /// `--frozen`: the run verifies the tree, it never writes it.
     Frozen,
     /// The write-back itself failed: a write error, a guard that could not
@@ -1516,6 +1520,7 @@ impl fmt::Display for FixesNotWritten {
             Self::MovedSource => {
                 write!(f, "an in_place source changed while the target ran{RERUN}")
             }
+            Self::BuiltFile => f.write_str("it would write a file that another target built"),
             Self::Frozen => f.write_str("--frozen checks the tree, it never writes it"),
             Self::WriteFailed => f.write_str(hcore::events::WRITE_FAILED_REASON),
         }
@@ -1533,6 +1538,7 @@ impl FixesNotWritten {
             Self::Signal(_) => C::Signal,
             Self::HighExit(_) => C::HighExit,
             Self::MovedSource => C::MovedSource,
+            Self::BuiltFile => C::BuiltFile,
             Self::Frozen => C::Frozen,
             Self::WriteFailed => C::WriteFailed,
         }

@@ -132,7 +132,8 @@ pub struct FailureView {
 pub struct FixesNotWritten {
     /// Why, typed: `signal` (a signal ended the run), `high_exit` (it
     /// exited 128 or above, read as a signal), `moved_source` (an
-    /// `in_place` source changed while it ran), `frozen` (`--frozen`),
+    /// `in_place` source changed while it ran), `built_file` (it would write
+    /// a file that another target built), `frozen` (`--frozen`),
     /// `write_failed` (the write itself failed), or `unknown` (a cause this
     /// heph does not know, or a record that kept none).
     pub cause: NotWrittenCause,

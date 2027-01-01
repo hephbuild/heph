@@ -1333,6 +1333,8 @@ pub enum NotWrittenCause {
     HighExit,
     /// An `in_place` source changed while the run read it.
     MovedSource,
+    /// It would write a file that another target built.
+    BuiltFile,
     /// `--frozen`: the run never writes the tree.
     Frozen,
     /// The write-back itself failed: `detail` is its error.
@@ -1351,6 +1353,7 @@ impl NotWrittenCause {
             Self::Signal => "signal",
             Self::HighExit => "high_exit",
             Self::MovedSource => "moved_source",
+            Self::BuiltFile => "built_file",
             Self::Frozen => "frozen",
             Self::WriteFailed => "write_failed",
             Self::Unknown => "unknown",
@@ -3938,7 +3941,15 @@ mod tests {
     #[test]
     fn not_written_cause_names_are_its_json() {
         use NotWrittenCause::*;
-        for cause in [Signal, HighExit, MovedSource, Frozen, WriteFailed, Unknown] {
+        for cause in [
+            Signal,
+            HighExit,
+            MovedSource,
+            BuiltFile,
+            Frozen,
+            WriteFailed,
+            Unknown,
+        ] {
             assert_eq!(
                 serde_json::to_value(cause).expect("encode"),
                 cause.as_str(),
