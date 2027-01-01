@@ -208,7 +208,8 @@ async fn run_binary(ws: &Workspace, addr: &str) -> anyhow::Result<String> {
 /// The linker needs `runtime` whether or not anything imports it: a program
 /// with no imports, with `unsafe` alone (which names no archive), or with a
 /// package that itself imports nothing, links and runs, and so does the test
-/// binary of a package without imports.
+/// binary of a package without imports. `race.rs` has the same case for a race
+/// binary.
 #[tokio::test]
 async fn a_program_without_imports_links_and_runs() -> anyhow::Result<()> {
     require_go!();
@@ -242,11 +243,6 @@ async fn a_program_without_imports_links_and_runs() -> anyhow::Result<()> {
         if let Err(e) = run_binary(&ws, &format!("//{pkg}:build@v=host")).await {
             failed.push(format!("{pkg}: {e:#}"));
         }
-    }
-    // Race binaries are macOS only; `runtime/race` does not import `runtime`.
-    #[cfg(target_os = "macos")]
-    if let Err(e) = run_binary(&ws, "//none:build@race=1,v=host").await {
-        failed.push(format!("none, race: {e:#}"));
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
     Ok(())

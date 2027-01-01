@@ -5,13 +5,15 @@
 //! open PR is stacked. The bottom builds (it targets master), and so does the
 //! top, whose tree contains every layer below it. One run is more jobs than the
 //! account can run at once, so a stack costs two runs per push instead of one
-//! per layer. The `ci/force-ci` label builds a middle layer anyway.
+//! per layer. The `ci/force-ci` label builds a middle layer anyway. The
+//! `ci/skip` label stops the build of any PR.
 //!
 //! This is safe for one reason only. The required status checks live in the
 //! `master` repository ruleset, whose condition is `~DEFAULT_BRANCH`. It applies
 //! to exactly the PRs whose base is master, and the gate builds every one of
-//! those unconditionally. Nothing reaches master without first being a PR that
-//! targets master. (An atomic `gh stack merge` holds every layer to the ruleset.
+//! those, unless it carries `ci/skip`: its required matrix checks are then
+//! missing, which blocks the merge. Nothing reaches master without first being a
+//! PR that targets master. (An atomic `gh stack merge` holds every layer to the ruleset.
 //! A middle layer then carries the top's results, which `stack-status.yml`
 //! posts: see `stack_status.rs`.)
 //!
@@ -687,6 +689,8 @@ struct Case {
     base: &'static str,
     default: &'static str,
     forced: bool,
+    /// Whether the PR carries `ci/skip`.
+    skip: bool,
     lookup: Lookup,
     builds: bool,
     /// Whether the gate should ask GitHub which PRs are stacked on this one.
@@ -721,6 +725,12 @@ fn the_gate_script_decides_who_builds() {
          no longer has it."
     );
     assert_eq!(
+        env_of(decide, "SKIP"),
+        Some("${{ contains(github.event.pull_request.labels.*.name, 'ci/skip') }}"),
+        "`SKIP` must be exactly whether the PR's *current* labels include \
+         `ci/skip`"
+    );
+    assert_eq!(
         env_of(decide, "HEAD"),
         Some("${{ github.event.pull_request.head.ref }}"),
         "the PRs stacked on this one are the ones based on its *head* branch"
@@ -741,6 +751,7 @@ fn the_gate_script_decides_who_builds() {
         base: "feat/base",
         default: "master",
         forced,
+        skip: false,
         lookup,
         builds,
         asks: !forced,
@@ -751,6 +762,7 @@ fn the_gate_script_decides_who_builds() {
         base,
         default,
         forced: false,
+        skip: false,
         // Would make it skip, if the gate asked.
         lookup: Lookup::Children("#2"),
         builds,
@@ -804,6 +816,45 @@ fn the_gate_script_decides_who_builds() {
                 false,
             )
         },
+        Case {
+            skip: true,
+            ..unstacked(
+                "a master PR with ci/skip",
+                "pull_request",
+                "master",
+                "master",
+                false,
+            )
+        },
+        Case {
+            skip: true,
+            asks: false,
+            ..stacked(
+                "the top of a stack with ci/skip",
+                false,
+                Lookup::Children(""),
+                false,
+            )
+        },
+        Case {
+            skip: true,
+            ..stacked(
+                "ci/skip beside ci/force-ci",
+                true,
+                Lookup::Children("#7"),
+                false,
+            )
+        },
+        Case {
+            skip: true,
+            ..unstacked(
+                "a push, whatever the label says",
+                "push",
+                "",
+                "master",
+                true,
+            )
+        },
     ];
     for case in cases {
         let Case {
@@ -812,11 +863,13 @@ fn the_gate_script_decides_who_builds() {
             base,
             default,
             forced,
+            skip,
             lookup,
             builds,
             asks,
         } = case;
         let forced_s = if forced { "true" } else { "false" };
+        let skip_s = if skip { "true" } else { "false" };
         let got = run_gate(
             script,
             &[
@@ -825,6 +878,7 @@ fn the_gate_script_decides_who_builds() {
                 ("HEAD", "feat/this"),
                 ("DEFAULT_BRANCH", default),
                 ("FORCED", forced_s),
+                ("SKIP", skip_s),
                 ("GH_TOKEN", "fake"),
                 ("GH_REPO", "owner/repo"),
             ],
@@ -839,7 +893,7 @@ fn the_gate_script_decides_who_builds() {
             run,
             builds.to_string(),
             "{what}: event={event} base={base} default={default} forced={forced} \
-             lookup={lookup:?} should {}build; the gate said: {reason}",
+             skip={skip} lookup={lookup:?} should {}build; the gate said: {reason}",
             if builds { "" } else { "not " }
         );
         assert!(!reason.is_empty(), "{what}: the gate gave no reason");
@@ -858,13 +912,98 @@ fn the_gate_script_decides_who_builds() {
                  branch. It ran: gh {args:?}"
             );
         }
-        if !builds {
+        if skip && !builds {
+            assert!(
+                reason.contains("ci/skip"),
+                "{what}: the skip must name the label that caused it. Got: {reason}"
+            );
+        } else if !builds {
             assert!(
                 reason.contains("is stacked on it") && reason.contains("ci/force-ci"),
                 "{what}: a skip must name the PR stacked on this one, whose run \
                  to read, and the label that overrides it. Got: {reason}"
             );
         }
+    }
+}
+
+/// The condition for a label or an edit that changes nothing about CI.
+const CHANGES_NOTHING: &str = "github.event.action == 'edited' && !github.event.changes.base \
+     || contains(fromJSON('[\"labeled\", \"unlabeled\"]'), github.event.action) \
+     && github.event.label.name != 'ci/skip' \
+     && (github.event.label.name != 'ci/force-ci' \
+     || github.event.pull_request.base.ref == github.event.repository.default_branch)";
+
+/// Editing the title, the body or a label of a PR must not restart its CI, and
+/// must not touch its required checks.
+///
+/// Such an edit still starts a run. In the PR's concurrency group, that run would
+/// cancel the one in progress. With a gate that runs, it would build everything.
+/// With a job that is skipped under a required name, it would turn a failed check
+/// into a pass.
+#[test]
+fn an_edit_that_changes_nothing_leaves_ci_alone() {
+    let wf = parsed();
+    let group = wf
+        .get("concurrency")
+        .map(|c| field(c, "group"))
+        .unwrap_or_default();
+    assert_eq!(
+        group,
+        format!(
+            "ci-${{{{ ({CHANGES_NOTHING}) && github.run_id || github.event_name == \
+             'pull_request' && github.ref || github.sha }}}}"
+        )
+    );
+    let gate = job(&wf, "gate").expect("a `gate` job");
+    assert_eq!(
+        field(gate, "if"),
+        format!("${{{{ !({CHANGES_NOTHING}) }}}}")
+    );
+    for (id, name) in [
+        ("c_layer_miri", "C layer Miri"),
+        ("protocol_frozen", "Protocol frozen"),
+    ] {
+        assert_eq!(
+            field(job(&wf, id).expect("the job"), "name"),
+            format!(
+                "${{{{ needs.gate.outputs.run == 'true' && '{name}' || '{name} (skipped)' }}}}"
+            ),
+            "`{id}` is required and no matrix, so it must not be skipped under \
+             the required name"
+        );
+    }
+    let summary = job(&wf, "summary").expect("a `summary` job");
+    assert_eq!(
+        field(summary, "if"),
+        "always() && needs.gate.result != 'skipped'",
+        "`always()` alone would run a job for every edit"
+    );
+}
+
+/// A skipped run must leave required checks *missing*, so that `ci/skip` on a PR
+/// that targets master blocks its merge.
+///
+/// Branch protection reads a skipped check as a pass. A skipped matrix job does
+/// not expand its name, so the checks of its legs are missing instead. That holds
+/// only while these jobs are a matrix, are named by it, and do not run when the
+/// gate skips: no `always()`, which would run them after a skipped `needs`.
+#[test]
+fn a_skipped_run_leaves_required_checks_missing() {
+    let wf = parsed();
+    for id in ["build", "lint", "test", "go_e2e", "bin_e2e"] {
+        let j = job(&wf, id).unwrap_or_else(|| panic!("a `{id}` job"));
+        assert!(
+            j.get("strategy").and_then(|s| s.get("matrix")).is_some()
+                && field(j, "name").contains("${{ matrix."),
+            "`{id}` must be a matrix job named by its matrix: otherwise its \
+             check is `skipped` under `ci/skip`, which reads as a pass"
+        );
+        let cond = j.get("if").and_then(Value::as_str).unwrap_or_default();
+        assert!(
+            !cond.contains("always()") && !cond.contains("cancelled()"),
+            "`{id}` would run although the gate skipped: {cond}"
+        );
     }
 }
 
@@ -1112,6 +1251,20 @@ fn test_plus_go_e2e_covers_the_workspace() {
     }
 }
 
+/// The tests in `source` under `#[cfg(target_os = "macos")]`, by name.
+fn macos_only_tests(source: &str) -> Vec<&str> {
+    source
+        .split("\n#[cfg(target_os = \"macos\")]\n")
+        .skip(1)
+        .filter_map(|item| {
+            let (attributes, rest) = item.split_once("fn ")?;
+            attributes
+                .contains("test")
+                .then(|| rest.split('(').next())?
+        })
+        .collect()
+}
+
 /// The Go smoke tests run inside the `tst` pass on every leg but
 /// linux/amd64 (which runs all of `plugingo-e2e` in `go_e2e`). The
 /// `ci-go-smoke` nextest profile keeps them and drops the rest of the crate.
@@ -1171,6 +1324,44 @@ fn go_smoke_runs_inside_tst() {
             "(binary_id(plugingo-e2e::split_export) & test(=split_binary_with_asm_and_x_sys_links))"
         ),
         "ci-go-smoke keeps split_export's link smoke: {smoke}"
+    );
+
+    // A test that exists only on macOS runs in the darwin leg or nowhere.
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/plugingo-e2e/tests");
+    let mut macos_only = 0;
+    for entry in std::fs::read_dir(&tests).expect("list plugingo-e2e's tests") {
+        let path = entry.expect("an entry").path();
+        if path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let binary = path.file_stem().and_then(|s| s.to_str()).expect("a name");
+        let source = std::fs::read_to_string(&path).expect("read a test file");
+        for name in macos_only_tests(&source) {
+            macos_only += 1;
+            assert!(
+                smoke.contains(&format!(
+                    "binary_id(plugingo-e2e::{binary}) & test(={name})"
+                )) || smoke.contains(&format!("| binary_id(plugingo-e2e::{binary}) |")),
+                "{binary}.rs: `{name}` exists only on macOS, and ci-go-smoke filters it \
+                 out there, so CI never runs it"
+            );
+        }
+    }
+    assert!(macos_only > 0, "the race binary test is macOS only");
+
+    // The step that leaves the other test binaries out of the build takes its list
+    // from every `binary_id(...)` in the file.
+    assert_eq!(
+        config.matches("binary_id(").count(),
+        smoke.matches("binary_id(").count(),
+        "only ci-go-smoke may use `binary_id(`: go-smoke-only.sh keeps each test \
+         binary that the file names that way"
+    );
+    let keep = step_running(test, "go-smoke-only.sh").expect("`test` drops unused test files");
+    assert_eq!(
+        keep.get("if").and_then(Value::as_str),
+        Some("matrix.nextest-profile == 'ci-go-smoke'"),
+        "only the legs with the filter may leave test files out"
     );
 }
 

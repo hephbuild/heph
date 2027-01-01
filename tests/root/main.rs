@@ -70,6 +70,7 @@ mod plugin_library_gate;
 mod plugin_log_table_gate;
 mod plugin_scripts_contract;
 mod prepare_cli;
+mod r2_cache;
 mod resources_gate;
 mod result_for_gate;
 mod run_outputs_cli;

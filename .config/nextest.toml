@@ -41,7 +41,8 @@ priority = 100
 # Linux resolves symlinks in its own path, macOS does not. The link test of
 # `split_export` is one because a split `-linkobj` archive carries the object
 # code's `cgo_import_dynamic` (`golang.org/x/sys/unix` on darwin) and asm
-# members, which only a link on each OS and arch reads. The rest of the crate
+# members, which only a link on each OS and arch reads. The race binary test is one
+# because it exists only on macOS, so no other job can run it. The rest of the crate
 # checks heph's own Go logic, which is the same on every platform, and runs
 # sharded in `go_e2e` on linux/amd64.
 #
@@ -51,7 +52,7 @@ priority = 100
 # tests with nothing beside them.
 [profile.ci-go-smoke]
 inherits = "ci"
-default-filter = 'not package(plugingo-e2e) | binary_id(plugingo-e2e::testmain) | binary_id(plugingo-e2e::devenv_host_toolchain) | binary_id(plugingo-e2e::staged_toolchain) | (binary_id(plugingo-e2e::split_export) & test(=split_binary_with_asm_and_x_sys_links))'
+default-filter = 'not package(plugingo-e2e) | binary_id(plugingo-e2e::testmain) | binary_id(plugingo-e2e::devenv_host_toolchain) | binary_id(plugingo-e2e::staged_toolchain) | (binary_id(plugingo-e2e::split_export) & test(=split_binary_with_asm_and_x_sys_links)) | (binary_id(plugingo-e2e::race) & test(=a_race_binary_links_and_detects_a_race))'
 
 # Tests that measure the process or the machine and must not share it.
 # `failure_memory_slope_bounded` reads peak RSS (`ru_maxrss`) at two points

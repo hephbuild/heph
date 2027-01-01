@@ -19,16 +19,20 @@ test name, the error line and `file:line`. No log dumps. Do not fix anything.
 
 ```bash
 BRANCH=$(git branch --show-current)
-RUN=$(gh run list --branch "$BRANCH" --workflow heph.yml --limit 1 --json databaseId,headSha --jq '.[0].databaseId')
+RUN=$(gh run list --branch "$BRANCH" --workflow heph.yml --limit 20 --json databaseId,conclusion --jq 'map(select(.conclusion != "skipped"))[0].databaseId')
 ```
 
-Check the run's `headSha` against `git rev-parse HEAD`. Right after a push the new run can
+Runs that concluded `skipped` are left out: each edit of the PR's title, body or labels makes one, and it
+says nothing about the code. Check the run's `headSha` against `git rev-parse HEAD`. Right after a push the new run can
 take a minute to appear, and `gh pr checks` meanwhile prints "no checks reported", which is not a pass.
 
 Wait with `gh run watch "$RUN" --exit-status`, using `run_in_background`, never a sleep loop. Read the
 result from `gh run view "$RUN" --json conclusion,jobs`, not from the watcher alone.
 
-If the run was skipped, the PR is a middle layer of a stack: its base is not `master`, and another
+If the `gate` job's notice names the `ci/skip` label, someone turned CI off for this PR: there is
+nothing to triage. Don't remove the label without being asked; removing it starts a full run.
+
+If the run was skipped otherwise, the PR is a middle layer of a stack: its base is not `master`, and another
 open PR is stacked on it. The `gate` job's notice names that PR. Its run builds this layer's
 changes too, so triage that PR instead. Don't rerun the skip, and don't add `ci/force-ci`: Actions
 concurrency is limited, and a forced middle layer is one more full run in the queue that tells you

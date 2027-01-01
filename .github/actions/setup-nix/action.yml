@@ -1,38 +1,40 @@
 name: Setup Nix + devenv
 description: >-
-  Install Nix, restore the persisted Nix store, repair/re-substitute any
-  invalid paths, install devenv, and warm the devenv shell with self-healing
-  retries so a partial or poisoned cache restore recovers instead of failing
-  the job. Optionally restores the cargo registry cache and points kache at
-  the shared R2 bucket.
+  Install Nix, restore the Nix store and the evaluated devenv shell from R2,
+  install devenv, and warm the shell with self-healing retries so a partial or
+  poisoned restore recovers instead of failing the job. Optionally restores the
+  cargo registry cache and points kache at the same R2 bucket.
 
 inputs:
   cargo-target:
     description: >-
-      Rust target triple used to key the cargo registry cache. Leave empty to
-      skip it (e.g. the codegen job, which does not compile).
-    required: false
-    default: ""
-  cache-suffix:
-    description: >-
-      Extra suffix appended to the cargo registry cache key so jobs that pull
-      different crate sets (e.g. test vs build vs lint) do not clobber each
-      other. actions/cache skips the save when the exact key already exists, so
-      two jobs sharing a key means whichever saves first freezes the entry and
-      the other never contributes.
+      Rust target triple that the job compiles for. Leave empty to skip the cargo
+      registry cache and kache (e.g. the codegen job, which compiles one small
+      tool).
     required: false
     default: ""
   r2-secret:
     description: >-
       Cloudflare R2 secret access key (`secrets.CF_SSCACHE`) for the shared
       build-cache bucket. Empty — as on fork PRs, where secrets are not exposed
-      — falls back to an ephemeral local-disk kache with no remote.
+      — means a cold start: Nix and cargo download from their public caches, and
+      kache uses an ephemeral local disk.
     required: false
     default: ""
 
 runs:
   using: composite
   steps:
+    # The hostname is one of the inputs of the devenv shell, and GitHub's changes
+    # with the runner image. With its own name, a runner could not use the shell
+    # that another one evaluated.
+    - name: Set a fixed hostname
+      shell: bash
+      run: |
+        echo "127.0.0.1 heph-ci" | sudo tee -a /etc/hosts > /dev/null
+        echo "was $(hostname)"
+        sudo hostname heph-ci
+
     # download-attempts and the timeouts make a fixed-output fetch (e.g. a
     # rust-overlay patch) retry after a short network error. Without them the job
     # fails with "path '/nix/store/…patch' is not valid" and needs a rerun.
@@ -47,30 +49,23 @@ runs:
           stalled-download-timeout = 90
           narinfo-cache-negative-ttl = 0
 
-    # Persist the Nix store (rust-overlay toolchain, devenv env, …) across runs.
-    # Without it, a cold runner realizes the whole toolchain again in every job,
-    # and sometimes fails to fetch a rust-overlay patch, which forces a rerun.
-    # The key holds the devenv lock, so a toolchain bump gets a new cache.
-    - name: Cache Nix store
-      uses: nix-community/cache-nix-action@v7
-      with:
-        # The key holds the arch as well as the OS, because the store holds
-        # realized derivations for the runner's own system. An arm64 runner that
-        # restores an x86_64 store registers paths it cannot execute. That shows
-        # up as the "path is not valid" eval failure that the repair step below
-        # is for.
-        primary-key: nix-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('devenv.lock', 'devenv.nix', 'devenv.yaml') }}
-        restore-prefixes-first-match: nix-${{ runner.os }}-${{ runner.arch }}-
-        # Only master writes the store, and PRs read it. If every PR ref saved its
-        # own ~1.5 GB copy per OS, the repo's 10 GB Actions cache quota would
-        # evict master's copies before the next PR could read them, and jobs would
-        # start cold.
-        save: ${{ github.ref == 'refs/heads/master' }}
-        gc-max-store-size-linux: 5368709120
-        gc-max-store-size-macos: 5368709120
+    # Persist the Nix store (rust-overlay toolchain, devenv env, …) and the
+    # evaluated shell across runs. Without them, a cold runner realizes the whole
+    # toolchain again in every job, and sometimes fails to fetch a rust-overlay
+    # patch, which forces a rerun. The key holds the devenv files, so a toolchain
+    # bump gets a new entry. `nix-cache.sh` says what an entry holds.
+    - name: Restore Nix store
+      id: nix
+      shell: bash
+      env:
+        R2_SECRET: ${{ inputs.r2-secret }}
+        KEY: ${{ hashFiles('devenv.lock', 'devenv.nix', 'devenv.yaml') }}
+      run: .github/workflows/nix-cache.sh restore "$KEY"
 
-    # devenv comes from the upstream nixpkgs that devenv.lock already pins (the
-    # base of the devenv-nixpkgs fork the shell uses), not from `nixpkgs#devenv`.
+    # With an exact match above, the store has devenv, and its path is enough.
+    #
+    # Otherwise devenv comes from the upstream nixpkgs that devenv.lock already pins
+    # (the base of the devenv-nixpkgs fork the shell uses), not from `nixpkgs#devenv`.
     # That name resolves through the registry to the nixpkgs-unstable channel, so
     # every job would download and unpack the whole channel tarball for one
     # package: 44s on the macOS runner. `devenv shell` fetches the locked GitHub
@@ -82,6 +77,10 @@ runs:
     - name: Install devenv.sh
       shell: bash
       run: |
+        cached="$RUNNER_TEMP/devenv-path"
+        if [ -f "$cached" ] && nix profile add "$(cat "$cached")"; then
+          exit 0
+        fi
         ref=$(jq -er '.nodes[.nodes[.nodes.root.inputs.nixpkgs].inputs["nixpkgs-src"]].locked
           | "github:\(.owner)/\(.repo)/\(.rev)?narHash=\(.narHash | @uri)"' devenv.lock) || {
           echo "::warning title=devenv install::devenv.lock has no nixpkgs-src pin; installing from the nixpkgs-unstable channel"
@@ -89,10 +88,8 @@ runs:
         }
         nix profile add "$ref#devenv"
 
-    # A restored cache can be partial or corrupt, with paths that are registered
-    # but not valid. On macOS the gtar restore sometimes aborts during extraction
-    # ("Failed to restore the cache"), and the store GC can drop a fixed-output
-    # source. `devenv shell` then fails with "Failed to get drvPath from shell
+    # A restored store can be partial, and the evaluated shell can name a path that
+    # is gone. `devenv shell` then fails with "Failed to get drvPath from shell
     # derivation" / "path '/nix/store/…' is not valid", and the job needs a manual
     # rerun.
     #
@@ -120,14 +117,22 @@ runs:
         # Surface the real error if the store is still broken after retries.
         devenv shell true
 
-    # kache stores objects in Cloudflare R2, not in an actions/cache tarball.
-    # Every branch, PR and runner shares the object storage, and the repo's
-    # Actions cache quota does not apply to it. It also needs no cache key: kache's
-    # own content hash of (source, args, compiler) separates lint's check units
-    # from the release builds. With a tarball, jobs that share a key overwrite each
-    # other. A job that restores another job's tarball compiles the whole workspace
-    # at a 0% hit rate. It then loses its own results, because actions/cache does
-    # not save an existing key again.
+    # Only master writes the store, and PRs read it. It is saved here and not at the
+    # end of the job, because it is complete now, and a job that fails later still
+    # leaves it for the next one.
+    - name: Save Nix store
+      if: github.ref == 'refs/heads/master' && steps.nix.outputs.hit != 'exact'
+      shell: bash
+      env:
+        R2_SECRET: ${{ inputs.r2-secret }}
+        KEY: ${{ hashFiles('devenv.lock', 'devenv.nix', 'devenv.yaml') }}
+      run: .github/workflows/nix-cache.sh save "$KEY"
+
+    # kache stores one object per artifact in R2, not one tarball per job. It needs
+    # no cache key: kache's own content hash of (source, args, compiler) separates
+    # lint's check units from the release builds. With a tarball, jobs that share a
+    # key overwrite each other, and a job that restores another job's tarball
+    # compiles the whole workspace at a 0% hit rate.
     #
     # The bucket can also hold objects that sccache wrote. kache's object layout
     # (`<prefix>/v3/packs/…`, `<prefix>/v3/manifests/…`) shares no keys with
@@ -204,9 +209,9 @@ runs:
     # The daemon starts here, but every compiling job drains it with its own `kache
     # stats + drain uploads` step. This action cannot do it: `post:`/`post-if:`
     # exist only for JavaScript actions (`runs.using: node20`), and this is a
-    # composite one. A nested JavaScript action would work, as `actions/cache` below
-    # does for its save. But this repo would then have to maintain one, and `kache
-    # stats` would be hidden in a collapsed post group.
+    # composite one. A nested JavaScript action would work, but this repo would then
+    # have to maintain one, and `kache stats` would be hidden in a collapsed post
+    # group.
     #
     # So if you add a job that compiles, add the drain step too. Nothing fails
     # without it: the cache still reads correctly, but it stops filling.
@@ -217,14 +222,29 @@ runs:
 
     # Only the cargo registry and git: crate downloads and the index. kache (above)
     # handles compiled artifacts, so target/ is not cached here, on purpose.
-    - name: Cargo registry cache
+    #
+    # One entry serves every job. Crate sources do not depend on the platform, and
+    # `cargo fetch` downloads all that Cargo.lock names, whichever crates this job
+    # compiles. On a miss master fetches from nothing, so crates that Cargo.lock no
+    # longer names do not stay in the entry.
+    - name: Restore cargo registry
+      id: cargo
       if: inputs.cargo-target != ''
-      uses: actions/cache@v6
-      with:
-        path: |
-          ~/.cargo/registry/index/
-          ~/.cargo/registry/cache/
-          ~/.cargo/git/db/
-        key: cargo-${{ inputs.cargo-target }}${{ inputs.cache-suffix }}-${{ hashFiles('**/Cargo.lock') }}
-        restore-keys: |
-          cargo-${{ inputs.cargo-target }}${{ inputs.cache-suffix }}-
+      shell: bash
+      env:
+        R2_SECRET: ${{ inputs.r2-secret }}
+        KEY: ${{ hashFiles('Cargo.lock') }}
+      run: .github/workflows/r2-cache.sh restore cargo "$KEY"
+
+    - name: Save cargo registry
+      if: inputs.cargo-target != '' && github.ref == 'refs/heads/master' && steps.cargo.outputs.hit != 'exact'
+      shell: bash
+      env:
+        R2_SECRET: ${{ inputs.r2-secret }}
+        KEY: ${{ hashFiles('Cargo.lock') }}
+      run: |
+        rm -rf ~/.cargo/registry ~/.cargo/git
+        devenv shell cargo fetch --locked
+        mkdir -p ~/.cargo/git/db
+        .github/workflows/r2-cache.sh save cargo "$KEY" \
+          .cargo/registry/index .cargo/registry/cache .cargo/git/db
