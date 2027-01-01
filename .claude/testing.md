@@ -15,7 +15,7 @@ Default to the closest-in unit that can prove the behavior. Reach outward only w
 |---|---|---|
 | `#[cfg(test)]` in the crate | pure logic, parsing, a single type's contract | `cargo test <name>` |
 | `crates/e2e`, `crates/plugingo-e2e` | engine semantics end to end — providers, drivers, caching, hashing, the graph. Links `heph` in-process and drives the real `Engine`. | `cargo test -p e2e --test e2e <file>::<name>` |
-| `crates/bin-e2e` | **only** what has no in-process form. Spawns the release binary; links no workspace crate. | `e2e` |
+| `crates/bin-e2e` | **only** what has no in-process form. Spawns the release binary; links no crate of heph. | `e2e` |
 
 ### One test binary per package, for `crates/e2e` and the root
 

@@ -7,12 +7,14 @@ publish = false
 [lints]
 workspace = true
 
-# Deliberately NO dependency on `heph` or any workspace crate: this suite drives
-# the shipped artifacts as a child process. A linked crate would test *this*
-# build, not the one CI publishes. Anything that can be proven in-process
-# belongs in `crates/e2e`.
+# No dependency on `heph`, or on a crate that uses one of heph's crates. This
+# suite starts the shipped files as a child process. With such a crate it would
+# test this build and not the one that CI publishes. A test that can run in
+# process belongs in `crates/e2e`.
 [dev-dependencies]
 anyhow = "1"
+# `added_cas`: a network that intercepts TLS. It uses no crate of heph.
+tls-testkit = { path = "../tls-testkit" }
 tempfile = "3"
 serde_json = "1.0"
 sha2 = "0.11"

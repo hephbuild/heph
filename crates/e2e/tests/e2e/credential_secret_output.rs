@@ -162,7 +162,10 @@ fn m(addr: &str) -> Matcher {
 
 /// `heph run <addr> --json` on `engine`, bounded, its slots written.
 async fn run(engine: &Arc<Engine>, addr: &str) -> JsonRun {
-    let run = tokio::time::timeout(BOUND, run_json(engine, &m(addr), &["--json"], None))
+    // Boxed, because the future of a whole run is too large for the stack.
+    let matcher = m(addr);
+    let run = Box::pin(run_json(engine, &matcher, &["--json"], None));
+    let run = tokio::time::timeout(BOUND, run)
         .await
         .expect("the run ends");
     engine.failure_slots().writes_drained().await;
