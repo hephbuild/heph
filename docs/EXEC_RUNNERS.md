@@ -347,7 +347,10 @@ For a target with a runner, the bundle also has the CAs that the runner's
 environment trusts already.
 
 heph gives each run the path of its bundle as data (`RunRequest::ca_bundle`), and the
-driver tells its tools. The path reaches no driver of a loaded plugin.
+driver tells its tools. The driver of a loaded plugin gets the path too, unless the
+plugin was built before heph could pass it on, or its host cannot. `heph inspect
+network <addr>` then has the state `plugin_cannot_receive`, and an update of the plugin
+helps. What a plugin does with the path: [PLUGINS.md](PLUGINS.md#commands-and-the-cas-of-the-machine).
 
 Each `exec` or `bash` target, and each entrypoint, then gets `SSL_CERT_FILE`, which
 names the bundle. Most tools read this variable. heph always sets it with the bundle,
