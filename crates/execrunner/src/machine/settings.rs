@@ -7,7 +7,7 @@ use super::handoff::Handoff;
 use super::inherit::Inherited;
 use super::runner_json::RunnerJsonCheck;
 use super::store::{OsCas, OsStore, SystemStore};
-use super::table::{CA_VARS, CaVarKind, PUBLIC_FILES};
+use super::table::{CA_VARS, CaVarKind, SYSTEM_BUNDLES};
 use super::{OwnEnv, bundle};
 use crate::config::RunnerConfig;
 use anyhow::Context as _;
@@ -497,7 +497,7 @@ async fn on_a_thread<T: Send + 'static>(
 /// Whether the file at `path`, with links followed, is a system's own bundle.
 fn is_the_systems(root: &Path, path: &Path) -> bool {
     path.canonicalize().is_ok_and(|path| {
-        PUBLIC_FILES
+        SYSTEM_BUNDLES
             .iter()
             .any(|f| root.join(f).canonicalize().is_ok_and(|f| f == path))
     })

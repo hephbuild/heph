@@ -42,17 +42,6 @@ pub const CA_VARS: [CaVar; 7] = [
 /// The variables that hold a proxy, in upper or lower case.
 pub(super) const PROXY_VARS: [&str; 3] = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"];
 
-/// The systems' own bundles, from the root folder. A variable that names one of
-/// them, with links followed, adds nothing.
-pub(super) const PUBLIC_FILES: [&str; 5] = [
-    "etc/ssl/cert.pem",
-    // SUSE
-    "etc/ssl/ca-bundle.pem",
-    "etc/ssl/certs/ca-certificates.crt",
-    "etc/ssl/certs/ca-bundle.crt",
-    "etc/pki/tls/certs/ca-bundle.crt",
-];
-
 /// Where a Linux distribution keeps the CAs that an admin adds.
 #[cfg(any(test, not(target_os = "macos")))]
 pub(super) struct AddedDir {
@@ -87,9 +76,8 @@ pub(super) const ADDED_DIRS: [AddedDir; 4] = [
     },
 ];
 
-/// The bundles that distributions generate, from the root folder. heph reads the
-/// first one that exists.
-#[cfg(any(test, not(target_os = "macos")))]
+/// The systems' own bundles, from the root folder. On Linux heph reads the first one
+/// that exists. A variable that names one of them, with links followed, adds nothing.
 pub(super) const SYSTEM_BUNDLES: [&str; 5] = [
     "etc/ssl/certs/ca-certificates.crt",
     "etc/pki/tls/certs/ca-bundle.crt",
