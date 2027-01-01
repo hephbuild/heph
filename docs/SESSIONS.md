@@ -142,6 +142,7 @@ touch `sessions/`. That holds even for a workspace rooted at `$HOME`, whose home
 | `events.ndjson` | appended, flushed every 250ms and at exit | one record per line |
 | `status.json` | temp + rename, at most once a second, only when changed | a `SessionSnapshot`, each list capped at its first 100 entries |
 | `notice-<seq>-<index>.txt` | once per notice, temp + rename | the text of an approval notice (see [Approvals](#approvals)) |
+| `has-approvals` | at the first approval request | nothing: cleanup keeps the session for longer (see [Retention](#retention)) |
 | `inflight.request` | by a viewer, temp + rename | nothing; the owner consumes it |
 | `inflight.txt` | by the owner, temp + rename | the last in-flight report |
 
@@ -676,10 +677,14 @@ Cleanup runs only at session start, on the new session's recorder thread.
 `list` and every other viewer stay read-only. Cleanup decides on lock state and
 modification times only, **never** on `meta.json`:
 
-- An ended session (lock free) is kept while its last write is under **10 minutes** ago
+- An ended session (lock free) is kept while its last write is under **1 hour** ago
   and it is among the **20** most recent ended sessions.
-- After that, cleanup removes the oldest ended ones until the ended sessions total at most
-  **256 MiB**.
+- An ended session where a target asked for approval is kept for **2 days**, and the limit
+  of 20 neither counts nor removes it. The empty file `has-approvals`, which the run creates
+  at the first request, tells cleanup so. An older heph does not know the file: when one
+  starts on the same machine, its cleanup removes such a session after 10 minutes.
+- After that, cleanup removes ended sessions until they total at most **256 MiB**. It
+  removes the oldest first, and those with approvals only after all the others.
 - A live session is never removed or counted.
 - A directory with no `lock` yet, younger than 10 minutes, is a
   session being created and is left alone.

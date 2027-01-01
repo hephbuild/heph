@@ -58,6 +58,9 @@ pub mod files {
     pub const INFLIGHT_REQUEST: &str = "inflight.request";
     /// The in-flight report the owner wrote in answer.
     pub const INFLIGHT_REPORT: &str = "inflight.txt";
+    /// Empty, created at the first approval request. Cleanup keeps a session
+    /// that has it for longer, and must not read the records to know.
+    pub const HAS_APPROVALS: &str = "has-approvals";
 }
 
 /// Which header a viewer renders the session with: the build counts, or `gc`'s

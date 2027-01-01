@@ -186,6 +186,29 @@ fn recorder_round_trip_matches_live_view() {
     );
 }
 
+/// Cleanup keeps a session for two days when a target asked for approval in it,
+/// also when the request had no notice, and for an hour otherwise.
+#[test]
+fn a_session_with_an_approval_is_kept_for_longer() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let record = |gated: bool| {
+        let session = Session::open(&SessionRoot::new(root.path()), start()).expect("open");
+        if gated {
+            let asked = SessionRecordKind::ApprovalRequested(Box::default());
+            session.tap().view(1, asked);
+        }
+        session.finish(Some(0), false);
+        session.id()
+    };
+    let (gated, plain) = (record(true), record(false));
+    let later = std::time::SystemTime::now() + Duration::from_secs(2 * 60 * 60);
+    let report = super::cleanup::cleanup(root.path(), later, Retention::default());
+    assert_eq!(report.expect("cleanup").removed, [plain]);
+    let marker = root.path().join(gated.encode()).join(files::HAS_APPROVALS);
+    let mode = std::fs::metadata(marker).expect("marker").permissions();
+    assert_eq!(mode.mode() & 0o777, 0o600);
+}
+
 /// Only the user can access the root, the session directory and every file.
 #[test]
 fn files_are_user_only() {

@@ -120,7 +120,8 @@ pub enum SessionCommands {
     ///
     /// One line per request, also once it was approved or rejected. With an
     /// address, prints what that target's notices said. A notice can hold
-    /// secrets: the session keeps its text until the session is cleaned up.
+    /// secrets: a session with approvals, and their text, is kept for up to 2 days
+    /// after it ends.
     ///
     /// Examples:
     ///

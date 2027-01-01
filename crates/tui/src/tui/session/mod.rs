@@ -167,6 +167,7 @@ impl SessionRoot {
 fn private_retention() -> Retention {
     Retention {
         max_ended: 0,
+        approvals_max_age: std::time::Duration::ZERO,
         max_bytes: 0,
         ..Retention::default()
     }

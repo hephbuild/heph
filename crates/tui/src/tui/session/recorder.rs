@@ -839,6 +839,9 @@ impl RecorderThread {
                 ))
                 .and_then(|()| self.flush()),
             Msg::View { at_unix_ms, kind } if outlives_cap(&kind) => {
+                if matches!(kind, SessionRecordKind::ApprovalRequested(_)) {
+                    self.mark_approvals();
+                }
                 self.append(&SessionRecord::session(at_unix_ms, kind))
             }
             Msg::View { at_unix_ms, kind } => {
@@ -859,6 +862,21 @@ impl RecorderThread {
         match written {
             Ok(()) => Flow::Continue,
             Err(e) => self.fail("cannot write the session's events", &e),
+        }
+    }
+
+    /// Create [`files::HAS_APPROVALS`]. Without it the session is only kept for a
+    /// shorter time, so a failure does not stop the recording.
+    fn mark_approvals(&self) {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let created = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.dir.join(files::HAS_APPROVALS));
+        if let Err(e) = created {
+            tracing::debug!(error = %e, "cannot mark the session as having approvals");
         }
     }
 
