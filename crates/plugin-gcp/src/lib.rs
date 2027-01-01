@@ -10,9 +10,11 @@
 //! no presenter.) Its second presenter, `gcp.adc` ([`adc`]), hands an access
 //! token to Application Default Credentials through a token endpoint on the
 //! host's per-run listener (`heph.gcp.token_env()`, unless `adc = False`).
+//! `heph.gcp.gcs_object(...)` downloads one object ([`gcs_object`]).
 
 pub mod adc;
 mod backend;
+mod gcs_object;
 
 pub use adc::GcpAdc;
 pub use backend::{GCS_ENV_PREFIX, GcsBackend, build, cache_backends};
@@ -27,6 +29,10 @@ use hplugin::credential::{
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
+
+// The `htspec` derive macros expand to `crate::htvalue` / `crate::htspec`.
+pub(crate) use hcore::htvalue;
+pub(crate) use hplugin::htspec;
 
 pub mod functions;
 

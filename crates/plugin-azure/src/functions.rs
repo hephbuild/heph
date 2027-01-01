@@ -4,6 +4,8 @@
 //! that the `auth` plugin renders. It holds only the file and the variables
 //! from which the Azure SDKs and CLI read a federated token. It is pure: it
 //! reads only its arguments.
+//!
+//! `blob`, which declares targets, and `blob_auth` are in [`crate::blob`].
 
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{Param, ParamType};
@@ -24,21 +26,25 @@ pub const TENANT_ID_ENV: &str = "AZURE_TENANT_ID";
 /// The BUILD functions of the azure plugin, named `plugin` (its configured
 /// name).
 pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
-    vec![pure_fn(
-        plugin,
-        "workload",
-        vec![
-            Param::required("client_id", ParamType::String),
-            Param::required("tenant_id", ParamType::String),
-        ],
-        presentation_ty(),
-        "Present an OIDC token as an Azure **federated credential**: a `0600` token file \
+    vec![
+        pure_fn(
+            plugin,
+            "workload",
+            vec![
+                Param::required("client_id", ParamType::String),
+                Param::required("tenant_id", ParamType::String),
+            ],
+            presentation_ty(),
+            "Present an OIDC token as an Azure **federated credential**: a `0600` token file \
          plus `AZURE_FEDERATED_TOKEN_FILE`, `AZURE_CLIENT_ID` and `AZURE_TENANT_ID`. Azure \
          has no generic token-process credential, so this is the only file-shaped door — \
          the SDKs re-read the file on a timer but never re-mint, which is why a build \
          outliving the token needs heph to rotate it.",
-        workload,
-    )]
+            workload,
+        ),
+        crate::blob::auth_def(plugin),
+        crate::blob::blob_def(plugin),
+    ]
 }
 
 /// `heph.azure.workload(...)`: the token file and the three variables

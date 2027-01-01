@@ -13,18 +13,22 @@
 use crate::s3::{check_path, checked_endpoint, is_aws_region};
 use anyhow::{Context as _, bail, ensure};
 use async_trait::async_trait;
+use fetch_declare::object::{BucketObject, UriForm};
 use fetch_declare::{Fetch, FetchArgs, NonEmpty, SEGMENT};
 use hcore::htvalue::signature::ParamType;
 use hplugin::function::{FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
 use hplugin::htspec::Spec;
-use percent_encoding::{AsciiSet, utf8_percent_encode};
+use percent_encoding::utf8_percent_encode;
 use std::sync::Arc;
 use url::{Host, Url};
 
-/// What is percent-encoded in a key: all that [`SEGMENT`] encodes, except `/`.
-/// S3 encodes the key in the same way to check the signature. It encodes a
-/// query value as [`SEGMENT`] does.
-const KEY: &AsciiSet = &SEGMENT.remove(b'/');
+/// How `uri` is written. S3 encodes the key as [`BucketObject`] does, to check
+/// the signature. It encodes a query value as [`SEGMENT`] does.
+const URI: UriForm = UriForm {
+    scheme: "s3://",
+    example: "s3://bucket/key",
+    version_arg: "version_id",
+};
 
 /// Asks S3 for no content encoding, because the target stores the bytes as they
 /// are served.
@@ -170,51 +174,12 @@ struct Object<'a> {
 }
 
 impl<'a> Object<'a> {
-    /// An error quotes `uri` only after the checks that it holds no password
-    /// and no query. A query may hold a signature.
     fn parse(uri: &'a str) -> anyhow::Result<Self> {
-        let rest = uri
-            .strip_prefix("s3://")
-            .context("`uri` must be `s3://bucket/key`")?;
-        ensure!(
-            !rest.contains('?'),
-            "`uri` has a `?`: it takes no query. One version is named with `version_id`, and a \
-             private object is fetched with `credentials`"
-        );
-        let (bucket, key) = rest.split_once('/').unwrap_or((rest, ""));
-        ensure!(
-            !bucket.is_empty(),
-            "`uri` names no bucket: write `s3://bucket/key`"
-        );
-        // The bucket goes into the URL's host or path without encoding, so it
-        // may hold no character that ends either.
-        ensure!(
-            bucket != "."
-                && bucket != ".."
-                && bucket
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')),
-            "the bucket in `uri` is not a bucket name: it holds letters, digits, `-`, `_` and `.` \
-             only"
-        );
-        ensure!(
-            !key.is_empty(),
-            "`uri` {uri:?} names a bucket and no object: write `s3://bucket/key`"
-        );
-        ensure!(
-            !key.split('/').any(|s| matches!(s, "." | "..")),
-            "`uri` {uri:?} has a `.` or `..` segment, which an HTTP client resolves away: it \
-             would fetch another object"
-        );
-        let file_name = key.rsplit('/').next().unwrap_or(key);
-        ensure!(
-            !file_name.is_empty(),
-            "`uri` {uri:?} ends with `/`: it names a directory, not an object with a file's name"
-        );
+        let BucketObject { bucket, key } = BucketObject::parse(uri, URI)?;
         Ok(Self {
             bucket,
-            key: utf8_percent_encode(key, KEY).to_string(),
-            file_name,
+            key: key.encoded,
+            file_name: key.file_name,
         })
     }
 

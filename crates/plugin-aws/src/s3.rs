@@ -13,6 +13,7 @@
 
 use crate::{AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, AWS_SESSION_TOKEN, aws_accepts};
 use anyhow::Context as _;
+use fetch_declare::object::{Endpoint, has_userinfo, is_private_transport};
 use hplugin::credential::kit::{
     HttpHelperRequest, decode_config, helper_fields, http_helper_answer, http_helper_refusal,
     no_deferred, require,
@@ -105,25 +106,8 @@ impl S3Config {
 /// `s3_object`. No error quotes the whole address, because it may hold a
 /// password.
 pub(crate) fn checked_endpoint(endpoint: &str) -> anyhow::Result<Url> {
-    let endpoint = Url::parse(endpoint)
-        .context("`endpoint` is not a URL: write it as `https://objects.acme.dev`")?;
-    anyhow::ensure!(
-        !has_userinfo(&endpoint),
-        "`endpoint` carries a username or password: the credential's sources yield the keys"
-    );
-    anyhow::ensure!(
-        endpoint.query().is_none() && endpoint.fragment().is_none(),
-        "`endpoint` has a query or a fragment: write the server's address alone, as \
-         `https://objects.acme.dev`"
-    );
-    let host = endpoint
-        .host_str()
-        .context("`endpoint` has no host: write it as `https://objects.acme.dev`")?;
-    anyhow::ensure!(
-        is_private_transport(&endpoint),
-        "`endpoint` is {}://{host}: use https (only a loopback host may use http)",
-        endpoint.scheme()
-    );
+    let endpoint = Endpoint::parse(endpoint)?;
+    let host = endpoint.host();
     if is_aws(host) {
         let bare = host.trim_end_matches('.');
         anyhow::ensure!(
@@ -133,7 +117,7 @@ pub(crate) fn checked_endpoint(endpoint: &str) -> anyhow::Result<Url> {
         );
         anyhow::bail!("`endpoint` names an AWS host ({host}): {OTHER_AWS_HOSTS}");
     }
-    Ok(endpoint)
+    Ok(endpoint.into_url())
 }
 
 impl Scope {
@@ -288,21 +272,6 @@ pub(crate) fn is_aws_region(s: &str) -> bool {
         }
         _ => false,
     }
-}
-
-fn has_userinfo(url: &Url) -> bool {
-    !url.username().is_empty() || url.password().is_some()
-}
-
-/// Whether a request to `url` stays private: over https, or on this machine.
-fn is_private_transport(url: &Url) -> bool {
-    let loopback = match url.host() {
-        Some(url::Host::Domain(d)) => d == "localhost",
-        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
-        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
-        None => false,
-    };
-    url.scheme() == "https" || (url.scheme() == "http" && loopback)
 }
 
 /// The part of `url` that a message may quote: scheme, host and port. The path

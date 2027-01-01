@@ -5,8 +5,10 @@ The `gcp` plugin holds everything heph knows about Google Cloud credentials:
 - The `gcp` presenter: the executable credential source of an `external_account`
   file.
 - The BUILD function `heph.gcp.access_token`: gcloud's own login as a source.
-- The BUILD functions `heph.gcp.token_env` and `heph.gcp.workload_identity`:
-  presentations.
+- The BUILD functions `heph.gcp.token_env`, `heph.gcp.workload_identity` and
+  `heph.gcp.gcs_auth`: presentations.
+- The BUILD function
+  [`heph.gcp.gcs_object`](#downloading-cloud-storage-objects): a download.
 
 [docs/CREDENTIALS.md](../CREDENTIALS.md) describes the credential model under
 them: the chain, the generic sources and the shapes of a presentation.
@@ -817,6 +819,113 @@ An `oci.runner` reaches the listener only when both of these hold:
 
 devenv's runner reaches the listener, and so does a target with no runner. See
 [docs/EXEC_RUNNERS.md](../EXEC_RUNNERS.md#the-builtin-runners).
+
+## Downloading Cloud Storage objects
+
+`heph.gcp.gcs_object(...)` declares the download of one object. For a private
+one, `heph.gcp.gcs_auth(...)` presents the credential whose token is sent.
+
+Private downloads need a heph release that has
+[`heph.http_fetch.bearer`](../CREDENTIALS.md#hephhttp_fetchbearer): upgrade an
+older heph.
+
+<!-- tested: which url and targets it declares, crates/plugin-gcp/src/gcs_object_tests.rs; the fetch, crates/e2e/tests/e2e/gcs_object.rs -->
+```python
+# //auth/BUILD
+target(
+    name = "gcs",
+    driver = "auth.credential",
+    sources = [
+        # Laptop: the gcloud login. CI: what google-github-actions/auth set up.
+        heph.gcp.access_token(tools = "//tools:gcloud"),
+    ],
+    present = heph.gcp.gcs_auth(),
+)
+
+# //third_party/BUILD
+heph.gcp.gcs_object(
+    name = "protoc",
+    uri = "gs://acme-tools/protoc/29.3/protoc-linux-x86_64.tar.gz",
+    sha256 = "<sha256>",
+    credentials = ["//auth:gcs"],
+    extract = True,
+    strip_components = 1,
+)
+```
+
+A credential has one presentation, so downloads need a credential target of
+their own. `heph.gcp.token_env` is for gcloud and the client libraries, and
+heph's own download uses neither. Both targets can share one source list, so
+you sign in once. [The `gcloud` tool targets](#the-gcloud-tool-targets)
+declares `//tools:gcloud`.
+
+The identity needs `storage.objects.get` on the object, with or without
+`generation`. The role `roles/storage.objectViewer` has it.
+
+### `heph.gcp.gcs_object`
+
+It returns the main target's address. It declares an `http_fetch` and, with
+`extract = True`, an `archive.extract`. The arguments of its own:
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `uri` | required | `gs://bucket/object`. Write the name as GCS lists it, and do not percent-encode it. A `#` is part of the name and does not start a generation. |
+| `generation` | none | One generation of the object: the number `gcloud storage ls -a` prints after the `#`. |
+| `endpoint` | none | Another address of the store: a regional endpoint (`https://storage.europe-west3.rep.googleapis.com`), a private one or an emulator. It may hold a port and a path. `https://storage.cloud.google.com` is refused, because it serves browsers only. Give `gcs_auth` the same one. |
+| `unpinned` | `False` | Says that the content cannot be pinned, which silences the warning about a missing `sha256` ([what that asserts](../CREDENTIALS.md#every-fetch)). |
+
+`name`, `sha256`, `extract`, `format`, `strip_components`, `include`,
+`support_files`, `executable`, `max_bytes`, `max_entries`, `out`,
+`credentials` and `cache` are the ones `heph.gh.release_asset` takes, described in
+[GH_RELEASES.md](../GH_RELEASES.md) and by `heph inspect functions`. The file's
+own name is the last segment of the object's name. `credentials` takes one
+credential. Without it the request is anonymous, and heph uses no identity of
+the machine.
+
+**Pin a private object with `sha256`.** `generation` alone does not pin. It
+selects the bytes, but only `sha256` checks them. Without `sha256`, the bytes
+that one identity gets are cached for every identity. If you do not know the
+hash, leave `sha256` out on the first run. The warning then prints it.
+
+**A pinned private object is stored in the remote cache**, for everyone who can
+read that cache. `cache = {"remote": False}` keeps it on the machine.
+
+### `heph.gcp.gcs_auth`
+
+`heph.gcp.gcs_auth(endpoint = None)` is a presentation: put it in `present`. It
+is short for `heph.http_fetch.bearer(["storage.googleapis.com"])`, and works
+for a plain `http_fetch` of a GCS URL too. With `endpoint` it covers that
+server's host and port instead. The token goes over `https` only, except to a
+loopback host. A URL anywhere else fails. It is never fetched without the
+credential.
+
+`endpoint` here only says where the token may go, so it is in no cache key. The
+object's URL is in the key.
+
+### Limits
+
+- **An object stored with `Content-Encoding: gzip` lands compressed**, as it is
+  stored. `sha256` is the checksum of those bytes.
+- **An object with a `?` in its name** cannot be declared, because a `?` in
+  `uri` is refused as the start of a query.
+- **OIDC tokens as a source.** GCS takes an access token, and heph does not
+  exchange an OIDC token for one. In CI, use `google-github-actions/auth`, as
+  above.
+- **HMAC keys, signed URLs, requester-pays buckets and customer-supplied
+  encryption keys** are not supported.
+
+### Troubleshooting GCS downloads
+
+| What you see | What to do |
+|---|---|
+| `HTTP 403 AccessDenied`, and ``the target names no `credentials` `` | The object is private: add `credentials`. GCS can also refuse a name that does not exist when the caller may not list the bucket, so check `uri` too. |
+| `HTTP 403 AccessDenied` with a credential | The identity [may not read the object](#downloading-cloud-storage-objects), or it does not exist. `heph auth explain //auth:gcs` shows which source won. |
+| ``credential //auth:gcs via exec(gcloud from //tools:gcloud): `gcloud` exited with code …`` | gcloud printed no token, and its own message follows. If the login expired, sign in again: `heph auth login //auth:gcs`. In CI, rerun the login step. |
+| `HTTP 401` with a credential | The server does not accept the token. Sign in again: `heph auth login //auth:gcs`. In CI, rerun the login step. |
+| `HTTP 404` | No such object or generation. For `gs://b/tool#17`, write `uri = "gs://b/tool", generation = 17`. |
+| `the credential covers storage.googleapis.com, not …` | The object has an `endpoint`: give `gcs_auth` the same one. |
+| ``no credential in `credentials` can authenticate GET to …`` | The credential is presented for gcloud. Declare a second one with the same `sources` and `present = heph.gcp.gcs_auth()`. If it is presented with `heph.gcp.workload_identity`, see the next row. |
+| ``the credential did not answer with HTTP headers. A credential made for another tool cannot authenticate a fetch …`` | The credential is presented with the `gcp` helper. That helper and `heph.gcp.workload_identity` present an OIDC token, which GCS does not take. Declare a credential whose source yields an access token, as [above](#downloading-cloud-storage-objects). |
 
 ## Remote cache
 

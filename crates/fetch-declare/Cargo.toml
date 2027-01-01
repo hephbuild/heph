@@ -13,6 +13,7 @@ hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
 hcore = { package = "core", path = "../core" }
 anyhow = "1.0.104"
 percent-encoding = "2.3"
+url = "2.5.8"
 # Only `Format`, to check and infer `format` at the call. The host's
 # `archive.extract` unpacks, so this crate does not request the codec feature.
 # Cargo may still turn the feature on when it builds this crate with heph. The

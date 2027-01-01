@@ -6,11 +6,15 @@ The `azure` plugin holds everything heph knows about Azure:
   `adl://`, `azure://`, `abfs://`, `abfss://`).
 - The BUILD function `heph.azure.workload`, which presents an OIDC token as an
   Azure federated credential.
+- The BUILD function [`heph.azure.blob`](#downloading-azure-blobs), which
+  downloads a blob, and `heph.azure.blob_auth`, which presents the credential for
+  a private one.
 
-The plugin has no presenter of its own: `heph.azure.workload` is a template that
-`auth`'s template presenter renders.
-[docs/CREDENTIALS.md](../CREDENTIALS.md) describes the credential model under it:
-the chain, the generic sources and the shapes of a presentation.
+The plugin has no presenter of its own. `heph.azure.workload` is a template that
+`auth`'s template presenter renders, and `heph.azure.blob_auth` uses heph's
+`http_fetch.bearer`. [docs/CREDENTIALS.md](../CREDENTIALS.md) describes the
+credential model under them: the chain, the generic sources and the shapes of a
+presentation.
 
 ## Setup
 
@@ -29,14 +33,13 @@ The plugin is not built into heph. `<version>` is a heph release. The
 release publishes beside the manifest. For a local build, use `path:` to its
 manifest instead of `url:`.
 
-Once the plugin loads, `heph tool plugin list` lists it with
-`heph.azure.workload` and the cache schemes it serves (`--json`:
-`cache_backends[].schemes`). `heph inspect functions` prints the documentation of
-the function.
+Once the plugin loads, `heph tool plugin list` lists it with its functions and the
+cache schemes it serves (`--json`: `cache_backends[].schemes`). `heph inspect
+functions` prints the documentation of the functions.
 
 Without the plugin:
 
-- heph refuses a BUILD file that calls `heph.azure.workload`, at evaluation;
+- heph refuses a BUILD file that calls `heph.azure.*`, at evaluation;
 - an `az://` cache stops every command that uses a remote cache (see
   [Troubleshooting](#troubleshooting)).
 
@@ -232,6 +235,126 @@ steps:
 ```
 
 `heph.gh.*` needs the [`gh` plugin](gh.md#setup) in `plugins:` too.
+
+## Downloading Azure blobs
+
+`heph.azure.blob(...)` declares the download of one blob. For a private one,
+`heph.azure.blob_auth(...)` presents the credential whose token is sent.
+
+Private downloads need a heph release that has
+[`heph.http_fetch.bearer`](../CREDENTIALS.md#hephhttp_fetchbearer): upgrade an
+older heph.
+
+<!-- tested: which url and targets it declares, crates/plugin-azure/src/blob_tests.rs; the fetch, crates/e2e/tests/e2e/azure_blob.rs. The download from Azure is untested. -->
+```python
+# //auth/BUILD
+target(
+    name = "blob",
+    driver = "auth.credential",
+    sources = [
+        heph.auth.exec(
+            [
+                "az", "account", "get-access-token",
+                "--resource", "https://storage.azure.com/",
+                "--query", "{token: accessToken, expires: to_string(expires_on)}",
+                "--output", "json",
+            ],
+            fields = {"token": "token"},
+            expires = "expires",
+            login = [["az", "login"]],
+            tools = ["//tools:az"],
+            pass_env = ["AZURE_CONFIG_DIR"],
+        ),
+    ],
+    present = heph.azure.blob_auth("acmetools"),
+)
+
+# //third_party/BUILD
+heph.azure.blob(
+    name = "tool",
+    uri = "az://releases@acmetools.blob.core.windows.net/tool.zip",
+    sha256 = "<sha256>",
+    credentials = ["//auth:blob"],
+    extract = True,
+)
+```
+
+The token must be for the audience `https://storage.azure.com/`. The command
+above asks for it with `--resource`, and
+[An Azure access token as a source](#an-azure-access-token-as-a-source)
+explains the rest of the command. In CI, run it after `azure/login`.
+[The `az` tool target](#the-az-tool-target) declares `//tools:az`.
+
+The identity needs the role **Storage Blob Data Reader** on the container or
+the account. The roles Owner and Contributor do not let a token read blobs.
+
+### `heph.azure.blob`
+
+It returns the main target's address. It declares an `http_fetch` and, with
+`extract = True`, an `archive.extract`. The arguments of its own:
+
+| Argument | Default | Meaning |
+|---|---|---|
+| `uri` | required | `az://container@account.blob.core.windows.net/blob`. Write the name as Azure lists it, and do not percent-encode it. The blob's https URL works too, percent-encoded as Azure shows it, without a SAS. The container of a blob directly under the host is `$root`. |
+| `version_id` | none | One version of the blob: the `versionId` that `az storage blob list --include v` prints. |
+| `endpoint` | none | Another address of the account: one in a sovereign cloud (`https://acmetools.blob.core.chinacloudapi.cn`), a private one, or an emulator (`http://127.0.0.1:10000/devstoreaccount1`). It replaces the host in `uri`, and may hold a port and a path. The `blob.core.windows.net` address of another account is refused. Give `blob_auth` the same one. |
+| `unpinned` | `False` | Says that the content cannot be pinned, which silences the warning about a missing `sha256` ([what that asserts](../CREDENTIALS.md#every-fetch)). |
+
+`name`, `sha256`, `extract`, `format`, `strip_components`, `include`,
+`support_files`, `executable`, `max_bytes`, `max_entries`, `out`,
+`credentials` and `cache` are the ones `heph.gh.release_asset` takes, described in
+[GH_RELEASES.md](../GH_RELEASES.md) and by `heph inspect functions`. The file's
+own name is the last segment of the blob's name. `credentials` takes one
+credential. Without it the request is anonymous, and heph uses no identity of
+the machine.
+
+**Pin a private blob with `sha256`.** `version_id` alone does not pin. It
+selects the bytes, but only `sha256` checks them. Without `sha256`, the bytes
+that one identity gets are cached for every identity. If you do not know the
+hash, leave `sha256` out on the first run. The warning then prints it.
+
+**A pinned private blob is stored in the remote cache**, for everyone who can
+read that cache. `cache = {"remote": False}` keeps it on the machine.
+
+### `heph.azure.blob_auth`
+
+`heph.azure.blob_auth(account, endpoint = None)` is a presentation: put it in
+`present`. `blob_auth("acmetools")` is short for
+`heph.http_fetch.bearer(["acmetools.blob.core.windows.net"])`. With `endpoint`
+it covers that server's host and port instead. The token goes over `https`
+only, except to a loopback host. A URL anywhere else fails. It is never fetched
+without the credential.
+
+Azure takes a token only in a request with an `x-ms-version` header.
+`heph.azure.blob` sets that header. A plain `http_fetch` of a blob's URL must
+name it: `headers = {"x-ms-version": "2023-11-03"}`.
+
+`account` and `endpoint` here only say where the token may go, so they are in
+no cache key. The blob's URL is in the key.
+
+### Limits
+
+- **SAS and account keys** are not supported. A `uri` with a query is refused.
+- **An account outside `blob.core.windows.net`** needs `endpoint`: a sovereign
+  cloud, a private address, or an account with a DNS zone in its host.
+- **OIDC tokens as a source.** Azure Storage takes an access token, and heph
+  does not exchange an OIDC token for one. In CI, use `azure/login`, as above.
+- **Snapshots and customer-provided encryption keys** are not supported.
+
+### Troubleshooting blob downloads
+
+| What you see | What to do |
+|---|---|
+| `HTTP 401 NoAuthenticationInformation`, and ``the target names no `credentials` `` | The blob is private, or there is no such container. Check `uri`, then add `credentials`. |
+| ``credential //auth:blob via exec(az from //tools:az): `az` exited with code …`` | `az` printed no token, and its own message follows. If the login expired, sign in again: `heph auth login //auth:blob`. In CI, rerun the login step. |
+| `HTTP 401` with a credential | The server does not accept the token. Check that it is for `https://storage.azure.com/`, then sign in again: `heph auth login //auth:blob`. In CI, rerun the login step. |
+| `HTTP 403` with a credential | The identity [may not read the blob](#downloading-azure-blobs), or the account's firewall refuses this machine. `heph auth explain //auth:blob` shows which source won. |
+| `HTTP 404` | No such container, blob or version. |
+| `the credential covers acmetools.blob.core.windows.net, not …` | The blob is in another account or has an `endpoint`. Correct the account in `blob_auth` or in `uri`, and give both the same `endpoint`. For blobs of two accounts, use `present = heph.http_fetch.bearer(["acmetools.blob.core.windows.net", "acmedata.blob.core.windows.net"])`, or declare a credential for each account. |
+| `` `endpoint` is …, the address of the account … `` | `endpoint` names another account than `uri` or `blob_auth`. Name the same account in both. |
+| ``no credential in `credentials` can authenticate GET to …`` | The credential is presented with `heph.azure.workload`. It holds an OIDC token, which Azure Storage does not take. Declare a credential whose source yields an access token, as [above](#downloading-azure-blobs). |
+| `` `uri` has a `?`: it takes no query, so no SAS `` | Drop everything from the `?` on. Name a version with `version_id`, and use `credentials` for a private blob. |
+| `` the host in `uri` is not `<account>.blob.core.windows.net` `` | Keep that host in `uri`, also for an account in another cloud. Give the other cloud's address in `endpoint`. |
 
 ## Remote cache
 
@@ -483,7 +606,7 @@ says what the command sees, and how to read the warning when it still fails.
   ```
   <!-- tested: crates/bin-e2e/tests/cache_backend.rs::each_cloud_plugin_serves_its_scheme_to_a_strict_command -->
 
-  and for the function, `heph.azure.workload: no plugin named "azure"; …`.
+  and for a function, `heph.azure.workload: no plugin named "azure"; …`.
   Add the `plugins:` entry from [Setup](#setup).
 - `` `endpoint` is not a setting of the backend that serves az://…: it takes none ``
   (or `` `region` ``): drop the option; see [Remote cache](#remote-cache).

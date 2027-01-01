@@ -170,6 +170,19 @@ async fn the_functions_are_the_plugins() {
         ),
         ("workload_identity", &[audience]),
         ("workload_identity", &[]),
+        ("gcs_auth", &[]),
+        ("gcs_auth", &[("endpoint", s("https://gcs.acme.dev:8443"))]),
+        ("gcs_auth", &[("endpoint", s("http://gcs.acme.dev"))]),
+        (
+            "gcs_object",
+            &[
+                ("name", s("protoc")),
+                ("uri", s("gs://acme-tools/protoc/29.3/protoc.tar.gz")),
+                ("generation", Value::Int(1_712_345_678_901_234)),
+                ("extract", Value::Bool(true)),
+            ],
+        ),
+        ("gcs_object", &[("name", s("protoc")), ("uri", s("gs://b"))]),
     ];
     same::functions(&crate::functions::functions(PLUGIN), &linked(), calls);
 }

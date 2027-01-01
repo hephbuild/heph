@@ -60,6 +60,10 @@ The `region` and `endpoint` of
 They are in no key, because they only scope the signature. `region` is the
 region the signature is made for, and `endpoint` is the server it may go to. The
 URL that `heph.aws.s3_object` writes selects the content, and that URL is hashed.
+The same holds for the `endpoint` of
+[`heph.gcp.gcs_auth`](plugins/gcp.md#hephgcpgcs_auth), and for the `account` and
+`endpoint` of [`heph.azure.blob_auth`](plugins/azure.md#hephazureblob_auth).
+They only choose which host may get the token.
 
 **How far heph enforces the rule.** A presentation accepts exactly four keys
 (`env`, `files`, `helper` and `netrc`), so `present = {"region": …}` is rejected.
@@ -137,11 +141,11 @@ them in a real setup:
 | Plugin | Manifest | Provides | Page |
 |---|---|---|---|
 | `aws` | `plugin-aws` | the `aws` and `aws.s3` presenters and the `aws` kind; `heph.aws.sso_account`, `sso_profile`, `ecr_login`, `process`, `web_identity`, `s3_auth`; the download function `s3_object` | [docs/plugins/aws.md](plugins/aws.md) |
-| `gcp` | `plugin-gcp` | the `gcp` presenter; `heph.gcp.access_token`, `token_env`, `workload_identity` | [docs/plugins/gcp.md](plugins/gcp.md) |
+| `gcp` | `plugin-gcp` | the `gcp` presenter; `heph.gcp.access_token`, `token_env`, `workload_identity`, `gcs_auth`; the download function `gcs_object` | [docs/plugins/gcp.md](plugins/gcp.md) |
 | `k8s` | `plugin-k8s` | the `k8s.kubernetes` presenter; `heph.k8s.exec_credential` | [docs/plugins/k8s.md](plugins/k8s.md) |
 | `oci` | `plugin-oci` | the `oci.docker` presenter; `heph.oci.docker`; the registry drivers' credentials | [docs/plugins/oci.md](plugins/oci.md) |
 | `gh` | `plugin-gh` | the `gh.git` presenter; the `gh.app_token` source; `heph.gh.cli_token`, `job_token`, `actions_id_token`, `app_token`, `present`, `git`, `netrc`; the `gh.actions` CI detector and identity-token provider | [docs/plugins/gh.md](plugins/gh.md) |
-| `azure` | `plugin-azure` | `heph.azure.workload` (no presenter: it presents through `auth`'s template presenter); the `az://` cache backend | [docs/plugins/azure.md](plugins/azure.md) |
+| `azure` | `plugin-azure` | `heph.azure.workload`, `blob_auth` (no presenter: they present through heph's builtin ones); the download function `blob`; the `az://` cache backend | [docs/plugins/azure.md](plugins/azure.md) |
 | `http_fetch` | none (builtin) | the `http_fetch` driver; the `http_fetch.bearer` presenter; `heph.http_fetch.bearer` | [below](#hephhttp_fetchbearer) |
 
 Each of them, except `http_fetch`, needs an entry in `plugins:` in `.hephconfig`
@@ -758,11 +762,11 @@ read as "not given".
 | Plugin | Its functions, written out |
 |---|---|
 | `aws` | [`sso_account`, `sso_profile`, `ecr_login`, `process`, `web_identity`](plugins/aws.md#credentials), [`s3_auth`](plugins/aws.md#hephawss3_auth) |
-| `gcp` | [`access_token`, `token_env`, `workload_identity`](plugins/gcp.md#credentials) |
+| `gcp` | [`access_token`, `token_env`, `workload_identity`](plugins/gcp.md#credentials), [`gcs_auth`](plugins/gcp.md#hephgcpgcs_auth) |
 | `k8s` | [`exec_credential`](plugins/k8s.md#credentials), and why GKE and EKS need none |
 | `oci` | [`docker`](plugins/oci.md#credentials) |
 | `gh` | [`cli_token`, `job_token`, `actions_id_token`, `app_token`, `present`, `git`, `netrc`](plugins/gh.md#credentials) |
-| `azure` | [`workload`](plugins/azure.md#credentials): an identity token as a `0600` file named by `AZURE_FEDERATED_TOKEN_FILE`, beside `AZURE_CLIENT_ID` and `AZURE_TENANT_ID` |
+| `azure` | [`workload`](plugins/azure.md#credentials): an identity token as a `0600` file named by `AZURE_FEDERATED_TOKEN_FILE`, beside `AZURE_CLIENT_ID` and `AZURE_TENANT_ID`; [`blob_auth`](plugins/azure.md#hephazureblob_auth) |
 
 **`heph.auth.oidc(provider, …)` names its provider.** There is no default and no
 detection. The provider is a reference, named as every plugin component is:
@@ -3507,6 +3511,8 @@ presentations:
 |---|---|---|
 | [`heph.http_fetch.bearer`](#hephhttp_fetchbearer) | `Authorization: Bearer <token>` | a server that takes a bearer token |
 | [`heph.aws.s3_auth`](plugins/aws.md#downloading-s3-objects) | a signature of the request | an object in S3 or an S3-compatible store; `heph.aws.s3_object` declares the fetch |
+| [`heph.gcp.gcs_auth`](plugins/gcp.md#downloading-cloud-storage-objects) | `heph.http_fetch.bearer` for `storage.googleapis.com` | an object in Google Cloud Storage; `heph.gcp.gcs_object` declares the fetch |
+| [`heph.azure.blob_auth`](plugins/azure.md#downloading-azure-blobs) | `heph.http_fetch.bearer` for `<account>.blob.core.windows.net` | a blob in Azure Blob Storage; `heph.azure.blob` declares the fetch |
 | [`heph.auth.netrc`](#hephauthnetrc) | basic auth | a server that takes a username and password, or one target with several hosts that each have their own credential |
 
 ### `heph.http_fetch.bearer`

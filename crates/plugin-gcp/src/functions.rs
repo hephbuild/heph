@@ -7,6 +7,9 @@
 //! argv, the field map, the ttl used when the expiry is missing, the
 //! `external_account` document, and the file and variable gcloud and Terraform
 //! read an access token from. They are pure: they read only their arguments.
+//!
+//! `gcs_object`, which declares targets, and `gcs_auth` are in
+//! [`crate::gcs_object`].
 
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{Param, ParamType};
@@ -154,6 +157,8 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
              inside GKE and HCP Terraform all require it.",
             workload_identity,
         ),
+        crate::gcs_object::auth_def(plugin),
+        crate::gcs_object::object_def(plugin),
     ]
 }
 
