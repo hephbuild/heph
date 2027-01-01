@@ -269,6 +269,10 @@ pub mod heph {
     pub const RUN_ATTACHED: Need = Need(&features::RUN_ATTACHED);
     /// The id of the run that wrote the log of a failed target.
     pub const FAILURE_LOG_ID: Need = Need(&features::FAILURE_LOG_ID);
+    /// A `runner.json` can have a `failure_hint`, and its `session` config can have
+    /// `recorded_env` and the fields that go with it. heph compares that record with
+    /// the environment that a session opens. An older heph refuses such a file.
+    pub const RUNNER_JSON_RECORDED_ENV: Need = Need(&features::RUNNER_JSON_RECORDED_ENV);
 }
 
 /// [`export!`](crate::export) implements this for the plugin of a library.

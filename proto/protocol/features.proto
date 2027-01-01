@@ -186,4 +186,20 @@ option (heph.declare) = {
   }
   effect: "the commands of a plugin's targets do not get the CA certificates added to this machine"
 };
+// What heph reads in the `runner.json` of a runner target, which no message holds:
+// - `failure_hint`;
+// - in the config of `session`: `launch_pass_env`, `runtime_pass_env`, `declared_pass_env`, `drop_env`,
+//   `drop_folders`, and `recorded_env` of version 1, which heph compares with the environment that a
+//   session opens.
+// An older heph refuses a file with one of these fields. A heph with this feature has to read them
+// forever.
+option (heph.declare) = {
+  name: "runner_json.recorded_env"
+  since: 4
+  side: HEPH
+  absent: {
+    marker: {}
+  }
+  effect: "the `runner.json` of a plugin's runner can hold values of this machine and its user, so other machines do not share its cache keys"
+};
 option (heph.unused_op) = 43;

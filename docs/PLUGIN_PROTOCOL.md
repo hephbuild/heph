@@ -121,6 +121,12 @@ Then add a module in `plugin-sdk/src/serve` and one in `plugin-runtime/src`, and
 
 A host can be a relay. It passes a guest's messages on and does not read them, also those of a protocol newer than itself. A message can hold only bytes and references to objects. A feature can need more from the link between heph and the guest, such as a C function, or one file system on both sides. Declare such a feature with `link: true`. heph then turns it off for a guest, unless the relay lists it in `HostDecl.carries`. Without `link: true`, the feature would be on for a guest and would fail at its first use.
 
+### … something that no message holds
+
+A plugin can write a file that heph reads, and an older heph can refuse its newest format. Declare a feature with `absent: { marker: {} }`. No field and no op carries it, so each side has to ask for it. Its comment in `features.proto` says exactly what the other side can rely on.
+
+`runner_json.recorded_env` of number 4 is the example. It says which fields heph reads in a `runner.json`. A plugin writes them only if `cx.heph` has the feature, and the older format otherwise. **A plugin built last year** never asks, and writes what it always did.
+
 ### … a function of the C layer
 
 Add one only for what bytes cannot carry, such as an open file descriptor.
