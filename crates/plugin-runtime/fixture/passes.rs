@@ -36,6 +36,8 @@ fn build(_: CreateCx) -> anyhow::Result<Plugin> {
         heph::ARTIFACT_LOCAL_PATH.name(),
         heph::PLUGIN_ASSETS.name(),
         heph::RUN_ATTACHED.name(),
+        // The plugin provides this one, so `heph` has no constant for it.
+        "run.ca_bundle",
     ];
     Ok(Plugin::new()
         .relay(relay("passes", all))

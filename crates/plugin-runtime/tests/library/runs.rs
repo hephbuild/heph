@@ -1,6 +1,7 @@
 //! A plugin's driver runs a target, through heph's own `ManagedDriver` trait. The code of the driver's
 //! run is in `fixture/run.rs`.
 
+use super::features::saying;
 use super::*;
 use hcore::hartifactcontent::{Content, WalkEntry};
 use hdriver_support::driver_managed::{
@@ -14,6 +15,8 @@ use hplugin::driver::{
 };
 use hproc::proc_exec::{CANCEL_GRACE, DRAIN_DEADLINE};
 use hproc::pty::{AsyncPty, open_pty, set_winsize};
+use plugin_abi::agree::Switches;
+use plugin_abi::protocol::heph_hello;
 use std::io::Read;
 use std::os::fd::AsRawFd as _;
 use std::os::unix::fs::{PermissionsExt as _, symlink};
@@ -211,10 +214,20 @@ async fn text_of(
     target: &str,
     edit: impl FnOnce(&mut ManagedRunRequest<'_, '_>),
 ) -> anyhow::Result<String> {
+    text_by(&**driver(), target, edit).await
+}
+
+/// [`text_of`] by `driver`.
+async fn text_by(
+    driver: &dyn ManagedDriver,
+    target: &str,
+    edit: impl FnOnce(&mut ManagedRunRequest<'_, '_>),
+) -> anyhow::Result<String> {
     let (mut stdout, mut stderr) = (Sink::default(), Sink::default());
     let token = StdCancellationToken::new();
     let sinks = [&mut stdout, &mut stderr];
-    let done = run_edited(Default::default(), target, None, "x", &token, sinks, edit).await?;
+    let of = (target, None, "x");
+    let done = run_on(driver, Default::default(), of, &token, sinks, edit).await?;
     let [artifact] = &done.artifacts[..] else {
         anyhow::bail!("{} artifacts", done.artifacts.len());
     };
@@ -372,6 +385,47 @@ async fn a_run_gets_its_options_with_every_reference_resolved() {
     });
     let why = format!("{:#}", why.await.expect_err("refused"));
     assert!(why.contains(text) && !why.contains("MARKER"), "{why}");
+}
+
+/// The driver starts a program that reads the CAs of the run from the file that heph names. Without the
+/// feature the run goes on, and the program gets no file. heph knows in each case whether the file
+/// reaches the driver.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_of_a_run_reads_the_cas_that_heph_gives() {
+    let dir = tempfile::tempdir().expect("a directory");
+    let bundle = dir.path().join("cas.pem");
+    std::fs::write(&bundle, "the CAs").expect("the bundle");
+    let newest = heph_hello("heph").expect("its hello").max;
+    for (heph, plugin, gets) in [
+        (newest, "", true),
+        // An older plugin, an older heph, and both.
+        (newest, "max=2", false),
+        (2, "", false),
+        (2, "max=2", false),
+        // Both speak the newest number, and the plugin does not have the feature.
+        (newest, "-run.ca_bundle", false),
+    ] {
+        let at = format!("heph of {heph}, plugin: {plugin:?}");
+        let home = tempfile::tempdir().expect("a home");
+        let mut given = given("drives", home.path());
+        let own = heph_hello("heph").expect("its hello");
+        let max = heph.to_string();
+        let switches = Switches::parse(Some(max.as_ref()), None, &own);
+        given.switches = switches.expect("switches");
+        let load = || load(&library(), &given, Handle::current());
+        let mut loaded = saying(plugin, load).expect(&at).expect(&at);
+        let (_, driver) = loaded.drivers.pop().expect("one driver");
+        assert_eq!(driver.gets_ca_bundle(), gets, "{at}");
+
+        for (given, wanted) in [
+            (Some(&bundle), if gets { "the CAs" } else { "no bundle" }),
+            (None, "no bundle"),
+        ] {
+            let edit = |r: &mut ManagedRunRequest<'_, '_>| r.request.ca_bundle = given.cloned();
+            let got = text_by(&*driver, "//a:trusts", edit).await;
+            assert_eq!(got.expect(&at), wanted, "{at}, {given:?}");
+        }
+    }
 }
 
 /// Inputs can share an id. Each of them then lists the files of all of them, as in heph's own drivers.

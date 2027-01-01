@@ -209,15 +209,16 @@ pub(super) const REFUSED: [(&Feature, &str, &str); 7] = [
     (&f::RUN_ATTACHED, HELD_BACK, "unset it"),
 ];
 /// The features without which a build is the same. Each has its own test in this file, except
-/// `failure.log_id`, whose test is in `hooks.rs`.
-const SAME: [&Feature; 3] = [
+/// `failure.log_id`, whose test is in `hooks.rs`, and `run.ca_bundle`, whose test is in `runs.rs`.
+const SAME: [&Feature; 4] = [
     &f::ARTIFACT_LOCAL_PATH,
     &f::FAILURE_LOG_ID,
     &f::RUNNER_HOST_ROUTE,
+    &f::RUN_CA_BUNDLE,
 ];
 /// The features of protocol number 2 or later that have a test in which heph speaks only up to the number
 /// before.
-const WITH_AN_OLDER_HEPH: [&Feature; 1] = [&f::FAILURE_LOG_ID];
+const WITH_AN_OLDER_HEPH: [&Feature; 2] = [&f::FAILURE_LOG_ID, &f::RUN_CA_BUNDLE];
 
 /// Fails for a new feature until somebody writes down what a build does without it.
 #[test]
@@ -238,7 +239,7 @@ fn every_feature_has_a_row() {
          build is the same without it"
     );
     assert_eq!(rows, all, "each has one row");
-    assert_eq!(all.len(), 18);
+    assert_eq!(all.len(), 19);
     for feature in f::ALL {
         let Feature { name, since, .. } = feature;
         assert_eq!(
