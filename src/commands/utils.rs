@@ -106,7 +106,8 @@ fn named_addrs<'m>(m: &'m Matcher, out: &mut Vec<&'m Addr>) {
         | Matcher::Driver(_)
         | Matcher::Package(_)
         | Matcher::PackagePrefix(_)
-        | Matcher::TreeOutputTo(_) => {}
+        | Matcher::TreeOutputTo(_)
+        | Matcher::Codegen(_) => {}
     }
 }
 
@@ -284,9 +285,9 @@ fn count_matcher(m: &Matcher, c: &mut htelemetry::telemetry::QueryExprCounts) {
     match m {
         Matcher::Addr(_) => c.addr += 1,
         Matcher::Label(_) => c.label += 1,
-        // Not counted: `QueryExprCounts` has no driver count, and adding one
+        // Not counted: `QueryExprCounts` has no count for them, and adding one
         // changes the shape of the telemetry payload.
-        Matcher::Driver(_) => {}
+        Matcher::Driver(_) | Matcher::Codegen(_) => {}
         Matcher::Package(_) => c.package += 1,
         Matcher::PackagePrefix(_) => c.package_prefix += 1,
         Matcher::TreeOutputTo(_) => c.tree_output += 1,

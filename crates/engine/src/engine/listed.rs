@@ -475,6 +475,7 @@ mod tests {
     use crate::engine::driver::targetdef::path::{CodegenMode, Content, Path};
     use crate::engine::matcher_spec::match_spec;
     use crate::engine::matcher_target::match_target;
+    use hmodel::htmatcher::CodegenKind;
     use hmodel::htpkg::PkgBuf;
     use hplugin::provider::{AttachDecl, MetaDecl, TargetMeta};
 
@@ -524,7 +525,7 @@ mod tests {
         );
     }
 
-    fn target(labels: &[&str], driver: &str, codegen: bool) -> (TargetSpec, TargetDef) {
+    fn target(labels: &[&str], driver: &str, codegen: CodegenMode) -> (TargetSpec, TargetDef) {
         let addr = Addr::new(PkgBuf::from("p"), "t".to_string(), Default::default());
         let spec = TargetSpec {
             addr: addr.clone(),
@@ -539,11 +540,7 @@ mod tests {
                 group: "out".to_string(),
                 paths: vec![Path {
                     content: Content::DirPath("p/gen".to_string()),
-                    codegen_tree: if codegen {
-                        CodegenMode::Copy
-                    } else {
-                        CodegenMode::None
-                    },
+                    codegen_tree: codegen,
                     collect: false,
                 }],
             }],
@@ -610,6 +607,8 @@ mod tests {
             Matcher::Driver(String::new()),
             Matcher::TreeOutputTo(PkgBuf::from("")),
             Matcher::TreeOutputTo(PkgBuf::from("q")),
+            Matcher::Codegen(CodegenKind::Copy),
+            Matcher::Codegen(CodegenKind::InPlace),
             Matcher::Package(PkgBuf::from("p")),
         ];
         let mut out = atoms.clone();
@@ -640,8 +639,12 @@ mod tests {
         let mut decided = 0usize;
         for labels in [&[][..], &["a"][..], &["a", "b"][..]] {
             for driver in ["bash", "exec", "go_compile"] {
-                for codegen in [false, true] {
-                    let (spec, def) = target(labels, driver, codegen);
+                for codegen in [
+                    CodegenMode::None,
+                    CodegenMode::Copy,
+                    CodegenMode::in_place(true),
+                ] {
+                    let (spec, def) = target(labels, driver, codegen.clone());
                     for meta in metas() {
                         let meta = meta.as_ref();
                         let facts = honest_facts(&spec, meta, &def);
@@ -663,7 +666,7 @@ mod tests {
                                     decided += 1;
                                     assert_eq!(
                                         listed, resolved,
-                                        "{m:?} with {f:?} on {labels:?}/{driver}/{codegen}"
+                                        "{m:?} with {f:?} on {labels:?}/{driver}/{codegen:?}"
                                     );
                                 }
                             }
@@ -677,7 +680,7 @@ mod tests {
 
     #[test]
     fn differences_name_every_field_that_lies() {
-        let (spec, def) = target(&["a"], "bash", true);
+        let (spec, def) = target(&["a"], "bash", CodegenMode::Copy);
         let lie = ListedFacts::default()
             .with_labels(["b"])
             .with_driver("exec")
@@ -704,7 +707,7 @@ mod tests {
             4
         );
         // Labels compare as a set.
-        let shuffled = target(&["b", "a"], "bash", true).0;
+        let shuffled = target(&["b", "a"], "bash", CodegenMode::Copy).0;
         let honest = ListedFacts::default().with_labels(["a", "b", "a"]);
         assert!(listed_differences(&honest, &shuffled, None, None).is_empty());
         // A hint is a covering set, so a broader hint is true. No meta means no

@@ -442,14 +442,14 @@ async fn members_run_and_fail_as_matched_ones() -> anyhow::Result<()> {
 
 /// The tree is written for a member with a codegen output as for one the
 /// pattern matches: run, found on the remote cache, and found here once the
-/// tree has changed back. A frozen run writes none of it, and fails where the
-/// tree differs.
+/// tree has changed back. A frozen run writes the `copy` output too, and fails
+/// where an `in_place` one differs, which it does not write.
 #[tokio::test(flavor = "multi_thread")]
 async fn codegen_members_write_the_tree() -> anyhow::Result<()> {
     for through in ["direct", "group"] {
-        for (name, file, before, after) in [
-            ("copied", "gen.txt", None, "made\n"),
-            ("upper", "src.txt", Some("hello"), "HELLO"),
+        for (name, file, before, after, checked_file, differs) in [
+            ("copied", "gen.txt", None, "made\n", "made\n", 0),
+            ("upper", "src.txt", Some("hello"), "HELLO", "hello", 1),
         ] {
             let at = format!("{name}, {through}");
             let matcher = label(&format!("{name}_{through}"));
@@ -467,8 +467,12 @@ async fn codegen_members_write_the_tree() -> anyhow::Result<()> {
                 }
                 let one = checked.machine()?;
                 let check = one.select_each(&[&matcher], frozen()).await?;
-                assert_eq!(check.res?.errors.len(), 1, "{at}, {from}, frozen");
-                assert_eq!(one.file(file).as_deref(), before, "{at}, {from}, frozen");
+                assert_eq!(check.res?.errors.len(), differs, "{at}, {from}, frozen");
+                assert_eq!(
+                    one.file(file).as_deref(),
+                    Some(checked_file),
+                    "{at}, {from}, frozen"
+                );
                 assert_eq!(checked.runs(name), 1, "{at}, {from}, frozen");
 
                 let cold = shared.machine()?;

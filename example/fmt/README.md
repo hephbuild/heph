@@ -38,7 +38,7 @@ Three things make this work:
 
 ### CI check: `--frozen`
 
-`--frozen` checks the formatting and writes nothing. If a file is not formatted, heph
+`--frozen` checks the formatting and leaves the files alone. If a file is not formatted, heph
 exits non-zero and shows a diff:
 
 ```

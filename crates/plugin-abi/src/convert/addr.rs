@@ -139,6 +139,12 @@ pub fn matcher_to_pb(m: &Matcher) -> anyhow::Result<pb::Matcher> {
             Kind::PackagePrefix(package_to_pb(p, "Matcher.package_prefix")?)
         }
         Matcher::TreeOutputTo(p) => Kind::TreeOutputTo(package_to_pb(p, "Matcher.tree_output_to")?),
+        // The protocol has no arm for it. A plugin that needs it names a query
+        // target, whose expression heph itself reads.
+        Matcher::Codegen(kind) => anyhow::bail!(
+            "a plugin cannot query by codegen kind; to depend on what matches, depend on \
+             `//@heph/query:query@expr=\"codegen({kind})\"`, with the rest of the query in `expr` too"
+        ),
         Matcher::Or(ms) => Kind::Or(list(ms)?),
         Matcher::And(ms) => Kind::And(list(ms)?),
         Matcher::Not(inner) => Kind::Not(Box::new(matcher_to_pb(inner)?)),
@@ -432,6 +438,13 @@ pub(super) mod tests {
             (
                 Matcher::Not(Box::new(Matcher::Addr(addr("/a", "t", &[])))),
                 format!("Matcher.addr: Addr.package is \"/a\", {rule}"),
+            ),
+            (
+                Matcher::Codegen(hmodel::htmatcher::CodegenKind::InPlace),
+                "a plugin cannot query by codegen kind; to depend on what matches, depend on \
+                 `//@heph/query:query@expr=\"codegen(in_place)\"`, with the rest of the query in \
+                 `expr` too"
+                    .to_owned(),
             ),
         ] {
             refused(matcher_to_pb(&m), &says);

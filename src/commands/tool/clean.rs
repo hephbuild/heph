@@ -32,7 +32,7 @@ pub struct CleanArgs {
     pub arg2: Option<String>,
     /// Select targets with a query expression, e.g. -e '//pkg/... && !//vendor/...'
     ///
-    /// &&, ||, !, parentheses, label(), driver(), tree_output(); not with a positional target. The language is below.
+    /// &&, ||, !, parentheses, label(), driver(), tree_output(), codegen(); not with a positional target. The language is below.
     #[arg(
         short = 'e',
         long = "expr",

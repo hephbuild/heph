@@ -175,11 +175,12 @@ one.
 | `heph run test //...` | No |
 | `heph run codegen //...` | No |
 | `heph run test-gen //...` | Yes, and nothing else, unless you use the label yourself |
+| `heph run -e 'codegen(in_place)' --dangerously-allow-all` | Yes, with every other target that updates files in place |
 
 To check in CI that the files are current:
 
 ```sh
-heph run //render:test_gen --frozen   # writes nothing, fails with a diff if a file would change
+heph run //render:test_gen --frozen   # leaves the files alone, fails with a diff if one would change
 ```
 
 `--frozen` shows its diff only when the tests pass. When they fail, you get the

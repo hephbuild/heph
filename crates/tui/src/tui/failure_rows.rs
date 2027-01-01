@@ -569,7 +569,7 @@ mod tests {
             sandbox: Some("/h/sandbox/x (kept)".into()),
             outputs: Some("/h/failures/p/out".into()),
             fixes: Some(FixesData::NotWritten {
-                reason: "--frozen checks the tree, it never writes it".into(),
+                reason: "--frozen checks in_place files, it never writes them".into(),
                 detail: Vec::new(),
                 cause: Some(hcore::events::NotWrittenCause::Frozen),
             }),
@@ -581,7 +581,7 @@ mod tests {
             "  full log: /h/failures/p/log.txt\n\
              \x20 sandbox: /h/sandbox/x (kept)\n\
              \x20 outputs: /h/failures/p/out\n\
-             \x20 fixes not written: --frozen checks the tree, it never writes it\n\
+             \x20 fixes not written: --frozen checks in_place files, it never writes them\n\
              \x20 log: heph log //p:x\n"
         );
     }

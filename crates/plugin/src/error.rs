@@ -1499,7 +1499,7 @@ pub enum FixesNotWritten {
     /// A file that another target built matches an `in_place` output the
     /// target also reads from the tree: written, it would become a source.
     BuiltFile,
-    /// `--frozen`: the run verifies the tree, it never writes it.
+    /// `--frozen`: the run checks `in_place` files, it never writes them.
     Frozen,
     /// The write-back itself failed: a write error, a guard that could not
     /// run, or the managed layer's collect of the fixes. The reason is a
@@ -1521,7 +1521,7 @@ impl fmt::Display for FixesNotWritten {
                 write!(f, "an in_place source changed while the target ran{RERUN}")
             }
             Self::BuiltFile => f.write_str("it would write a file that another target built"),
-            Self::Frozen => f.write_str("--frozen checks the tree, it never writes it"),
+            Self::Frozen => f.write_str("--frozen checks in_place files, it never writes them"),
             Self::WriteFailed => f.write_str(hcore::events::WRITE_FAILED_REASON),
         }
     }
@@ -1757,10 +1757,10 @@ impl std::error::Error for TargetFailure {
     }
 }
 
-/// Raised by `--frozen` codegen verification when a target's generated output
-/// does not match what is currently on disk in the workspace tree. Carries the
-/// offending target's addr and the diff as typed lines (one unified diff per
-/// differing file, tree=old / generated=new). Nothing is written in frozen mode.
+/// Raised by `--frozen` codegen verification when a target's `in_place` output
+/// does not match what is currently on disk in the workspace tree, which is left
+/// as it is. Carries the offending target's addr and the diff as typed lines (one
+/// unified diff per differing file, tree=old / generated=new).
 #[derive(Debug)]
 pub struct FrozenCheckError {
     pub addr: Addr,

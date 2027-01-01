@@ -216,7 +216,7 @@ needs its files:
 - before the files of such a target's cache hit are used: staged for another
   target, or asked for with `--cat-out`, `--list-out` or `--copy-out`;
 - before an `in_place` codegen target built with it changes a file in the
-  tree, and before a frozen run reports a difference;
+  tree, and before a frozen run reports a difference in such a file;
 - when you ask for it by name.
 
 A pattern such as `//...`, or a label, runs an `"inputs"` target it matches,

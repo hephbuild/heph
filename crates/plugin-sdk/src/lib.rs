@@ -204,7 +204,7 @@ pub use hcore::hasync::Cancellable;
 /// Targets' addresses, and what selects targets.
 pub mod addr {
     pub use hmodel::htaddr::{Addr, parse_addr, parse_addr_with_base};
-    pub use hmodel::htmatcher::{ListedFacts, Matcher};
+    pub use hmodel::htmatcher::{CodegenKind, ListedFacts, Matcher};
     pub use hmodel::htpkg::PkgBuf;
 }
 

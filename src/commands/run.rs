@@ -44,6 +44,9 @@ Query language (-e / --expr):
   Functions:
     label(x)             targets carrying label x   (e.g. label(go-lint))
     tree_output(pkg)     targets whose codegen tree writes into pkg
+    codegen(in_place)    targets that rewrite files of the tree: generators of
+                         committed files, but formatters and lint fixers too.
+                         codegen(copy): those that write generated files beside them
     driver(name)         targets run by that driver, whole name, case-sensitive
                          (e.g. driver(auth.credential))
     addr(//pkg:name)     an explicit target address
@@ -55,9 +58,9 @@ Query language (-e / --expr):
     a && b               both          a || b   either          !a   negate
   Evaluation follows grouping then left-to-right, bailing as early as possible.
 
-  label(), driver() and tree_output() are decided from what providers list
-  where they can, without resolving each target they rule out. `query` then
-  resolves each match and prints only targets that exist; `query --candidates`
+  label(), driver(), tree_output() and codegen() are decided from what
+  providers list where they can, without resolving each target they rule out.
+  `query` then resolves each match and prints only targets that exist; `query --candidates`
   skips that, which is faster but may print a listed target that does not. Set
   HEPH_NO_LISTED_FACTS to 1 to resolve every candidate instead; `heph validate`
   checks the listings.
@@ -67,11 +70,13 @@ Query language (-e / --expr):
     heph run -e '//app/... && !label(slow)' --dangerously-allow-all
     heph run -e '//... && !//vendor/...' --dangerously-allow-all
     heph run -e '(//a/... || //b/...) && tree_output(gen)'
+    heph run --frozen -e 'codegen(in_place) && //app/...' --dangerously-allow-all
 
   `run` refuses an expression that takes whole packages unless
   --dangerously-allow-all is passed: one bounded only by package paths or a
   negation, like //pkg, //pkg/... or !label(slow). An address, label(),
-  driver() or tree_output() joined with && bounds it. The flag is dangerous
+  driver() or tree_output() joined with && bounds it. codegen() does not, with
+  or without --frozen: it takes every such target there is. The flag is dangerous
   and should be used very carefully: it runs every target the expression
   matches, whatever each one does, which is probably not what was intended:
   //... runs every package's build-format, which rewrites its BUILD files.
@@ -118,7 +123,7 @@ pub struct RunArgs {
     pub arg2: Option<String>,
     /// Select targets with a query expression, e.g. -e '//pkg/... && !//vendor/...'
     ///
-    /// &&, ||, !, parentheses, label(), driver(), tree_output(); not with a positional target. The language is below.
+    /// &&, ||, !, parentheses, label(), driver(), tree_output(), codegen(); not with a positional target. The language is below.
     #[arg(
         short = 'e',
         long = "expr",
@@ -128,7 +133,7 @@ pub struct RunArgs {
     pub expr: Option<String>,
     /// Dangerous, use very carefully: run every target of whole packages (-e '//pkg', -e '//pkg/...', a negation, or `all <pkg>`), probably not what was intended
     ///
-    /// Not needed once an address, label(), driver() or tree_output() is joined with `&&`; see below.
+    /// Not needed once an address, label(), driver() or tree_output() is joined with `&&`; codegen() alone does need it. See below.
     #[arg(long)]
     pub dangerously_allow_all: bool,
     /// Bind a param of the one address being run (repeatable): `--param test=TestA //pkg:t`
@@ -185,7 +190,9 @@ pub struct RunArgs {
     /// Restrict --cat-out/--list-out/--copy-out, and `--json`'s `outputs`, to these output names (repeatable)
     #[arg(long = "output", id = "output_names", value_name = "NAME")]
     pub output: Vec<String>,
-    /// Fail if generated output differs from the tree (CI check)
+    /// Fail if an `in_place` output differs from the tree, and leave the tree's file alone (CI check)
+    ///
+    /// Checks every target the run reaches, dependencies too. `copy` outputs are written as in any run.
     #[arg(long = "frozen")]
     pub frozen: bool,
     /// Trailing process-log lines in a failing target's box, at most 256 KiB; the full log is in `log.txt`
@@ -507,10 +514,10 @@ fn refuse_whole_packages(
 ) -> anyhow::Result<()> {
     anyhow::ensure!(
         dangerously_allow_all || !m.selects_whole_packages(),
-        "-e '{expr}' selects whole packages: no address, label(), driver() or tree_output() \
-         bounds it with &&, so it would run every target it matches, whatever each one does, \
-         which is probably not what was intended. Add such a bound to select fewer. \
-         {DANGEROUSLY_ALLOW_ALL_WARNING}"
+        "-e '{expr}' selects whole packages: no address, label(), driver() or tree_output() bounds \
+         it with && (codegen() does not count), so it would run every target it matches, whatever \
+         each one does, which is probably not what was intended. Add such a bound to select \
+         fewer. {DANGEROUSLY_ALLOW_ALL_WARNING}"
     );
     Ok(())
 }
@@ -2949,6 +2956,9 @@ mod tests {
             &["-e", "//some/..."],
             &["-e", "//... && !//vendor/..."],
             &["-e", "!label(slow)"],
+            &["-e", "codegen(in_place)"],
+            &["-e", "codegen(copy) && //some/..."],
+            &["--frozen", "-e", "codegen(in_place) && //some/..."],
             &["--shell=//some/pkg:t", "-e", "//some/pkg"],
             &["all", "//some/..."],
         ] {
@@ -2975,6 +2985,7 @@ mod tests {
             &["--shell=//some/pkg:t"],
             &["-e", "//some/pkg:t"],
             &["-e", "//some/... && label(test)"],
+            &["-e", "codegen(in_place) && label(gen)"],
             &["-e", "//p:fast || //p:slow"],
         ] {
             select(argv).unwrap_or_else(|e| panic!("{argv:?}: {e:#}"));

@@ -85,8 +85,8 @@ impl Generated {
     }
 }
 
-/// What a write-back would do through a target's `in_place` outputs or, on a
-/// frozen run, report of all its codegen outputs.
+/// Whether a write-back has something to do for a target's `in_place` outputs.
+/// On a frozen run, whether there is a difference to report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Compared {
     /// It would write a file, or report a difference. Also the answer when
@@ -98,9 +98,9 @@ pub(crate) enum Compared {
 }
 
 impl Compared {
-    /// Compare the `in_place` outputs in `cached` with the tree, or on a
-    /// `frozen` run every codegen output, as the write-back would. `skips` says
-    /// which paths an `in_place` output leaves to their owner.
+    /// Compare the `in_place` outputs in `cached` with the tree, by the rules of
+    /// the write-back or, if `frozen`, of the frozen check. `skips` says which
+    /// paths an `in_place` output leaves to their owner.
     pub(crate) fn of(
         target: &TargetDef,
         cached: &[ResultArtifact],
@@ -111,11 +111,9 @@ impl Compared {
         let modes = codegen_group_modes(target);
         for artifact in cached {
             let group = artifact.group.as_str();
-            let in_place = match modes.get(group) {
-                Some(CodegenMode::InPlace { .. }) => true,
-                Some(_) if frozen => false,
-                _ => continue,
-            };
+            if !matches!(modes.get(group), Some(CodegenMode::InPlace { .. })) {
+                continue;
+            }
             if artifact.r#type != ManifestArtifactType::Output {
                 continue;
             }
@@ -129,7 +127,7 @@ impl Compared {
                 if frozen && matches!(kind, WalkEntryKind::Symlink { .. }) {
                     continue;
                 }
-                if in_place && skips(&codegen_rel(root, &path)?)? {
+                if skips(&codegen_rel(root, &path)?)? {
                     continue;
                 }
                 let generated = Generated::read(&path, kind)?;

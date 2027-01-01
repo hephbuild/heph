@@ -3,8 +3,8 @@ use hmodel::htmatcher::{MatchResult, Matcher};
 
 /// Resolve a matcher against an unparsed [`TargetSpec`]. It is in the engine,
 /// not in `htmatcher`, because it reads `TargetSpec`, an engine/provider type.
-/// `TreeOutputTo` is a `MatchShrug` here: output paths are only known after
-/// `parse` (see [`crate::engine::matcher_target::match_target`]).
+/// `TreeOutputTo` and `Codegen` are a `MatchShrug` here: outputs are only known
+/// after `parse` (see [`crate::engine::matcher_target::match_target`]).
 pub fn match_spec(m: &Matcher, spec: &TargetSpec) -> MatchResult {
     match m {
         Matcher::Addr(_) | Matcher::Package(_) | Matcher::PackagePrefix(_) => {
@@ -28,7 +28,7 @@ pub fn match_spec(m: &Matcher, spec: &TargetSpec) -> MatchResult {
         }
         Matcher::Or(matchers) => MatchResult::any(matchers.iter().map(|m| match_spec(m, spec))),
         Matcher::And(matchers) => MatchResult::all(matchers.iter().map(|m| match_spec(m, spec))),
-        Matcher::TreeOutputTo(_) => MatchResult::MatchShrug,
+        Matcher::TreeOutputTo(_) | Matcher::Codegen(_) => MatchResult::MatchShrug,
         Matcher::Not(m) => match_spec(m, spec).negate(),
     }
 }

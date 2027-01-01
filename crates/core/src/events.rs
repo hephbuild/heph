@@ -1335,7 +1335,7 @@ pub enum NotWrittenCause {
     MovedSource,
     /// It would write a file that another target built.
     BuiltFile,
-    /// `--frozen`: the run never writes the tree.
+    /// `--frozen`: the run never writes an `in_place` file.
     Frozen,
     /// The write-back itself failed: `detail` is its error.
     WriteFailed,
