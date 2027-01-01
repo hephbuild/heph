@@ -3,9 +3,10 @@
 //!
 //! A target starts from an empty environment, so a tool in it does not learn of
 //! the CA that a corporate network signs with. heph finds the CAs added to the
-//! machine ([`store`], and the files that heph's own environment names), merges
-//! them with the public ones into one file ([`bundle`]), and points the
-//! variables that tools read at it ([`settings`]).
+//! machine ([`store`], and the file that `SSL_CERT_FILE` names in heph's own
+//! environment) and merges them with the public ones into one file ([`bundle`]).
+//! Each run gets the path of that file ([`settings`]), and its driver tells the
+//! tools.
 //!
 //! Three rules hold for all of this module:
 //!

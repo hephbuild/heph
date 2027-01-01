@@ -332,6 +332,11 @@ pub const MEMBERS: &[Missing] = &[
     ("ManagedDriver", "run_shell", NO_SHELL),
     (
         "RunRequest",
+        "ca_bundle",
+        "the protocol has no field for it: a loaded driver gets `None`",
+    ),
+    (
+        "RunRequest",
         "source_map",
         "not a part of the fixture's journal: plugin-runtime `tests/library/runs.rs` has it",
     ),
@@ -355,11 +360,6 @@ pub const MEMBERS: &[Missing] = &[
          since heph does it there; `prepare_exec` records what comes of it",
     ),
     ("RunnerHost", "owns", ONLY_IN_PLUGIN),
-    (
-        "RunnerHost",
-        "prepare_local",
-        "the protocol has no op for it: a loaded driver's command stays as it is",
-    ),
     (
         "ExecRunner",
         "start",

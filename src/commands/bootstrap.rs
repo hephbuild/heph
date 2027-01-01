@@ -396,9 +396,11 @@ pub fn register_builtin_factories_with(
                 .with_coreutils(hcoreutils::COREUTILS_VERSION, coreutils_exec.clone()),
         )))
     })?;
+    let ca_vars = e.ca_vars().clone();
     e.register_plugin_factory("bash", move |_init, opts| {
         Ok(PluginParts::default().with_managed_driver(Box::new(
             pluginexec::Driver::from_options_bash(opts)?
+                .with_ca_variables(ca_vars.clone())
                 .with_coreutils(hcoreutils::COREUTILS_VERSION, coreutils_bash.clone()),
         )))
     })?;
@@ -815,12 +817,17 @@ fn engine_config_of(
     apply_run_overrides(&mut config.resources, vars, global, bad_env)?;
 
     // The CAs added to this machine reach no cache key.
-    let ca_vars = config.machine.ca_vars.clone();
-    let machine = MachineConfig::of_process(ca_vars, global.inherited.as_ref().clone());
+    let machine = MachineConfig::of_process(global.inherited.as_ref().clone());
     config.machine = match bad_env {
         BadEnv::Refuse => machine?,
         BadEnv::Ignore => machine.unwrap_or_default(),
     };
+    // One list for every command: the `exec` plugin's option. `bash` takes it from
+    // the engine's config. A second entry of `exec` is an error later.
+    let exec = config_yaml::PluginIdentifier::Builtin("exec".to_string());
+    if let Some(exec) = file.plugins.iter().find(|p| p.identifier == exec) {
+        config.ca_vars = pluginexec::ca_variables(&exec.options)?;
+    }
     Ok(config)
 }
 

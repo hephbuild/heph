@@ -340,27 +340,40 @@ bundle, at `<heph home>/machine/<hash>.pem`:
 
 - the CAs added to this machine: on macOS from the trust settings, on Linux from
   the folders where Debian, Fedora, Arch and SUSE keep them;
-- the CA files that the variables below name in heph's own environment;
+- the CA file that `SSL_CERT_FILE` names in heph's own environment;
 - the public CAs that the system trusts.
+
+For a target with a runner, the bundle also has the CAs that the runner's
+environment trusts already.
+
+heph gives each run the path of its bundle as data (`RunRequest::ca_bundle`), and the
+driver tells its tools. The path reaches no driver of a loaded plugin.
 
 Each `exec` or `bash` target, and each entrypoint, then gets `SSL_CERT_FILE`, which
 names the bundle. Most tools read this variable. heph always sets it with the bundle,
 without any config. "Which value wins" below has the exceptions.
 
-A tool that reads another variable needs that variable in `network.caVariables` in
-`.hephconfig`. heph then points it at the bundle too. For example, some builds of git
-and Node do not read `SSL_CERT_FILE`, and this covers them:
+A tool that reads another variable needs that variable in `caVariables`, an option of
+the `exec` plugin in `.hephconfig`. heph then points it at the bundle too. For example,
+some builds of git and Node do not read `SSL_CERT_FILE`, and this covers them:
 
 ```yaml
-network:
-  caVariables:
-    - NODE_EXTRA_CA_CERTS
-    - GIT_SSL_CAINFO
+plugins:
+  - builtin: exec
+    options:
+      caVariables:
+        - NODE_EXTRA_CA_CERTS
+        - GIT_SSL_CAINFO
+  - builtin: bash
 ```
 
+- The list is for all commands: `bash` targets and the commands that heph starts
+  itself, such as the launch of a session, use it too. heph refuses the option on
+  `bash`. Without an `exec` entry there is only `SSL_CERT_FILE`.
 - A name in the list does no harm to a tool that does not need it.
-- The list adds to `SSL_CERT_FILE` and cannot remove it. The names in a profile add
-  to those in the base file.
+- The list adds to `SSL_CERT_FILE` and cannot remove it.
+- As for every plugin, an `exec` entry in a profile replaces the whole entry of the
+  base file, and so its list. Repeat the names there.
 - Each entry is the exact name of one environment variable. heph refuses any other
   value when it loads the config.
 - heph sets no `SSL_CERT_DIR`, because that variable names a folder and the bundle is
@@ -396,11 +409,11 @@ public ones, so it finds nothing to add.
 - A value that the target declares in `env` or `runtime_env`, or that a credential
   presents, stays. It stays also if heph's own environment has the same value.
 - A target that declares `SSL_CERT_FILE` has chosen its CAs. heph then adds none of
-  the variables in `caVariables`. The next rule still holds for a variable that the
-  target copies from the host.
-- A variable that a target copies from the host is not a declaration. This is any
-  other variable with the same value as in heph's own environment. If it names a
-  file with CAs, heph points it at the bundle and adds those CAs to it.
+  the variables in `caVariables`.
+- An `SSL_CERT_FILE` that a target passes from the host is not a declaration. heph
+  points it at the bundle, which has the CAs of the host's file.
+- Any other variable that a target passes from the host keeps the host's value, also
+  if it is in `caVariables`. The bundle can lack the CAs in its file.
 - The bundle replaces what the runner's environment sets.
 
 `runtime_pass_env` replaces `env` in the `exec` and `bash` drivers (rows 4 and 7
@@ -413,8 +426,7 @@ out of `runtime_pass_env`.
 
 - Java, which reads a trust store in its own format.
 - Programs with a built-in CA list or a pinned certificate.
-- Tools that read only a variable that is not in `caVariables`, unless the target
-  copies that variable from the host.
+- Tools that read only a variable that is not in `caVariables`.
 - Proxies. heph gives targets no proxy variable: pass `HTTPS_PROXY` yourself.
 - Targets of other drivers than `exec` and `bash`.
 - Targets in a container, and under any other runner that does not say whose

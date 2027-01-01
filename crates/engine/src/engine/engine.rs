@@ -307,6 +307,9 @@ pub struct Engine {
     /// [`EngineEnding`](crate::engine::EngineEnding).
     pub(crate) end: Arc<crate::engine::engine_end::EngineEnd>,
     pub(crate) machine: Arc<hexecrunner::machine::settings::Machine>,
+    /// Set by [`install_exec_runner_host`](Self::install_exec_runner_host).
+    pub(crate) runner_host:
+        std::sync::OnceLock<Arc<crate::engine::execrunner_host::EngineRunnerHost>>,
     /// The workspace's heph home, as resolved into the [`Config`].
     pub home: crate::engine::HomeDir,
     /// The runtime every request's memoizers spawn their computations on.
@@ -1111,8 +1114,10 @@ impl Engine {
         );
 
         let requests = crate::engine::request_state::RequestRegistry::default();
-        let machine = hexecrunner::machine::settings::Machine::new(cfg.machine.clone(), &home);
-        let machine = Arc::new(machine);
+        let (machine, vars) = (cfg.machine.clone(), cfg.ca_vars.clone());
+        let machine = Arc::new(hexecrunner::machine::settings::Machine::new(
+            machine, vars, &home,
+        ));
         let mut engine = Engine {
             cfg: cfg.clone(),
             home: home.clone(),
@@ -1152,6 +1157,7 @@ impl Engine {
             live_runs: Default::default(),
             end: Default::default(),
             machine: Arc::clone(&machine),
+            runner_host: Default::default(),
             exec_runners: Arc::new({
                 let mut registry = hexecrunner::registry::RunnerRegistry::with_builtins();
                 let session = hexecrunner::session::SessionRunner::new(cfg.root.clone());
@@ -1719,12 +1725,20 @@ impl Engine {
     /// immediately after `Arc::new`. Without it, a target naming a runner fails
     /// with "no runner host is installed"; it does not spawn locally.
     pub fn install_exec_runner_host(self: &Arc<Self>) {
-        hexecrunner::install_host(Arc::new(
-            crate::engine::execrunner_host::EngineRunnerHost::new(
+        // A run asks it for the CAs of its runner.
+        let host = self.runner_host.get_or_init(|| {
+            let registry = Arc::clone(&self.exec_runners);
+            Arc::new(crate::engine::execrunner_host::EngineRunnerHost::new(
                 Arc::downgrade(self),
-                Arc::clone(&self.exec_runners),
-            ),
-        ));
+                registry,
+            ))
+        });
+        hexecrunner::install_host(Arc::clone(host) as _);
+    }
+
+    /// The variables that name a file of CAs, from the [`Config`].
+    pub fn ca_vars(&self) -> &hexecrunner::machine::variables::CaVars {
+        &self.cfg.ca_vars
     }
 
     /// Register an exec runner a plugin implements, as a peer of the builtins.

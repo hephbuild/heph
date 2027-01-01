@@ -27,6 +27,8 @@ fn run(ws: &Path, mode: &str) -> Output {
         .expect("run heph")
 }
 
+/// The target uses `bash`, and fails if it does not get the variable that the
+/// options of `exec` name.
 #[test]
 fn the_variable_turns_the_cas_on_and_off_and_a_typo_is_refused() {
     let ws = tempfile::tempdir().expect("tempdir");
@@ -36,12 +38,12 @@ fn the_variable_turns_the_cas_on_and_off_and_a_typo_is_refused() {
     write("ca.pem", CA);
     write(
         ".hephconfig",
-        "plugins:\n  - builtin: buildfile\n  - builtin: exec\n  - builtin: bash\n",
+        "plugins:\n  - builtin: buildfile\n  - builtin: bash\n  - builtin: exec\n    options:\n      caVariables: [TOOL_CA]\n",
     );
     write(
         "p/BUILD",
         &format!(
-            "target(name = \"t\", driver = \"bash\", out = [], cache = False, run = '''echo \"at ${{SSL_CERT_FILE:-none}}\" > {}''')\n",
+            "target(name = \"t\", driver = \"bash\", out = [], cache = False, run = '''echo \"at ${{SSL_CERT_FILE:-none}}\" > {}; [ \"${{TOOL_CA:-}}\" = \"${{SSL_CERT_FILE:-}}\" ]''')\n",
             got.display()
         ),
     );

@@ -44,7 +44,6 @@ use hcore::hasync::Cancellable;
 use hmodel::htaddr::Addr;
 use hplugin::driver::TargetAddr;
 use hproc::proc_exec;
-use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
@@ -392,25 +391,6 @@ pub trait RunnerHost: Send + Sync {
         let outcome = self.prepare(run_id, addr, command, tty, ctoken).await?;
         Ok(finish(path, declared, outcome))
     }
-
-    /// Adds the CAs of this machine ([`machine`]) to the environment of `command`,
-    /// which belongs to the run `run_id`. heph calls this before the runner
-    /// rewrites the command. The default changes nothing.
-    ///
-    /// `declared` names the variables that the target sets itself. Their values
-    /// stay.
-    ///
-    /// Fails only where the spawn would fail too: heph cannot read the runner, or
-    /// the runner does not start. A failure to find the CAs fails no target.
-    async fn prepare_local(
-        &self,
-        _run_id: &str,
-        command: SpecRewrite,
-        _declared: BTreeSet<String>,
-        _ctoken: &(dyn Cancellable + Send + Sync),
-    ) -> anyhow::Result<SpecRewrite> {
-        Ok(command)
-    }
 }
 
 /// What a runner did, beyond the rewrite itself.
@@ -511,27 +491,6 @@ pub async fn prepare_command(
     let host = host_of_plugins(run_id, addr)?;
     host.prepare_command(run_id, addr, command, path, tty, ctoken)
         .await
-}
-
-/// Adds the CAs of this machine to the environment of a target's command, before
-/// its runner rewrites the command ([`RunnerHost::prepare_local`]).
-///
-/// Call it once for each run, whatever way the run is then spawned. If no host
-/// in this process knows the run, the command stays unchanged.
-pub async fn prepare_local(
-    run_id: &str,
-    command: SpecRewrite,
-    declared: BTreeSet<String>,
-    ctoken: &(dyn Cancellable + Send + Sync),
-) -> anyhow::Result<SpecRewrite> {
-    let Some(host) = host_for(run_id) else {
-        return Ok(command);
-    };
-    tokio::select! {
-        biased;
-        () = ctoken.cancelled() => anyhow::bail!("cancelled"),
-        prepared = host.prepare_local(run_id, command, declared, ctoken) => prepared,
-    }
 }
 
 /// Resolve the runner and rewrite the spec in place.

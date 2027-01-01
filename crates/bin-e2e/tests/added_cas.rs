@@ -107,9 +107,10 @@ const IN_SESSION: &str = r#"runner = "//p:runner""#;
 #[test]
 fn a_session_has_the_bundle_and_its_targets_do_not_inherit_it() -> Result<()> {
     let w = World::new()?;
-    w.ws.config(&format!(
-        "{BASE_CONFIG}network:\n  caVariables: [REQUESTS_CA_BUNDLE, CURL_CA_BUNDLE, GIT_SSL_CAINFO]\n"
-    ))?;
+    const EXEC: &str = "  - builtin: exec\n";
+    let names = "REQUESTS_CA_BUNDLE, CURL_CA_BUNDLE, GIT_SSL_CAINFO";
+    let with_names = format!("{EXEC}    options:\n      caVariables: [{names}]\n");
+    w.ws.config(&BASE_CONFIG.replace(EXEC, &with_names))?;
     let two = w.path("2.pem").display().to_string();
     let launch = w.path("launch.txt");
     let setup = format!(

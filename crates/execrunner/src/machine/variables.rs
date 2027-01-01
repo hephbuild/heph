@@ -5,7 +5,7 @@ use std::ffi::OsStr;
 use std::sync::Arc;
 
 /// The names of the variables: [`MAIN_CA_VAR`], and then those that the workspace's
-/// config adds. heph also merges the files that its own values of them name.
+/// config adds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CaVars(Arc<[String]>);
 

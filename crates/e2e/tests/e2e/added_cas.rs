@@ -11,7 +11,6 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-use heph::engine::{ConfigYamlExt as _, config_yaml};
 use heph::{pluginbuildfile, pluginexec};
 use hexecrunner::machine::settings::{MachineConfig, Mode};
 use hexecrunner::machine::store::{OsCas, OsStore};
@@ -69,8 +68,18 @@ fn machine(store: &Arc<Empty>, ca: &Path) -> MachineConfig {
 }
 
 pub(super) fn builder(machine: MachineConfig) -> anyhow::Result<WorkspaceBuilder> {
+    builder_with(machine, CaVars::default())
+}
+
+/// [`builder`], where the config names the variables `vars`.
+pub(super) fn builder_with(
+    machine: MachineConfig,
+    vars: CaVars,
+) -> anyhow::Result<WorkspaceBuilder> {
+    let bash = pluginexec::Driver::new_bash().with_host_path();
     Ok(WorkspaceBuilder::new()?
         .with_machine(machine)
+        .with_ca_vars(vars.clone())
         .with_provider(|init| {
             Box::new(pluginbuildfile::Provider::new(
                 init.root.to_path_buf(),
@@ -78,7 +87,7 @@ pub(super) fn builder(machine: MachineConfig) -> anyhow::Result<WorkspaceBuilder
                 Arc::clone(&init.functions),
             ))
         })
-        .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path())))
+        .with_managed_driver(Box::new(bash.with_ca_variables(vars))))
 }
 
 /// A folder outside the workspace with the two CAs.
@@ -138,25 +147,13 @@ async fn a_target_gets_the_bundle_and_heph_looks_once() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The variables of a heph whose `.hephconfig` is `yaml`.
-fn configured(yaml: &str) -> anyhow::Result<CaVars> {
-    let dir = tempfile::tempdir()?;
-    let file = dir.path().join(".hephconfig");
-    std::fs::write(&file, yaml)?;
-    Ok(config_yaml::load(&file)?
-        .resolve(dir.path())?
-        .machine
-        .ca_vars)
-}
-
 /// A variable in the config names the bundle too, but not for a target that
 /// declares `SSL_CERT_FILE`.
 #[tokio::test]
 async fn a_configured_variable_reaches_a_target() -> anyhow::Result<()> {
     let (_dir, one, _) = cas()?;
-    let mut machine = machine(&Arc::default(), &one);
-    machine.ca_vars = configured("network:\n  caVariables: [TOOL_CERT_FILE]\n")?;
-    let ws = builder(machine)?.build()?;
+    let vars = CaVars::new(["TOOL_CERT_FILE".to_string()]);
+    let ws = builder_with(machine(&Arc::default(), &one), vars)?.build()?;
     let names = |name: &str, extra: &str| {
         format!(
             "target(name = \"{name}\", driver = \"bash\", out = \"{name}.txt\", run = '''echo \"${{SSL_CERT_FILE:-none}}|${{TOOL_CERT_FILE:-none}}\" > $OUT''', {extra})\n"
@@ -197,17 +194,13 @@ async fn no_setting_reaches_a_key() -> anyhow::Result<()> {
     for addr in ADDRS {
         assert_eq!(show(&ws, addr).await?, "at none\n", "{addr}");
     }
-    let named = configured("network:\n  caVariables: [TOOL_CERT_FILE]\n")?;
-    for (ca, ca_vars) in [
+    let named = CaVars::new(["TOOL_CERT_FILE".to_string()]);
+    for (ca, vars) in [
         (&one, CaVars::default()),
         (&two, CaVars::default()),
         (&one, named),
     ] {
-        let machine = MachineConfig {
-            ca_vars,
-            ..machine(&store, ca)
-        };
-        let engine = builder(machine)?.build_beside(&ws)?;
+        let engine = builder_with(machine(&store, ca), vars)?.build_beside(&ws)?;
         let ws = Beside { engine };
         for addr in ADDRS {
             assert_eq!(ws.show(addr).await?, "at none\n", "{addr}: not a cache hit");

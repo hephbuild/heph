@@ -8,7 +8,7 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-use super::added_cas::{Beside, CA_1, CA_2, builder, mark, target, wrap};
+use super::added_cas::{Beside, CA_1, CA_2, builder, builder_with, mark, target, wrap};
 use hcore::process::Exit;
 use heph::engine::{Engine, InvokeOutcome, InvokeRequest};
 use hexecrunner::machine::certs::parse;
@@ -134,42 +134,6 @@ async fn a_client_trusts_an_interceptor_only_with_the_bundle() -> anyhow::Result
     Ok(())
 }
 
-/// A variable of any name gets the bundle if it has the same value as in heph's
-/// environment and names a CA file. The file here has only public CAs, so without
-/// this the client would refuse the server. A variable that names another kind of
-/// file, or has another value, stays.
-#[tokio::test]
-async fn a_client_that_reads_a_variable_heph_does_not_know_connects() -> anyhow::Result<()> {
-    let interceptor = Interceptor::start()?;
-    let dir = tempfile::tempdir()?;
-    let file = |name: &str, text: &str| -> anyhow::Result<String> {
-        let path = dir.path().join(name);
-        std::fs::write(&path, text)?;
-        Ok(path.display().to_string())
-    };
-    let public = file("public.pem", CA_2)?;
-    let notes = file("notes", "no certificate")?;
-    let own = [
-        (UNKNOWN, public.as_str()),
-        ("NOTES", &notes),
-        ("DECLARED", &public),
-    ];
-    let mut machine = machine(&[interceptor.ca_pem()])?;
-    machine.env = own.iter().map(|(k, v)| (k.into(), v.into())).collect();
-    let ws = builder(machine)?.build()?;
-    let mine = file("mine.pem", CA_1)?;
-    let connect = connect(&interceptor);
-    ws.write_build_file(
-        "p",
-        &format!(
-            "target(name = \"tool\", driver = \"bash\", entrypoint = True, env = {{\"DECLARED\": \"{mine}\"}}, run = '''(SSL_CERT_FILE=\"${UNKNOWN}\" {connect}; echo \"$NOTES|$DECLARED\") > \"$TO\"''')\n"
-        ),
-    );
-    let got = invoke(&ws.engine, "//p:tool", ws.dir.path(), &own).await?;
-    assert_eq!(got, format!("{TRUSTED}{notes}|{mine}\n"));
-    Ok(())
-}
-
 #[tokio::test]
 async fn an_entrypoints_environment_changes_only_in_ca_variables() -> anyhow::Result<()> {
     let dir = tempfile::tempdir()?;
@@ -183,8 +147,8 @@ async fn an_entrypoints_environment_changes_only_in_ca_variables() -> anyhow::Re
         ("EDITOR", "vi"),
         ("EMPTY", ""),
     ];
+    let vars = CaVars::new(["ADDED_CERT_FILE".to_string()]);
     let mut on = machine(&[CA_1])?;
-    on.ca_vars = CaVars::new(["ADDED_CERT_FILE".to_string()]);
     on.env = caller.iter().map(|(k, v)| (k.into(), v.into())).collect();
     let off = MachineConfig {
         mode: Mode::Off,
@@ -195,7 +159,7 @@ async fn an_entrypoints_environment_changes_only_in_ca_variables() -> anyhow::Re
         "p",
         "target(name = \"tool\", driver = \"bash\", entrypoint = True, run = '''/usr/bin/env > \"$TO\"''')\n",
     );
-    let on = builder(on)?.build_beside(&ws)?;
+    let on = builder_with(on, vars)?.build_beside(&ws)?;
     let mut envs = Vec::new();
     for engine in [&ws.engine, &on] {
         let got = invoke(engine, "//p:tool", ws.dir.path(), &caller).await?;
@@ -211,7 +175,7 @@ async fn an_entrypoints_environment_changes_only_in_ca_variables() -> anyhow::Re
     let is_bundle = |v: &str| v.contains("/machine/") && v.ends_with(".pem");
     let bundles = on.iter().filter(|(_, v)| is_bundle(v));
     let bundles: BTreeSet<&str> = bundles.map(|(k, _)| k.as_str()).collect();
-    let expected: BTreeSet<&str> = ["SSL_CERT_FILE", "ADDED_CERT_FILE", UNKNOWN].into();
+    let expected: BTreeSet<&str> = ["SSL_CERT_FILE", "ADDED_CERT_FILE"].into();
     assert_eq!(bundles, expected);
 
     // Each invocation has a folder of its own, which some variables name.

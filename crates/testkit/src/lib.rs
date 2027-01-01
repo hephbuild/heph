@@ -22,6 +22,7 @@ pub struct WorkspaceBuilder {
     fs_skip: Vec<String>,
     keep_failed_sandboxes: bool,
     machine: hexecrunner::machine::settings::MachineConfig,
+    ca_vars: hexecrunner::machine::variables::CaVars,
     remote_cache: Option<String>,
     fuse: bool,
     remote_caches: Vec<heph::engine::RemoteCacheDef>,
@@ -74,6 +75,7 @@ impl WorkspaceBuilder {
             fs_skip: vec![],
             keep_failed_sandboxes: false,
             machine: Default::default(),
+            ca_vars: Default::default(),
             remote_cache: None,
             fuse: false,
             remote_caches: vec![],
@@ -115,6 +117,12 @@ impl WorkspaceBuilder {
     /// get none.
     pub fn with_machine(mut self, machine: hexecrunner::machine::settings::MachineConfig) -> Self {
         self.machine = machine;
+        self
+    }
+
+    /// The engine's own list of CA variables. A driver has a list of its own.
+    pub fn with_ca_vars(mut self, vars: hexecrunner::machine::variables::CaVars) -> Self {
+        self.ca_vars = vars;
         self
     }
 
@@ -222,6 +230,7 @@ impl WorkspaceBuilder {
             fs_skip: self.fs_skip,
             keep_failed_sandboxes: self.keep_failed_sandboxes,
             machine: self.machine,
+            ca_vars: self.ca_vars,
             remote_caches,
             remote_cache_allow_http: true,
             // Per-user state (sign-in) under the test's own directory, never

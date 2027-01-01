@@ -169,6 +169,10 @@ pub struct Config {
     /// of targets get. They reach no cache key. Off by default: the front end
     /// turns this on.
     pub machine: MachineConfig,
+    /// The variables that name a file of CAs, for the commands that the engine
+    /// starts itself. In a runner's environment, their files are the CAs that it
+    /// trusts already. They reach no cache key.
+    pub ca_vars: CaVars,
 }
 
 /// Resolved scratch-lineage policy. The config's `${git:branch}` is already
@@ -226,6 +230,7 @@ impl Config {
             resources: BTreeMap::new(),
             user_home: None,
             machine: Default::default(),
+            ca_vars: Default::default(),
         }
     }
 
@@ -348,15 +353,9 @@ impl ConfigYamlExt for ConfigYaml {
             keep_failed_sandboxes: defaults.keep_failed_sandboxes,
             // Not workspace policy: the user's own `HOME`.
             user_home: defaults.user_home,
-            machine: MachineConfig {
-                ca_vars: CaVars::new(
-                    self.network
-                        .iter()
-                        .flat_map(|n| &n.ca_variables)
-                        .map(|name| name.as_str().to_string()),
-                ),
-                ..defaults.machine
-            },
+            // The front end sets both: an option of a plugin has the names.
+            machine: defaults.machine,
+            ca_vars: defaults.ca_vars,
             lock_backend: self
                 .lock
                 .and_then(|l| l.backend)

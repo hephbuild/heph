@@ -270,8 +270,9 @@ async fn a_literal_value_in_a_presentation_is_accepted_and_is_a_convention_not_a
     Ok(())
 }
 
-/// The value of a CA variable comes from a credential or the target, then from this
-/// machine's bundle, then from the host through `pass_env`. The test is in this
+/// heph points a CA variable at this machine's bundle only if no credential or
+/// target sets it. A variable from the config also keeps a value of the host that the
+/// target passes. The test is in this
 /// binary because `pass_env` reads the environment of the process. The other tests
 /// are in `e2e/added_cas*.rs`.
 #[tokio::test]
@@ -280,6 +281,7 @@ async fn a_credential_and_a_declared_value_come_before_the_machines_cas() -> any
     use hexecrunner::machine::certs::parse;
     use hexecrunner::machine::settings::{MachineConfig, Mode};
     use hexecrunner::machine::store::{OsCas, OsStore};
+    use hexecrunner::machine::variables::CaVars;
 
     struct Admin(OsCas);
     impl OsStore for Admin {
@@ -324,65 +326,56 @@ async fn a_credential_and_a_declared_value_come_before_the_machines_cas() -> any
                 Arc::clone(&init.functions),
             ))
         })
-        .with_managed_driver(Box::new(pluginexec::Driver::new_bash().with_host_path()))
+        .with_managed_driver(Box::new(
+            pluginexec::Driver::new_bash()
+                .with_host_path()
+                .with_ca_variables(CaVars::new(["HEPH_E2E_TOOL_CERT_FILE".to_string()])),
+        ))
         .build()?;
-    // The credential presents the host's value, so heph cannot tell them apart by
-    // the value.
+    let credential = |name: &str, variable: &str| {
+        format!(
+            r#"target(name = "{name}", driver = "auth.credential",
+       sources = [heph.auth.file("{token}", fields = {{"t": "t"}})],
+       present = {{"env": {{"{variable}": "{host}", "TOKEN": "${{t}}"}}}})
+"#
+        )
+    };
+    let credentials = credential("tool", "HEPH_E2E_TOOL_CERT_FILE");
     ws.write_build_file(
         "auth",
-        &format!(
-            r#"target(name = "t", driver = "auth.credential",
-       sources = [heph.auth.file("{token}", fields = {{"t": "t"}})],
-       present = {{"env": {{"AWS_CA_BUNDLE": "{host}", "TOKEN": "${{t}}"}}}})"#
-        ),
+        &(credentials + &credential("main", "SSL_CERT_FILE")),
     );
     let show = |name: &str, extra: &str| {
-        let line = "$SSL_CERT_FILE|$AWS_CA_BUNDLE|$HEPH_E2E_TOOL_CERT_FILE|$HEPH_E2E_NOTES";
+        let line = "${SSL_CERT_FILE:-}|${AWS_CA_BUNDLE:-}|${HEPH_E2E_TOOL_CERT_FILE:-}|${HEPH_E2E_NOTES:-}";
         format!(
             "target(name = \"{name}\", driver = \"bash\", out = \"{name}.txt\", cache = False, run = '''echo \"{line}\" > $OUT''', {extra})\n"
         )
     };
-    let names = r#"["AWS_CA_BUNDLE", "HEPH_E2E_TOOL_CERT_FILE", "HEPH_E2E_NOTES"]"#;
     let client = env!("CARGO_BIN_EXE_tls-client");
     let addr = interceptor.addr();
     ws.write_build_file(
         "p",
         &[
             show("all", r#"runtime_pass_env = ["*"]"#),
-            show("named", &format!("pass_env = {names}")),
-            show("cred", r#"runtime_pass_env = ["*"], credentials = ["//auth:t"]"#),
-            show(
-                "declared",
-                // `*` would not work here, because `runtime_pass_env` replaces `env`.
-                r#"runtime_pass_env = ["AWS_CA_BUNDLE", "HEPH_E2E_NOTES"], env = {"SSL_CERT_FILE": "/mine.pem", "HEPH_E2E_TOOL_CERT_FILE": "/mine.pem"}"#,
-            ),
-            show(
-                "same",
-                &format!(
-                    r#"pass_env = ["HEPH_E2E_NOTES"], env = {{"AWS_CA_BUNDLE": "{host}"}}, runtime_env = {{"HEPH_E2E_TOOL_CERT_FILE": "{host}"}}"#
-                ),
-            ),
-            show(
-                "replaced",
-                &format!(
-                    r#"runtime_pass_env = {names}, env = {{"AWS_CA_BUNDLE": "{host}"}}"#
-                ),
-            ),
-            show(
-                "over_all",
-                &format!(
-                    r#"runtime_pass_env = ["*"], env = {{"AWS_CA_BUNDLE": "{host}"}}, runtime_env = {{"HEPH_E2E_TOOL_CERT_FILE": "{host}"}}"#
-                ),
-            ),
+            show("plain", ""),
+            show("cred_tool", r#"credentials = ["//auth:tool"]"#),
+            show("cred_main", r#"credentials = ["//auth:main"]"#),
+            show("declared", r#"env = {"HEPH_E2E_TOOL_CERT_FILE": "/mine.pem"}"#),
+            show("chosen", r#"runtime_env = {"SSL_CERT_FILE": "/mine.pem"}"#),
             format!(
-                "target(name = \"client\", driver = \"bash\", out = \"client.txt\", cache = False, pass_env = {names}, run = '''SSL_CERT_FILE=\"$HEPH_E2E_TOOL_CERT_FILE\" '{client}' {addr} example.com > $OUT''')\n"
+                "target(name = \"client\", driver = \"bash\", out = \"client.txt\", cache = False, run = '''SSL_CERT_FILE=\"$HEPH_E2E_TOOL_CERT_FILE\" '{client}' {addr} example.com > $OUT''')\n"
             ),
         ]
         .concat(),
     );
     let mut got = std::collections::BTreeMap::new();
     for name in [
-        "all", "named", "cred", "declared", "same", "replaced", "over_all",
+        "all",
+        "plain",
+        "cred_tool",
+        "cred_main",
+        "declared",
+        "chosen",
     ] {
         let line = common::artifact_string(&*ws.run(&format!("//p:{name}")).await?);
         let values = line.trim_end().split('|').map(|v| {
@@ -392,15 +385,14 @@ async fn a_credential_and_a_declared_value_come_before_the_machines_cas() -> any
         got.insert(name, values.collect::<Vec<_>>());
     }
     let bundle = "bundle";
-    assert_eq!(got["all"], [bundle, bundle, bundle, &notes]);
-    assert_eq!(got["named"], [bundle, bundle, bundle, &notes]);
-    assert_eq!(got["cred"], [bundle, &host, bundle, &notes]);
-    assert_eq!(got["declared"], ["/mine.pem", bundle, "/mine.pem", &notes]);
-    // The target sets the host's value itself, so heph must not replace it.
-    assert_eq!(got["same"], [bundle, &host, &host, &notes]);
-    // `runtime_pass_env` replaces `env`, and `runtime_env` replaces both.
-    assert_eq!(got["replaced"], [bundle, bundle, bundle, &notes]);
-    assert_eq!(got["over_all"], [bundle, bundle, &host, &notes]);
+    // The bundle can lack the CAs in a file that another variable of the host names.
+    assert_eq!(got["all"], [bundle, &host, &host, &notes]);
+    assert_eq!(got["plain"], [bundle, "", bundle, ""]);
+    assert_eq!(got["cred_tool"], [bundle, "", &host, ""]);
+    assert_eq!(got["declared"], [bundle, "", "/mine.pem", ""]);
+    // With its own `SSL_CERT_FILE`, the target has chosen its CAs.
+    assert_eq!(got["cred_main"], [&host, "", "", ""]);
+    assert_eq!(got["chosen"], ["/mine.pem", "", "", ""]);
     assert_eq!(
         common::artifact_string(&*ws.run("//p:client").await?),
         "trusted: intercepted\n"

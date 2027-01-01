@@ -22,7 +22,6 @@ use std::borrow::Cow;
 use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 
 use crate::config_yaml::{ConfigYaml, FuseEnabled, PluginSpec, ResourcesConfig};
-use crate::network::{CA_FOLDER_VARIABLE, CaVariable};
 
 /// The schema of one `.hephconfig` file (the base or a profile), as JSON
 /// Schema 2020-12. Definitions sit under `$defs`, referenced as
@@ -134,23 +133,6 @@ impl JsonSchema for PluginSpec {
                 }
             },
             "additionalProperties": false
-        })
-    }
-}
-
-/// Mirrors `CaVariable`'s `Deserialize`: a string that is the name of an
-/// environment variable, except the one that names a folder.
-impl JsonSchema for CaVariable {
-    fn schema_name() -> Cow<'static, str> {
-        "CaVariable".into()
-    }
-
-    fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({
-            "description": "The name of an environment variable that a tool reads the path of a CA file from.",
-            "type": "string",
-            "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
-            "not": { "const": CA_FOLDER_VARIABLE }
         })
     }
 }
@@ -391,7 +373,6 @@ mod tests {
         // MemCacheConfig's fields are required; the unknown key comes first,
         // so its error is raised before a missing field's would be.
         ("/$defs/MemCacheConfig", "memCache:\n  bogus: 1\n"),
-        ("/$defs/NetworkConfig", "network:\n  bogus: 1\n"),
         ("/$defs/PluginSpec", "plugins:\n- bogus: 1\n"),
         (
             "/$defs/RemoteCacheConfigPatch",
@@ -705,10 +686,6 @@ mod tests {
         "lock:\n  backend: fs\n",
         "telemetry:\n  enabled: false\n",
         "telemetry: {}\n",
-        "network: {}\n",
-        "network:\n  caVariables:\n",
-        "network:\n  caVariables: [NODE_EXTRA_CA_CERTS, _tool9, SSL_CERT_FILE, \"true\"]\n",
-        "network:\n  caVariables: [SSL_CERT_DIRS, MY_SSL_CERT_DIR]\n",
         "scratch:\n  scope: ${git:branch}\n  restoreScopes: [master]\n  seedOnFork: false\n",
         "plugins: []\n",
         "plugins:\n  - builtin: buildfile\n    options:\n      patterns: [BUILD]\n  - builtin: go\n",
@@ -833,25 +810,6 @@ mod tests {
             "plugins:\n- builtin: exec\n  remote_cache_writes: true\n",
             "remote_cache_writes with builtin",
         ),
-        ("network:\n  bogus: 1\n", "unknown key in network"),
-        ("network: {caVariables: [1]}\n", "a number as a name"),
-        ("network: {caVariables: [true]}\n", "a boolean as a name"),
-        ("network: {caVariables: [~]}\n", "no name"),
-        ("network: {caVariables: [\"\"]}\n", "an empty name"),
-        (
-            "network: {caVariables: [9TOOL]}\n",
-            "a digit first in a name",
-        ),
-        ("network: {caVariables: [TOOL-CA]}\n", "a dash in a name"),
-        (
-            "network: {caVariables: [\"TOOL\\n\"]}\n",
-            "a line end after a name",
-        ),
-        (
-            "network: {caVariables: [SSL_CERT_DIR]}\n",
-            "a variable that names a folder",
-        ),
-        ("network: {caVariables: TOOL}\n", "a name without a list"),
         ("lock:\n  backend: sqlite\n", "a bad lock backend"),
         ("fuse:\n  enabled: maybe\n", "a bad fuse mode"),
         (

@@ -992,9 +992,7 @@ impl Engine {
             (rs, self => engine, sandbox_dir)
             move |stdin, stdout, stderr, winsize| {
                 Box::pin(async move {
-                    let presented = credential_mounts.iter().flat_map(|m| m.env.keys());
-                    let presented = presented.cloned().collect();
-                    let registered = engine.begin_run(&rs, &target, &driver, presented);
+                    let registered = engine.begin_run(&rs, &target, &driver);
                     let mut req = RunRequest::new(rs.request_id(), &target, sandbox_dir);
                     req.run_id = registered.id();
                     req.tree_root_path = engine.cfg.root.clone();
@@ -1042,18 +1040,24 @@ impl Engine {
                     req.options = options;
                     req.allotment = allotment;
                     req.endpoints = endpoints;
+                    // Before the handover, so that Ctrl-C still cancels it. Boxed: it
+                    // can start a runner, whose future would otherwise be inlined
+                    // into the future of every run.
+                    let found = Box::pin(engine.ca_bundle(registered.id(), &target, &stop)).await;
+                    let refused = found.map(|bundle| req.ca_bundle = bundle).err();
                     // A plain driver spawns straight from `run`. A managed one
                     // materializes its inputs first, and its layer fires the
                     // handover.
-                    if !driver.managed {
+                    if !driver.managed && refused.is_none() {
                         req.options.fire_handover().context("handing over the terminal")?;
                     }
                     // A `--shell` is a person at a prompt, so it is never
                     // timed. A run without a timeout gets its stop as is.
-                    let res = match target.timeout {
-                        _ if shell => driver.driver.run_shell(req, &stop).await,
-                        None => driver.driver.run(req, &stop).await,
-                        Some(timeout) => {
+                    let res = match (refused, target.timeout) {
+                        (Some(e), _) => Err(e),
+                        (None, _) if shell => driver.driver.run_shell(req, &stop).await,
+                        (None, None) => driver.driver.run(req, &stop).await,
+                        (None, Some(timeout)) => {
                             let run_token = hcore::hasync::StdCancellationToken::new();
                             // A driver that arms the clock is timed from its
                             // process's spawn to its exit. Any other driver is

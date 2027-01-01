@@ -18,12 +18,13 @@ use anyhow::Context as _;
 use hcore::hasync::Cancellable;
 use hexecrunner::config::{RUNNER_JSON, RunnerConfig};
 use hexecrunner::machine::attempts::Attempts;
-use hexecrunner::machine::settings::RunnerCas;
+use hexecrunner::machine::certs::CertSet;
 use hexecrunner::registry::{Network, RunnerRegistry};
 use hexecrunner::{PrepareOutcome, RunnerHost, SpecRewrite};
 use hmodel::htaddr::Addr;
 use hplugin::eresult::EResult;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 /// Resolves runner addresses against the live engine and dispatches through the
@@ -67,10 +68,8 @@ pub(crate) struct LiveRun {
     /// not expanded.
     target: Arc<TargetDef>,
     driver: Arc<crate::engine::engine::Driver>,
-    /// The variables that the run's credentials set.
-    presented: BTreeSet<String>,
-    /// The runners that this run resolved. Each spawn needs its runner's config
-    /// twice: for the runner's CAs and to prepare the command.
+    /// The runners that this run resolved. A run needs its runner's config twice:
+    /// for the runner's CAs and to prepare the command.
     ///
     /// This is no memo on the address, which [`EngineRunnerHost::parsed`]
     /// forbids. The first resolution of the run is on `rs` too, so it already
@@ -80,7 +79,7 @@ pub(crate) struct LiveRun {
 
 /// The CAs of a runner that is on this machine's network
 /// ([`RunnerRegistry::network`]). `None` if the runner does not say.
-type NetworkAnswer = Arc<Attempts<Option<Arc<RunnerCas>>>>;
+type NetworkAnswer = Arc<Attempts<Option<CertSet>>>;
 
 /// Holds a run in [`LiveRuns`], until the driver's `run` returned or was
 /// dropped.
@@ -157,7 +156,7 @@ impl EngineRunnerHost {
         run_id: &str,
         addr: &TargetAddr,
         ctoken: &(dyn Cancellable + Send + Sync),
-    ) -> anyhow::Result<Option<Arc<RunnerCas>>> {
+    ) -> anyhow::Result<Option<CertSet>> {
         let (cfg, _) = self.resolve(run_id, addr).await?;
         // Outside the attempt below, whose failure is only a warning. A runner
         // that does not start fails the target.
@@ -178,9 +177,7 @@ impl EngineRunnerHost {
         let answer = answer.get(|| async {
             let cas = async {
                 match self.registry.network(&runner, &cfg, ctoken).await? {
-                    Network::ThisMachine { env } => {
-                        Ok(Some(Arc::new(engine.machine.of_runner(env).await?)))
-                    }
+                    Network::ThisMachine { env } => Ok(Some(engine.machine.of_runner(env).await?)),
                     Network::Unanswered => {
                         tracing::debug!(
                             runner,
@@ -502,7 +499,6 @@ impl Engine {
         rs: &Arc<RequestState>,
         target: &Arc<TargetDef>,
         driver: &Arc<crate::engine::engine::Driver>,
-        presented: BTreeSet<String>,
     ) -> RunRegistration {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -511,13 +507,51 @@ impl Engine {
             rs: Arc::clone(rs),
             target: Arc::clone(target),
             driver: Arc::clone(driver),
-            presented,
             resolved: Mutex::default(),
         });
         self.live_runs.lock().insert(id.clone(), run);
         RunRegistration {
             engine: Arc::clone(self),
             id,
+        }
+    }
+
+    /// The CA bundle for the run `run_id` of `target`
+    /// ([`RunRequest::ca_bundle`](crate::engine::driver::RunRequest::ca_bundle)).
+    ///
+    /// Fails only after a cancel, and where the spawn would fail too: heph cannot
+    /// read the target's runner, or the runner does not start. A failure to find the
+    /// CAs is a warning and gives `None`.
+    pub(crate) async fn ca_bundle(
+        &self,
+        run_id: &str,
+        target: &TargetDef,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<Option<PathBuf>> {
+        let find = async {
+            // This comes first, so that heph asks no runner on a machine with
+            // nothing to add.
+            if self.machine.check().await.is_err() {
+                return Ok(None);
+            }
+            let mut inputs = target.inputs.iter();
+            let runner = inputs.find(|i| i.origin == InputOrigin::Runner);
+            let cas = match (runner, self.runner_host.get()) {
+                (None, _) => Some(CertSet::default()),
+                (Some(runner), Some(host)) => {
+                    host.runner_cas(self, run_id, &runner.r#ref, ctoken).await?
+                }
+                // The spawn says that no host is installed.
+                (Some(_), None) => None,
+            };
+            let Some(cas) = cas else { return Ok(None) };
+            // `machine` has already warned about a failure.
+            Ok(self.machine.bundle(&cas).await.ok())
+        };
+        tokio::select! {
+            biased;
+            () = ctoken.cancelled() => anyhow::bail!("cancelled"),
+            found = find => found,
         }
     }
 
@@ -745,41 +779,6 @@ impl RunnerHost for EngineRunnerHost {
             .prepare(request_id, &addr.r#ref.format(), &cfg, rewrite, tty, ctoken)
             .await
     }
-
-    async fn prepare_local(
-        &self,
-        run_id: &str,
-        mut command: SpecRewrite,
-        mut declared: BTreeSet<String>,
-        ctoken: &(dyn Cancellable + Send + Sync),
-    ) -> anyhow::Result<SpecRewrite> {
-        let (engine, run) = self.live_run(run_id)?;
-        // This comes first, so that heph asks no runner on a machine with nothing
-        // to add.
-        if engine.machine.check().await.is_err() {
-            return Ok(command);
-        }
-        let mut inputs = run.target.inputs.iter();
-        let cas = match inputs.find(|i| i.origin == InputOrigin::Runner) {
-            Some(runner) => {
-                let cas = self.runner_cas(&engine, run_id, &runner.r#ref, ctoken);
-                let Some(cas) = cas.await? else {
-                    return Ok(command);
-                };
-                cas
-            }
-            None => Arc::default(),
-        };
-        declared.extend(run.presented.iter().cloned());
-        let applied = engine
-            .machine
-            .apply_under(&mut command.env, &cas, &declared);
-        // On an error the command is unchanged, and `machine` has already warned.
-        if let Ok(applied) = applied.await {
-            tracing::debug!(target_addr = %run.target.addr, ?applied, "added this machine's CAs");
-        }
-        Ok(command)
-    }
 }
 
 #[cfg(test)]
@@ -965,7 +964,7 @@ mod tests {
             .get_def_no_track(Arc::clone(&rs), &consumer)
             .await?;
         let driver = Arc::clone(&engine.drivers_by_name["bash"]);
-        let registered = engine.begin_run(&rs, &def.target_def, &driver, BTreeSet::new());
+        let registered = engine.begin_run(&rs, &def.target_def, &driver);
 
         let declared = at("//t:r")?;
         let (mut cfg, run) = host.resolve(registered.id(), &declared).await?;

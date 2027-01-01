@@ -3841,6 +3841,14 @@ pub struct RunRequest<'a, 'io> {
     /// Credentials to present for this run, already acquired and materialized by
     /// the host. Empty for most targets.
     pub credentials: Vec<CredentialMount>,
+    /// A PEM file of every CA to trust, for the programs that this run starts: the
+    /// public CAs, those added to the machine, and those of the run's runner. The
+    /// path is valid where the run's commands run.
+    ///
+    /// `None` when there is nothing to add. Each driver tells its own programs, for
+    /// example with an environment variable. The path and the CAs differ between
+    /// machines, so they must not reach a key, a def or an output.
+    pub ca_bundle: Option<PathBuf>,
     /// Deferred option values, keyed by the field's raw text.
     ///
     /// Read them through [`resolve`](RunRequest::resolve), not directly. A field
@@ -4461,6 +4469,7 @@ impl<'a, 'io> RunRequest<'a, 'io> {
             sandbox_dir: sandbox_dir.into(),
             scratch: Vec::new(),
             credentials: Vec::new(),
+            ca_bundle: None,
             deferred: std::collections::BTreeMap::new(),
             options: RunOptions::default(),
             winsize: None,
@@ -4493,6 +4502,7 @@ impl<'a, 'io> RunRequest<'a, 'io> {
             sandbox_dir: self.sandbox_dir,
             scratch: self.scratch,
             credentials: self.credentials,
+            ca_bundle: self.ca_bundle,
             deferred: self.deferred,
             options: self.options,
             winsize: self.winsize,
