@@ -9,7 +9,8 @@ use crate::engine::credential_store::CredentialStore;
 use crate::engine::live_credential::{FakeRun, LiveRun, Refresher};
 use futures::FutureExt as _;
 use hbuiltins::plugincredential::{CredentialDef, SourceDecl, SourceKind};
-use hplugin::credential::Material;
+use hdriver_support::credential_client::ask;
+use hplugin::credential::{HELPER_OPERATION_MAX, Material};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
 
@@ -160,7 +161,7 @@ fn acquired(material: Material) -> Acquired {
 }
 
 /// An entry holding `held` on `cell`, whose source is never re-run here.
-fn entry(component: &str, cell: Arc<CredentialCell>, held: Material) -> NewEntry {
+fn entry(component: &str, cell: Arc<CredentialCell>, held: Material) -> HelperEntry {
     entry_with(
         component,
         cell,
@@ -178,7 +179,7 @@ fn entry_with(
     held: Material,
     source: &Arc<Source>,
     home: &Path,
-) -> NewEntry {
+) -> HelperEntry {
     let addr = cred_addr();
     let live = LiveCredential::with_parts(
         &addr,
@@ -189,7 +190,7 @@ fn entry_with(
         Clock::fake(SystemTime::now()).0,
         LiveRun::detached(),
     );
-    NewEntry {
+    HelperEntry {
         addr,
         component: component.to_string(),
         config: serde_json::Value::Null,
@@ -800,6 +801,196 @@ impl HelperHost for GatedHost {
         self.open.acquire().await.expect("the gate lives").forget();
         Ok(format!("{:?}", req.material.fields.values()).into_bytes())
     }
+}
+
+/// Answers every request with these bytes.
+struct FixedHost(Vec<u8>);
+
+#[async_trait::async_trait]
+impl HelperHost for FixedHost {
+    fn reads_request(&self, _: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    async fn respond(&self, _: &str, _: &RespondRequest) -> anyhow::Result<Vec<u8>> {
+        Ok(self.0.clone())
+    }
+}
+
+/// What a driver and what a tool get from a presenter that answers `answer`. The
+/// two are alike. The run lasts as long as the hold that comes with it.
+async fn answered(answer: &[u8]) -> (Vec<u8>, Arc<LiveCredential>) {
+    let root = short_root();
+    let host = Arc::new(FixedHost(answer.to_vec()));
+    let socket = HelperSocket::bind(root.path(), Arc::<FixedHost>::clone(&host)).expect("bind");
+    let entry = Arc::new(entry("p", Arc::default(), material("m", None)));
+    let token = socket.add(Arc::clone(&entry));
+    let tool = ask_off_thread(socket.path(), &token, "p")
+        .await
+        .expect("the tool is answered");
+    let live = Arc::clone(&entry.live);
+    let driver = driver_helper(entry, host)
+        .ask(None, b"")
+        .await
+        .expect("the driver is answered");
+    assert_eq!(tool.as_bytes(), driver);
+    (driver, live)
+}
+
+/// A presenter can derive a header value from the material, such as a
+/// signature. The host scrubs that value before the client has it, and does not
+/// change the answer. It recognizes such an answer by its form alone, and leaves
+/// every other answer as it is.
+#[tokio::test]
+async fn the_headers_of_an_http_answer_are_redacted_before_the_reply() {
+    use hplugin_runtime::logs::log_redaction_holds;
+    let answer = br#"{"headers":{"Authorization":["Scheme derived-signature-1"],"X-Two":["derived-value-2","derived-value-3"]}}"#;
+    let (sent, _run) = answered(answer).await;
+    assert_eq!(sent, answer);
+    for value in [
+        "Scheme derived-signature-1",
+        "derived-signature-1",
+        "derived-value-2",
+        "derived-value-3",
+    ] {
+        assert!(log_redaction_holds(value), "{value}");
+    }
+
+    for other in [
+        "",
+        "password=another-tools-value\n",
+        r#"{"headers":"another-tools-value"}"#,
+        r#"{"headers":{"A":{"b":"another-tools-value"}}}"#,
+        r#"{"Secret":"another-tools-value"}"#,
+    ] {
+        let (sent, _run) = answered(other.as_bytes()).await;
+        assert_eq!(sent, other.as_bytes());
+        assert!(!log_redaction_holds("another-tools-value"), "{other}");
+    }
+}
+
+/// A client reads the answer itself, and can accept one that heph's own parser
+/// refuses or reads as a refusal. The header values in it are secret all the same.
+#[tokio::test]
+async fn headers_in_an_unusual_answer_are_redacted_too() {
+    use hplugin_runtime::logs::log_redaction_holds;
+    for (answer, values) in [
+        (
+            r#"{"headers":{"A":["beside-a-refusal"]},"refused":"no"}"#,
+            &["beside-a-refusal"][..],
+        ),
+        (
+            r#"{"headers":{"A":"Scheme plain-string-1","B":["in-a-list-2"]}}"#,
+            &["Scheme plain-string-1", "plain-string-1", "in-a-list-2"],
+        ),
+        (
+            r#"{"headers":{"A":[1,"beside-a-number"],"B":null}}"#,
+            &["beside-a-number"],
+        ),
+        (r#"[{"A":["in-an-array"]},null]"#, &["in-an-array"]),
+    ] {
+        let (sent, _run) = answered(answer.as_bytes()).await;
+        assert_eq!(sent, answer.as_bytes());
+        for value in values {
+            assert!(log_redaction_holds(value), "{answer}: {value}");
+        }
+    }
+}
+
+/// Fails every request with what this returns.
+struct FailingHost(fn() -> anyhow::Error);
+
+#[async_trait::async_trait]
+impl HelperHost for FailingHost {
+    fn reads_request(&self, _: &str) -> anyhow::Result<bool> {
+        Ok(false)
+    }
+
+    async fn respond(&self, _: &str, _: &RespondRequest) -> anyhow::Result<Vec<u8>> {
+        Err((self.0)())
+    }
+}
+
+/// A presenter that cannot parse the request may quote it, and the query of its
+/// URL may hold a secret. Neither a tool nor a driver gets that query.
+#[tokio::test]
+async fn the_error_of_a_presenter_shows_no_query_of_a_url() {
+    let root = short_root();
+    let host = Arc::new(FailingHost(|| {
+        let request = r#"{"uri":"https://h.example/tool?sig=s1gn3d"}"#;
+        anyhow::anyhow!("GET https://u:s1gn3d@h.example/")
+            .context(format!("the request {request:?} names no registry"))
+    }));
+    let socket = HelperSocket::bind(root.path(), Arc::<FailingHost>::clone(&host)).expect("bind");
+    let entry = Arc::new(entry("p", Arc::default(), material("m", None)));
+    let token = socket.add(Arc::clone(&entry));
+    let tool = ask_off_thread(socket.path(), &token, "p").await;
+    let driver = driver_helper(entry, host).ask(None, b"").await;
+    let driver = driver.expect_err("the driver's request fails");
+    assert!(driver.is::<PresenterFailed>(), "{driver:?}");
+    for err in [tool.expect_err("the tool's request fails"), driver] {
+        let shown = format!("{err:#} {err:?}");
+        assert!(
+            shown.contains("https://h.example/tool") && shown.contains("names no registry"),
+            "{shown}"
+        );
+        assert!(!shown.contains("s1gn3d"), "{shown}");
+    }
+}
+
+/// A caller finds out by its type that a presenter does not know the request.
+#[tokio::test]
+async fn the_error_of_a_presenter_keeps_its_type() {
+    let host = Arc::new(FailingHost(|| {
+        anyhow::Error::from(std::io::Error::other("no such host")).context("GET https://h.example/")
+    }));
+    let entry = Arc::new(entry("p", Arc::default(), material("m", None)));
+    let err = driver_helper(entry, host).ask(None, b"").await;
+    let err = err.expect_err("the request fails");
+    let PresenterFailed(cause) = err.downcast_ref().expect("the presenter's error");
+    assert!(
+        cause.downcast_ref::<std::io::Error>().is_some(),
+        "{cause:?}"
+    );
+}
+
+/// A driver's request and the answer to it have the same limits as a tool's. A
+/// driver that asks after its run has ended gets no answer.
+#[tokio::test]
+async fn a_drivers_request_is_bounded_and_ends_with_the_run() {
+    let asks = |answer: usize| {
+        let entry = Arc::new(entry("p", Arc::default(), material("m", None)));
+        let live = Arc::clone(&entry.live);
+        (
+            driver_helper(entry, Arc::new(FixedHost(vec![b'x'; answer]))),
+            live,
+        )
+    };
+    let (helper, live) = asks(HELPER_ANSWER_MAX);
+    let full = vec![b'a'; HELPER_STDIN_MAX];
+    let out = helper.ask(None, &full).await.expect("at the limits");
+    assert_eq!(out.len(), HELPER_ANSWER_MAX);
+    let over = [full, vec![b'a']].concat();
+    let msg = format!("{:#}", helper.ask(None, &over).await.expect_err("input"));
+    assert!(msg.contains("over the 65536-byte bound"), "{msg}");
+    let word = "s".repeat(HELPER_OPERATION_MAX);
+    helper.ask(Some(&word), b"").await.expect("at the limit");
+    let word = format!("{word}s");
+    let msg = format!(
+        "{:#}",
+        helper.ask(Some(&word), b"").await.expect_err("operation")
+    );
+    assert_eq!(
+        msg,
+        "the operation of the helper request is over the 256-byte bound"
+    );
+    live.close();
+    let msg = format!("{:#}", helper.ask(None, b"").await.expect_err("ended"));
+    assert!(msg.contains("has ended"), "{msg}");
+
+    let (helper, _live) = asks(HELPER_ANSWER_MAX + 1);
+    let msg = format!("{:#}", helper.ask(None, b"").await.expect_err("output"));
+    assert!(msg.contains("more than 1048576 bytes"), "{msg}");
 }
 
 /// A run that ends while the presenter answers is sent no material. If its

@@ -177,6 +177,7 @@ mod tests {
             path_prefix: vec![],
             redact: vec![],
             netrc: None,
+            helper: None,
         }
     }
 

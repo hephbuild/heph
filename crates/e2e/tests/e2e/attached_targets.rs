@@ -496,17 +496,18 @@ target(name = "h", driver = "http_fetch", url = "http://127.0.0.1:1/tool_${param
     params = {"goos": heph.core.param()})
 "#;
 
-/// [`FIXTURE`]'s def hashes. They guard that the params walk, the per-field
-/// schema flag and the metadata reach no def hash: a change to any of those
-/// must leave every row as it is.
+/// The def hashes of [`FIXTURE`]. The params walk, the per-field schema flag and
+/// the metadata must reach no def hash. A change to any of those must leave
+/// every row as it is.
 ///
-/// Recorded with the key format `k4`. Update a row only with a format bump of
-/// its driver.
+/// The key format is `k4`. Update a row only when the format version of its
+/// driver goes up. `h` has no `sha256`, so its row also depends on the version
+/// that `http_fetch` hashes only for an unpinned fetch.
 const FIXTURE_HASHES: [(&str, &str); 4] = [
     ("//p:b", "82f731d19fa8c27f"),
     ("//p:e", "ca313d2b24bf7ccb"),
     ("//p:d", "c7efe73038da2e1c"),
-    ("//p:h@goos=linux", "533e542af280d1d1"),
+    ("//p:h@goos=linux", "27da366d49dd4226"),
 ];
 
 #[tokio::test]

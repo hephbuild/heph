@@ -1,9 +1,11 @@
 //! One run of a target by a plugin's driver.
 
 mod artifacts;
+mod credentials;
 mod linked;
 
 use self::artifacts::{taken, taken_of_failure};
+use self::credentials::Helpers;
 use self::linked::Linked;
 use crate::attached::{self, Ask, Heard, ask};
 use crate::call::{Caller, Stop, Stops, work};
@@ -30,6 +32,7 @@ use plugin_abi::convert::run::{
 };
 use plugin_abi::convert::runner::{PrepareExec, prepare_exec_from_pb, prepare_exec_reply_to_pb};
 use plugin_abi::op::Arrived as _;
+use plugin_abi::protocol::features::RUN_ASK_CREDENTIAL;
 use plugin_abi::protocol::ops::{driver, run};
 use plugin_abi::protocol::pb;
 use plugin_abi::records::{self, InputEntry};
@@ -77,7 +80,11 @@ pub(crate) async fn run(
     let (output, mut to_sinks) = mpsc::channel(WAITING);
     let (asks, mut asked) = mpsc::channel(1);
     let (events, mut to_caller) = mpsc::unbounded_channel();
+    let mounts = std::mem::take(&mut request.credentials);
+    let can_ask = caller.open.line().features().has(&RUN_ASK_CREDENTIAL);
+    let (credentials, helpers, goes_on) = Helpers::of(mounts, can_ask, &caller.runtime);
     let ours = Arc::new(Ours {
+        helpers,
         output,
         asks,
         events,
@@ -111,7 +118,7 @@ pub(crate) async fn run(
         inputs,
         source_map_file,
         scratch: request.scratch,
-        credentials: request.credentials,
+        credentials,
         templates,
         allotment: request.allotment,
         options,
@@ -151,6 +158,8 @@ pub(crate) async fn run(
             never = &mut feed => match never {},
         }
     };
+    // No credential answers after the run, not even a question that is under way.
+    drop(goes_on);
     // Output that the plugin sent without waiting for it is still written. Later output is refused.
     to_sinks.close();
     let mut sinks = match idle {
@@ -259,6 +268,7 @@ struct Ours {
     /// Does nothing if the target has no timeout, or if the driver does not say that it arms the clock.
     clock: RunClock,
     runners: Runners,
+    helpers: Helpers,
     /// Set once the plugin has sent an event that heph does not know.
     unknown_event: OnceLock<()>,
 }
@@ -378,6 +388,15 @@ impl run::Run for Ours {
             let _known = self.runners.failed.set(chain_frames(why, None));
         }
         answer
+    }
+
+    async fn ask_credential(
+        &self,
+        request: pb::AskCredentialRequest,
+        cx: Cx,
+    ) -> anyhow::Result<pb::AskCredentialReply> {
+        let answer = self.helpers.ask(request, cx.clone()).await;
+        self.runners.stops.told(answer, &cx)
     }
 
     fn stdout(

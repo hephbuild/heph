@@ -100,6 +100,7 @@ mod hashin_mode;
 mod home_dir;
 mod host_paths;
 mod http_fetch;
+mod http_fetch_helper;
 mod input_clash;
 mod inspect_failure;
 mod jq_plugin;

@@ -1,9 +1,9 @@
 //! The `http_fetch` driver: downloads a URL into a cacheable file output.
 //!
-//! One target = one fetched file. A part of the URL that varies per address
-//! is a declared param, which the host substitutes before this driver parses
-//! the url (`docs/ATTACH.md`), so a single target definition serves every
-//! platform (or version, or any other axis) a caller asks for:
+//! One target fetches one file. A part of the URL that varies per address is a
+//! declared param. The host substitutes it before this driver parses the url
+//! (`docs/ATTACH.md`). So one target definition serves every platform, version
+//! or other axis that a caller asks for:
 //!
 //! ```text
 //! //tools:protolint@goos=darwin,goarch=arm64
@@ -11,21 +11,22 @@
 //!       → https://…/v1.2.3/protolint_darwin_arm64
 //! ```
 //!
-//! The substituted URL is what the target hashes on, so each param combination
-//! is its own cache entry. The driver renders nothing itself: a `{…}` in a url
-//! is text.
+//! The target hashes the substituted URL, so each combination of params has its
+//! own cache entry. The driver itself renders nothing: a `{…}` in a url is text.
 //!
-//! The URL may instead be computed by another target, `url =
-//! "${read://pkg:name}"` (a deferred value, `docs/DEFERRED_VALUES.md`): the
-//! def then holds the reference, the producer's content reaches the key through
-//! the edge the host appends, and the resolved URL gets at run the checks a
-//! literal one gets at parse. `heph.gh.release_asset` uses it to fetch a
-//! private asset by the API URL its release JSON names.
+//! Another target may compute the URL, with `url = "${read://pkg:name}"` (a
+//! deferred value, `docs/DEFERRED_VALUES.md`). The def then holds the reference,
+//! and the producer's content reaches the key through an edge that the host
+//! appends. The driver checks the resolved URL at run, as it checks a literal
+//! one at parse. `heph.gh.release_asset` uses this to fetch a private asset by
+//! the API URL in its release JSON.
 //!
-//! Fetching is a side-effect-free, content-addressed step like any other target.
-//! `sha256` (when set) is verified before the target succeeds, and a mismatched
-//! file is removed again. So a changed remote asset fails the build and never
-//! reaches the cache.
+//! A fetch has no side effects and is content-addressed, as any other target.
+//! When `sha256` is set, a file that does not match is removed and the target
+//! fails. So a changed remote file never gets into the cache.
+//!
+//! The answer must be a 200, or a 206 when `headers` sets a `Range`. Any other
+//! answer fails. The body is stored as sent, whatever its `Content-Encoding`.
 
 use anyhow::Context as _;
 use async_trait::async_trait;
@@ -47,6 +48,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use xxhash_rust::xxh3::Xxh3Default;
 
 mod auth;
+pub mod bearer;
+mod helper;
 
 pub const DRIVER_NAME: &str = "http_fetch";
 
@@ -108,16 +111,22 @@ struct HttpFetchSpec {
     /// `Content-Length`, `Transfer-Encoding`, `Connection`). A `User-Agent`
     /// replaces the default `heph/<version>`.
     headers: BTreeMap<String, String>,
-    /// Credentials to fetch with, as `credential` target addresses presented
-    /// with `heph.auth.netrc([...])`. The URL's host is sent the basic auth of
-    /// the netrc entry naming it; a host none of them covers is an error, never
-    /// an anonymous request. When empty, the fetch is anonymous: the host's own
-    /// `~/.netrc` is not read.
+    /// Credentials to fetch with, as addresses of `credential` targets. Name
+    /// one of these:
     ///
-    /// Not an input: nothing about a credential reaches the cache key. So a
-    /// credential-gated fetch is only as cacheable as it is pinned: without
-    /// `sha256`, two identities served different bytes would share one entry.
-    /// Set `sha256`, or `cache = False`, or `unpinned = True` (see there).
+    /// - One credential presented for HTTP requests, such as with
+    ///   `heph.http_fetch.bearer([...])`.
+    /// - Any number presented with `heph.auth.netrc([...])`. The URL's host gets
+    ///   the basic auth of the netrc entry that names it.
+    ///
+    /// A URL that they do not cover is an error, never an anonymous request. A
+    /// redirect to another server is followed without the credential. When this
+    /// is empty, the fetch is anonymous, and your own `~/.netrc` is not read.
+    ///
+    /// A credential is not an input, and nothing about it reaches the cache
+    /// key. If a server gives two identities different bytes, both would share
+    /// one cache entry. So set `sha256`, `cache = False` or `unpinned = True`
+    /// (see `unpinned`).
     credentials: Vec<String>,
     /// Caching for the fetched file. Defaults to on for both the local and
     /// remote cache: a fetch is content-addressed (pinned by `sha256`), so it
@@ -158,6 +167,14 @@ struct HttpFetchDef {
 /// Bump to invalidate cached fetches when the output layout changes.
 const HTTP_FETCH_FORMAT_VERSION: u32 = 1;
 
+/// Increase this when the driver accepts other answers as the file. It
+/// invalidates the cached fetches that have no `sha256`.
+///
+/// Entries from before version 1 may hold an error page or an unpacked gzip
+/// body. Version 1 accepts only a 200, or a requested 206, and stores the body
+/// as sent.
+const UNPINNED_CONTENT_VERSION: u32 = 1;
+
 impl Hash for HttpFetchDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
         HTTP_FETCH_FORMAT_VERSION.hash(state);
@@ -169,6 +186,10 @@ impl Hash for HttpFetchDef {
         // heph, which has no `headers`, gives it.
         if !self.headers.is_empty() {
             self.headers.hash(state);
+        }
+        // A pinned fetch does not need this, because its bytes were checked.
+        if self.sha256.is_empty() {
+            UNPINNED_CONTENT_VERSION.hash(state);
         }
     }
 }
@@ -361,7 +382,7 @@ impl ManagedDriver for Driver {
                 .with_context(|| format!("{addr}: `url` {:?}", def.url.raw()))?;
         }
 
-        let selected = if hdriver_support::credential::check_presented(
+        let identity = if hdriver_support::credential::check_presented(
             req.request.target,
             &req.request.credentials,
         )? {
@@ -369,14 +390,21 @@ impl ManagedDriver for Driver {
             // resolved one, both without userinfo or query.
             let shown = || format!("{addr}: `url` {:?}", hfetch::redact_url(def.url.raw()));
             auth::check_url(&url).with_context(shown)?;
-            // Off the async workers: it reads the presented netrc files.
-            let picked = hcore::blocking::run(enclose::enclose!(
-                (req.request.credentials => mounts, url)
-                move || auth::select_for(&mounts, &url)
-            ))
-            .await
-            .with_context(shown)?;
-            Some(picked)
+            let helper = helper::Helper::among(&req.request.credentials, &def.headers)
+                .with_context(|| addr.clone())?;
+            Some(match helper {
+                Some(helper) => Identity::Helper(helper),
+                // This reads the netrc files, so it must not run on an async
+                // worker.
+                None => Identity::Netrc(
+                    hcore::blocking::run(enclose::enclose!(
+                        (req.request.credentials => mounts, url)
+                        move || auth::select_for(&mounts, &url)
+                    ))
+                    .await
+                    .with_context(shown)?,
+                ),
+            })
         } else {
             None
         };
@@ -384,7 +412,7 @@ impl ManagedDriver for Driver {
         let fetched = fetch_until_cancelled(
             &url,
             hfetch::RequestOptions {
-                auth: selected.as_ref().map(|s| &s.auth),
+                auth: identity.as_ref().map(Identity::auth),
                 headers: &def.headers,
             },
             &def.sha256,
@@ -396,10 +424,16 @@ impl ManagedDriver for Driver {
         let checked = fetched.map_err(|err| {
             // Read off the library's error before a refusal replaces it.
             let stale = stale_url_hint(&err, def.url.raw(), &def.refresh);
-            let err = match Refused::of(&err, selected.as_ref(), &url) {
-                Some(refused) => anyhow::Error::new(refused),
-                None => err,
+            let refused = match &identity {
+                Some(Identity::Helper(helper)) => {
+                    helper.refused(&err, &url).map(anyhow::Error::new)
+                }
+                Some(Identity::Netrc(s)) => {
+                    Refused::of(&err, Some(s), &url).map(anyhow::Error::new)
+                }
+                None => Refused::of(&err, None, &url).map(anyhow::Error::new),
             };
+            let err = refused.unwrap_or(err);
             match stale {
                 Some(hint) => err.context(hint),
                 None => err,
@@ -417,6 +451,24 @@ impl ManagedDriver for Driver {
         }
 
         Ok(ManagedRunResponse::default())
+    }
+}
+
+/// How a run with `credentials` authenticates.
+#[derive(Debug)]
+enum Identity<'a> {
+    /// Basic auth from the netrc entry for the url's host.
+    Netrc(auth::Selected),
+    /// The headers that the credential's helper gives for each request.
+    Helper(helper::Helper<'a>),
+}
+
+impl Identity<'_> {
+    fn auth(&self) -> hfetch::Auth<'_> {
+        match self {
+            Self::Netrc(selected) => hfetch::Auth::Basic(&selected.auth),
+            Self::Helper(helper) => hfetch::Auth::PerUrl(helper),
+        }
     }
 }
 
@@ -510,14 +562,27 @@ impl std::fmt::Display for Refused {
                 f,
                 "server refused credential {credential} (HTTP {status}) for GET {url}: it was \
                  sent as basic auth from its netrc `machine {host}` entry; check that \
-                 credential's material and its scope on this server"
+                 credential's material and its scope on this server. If the server takes a \
+                 bearer token, present the credential with `heph.http_fetch.bearer` instead."
             ),
-            None => write!(
-                f,
-                "server refused an anonymous request (HTTP {status}) for GET {url}: this target \
-                 names no `credentials`. A server that needs auth takes `credentials = [...]` \
-                 naming a credential presented with `heph.auth.netrc([...])`"
-            ),
+            None => {
+                // A bearer entry must name a port that is not the default one.
+                // A netrc machine is only the host.
+                let parsed = url::Url::parse(url).ok();
+                let host = parsed.as_ref().map(bearer::shown_host).unwrap_or_default();
+                let machine = parsed
+                    .as_ref()
+                    .and_then(|u| u.host_str())
+                    .unwrap_or_default();
+                write!(
+                    f,
+                    "the server answered HTTP {status} for GET {url}, and the target names no \
+                     `credentials`. Declare an `auth.credential` target with \
+                     `present = heph.http_fetch.bearer([\"{host}\"])` (bearer token) or \
+                     `heph.auth.netrc([\"{machine}\"])` (username and password), and add it to \
+                     this target's `credentials`."
+                )
+            }
         }
     }
 }
@@ -738,7 +803,7 @@ async fn fetch(
     cancelled: impl Future<Output = ()>,
 ) -> anyhow::Result<Fetched> {
     let verified = match download(url, opts, dest, cancelled).await {
-        Ok(Some(got)) => verify_checksum(expected_sha256, &got, url),
+        Ok(Some(got)) => verify_checksum(expected_sha256, got, url),
         Ok(None) => {
             remove_partial(dest);
             return Ok(Fetched::Cancelled);
@@ -797,34 +862,41 @@ impl<T> Drop for Feed<'_, T> {
     }
 }
 
-/// Stream `url` into a new file at `dest` and return the body's SHA-256, or
-/// `None` when `cancelled` fired first.
+/// A body that was received and stored completely.
+struct Downloaded {
+    sha256: String,
+    /// The `Content-Encoding` in which it was sent and is stored, if any.
+    encoding: Option<String>,
+}
+
+/// Stream `url` into a new file at `dest`. Returns `None` when `cancelled`
+/// completes first.
 ///
 /// The transfer runs on the caller's runtime, so `cancelled` drops it and
-/// closes the connection. It hands the body to the writer in batches over a
-/// bounded channel: whatever has arrived as soon as the writer can take it, at
-/// most [`WRITE_BATCH`] bytes gathered while it cannot, so a slow disk holds
-/// the transfer back rather than queuing the body in memory.
+/// closes the connection. It sends the body to the writer in batches over a
+/// bounded channel, as soon as the writer can take one. While the writer is
+/// busy, it gathers at most [`WRITE_BATCH`] bytes. So a slow disk slows the
+/// transfer and does not fill the memory.
 ///
 /// Creating the file, writing a batch and finishing the hash are each one short
-/// job on the blocking pool, so a runtime worker never waits on the disk. The
-/// file and its hasher wait in the writer between jobs: a download waiting on
-/// the network holds no blocking slot, which cache IO, sqlite reads and
-/// Starlark evaluation need too.
+/// job on the blocking pool, so a runtime worker never waits for the disk. The
+/// writer keeps the file and its hasher between jobs. So a download that waits
+/// for the network holds no blocking slot. Cache IO, sqlite reads and Starlark
+/// evaluation need those slots too.
 ///
-/// Every way out (end of body, failure, cancel) drops the sender, which ends
-/// the writer once its last job has finished, and this returns only once the
-/// writer has ended, so the caller can remove what it wrote without racing it.
-/// A transfer that did not receive the whole body marks itself abandoned
-/// first, and the writer starts no further job: the file is about to be
-/// removed, so writing the queued batch or hashing it would only take a
-/// blocking slot.
+/// The end of the body, a failure and a cancel all drop the sender, which ends
+/// the writer after its last job. This function returns only after the writer
+/// has ended, so the caller can safely remove the file.
+///
+/// A transfer that did not receive the whole body first marks itself abandoned.
+/// The writer then starts no more jobs. The file is about to be removed, so
+/// more writing or hashing would only take a blocking slot.
 async fn download(
     url: &str,
     opts: hfetch::RequestOptions<'_>,
     dest: &std::path::Path,
     cancelled: impl Future<Output = ()>,
-) -> anyhow::Result<Option<String>> {
+) -> anyhow::Result<Option<Downloaded>> {
     let (tx, mut rx) = tokio::sync::mpsc::channel(WRITE_QUEUE);
     let abandoned = AtomicBool::new(false);
     let abandoned = &abandoned;
@@ -874,6 +946,7 @@ async fn download(
     let send_body = async move {
         let tx = &feed.tx;
         let mut body = hfetch::Fetcher::default().open_with(url, opts).await?;
+        let encoding = body.content_encoding().map(str::to_owned);
         let mut batch = Vec::new();
         let mut batched = 0;
         loop {
@@ -886,7 +959,7 @@ async fn download(
                     // The writer has gone: it failed, and its error is the
                     // one to report.
                     let Ok(permit) = permit else {
-                        return anyhow::Ok(());
+                        return anyhow::Ok(encoding);
                     };
                     permit.send(std::mem::take(&mut batch));
                     batched = 0;
@@ -901,10 +974,10 @@ async fn download(
         }
         // As above, a writer that has gone has its own error to report.
         if !batch.is_empty() && tx.send(batch).await.is_err() {
-            return anyhow::Ok(());
+            return anyhow::Ok(encoding);
         }
         feed.received_whole();
-        anyhow::Ok(())
+        anyhow::Ok(encoding)
     };
     let transfer = async {
         tokio::select! {
@@ -918,7 +991,7 @@ async fn download(
         // A transfer that failed fails the download, whatever the writer did
         // with the part it got.
         Some(Err(err)) => Err(err),
-        Some(Ok(())) => written.map(Some),
+        Some(Ok(encoding)) => written.map(|sha256| Some(Downloaded { sha256, encoding })),
     }
 }
 
@@ -934,19 +1007,30 @@ fn set_executable(_dest: &std::path::Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Compare the fetched bytes' `got` SHA-256 against the `expected` one. An empty
-/// `expected` (no `sha256` on the target) fetches **unverified**:
-/// [`Checked::Unpinned`], which `run` may warn about (see
-/// [`unverified_warning`]). A mismatch is an error.
-fn verify_checksum(expected: &str, got: &str, url: &str) -> anyhow::Result<Checked> {
+/// Compare the SHA-256 of the stored body with the `expected` one. A mismatch
+/// is an error.
+///
+/// `expected` is empty when the target has no `sha256`. The result is then
+/// [`Checked::Unpinned`], and `run` may warn about it (see
+/// [`unverified_warning`]).
+fn verify_checksum(expected: &str, landed: Downloaded, url: &str) -> anyhow::Result<Checked> {
+    let Downloaded {
+        sha256: got,
+        encoding,
+    } = landed;
     if expected.is_empty() {
-        return Ok(Checked::Unpinned {
-            got: got.to_owned(),
-        });
+        return Ok(Checked::Unpinned { got });
     }
     if got != expected {
+        let encoded = encoding.map_or_else(String::new, |encoding| {
+            format!(
+                ". The server sent this file {encoding}-encoded, and heph stores it as sent \
+                 (earlier versions unpacked gzip). If `sha256` is of the unpacked file, set it \
+                 to `{got}` and unpack it in a target that depends on this one."
+            )
+        });
         anyhow::bail!(
-            "http_fetch: checksum mismatch for {}: expected {expected}, got {got}",
+            "http_fetch: checksum mismatch for {}: expected {expected}, got {got}{encoded}",
             hfetch::redact_url(url)
         );
     }
@@ -1108,11 +1192,31 @@ mod tests {
         )
         .await
         .expect_err("mismatch must fail");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("checksum mismatch"), "got: {msg}");
         assert!(
-            format!("{err:#}").contains("checksum mismatch"),
-            "got: {err:#}"
+            !msg.contains("-encoded"),
+            "the error calls a plain body encoded: {msg}"
         );
         assert!(!dest.exists(), "a mismatched download must not be written");
+
+        // When `sha256` is of the unpacked file, the error must name the
+        // encoding and the hash of the bytes as sent.
+        let (listener, url) = bind();
+        let encoded = "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: 8\r\n\
+                       Connection: close\r\n\r\ntampered";
+        let _seen = answer(listener, vec![encoded.into()]);
+        let never = std::future::pending();
+        let err = fetch(&url, Default::default(), BODY_SHA, false, &dest, never)
+            .await
+            .expect_err("mismatch must fail");
+        let (sent, _) = hfetch::sha256_hex_of(&b"tampered"[..]).expect("hash");
+        let msg = format!("{err:#}");
+        assert!(
+            msg.contains("sent this file gzip-encoded")
+                && msg.contains(&format!("set it to `{sent}`")),
+            "{msg}"
+        );
     }
 
     #[tokio::test]
@@ -1762,7 +1866,10 @@ mod tests {
         assert!(!cache.remote_enabled, "remote disabled");
     }
 
-    async fn parse_with_credentials(url: &str, credentials: &[&str]) -> anyhow::Result<TargetDef> {
+    pub(super) async fn parse_with_credentials(
+        url: &str,
+        credentials: &[&str],
+    ) -> anyhow::Result<TargetDef> {
         let mut config = HashMap::from([
             ("url".to_string(), Value::String(url.to_string())),
             ("sha256".to_string(), Value::String(BODY_SHA.to_string())),
@@ -1834,9 +1941,12 @@ mod tests {
             .expect("loopback is exempt");
     }
 
-    const REF: &str = "${read://gh:tool_url}";
+    pub(super) const REF: &str = "${read://gh:tool_url}";
 
-    async fn parse_deferred(url: &str, extra: &[(&str, Value)]) -> anyhow::Result<TargetDef> {
+    pub(super) async fn parse_deferred(
+        url: &str,
+        extra: &[(&str, Value)],
+    ) -> anyhow::Result<TargetDef> {
         let mut config = HashMap::from([("url".to_string(), Value::String(url.to_string()))]);
         config.extend(extra.iter().map(|(k, v)| ((*k).to_string(), v.clone())));
         Ok(Driver
@@ -1921,6 +2031,21 @@ mod tests {
     /// Run a parsed def with `deferred` resolved as the host would, and one
     /// credential mount when the def declares one.
     async fn run_resolved(def: &TargetDef, resolved: &str) -> anyhow::Result<()> {
+        let mounts = if def.inputs.is_empty() {
+            vec![]
+        } else {
+            vec![hplugin::driver::CredentialMount::default()]
+        };
+        run_with(def, resolved, mounts, &StdCancellationToken::new()).await
+    }
+
+    /// Does what [`run_resolved`] does, with the given `mounts` and `ctoken`.
+    pub(super) async fn run_with(
+        def: &TargetDef,
+        resolved: &str,
+        mounts: Vec<hplugin::driver::CredentialMount>,
+        ctoken: &StdCancellationToken,
+    ) -> anyhow::Result<()> {
         let dir = tempfile::tempdir().expect("tempdir");
         let id = "test".to_string();
         let mut request = hplugin::driver::RunRequest::new(&id, def, dir.path());
@@ -1929,9 +2054,7 @@ mod tests {
             hplugin::driver::DeferredValue::ready(resolved),
         )]
         .into();
-        if !def.inputs.is_empty() {
-            request.credentials = vec![hplugin::driver::CredentialMount::default()];
-        }
+        request.credentials = mounts;
         Driver
             .run(
                 ManagedRunRequest {
@@ -1941,7 +2064,7 @@ mod tests {
                     sandbox_pkg_dir: dir.path().to_path_buf(),
                     inputs: vec![],
                 },
-                &StdCancellationToken::new(),
+                ctoken,
             )
             .await
             .map(|_| ())
@@ -2177,7 +2300,7 @@ mod tests {
 
     fn authed(auth: &hfetch::BasicAuth) -> hfetch::RequestOptions<'_> {
         hfetch::RequestOptions {
-            auth: Some(auth),
+            auth: Some(hfetch::Auth::Basic(auth)),
             ..Default::default()
         }
     }
@@ -2297,7 +2420,7 @@ mod tests {
         let mut h = DebugHasher::new(Xxh3Default::new(), || "pin".to_string());
         HttpFetchDef {
             url: Deferred::new("https://x/tool"),
-            sha256: String::new(),
+            sha256: BODY_SHA.to_string(),
             out: "dl/tool".to_string(),
             executable: false,
             headers: vec![],
@@ -2308,10 +2431,115 @@ mod tests {
         let mut old = DebugHasher::new(Xxh3Default::new(), || "pin".to_string());
         HTTP_FETCH_FORMAT_VERSION.hash(&mut old);
         Deferred::<String>::new("https://x/tool").hash(&mut old);
-        "".hash(&mut old);
+        BODY_SHA.hash(&mut old);
         "dl/tool".hash(&mut old);
         false.hash(&mut old);
         assert_eq!(h.finish(), old.finish(), "no headers hashes as before");
+    }
+
+    /// An older cache may hold an error page as the content of a fetch with no
+    /// `sha256`, because old versions stored any answer below 400. The key of
+    /// such a fetch must differ from the old one, or that page is served again.
+    /// A pinned fetch keeps its key, because its bytes were always checked.
+    #[tokio::test]
+    async fn only_unpinned_fetches_move_their_key() {
+        let sha = || ("sha256", Value::String(BODY_SHA.to_string()));
+        let headers = || {
+            let accept = Value::String("application/octet-stream".to_string());
+            (
+                "headers",
+                Value::Map([("Accept".to_string(), accept)].into()),
+            )
+        };
+        let unpinned = ("unpinned", Value::Bool(true));
+        // (config other than the url, the old key, whether the key is kept)
+        for (extra, had, keeps) in [
+            (vec![sha()], "178bdb144e3b1cf5", true),
+            (vec![sha(), headers()], "d0e122e307d64393", true),
+            (vec![], "e16bff7f252df0e3", false),
+            (vec![headers()], "24a13b72a588e9dc", false),
+            (vec![unpinned], "e16bff7f252df0e3", false),
+        ] {
+            let case = format!("{:?}", extra.iter().map(|(k, _)| *k).collect::<Vec<_>>());
+            let mut config = HashMap::from([(
+                "url".to_string(),
+                Value::String("https://x/tool".to_string()),
+            )]);
+            config.extend(extra.into_iter().map(|(k, v)| (k.to_string(), v)));
+            let def = Driver
+                .parse(parse_req("//dl:tool", config), &StdCancellationToken::new())
+                .await
+                .expect("parse")
+                .target_def;
+            let got = String::from_utf8_lossy(&def.hash).into_owned();
+            assert_eq!(got == had, keeps, "{case}: the hash was {had} and is {got}");
+        }
+    }
+
+    /// The file is the body of a 200, or of a 206 when the target asked for a
+    /// `Range`. Any other answer must fail and leave nothing at the output path.
+    #[tokio::test]
+    async fn only_the_requested_status_is_content() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let dest = dir.path().join("tool");
+        let range = [("range".to_string(), "bytes=0-3".to_string())];
+        let fetched = |line: &'static str, headers: &'static str, ranged: bool| {
+            let (dest, range) = (&dest, &range);
+            async move {
+                let (listener, url) = bind();
+                let _seen = answer(
+                    listener,
+                    vec![format!(
+                        "HTTP/1.1 {line}\r\n{headers}Connection: close\r\n\r\n"
+                    )],
+                );
+                let opts = hfetch::RequestOptions {
+                    headers: if ranged { range } else { &[] },
+                    ..Default::default()
+                };
+                fetch(&url, opts, "", false, dest, std::future::pending()).await
+            }
+        };
+        const EMPTY: &str = "Content-Length: 0\r\n";
+
+        for (line, ranged) in [
+            ("200 OK", false),
+            // A server may ignore `Range` and send the whole file.
+            ("200 OK", true),
+            ("206 Partial Content", true),
+        ] {
+            fetched(line, EMPTY, ranged)
+                .await
+                .unwrap_or_else(|e| panic!("{line}: {e:#}"));
+            std::fs::remove_file(&dest).expect("the file is there");
+        }
+
+        let mut stored = vec![];
+        for (line, headers, ranged, status, why) in [
+            ("202 Accepted", EMPTY, false, 202, "not the file"),
+            ("203 Non-Authoritative", EMPTY, false, 203, "not the file"),
+            ("204 No Content", "", false, 204, "not the file"),
+            ("206 Partial Content", EMPTY, false, 206, "no `Range`"),
+            ("204 No Content", "", true, 204, "not the file"),
+            ("301 Moved Permanently", EMPTY, false, 301, "`Location`"),
+            ("307 Temporary Redirect", EMPTY, true, 307, "`Location`"),
+            ("304 Not Modified", "", false, 304, "not the file"),
+            ("404 Not Found", EMPTY, true, 404, "404 Not Found"),
+        ] {
+            let Err(err) = fetched(line, headers, ranged).await else {
+                stored.push((line, ranged));
+                std::fs::remove_file(&dest).expect("the file is there");
+                continue;
+            };
+            assert_eq!(hfetch::http_status(&err), Some(status), "{line}: {err:#}");
+            assert!(format!("{err:#}").contains(why), "{line}: {err:#}");
+            assert!(!dest.exists(), "{line}: the failed fetch left a file");
+        }
+        assert_eq!(
+            stored,
+            [],
+            "these answers were stored as the file (status line, `Range` asked for)"
+        );
     }
 
     /// Secrets, client-owned headers, two spellings of one name, and bytes a
@@ -2459,14 +2687,17 @@ mod tests {
         let anonymous = refused(&unauthorized, None).expect("refused");
         assert!(
             anonymous.starts_with(
-                "server refused an anonymous request (HTTP 401) for GET https://files.example/tool:"
-            ),
+                "the server answered HTTP 401 for GET https://files.example/tool, and the target \
+                 names no `credentials`."
+            ) && anonymous.contains("heph.http_fetch.bearer([\"files.example\"])")
+                && anonymous.contains("heph.auth.netrc([\"files.example\"])"),
             "{anonymous}"
         );
         let declared = refused(&unauthorized, Some(&selected)).expect("refused");
         assert!(
             declared.starts_with("server refused credential //auth:files (HTTP 401)")
-                && declared.contains("netrc `machine files.example` entry"),
+                && declared.contains("netrc `machine files.example` entry")
+                && declared.contains("with `heph.http_fetch.bearer` instead"),
             "{declared}"
         );
 

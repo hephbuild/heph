@@ -271,7 +271,7 @@ pub(super) async fn attached_by(mut loaded: Loaded) -> anyhow::Result<()> {
 }
 
 /// [`run_edited`] by `driver`.
-async fn run_on(
+pub(super) async fn run_on(
     driver: &dyn ManagedDriver,
     options: RunOptions,
     (target, file, text): (&str, Option<&Path>, &str),

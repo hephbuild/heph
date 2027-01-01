@@ -344,7 +344,16 @@ fn crossed() -> anyhow::Result<Vec<(String, Json, String)>> {
         for (what, body) in line.as_object().into_iter().flatten() {
             match (what.as_str(), body.get("ok"), body.get("err")) {
                 ("at", ..) => {}
-                ("req", ..) => all.push((call.to_owned(), body.clone(), from.clone())),
+                ("req", ..) => {
+                    let mut body = body.clone();
+                    // Only a credential that answers has one, so the table of its type has none.
+                    let mounts = body.get_mut("credentials").and_then(Json::as_array_mut);
+                    let mounts = mounts.into_iter().flatten();
+                    for helper in mounts.filter_map(|m| m.as_object_mut()?.remove("helper")) {
+                        all.push((format!("{call} helper"), helper, from.clone()));
+                    }
+                    all.push((call.to_owned(), body, from.clone()));
+                }
                 (_, Some(ok), _) => all.push((format!("{call} {what}"), ok.clone(), from.clone())),
                 (_, _, Some(e)) => {
                     all.push(("an error at the plugin".into(), e.clone(), from.clone()))

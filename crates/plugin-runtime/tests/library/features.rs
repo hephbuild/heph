@@ -59,9 +59,11 @@ async fn a_plugin_asks_what_heph_has() {
         "artifact.local_path",
         "failure.log_id",
         "plugin.assets",
+        "run.ask_credential",
         "run.attached",
     ];
-    for without in ["", all[0], all[1], all[2], all[3], &all.join(",")] {
+    let every = all.join(",");
+    for without in all.into_iter().chain(["", &every]) {
         let there = all.iter().filter(|name| !without.contains(**name));
         let there: std::collections::BTreeSet<_> = there.collect();
         let expected = all.map(|name| format!("{name}: {}", there.contains(&name)));

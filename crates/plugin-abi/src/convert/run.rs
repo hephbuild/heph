@@ -6,6 +6,7 @@
 //! run object ([`Run::run`]) or not at all. [`Run`] holds the rest.
 
 pub mod artifact;
+pub mod ask;
 pub mod attached;
 pub mod source_map;
 #[cfg(test)]
@@ -85,11 +86,22 @@ pub struct Run<'a> {
     pub inputs: Vec<StagedInput>,
     pub source_map_file: Option<PathBuf>,
     pub scratch: Vec<ScratchMount>,
-    pub credentials: Vec<CredentialMount>,
+    pub credentials: Vec<Presented>,
     pub templates: Vec<ResolvedTemplate>,
     pub allotment: Option<Allotment>,
     /// `None` for the run of a build.
     pub options: Option<Options>,
+}
+
+/// One of a run's credentials.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Presented {
+    /// Its own `helper` is an object of this process and does not cross.
+    /// [`run_from_pb`] leaves it out.
+    pub mount: CredentialMount,
+    /// What the driver asks the credential with
+    /// ([`AskCredential::helper`](ask::AskCredential::helper)).
+    pub helper: Option<String>,
 }
 
 pub fn run_to_pb(r: Run<'_>) -> anyhow::Result<pb::RunRequest> {
@@ -458,14 +470,17 @@ fn scratch_mount_from_pb(m: pb::ScratchMount) -> anyhow::Result<ScratchMount> {
     )))
 }
 
-fn credential_mount_to_pb(m: &CredentialMount) -> anyhow::Result<pb::CredentialMount> {
+fn credential_mount_to_pb(p: &Presented) -> anyhow::Result<pb::CredentialMount> {
+    let Presented { mount, helper } = p;
     take_apart!(let CredentialMount {
         addr,
         env,
         path_prefix,
         redact,
         netrc,
-    } = m);
+        // [`Presented::helper`] stands for it.
+        helper: _,
+    } = mount);
     Ok(pb::CredentialMount {
         addr: addr_to_pb(addr).context("CredentialMount.addr")?.into(),
         env: env.clone(),
@@ -481,20 +496,22 @@ fn credential_mount_to_pb(m: &CredentialMount) -> anyhow::Result<pb::CredentialM
             .map(|p| path_to_pb(p, "CredentialMount.netrc"))
             .transpose()?
             .flatten(),
+        helper: helper.clone(),
         __buffa_unknown_fields: Default::default(),
     })
 }
 
-fn credential_mount_from_pb(m: pb::CredentialMount) -> anyhow::Result<CredentialMount> {
+fn credential_mount_from_pb(m: pb::CredentialMount) -> anyhow::Result<Presented> {
     let pb::CredentialMount {
         addr,
         env,
         path_prefix,
         redact,
         netrc,
+        helper: named,
         __buffa_unknown_fields: _,
     } = m;
-    Ok(made!(CredentialMount::default() {
+    let mount = made!(CredentialMount::default() {
         addr: from_msg(addr, "CredentialMount.addr", addr_from_pb)?,
         env,
         path_prefix: each(path_prefix, "CredentialMount.path_prefix", |p| {
@@ -504,7 +521,12 @@ fn credential_mount_from_pb(m: pb::CredentialMount) -> anyhow::Result<Credential
         netrc: netrc
             .map(|p| path_from_pb(Some(p), "CredentialMount.netrc"))
             .transpose()?,
-    }))
+        helper: None,
+    });
+    let helper = named
+        .map(|name| not_empty(Some(name), "CredentialMount.helper"))
+        .transpose()?;
+    Ok(Presented { mount, helper })
 }
 
 // ---- What the run was given ----

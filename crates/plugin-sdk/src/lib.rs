@@ -72,9 +72,44 @@ pub mod hook {
 }
 
 /// Credentials: who presents one, who obtains it, and what a plugin declares about both.
+///
+/// While a target runs, its driver can ask a credential that answers requests.
+/// The credentials are in [`RunRequest::credentials`](crate::driver::RunRequest::credentials).
+/// This gets the headers that authenticate a GET of `url`:
+///
+/// ```
+/// use plugin_sdk::anyhow::{self, Context as _};
+/// use plugin_sdk::{driver::CredentialMount, serde_json::json};
+///
+/// async fn headers_for(mount: &CredentialMount, url: &str) -> anyhow::Result<Vec<u8>> {
+///     let helper = mount.helper.as_ref();
+///     let helper = helper.with_context(|| format!("{} answers no request", mount.addr))?;
+///     helper.ask(None, json!({ "uri": url }).to_string().as_bytes()).await
+/// }
+/// ```
+///
+/// The answer is JSON: `{"headers": {"<name>": ["<value>"]}}`, or
+/// `{"refused": "<reason>"}` for a url that the credential does not cover. In an
+/// answer with both, `refused` counts. Ask right before each request, because
+/// heph then refreshes a credential that has lapsed. heph redacts the values of
+/// the headers from the run's log. A heph without the feature
+/// `run.ask_credential` gives a loaded plugin no helper.
+///
+/// The cache key does not say which identity ran the target, and heph checks
+/// none of the following for a driver:
+///
+/// - Fail the run on an error, on a refusal, and where a credential that the run
+///   needs has no helper. Never send the request without the identity: a server
+///   can then send other bytes, and heph would store them.
+/// - An answer must not select content. Refuse a header that does, such as
+///   `Accept*`, `Range`, `If-*` or `User-Agent`, and one that the driver sets
+///   itself. Put whatever else decides which bytes come back into the def hash.
+/// - The bytes can depend on the identity. Require a pin of them, such as a
+///   checksum, or tell the user to set `cache = False` on the target.
+/// - Keep the answer out of errors, files and the run's output.
 pub mod credential {
     pub use hplugin::credential::{
-        AcceptedField, Admission, CheckRequest, CiDetector, Claim, ConfigSection,
+        AcceptedField, Admission, CheckRequest, CiDetector, Claim, ConfigSection, CredentialHelper,
         CredentialPresenter, EnvClaim, EnvName, ExpiryNote, HelperCall, HelperField,
         HelperFieldType, IdTokenProvider, ListenerDecl, ListenerHandle, Material, MergePart,
         MergeRequest, Merged, NoJwtExp, PluginCredentialDecl, PresentRequest, PresenterDecl,

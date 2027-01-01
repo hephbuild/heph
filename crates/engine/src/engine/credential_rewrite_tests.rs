@@ -217,6 +217,57 @@ async fn present(
     (teardown, root, sandbox, engine, home)
 }
 
+/// The mount lets a driver ask each presenter that responds, also one that
+/// renders nothing. Only a presentation that can name the helper opens a socket.
+/// After the run, an ask fails.
+#[tokio::test]
+async fn a_mount_has_a_helper_when_its_presenter_responds() {
+    let (engine, _home) = engine();
+    let sandbox = tempfile::tempdir().expect("sandbox");
+    let rs = engine.new_state();
+    let consumer = crate::engine::cache_test_support::addr("consumer");
+    let alone = || {
+        let mut p = helper_config(&[]);
+        p.files.clear();
+        p
+    };
+    let present = async |present: Presentation| {
+        engine
+            .present_credentials(
+                &rs,
+                &consumer,
+                &[],
+                lease(&sandbox),
+                &held(vec![(cred("c", present), token("s3cret-value", false))]),
+                None,
+                None,
+            )
+            .await
+            .expect("present")
+    };
+
+    let (mounts, teardown) = present(alone()).await;
+    assert!(mounts[0].is_only_helper(), "{mounts:?}");
+    assert!(teardown.socket.is_none(), "nothing can name the socket");
+    assert!(teardown.client_endpoints().is_empty());
+    let helper = mounts[0].helper.as_ref().expect("a helper");
+    let answer = helper.ask(None, b"").await.expect("answer");
+    assert_eq!(answer, b"s3cret-value");
+    teardown.close().await;
+    let ended = helper.ask(None, b"").await.expect_err("the run ended");
+    assert!(format!("{ended:#}").contains("has ended"), "{ended:#}");
+
+    let (mounts, teardown) = present(helper_config(&[])).await;
+    assert!(mounts[0].helper.is_some() && teardown.socket.is_some());
+    teardown.close().await;
+
+    for other in [netrc("example.com"), templated(&[("token", "${token}")])] {
+        let (mounts, teardown) = present(other).await;
+        assert!(mounts[0].helper.is_none() && teardown.socket.is_none());
+        teardown.close().await;
+    }
+}
+
 pub(super) fn file_of(root: &Path, name: &str, file: &str) -> PathBuf {
     let addr = Addr::new(
         hmodel::htpkg::PkgBuf::from("auth"),

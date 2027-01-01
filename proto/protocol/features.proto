@@ -175,4 +175,16 @@ option (heph.declare) = {
   }
   effect: "a hook cannot tell whether a failed target's log is a newer run's"
 };
+// `refuse` is for the op. A run is not refused for `CredentialMount.helper`: heph leaves that field out
+// for a plugin that cannot ask. Such a plugin gets no identity from a credential that only answers
+// requests.
+option (heph.declare) = {
+  name: "run.ask_credential"
+  since: 3
+  side: HEPH
+  absent: {
+    refuse: {}
+  }
+  effect: "a driver cannot ask a credential to answer a request"
+};
 option (heph.unused_op) = 43;

@@ -335,6 +335,12 @@ pub fn places() -> BTreeMap<&'static str, Shape> {
         fields! { "request_id": String, "addr": TargetAddr,
         "rewrite": SpecRewrite, "tty": bool },
     );
+    add("driver.run helper", Shape::Bool);
+    add("driver.run ask_credential", Shape::Leaf);
+    add(
+        "heph asked ask_credential",
+        fields! { "operation": Option<String>, "input": String },
+    );
     add("driver.run asset", asset());
     add("function.call asset", asset());
     add("provider.get asset", asset());
@@ -494,6 +500,7 @@ pub const ANSWERS: &[(&str, &str, Option<&str>)] = &[
     ("run_given_full", "the run's clock", None),
     ("run_terminal", "read from the terminal", None),
     ("run_terminal", "the writers", None),
+    ("run_asks", "ask_credential", None),
     ("run_*", "//*", Some("driver.run")),
     ("assets*", "//*", Some("driver.run")),
     ("assets*", "*", Some("function.call")),
@@ -689,6 +696,25 @@ pub const MEMBERS: &[Members] = &[
             ("args", "driver.run"),
             ("stdio", "driver.run"),
         ],
+    ),
+    (
+        "plugin/src/driver.rs",
+        "struct",
+        "CredentialMount",
+        &[
+            ("addr", "driver.run"),
+            ("env", "driver.run"),
+            ("path_prefix", "driver.run"),
+            ("redact", "driver.run"),
+            ("netrc", "driver.run"),
+            ("helper", "driver.run helper"),
+        ],
+    ),
+    (
+        "plugin/src/credential.rs",
+        "trait",
+        "AnswerHelper",
+        &[("ask", "driver.run ask_credential")],
     ),
     (
         "plugin/src/eresult.rs",
@@ -927,6 +953,7 @@ pub const FAILS: &[(&str, &[&str])] = &[
     ("heph's function", NONE),
     ("heph's asset", NONE),
     ("heph's prepare_exec", NONE),
+    ("heph's ask_credential", NONE),
     ("heph's material", BACKEND),
     ("heph's resolves", REFUSAL),
     ("heph's run_command", REFUSAL),

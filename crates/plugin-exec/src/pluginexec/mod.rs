@@ -2684,6 +2684,13 @@ impl Driver {
             std::collections::BTreeSet::new();
         let mut credential_path_prefix: Vec<OsString> = Vec::new();
         for m in &rreq.credentials {
+            anyhow::ensure!(
+                !m.is_only_helper(),
+                "credential {} only answers requests of a driver that asks, such as `http_fetch`. \
+                 It gives a command no variable and no file. Declare a second one with the same \
+                 `sources`, with the presentation of the tool that this target runs",
+                m.addr
+            );
             for (k, v) in &m.env {
                 if hplugin::credential::is_reserved_env_name(k) {
                     anyhow::bail!(

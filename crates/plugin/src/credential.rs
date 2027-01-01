@@ -901,6 +901,84 @@ impl HelperCall {
     }
 }
 
+/// What a host implements behind a [`CredentialHelper`].
+#[async_trait::async_trait]
+pub trait AnswerHelper: Send + Sync {
+    /// See [`CredentialHelper::ask`].
+    async fn ask(&self, operation: Option<&str>, input: &[u8]) -> anyhow::Result<Vec<u8>>;
+}
+
+/// Lets a driver ask a credential's presenter for an answer during the run that
+/// the credential was presented to
+/// ([`CredentialMount::helper`](crate::driver::CredentialMount::helper)).
+#[derive(Clone)]
+pub struct CredentialHelper(std::sync::Arc<dyn AnswerHelper>);
+
+impl CredentialHelper {
+    pub fn new(answers: std::sync::Arc<dyn AnswerHelper>) -> Self {
+        Self(answers)
+    }
+
+    /// Ask the presenter. `operation` is the word that a tool passes to its
+    /// helper, such as git's `get`, at most [`HELPER_OPERATION_MAX`] bytes.
+    /// `input` is what the tool writes to the helper's stdin, at most
+    /// [`HELPER_STDIN_MAX`] bytes of UTF-8. The answer is at most
+    /// [`HELPER_ANSWER_MAX`] bytes. It may hold a secret, so keep it out of
+    /// errors, files and the run's output.
+    ///
+    /// The host refreshes the credential first when it has lapsed. To drop the
+    /// future is to stop waiting. After the run has ended, this fails.
+    ///
+    /// The cache key does not say which identity ran the target. So a driver has
+    /// these duties, which the host does not check:
+    ///
+    /// - Fail the run on an error, on a refusal, and where a credential that the
+    ///   run needs has no helper. Never go on without the identity.
+    /// - Let no answer select content. Refuse a header that does, such as
+    ///   `Accept` or `Range`. Hash whatever else decides which bytes come back.
+    /// - The bytes can depend on the identity. Such a target needs a pin, such as
+    ///   a checksum, or `cache = False`.
+    ///
+    /// In a driver that is built into the host, an error of the presenter itself
+    /// is a [`PresenterFailed`]. In the driver of a loaded plugin it is an error
+    /// like any other.
+    pub async fn ask(&self, operation: Option<&str>, input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        self.0.ask(operation, input).await
+    }
+}
+
+impl std::fmt::Debug for CredentialHelper {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CredentialHelper(..)")
+    }
+}
+
+/// Two are equal when they are the same helper of the same run.
+impl PartialEq for CredentialHelper {
+    fn eq(&self, other: &Self) -> bool {
+        std::ptr::addr_eq(
+            std::sync::Arc::as_ptr(&self.0),
+            std::sync::Arc::as_ptr(&other.0),
+        )
+    }
+}
+
+impl Eq for CredentialHelper {}
+
+/// The presenter's own error in [`CredentialHelper::ask`], as opposed to a
+/// failure to get the credential. Only a driver that is built into the host can
+/// find it. It shows the same text as the error it holds.
+#[derive(Debug)]
+pub struct PresenterFailed(pub anyhow::Error);
+
+impl std::fmt::Display for PresenterFailed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for PresenterFailed {}
+
 /// One presentation of one credential's material. Its `Debug` prints the names
 /// of the deferred values, which may be secrets, and their lengths.
 #[derive(Clone, Serialize, Deserialize)]
@@ -921,7 +999,9 @@ pub struct PresentRequest {
     /// The files already presented for this credential (material files and
     /// earlier presenters'), name → path.
     pub files: BTreeMap<String, PathBuf>,
-    /// The callback argv, when the presentation has a helper.
+    /// The callback argv, when the presentation has a helper. A presenter that
+    /// declares nothing to render ([`PresenterDecl::renders_nothing`]) gets none
+    /// when it is alone, because nothing could name it.
     pub helper: Option<HelperCall>,
     /// The listener the host opened for this presentation, when the presenter
     /// declares one ([`PresenterDecl::listener`]). Never part of any hash: it
@@ -1567,6 +1647,25 @@ impl PresenterDecl {
         self
     }
 
+    /// Whether the presenter can put nothing in a target's sandbox or
+    /// environment. Only a driver can use such a credential, through
+    /// [`CredentialMount::helper`](crate::driver::CredentialMount::helper).
+    pub fn renders_nothing(&self) -> bool {
+        !self.templated
+            && self.env.is_empty()
+            && self.files.is_empty()
+            && self.shims.is_empty()
+            && self.credential_shims.is_empty()
+            && self.config_keys.is_empty()
+            && self.merged_files.is_empty()
+    }
+
+    /// Whether the presenter declares the variable `name`, exactly or in an
+    /// [`Indexed`](EnvName::Indexed) family.
+    pub fn declares_env(&self, name: &str) -> bool {
+        self.env.iter().any(|d| d.matches(name))
+    }
+
     /// The first variable it claims that is heph's ([`HEPH_ENV_PREFIX`]), or
     /// `X*` for a prefix `X` that covers one.
     pub fn heph_variable(&self) -> Option<String> {
@@ -1635,6 +1734,22 @@ pub const RENDERED_MAX_BYTES: usize = 1024 * 1024;
 /// The most bytes a helper request body may hold. The host enforces it, not the
 /// presenter.
 pub const HELPER_STDIN_MAX: usize = 64 * 1024;
+
+/// The most bytes of the word that a driver adds to a helper request.
+pub const HELPER_OPERATION_MAX: usize = 256;
+
+/// Refuses an `operation` over [`HELPER_OPERATION_MAX`]. The error does not quote
+/// it.
+pub fn check_helper_operation(operation: Option<&str>) -> anyhow::Result<()> {
+    anyhow::ensure!(
+        operation.is_none_or(|o| o.len() <= HELPER_OPERATION_MAX),
+        "the operation of the helper request is over the {HELPER_OPERATION_MAX}-byte bound"
+    );
+    Ok(())
+}
+
+/// The most bytes that a presenter may answer a helper request with.
+pub const HELPER_ANSWER_MAX: usize = 1024 * 1024;
 
 /// The longest file name, in bytes, on every supported filesystem.
 const FILE_NAME_MAX: usize = 255;
@@ -2209,7 +2324,7 @@ fn check_rendered_as(
     }
     for name in rendered.env.keys() {
         check_env_name(component, name, res.rendering(component))?;
-        if !decl.templated && !decl.env.iter().any(|d| d.matches(name)) {
+        if !decl.templated && !decl.declares_env(name) {
             anyhow::bail!(
                 "presenter `{component}` rendered the environment variable `{name}`, which it \
                  does not declare"
@@ -2267,7 +2382,7 @@ pub fn check_merged(
 ) -> anyhow::Result<()> {
     for name in merged.env.keys() {
         check_env_name(component, name, res.rendering(component))?;
-        if !decl.env.iter().any(|d| d.matches(name)) {
+        if !decl.declares_env(name) {
             anyhow::bail!(
                 "presenter `{component}` merged the environment variable `{name}`, which it does \
                  not declare"
@@ -2502,6 +2617,13 @@ mod tests {
         };
         assert!(check_rendered("p.x", &none, &res(), &r).is_err());
         assert!(check_rendered("p.x", &none, &res(), &files(&["f"])).is_err());
+
+        // A templated presenter may set any variable without declaring it.
+        let templated = PresenterDecl {
+            templated: true,
+            ..PresenterDecl::default()
+        };
+        assert!(check_rendered("p.x", &templated, &res(), &r).is_ok());
         let r = Rendered {
             sections: vec![ConfigSection {
                 claims: vec![],

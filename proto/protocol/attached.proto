@@ -60,6 +60,37 @@ service Run {
       kind: START
     };
   }
+  // Asks the presenter of one of the run's credentials to answer a request, as a tool that calls its
+  // credential helper does. heph may have to renew the material first, which can take long: cancel the
+  // op to stop waiting. It fails once `driver.run` has replied. heph answers at most 32 at once for a
+  // run and holds the others back.
+  //
+  // If it fails, the run fails, and so it does if the answer is a refusal. The driver never goes on
+  // without the identity: a server can then send other bytes, and heph would store them under this
+  // target's key.
+  rpc AskCredential(AskCredentialRequest) returns (AskCredentialReply) {
+    option (heph.op) = {
+      id: 68
+      kind: START
+      feature: "run.ask_credential"
+    };
+  }
+}
+
+message AskCredentialRequest {
+  // `CredentialMount.helper` of one of the run's credentials.
+  string helper = 1;
+  // The word that a tool adds: `get`, `store`. At most 256 bytes. A client that wants the headers of an
+  // HTTP request sends none, and a presenter that answers with such headers ignores it. Absent: none.
+  string operation = 2;
+  // SECRET, since a URL's query may hold one. At most 64 KiB of UTF-8. Absent: empty.
+  bytes input = 3 [(heph.secret) = true];
+}
+
+message AskCredentialReply {
+  // SECRET. The presenter's answer, byte for byte, at most 1 MiB. It is not in `CredentialMount.redact`:
+  // keep it out of errors, files and the run's output, and use it for one request only. Absent: empty.
+  bytes output = 1 [(heph.secret) = true];
 }
 
 message StdoutReply {}

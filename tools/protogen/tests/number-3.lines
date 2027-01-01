@@ -1,0 +1,9 @@
+feature run.ask_credential side=heph scope=connection fallback=refuse
+field AskCredentialReply.1 name=output type=bytes label=optional gate=base
+field AskCredentialRequest.1 name=helper type=string label=optional gate=base
+field AskCredentialRequest.2 name=operation type=string label=optional gate=base
+field AskCredentialRequest.3 name=input type=bytes label=optional gate=base
+field CredentialMount.6 name=helper type=string label=optional gate=feature:run.ask_credential
+message AskCredentialReply
+message AskCredentialRequest
+op 68 name=run.ask_credential to=heph kind=start req=AskCredentialRequest reply=AskCredentialReply gate=feature:run.ask_credential

@@ -340,10 +340,14 @@ pub fn register_builtin_plugins(
     e.register_plugin(plugintemplate::DRIVER_NAME, |_| {
         Ok(PluginParts::default().with_driver(Box::new(plugintemplate::Driver)))
     })?;
-    // `http_fetch`: downloads a URL (templated over the target's addr args) into a
-    // cacheable file output. Tool binaries come from the internet this way.
+    // `http_fetch` downloads a URL into a cacheable file output. Workspaces get
+    // their tool binaries this way. `heph.http_fetch.bearer` sends a credential
+    // as the bearer token of such a download.
     e.register_plugin(pluginhttp::DRIVER_NAME, |_| {
-        Ok(PluginParts::default().with_managed_driver(Box::new(pluginhttp::Driver)))
+        Ok(PluginParts::default()
+            .with_managed_driver(Box::new(pluginhttp::Driver))
+            .with_presenters(pluginhttp::bearer::presenters())
+            .with_functions(pluginhttp::bearer::functions(pluginhttp::DRIVER_NAME)))
     })?;
     // `archive.extract` / `archive.create`: unpack and pack archives
     // in-process (`docs/ARCHIVE.md`).
@@ -2219,6 +2223,22 @@ plugins:
                 "textfile",
             ]
         );
+    }
+
+    /// A workspace without configuration has the driver, the function
+    /// `heph.http_fetch.bearer` and the presenter that it names.
+    #[test]
+    fn the_http_fetch_plugin_has_its_function_and_presenter() {
+        let (_dir, e) = build_engine_from_yaml("{}").expect("engine");
+        assert!(e.presenter("http_fetch.bearer").is_ok());
+        let functions = e.functions();
+        assert!(
+            functions
+                .iter()
+                .any(|(plugin, name, _)| plugin == "http_fetch" && name == "bearer"),
+            "{functions:?}"
+        );
+        assert!(e.drivers_by_name.contains_key("http_fetch"));
     }
 
     #[test]

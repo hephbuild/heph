@@ -271,15 +271,25 @@ struct LiveRedactions {
     /// The [escaped forms](escaped_forms) of each value of `order` that has any.
     /// They are computed once, when the value is added, and removed with it.
     escaped: HashMap<Arc<str>, Vec<String>>,
-    /// The scrubber of log lines, over `order` and `escaped`; `None` when it is empty. It is
-    /// rebuilt on each change of the set, never for a log line.
-    needles: Option<Arc<Needles>>,
+    /// The values that live [`HeldRedactions`] hold. They are not in `order`, because its limit would
+    /// let them push out material.
+    held: HashMap<Arc<str>, Held>,
+    /// [`line_needles`](Self::line_needles), built on the first call after a change.
+    needles: OnceLock<Option<Arc<Needles>>>,
     /// [`all_needles`](Self::all_needles), built on the first call after a change.
     all: OnceLock<Option<Arc<Needles>>>,
     /// Which credential's materials hold each value of `order`. Every value is
     /// recorded for the credential it is material of. It leaves only once no
     /// kept material of any credential has it, or by eviction.
     history: MaterialHistory,
+}
+
+/// A value of [`LiveRedactions::held`].
+struct Held {
+    /// How many [`HeldRedactions`] hold it.
+    holders: usize,
+    /// Its [`escaped_forms`].
+    escaped: Vec<String>,
 }
 
 impl LiveRedactions {
@@ -312,8 +322,7 @@ impl LiveRedactions {
     /// Drop `removed`, then add each of `values` that is not in the set. A
     /// value that [`MAX_LOG_REDACTIONS`] dropped is added back. A value shorter
     /// than [`REDACT_MIN_LEN`] is skipped, because scrubbing it would corrupt
-    /// ordinary output. Rebuilds the scrubber when the set changed, and returns
-    /// whether it did.
+    /// ordinary output. Returns whether the set changed.
     fn apply<'a>(
         &mut self,
         removed: &[Arc<str>],
@@ -350,11 +359,57 @@ impl LiveRedactions {
             }
         }
         if changed {
-            let escaped = self.escaped.values().flatten().map(String::as_str);
-            self.needles = Needles::new(self.order.iter().map(|v| &**v).chain(escaped));
-            self.all = OnceLock::new();
+            self.forget_scrubbers();
         }
         changed
+    }
+
+    /// Hold each of `values` once more.
+    fn hold(&mut self, values: &[Arc<str>]) {
+        for v in values {
+            let held = self.held.entry(Arc::clone(v)).or_insert_with(|| Held {
+                holders: 0,
+                escaped: escaped_forms(v),
+            });
+            held.holders += 1;
+        }
+        self.forget_scrubbers();
+    }
+
+    /// Undo one [`hold`](Self::hold) of each of `values`.
+    fn release<'a>(&mut self, values: impl IntoIterator<Item = &'a Arc<str>>) {
+        for v in values {
+            if let Some(held) = self.held.get_mut(v) {
+                held.holders -= 1;
+                if held.holders == 0 {
+                    self.held.remove(v);
+                }
+            }
+        }
+        self.forget_scrubbers();
+    }
+
+    /// The set changed. The next text to scrub builds its scrubber, so many changes without a text
+    /// between them cost no build.
+    fn forget_scrubbers(&mut self) {
+        self.needles = OnceLock::new();
+        self.all = OnceLock::new();
+    }
+
+    /// Every value of the set. A scrubber has all of them, because two scrubbers in a row leave the
+    /// rest of a value that contains a shorter one.
+    fn values(&self) -> impl Iterator<Item = &str> {
+        self.order.iter().chain(self.held.keys()).map(|v| &**v)
+    }
+
+    /// The scrubber of log lines: each value and its [`escaped_forms`]. `None` when the set is empty.
+    fn line_needles(&self) -> Option<Arc<Needles>> {
+        let build = || {
+            let of_held = self.held.values().map(|h| &h.escaped);
+            let escaped = self.escaped.values().chain(of_held).flatten();
+            Needles::new(self.values().chain(escaped.map(String::as_str)))
+        };
+        self.needles.get_or_init(build).clone()
     }
 
     /// The scrubber of errors and events: each value and its [`encoded_forms`]. A text is searched
@@ -362,9 +417,9 @@ impl LiveRedactions {
     /// returns the same scrubber until the set changes.
     fn all_needles(&self) -> Option<Arc<Needles>> {
         let build = || {
-            let encoded: Vec<String> = self.order.iter().flat_map(|v| encoded_forms(v)).collect();
+            let encoded: Vec<String> = self.values().flat_map(encoded_forms).collect();
             let encoded = encoded.iter().map(String::as_str);
-            Needles::new(self.order.iter().map(|v| &**v).chain(encoded))
+            Needles::new(self.values().chain(encoded))
         };
         self.all.get_or_init(build).clone()
     }
@@ -374,6 +429,53 @@ impl LiveRedactions {
         values
             .into_iter()
             .all(|v| v.len() < REDACT_MIN_LEN || self.known.contains(v))
+    }
+}
+
+/// Values that every plugin log line, error and event is scrubbed of while this exists. It is for
+/// values that one run owns, such as the signatures that a credential answered it with. They have no
+/// limit and do not count for the one of [`add_log_redaction`]. An empty one takes no lock and
+/// allocates nothing.
+#[derive(Default)]
+pub struct HeldRedactions {
+    values: HashSet<Arc<str>>,
+}
+
+impl HeldRedactions {
+    /// Also hold `values`, without those too short to be scrubbed ([`REDACT_MIN_LEN`]).
+    pub fn add<'a>(&mut self, values: impl IntoIterator<Item = &'a str>) {
+        let mut new: Vec<Arc<str>> = Vec::new();
+        for v in values {
+            if v.len() >= REDACT_MIN_LEN && !self.values.contains(v) {
+                let v: Arc<str> = v.into();
+                self.values.insert(Arc::clone(&v));
+                new.push(v);
+            }
+        }
+        if !new.is_empty() {
+            live_redactions()
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .hold(&new);
+        }
+    }
+}
+
+impl Drop for HeldRedactions {
+    fn drop(&mut self) {
+        if !self.values.is_empty() {
+            live_redactions()
+                .write()
+                .unwrap_or_else(PoisonError::into_inner)
+                .release(&self.values);
+        }
+    }
+}
+
+/// Shows how many values it holds, and none of them.
+impl std::fmt::Debug for HeldRedactions {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "HeldRedactions({} values)", self.values.len())
     }
 }
 
@@ -542,12 +644,10 @@ pub fn seed_log_redaction<'a>(key: &str, values: impl IntoIterator<Item = &'a st
 /// callers that add or rotate values.
 #[doc(hidden)]
 pub fn log_redaction_holds(value: &str) -> bool {
-    value.len() >= REDACT_MIN_LEN
-        && live_redactions()
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .known
-            .contains(value)
+    let set = live_redactions()
+        .read()
+        .unwrap_or_else(PoisonError::into_inner);
+    value.len() >= REDACT_MIN_LEN && (set.known.contains(value) || set.held.contains_key(value))
 }
 
 /// The scrubber of errors and events over the live redaction set ([`add_log_redaction`]), `None` when
@@ -566,8 +666,7 @@ fn log_needles() -> Option<Arc<Needles>> {
     live_redactions()
         .read()
         .unwrap_or_else(PoisonError::into_inner)
-        .needles
-        .clone()
+        .line_needles()
 }
 
 /// `s` scrubbed of `needles`; `s` itself when there are none.
@@ -1262,9 +1361,9 @@ mod tests {
             assert!(set.rotate("a", [quoted(i - 1).as_str()], &[quoted(i).as_str()], 1024));
         }
         assert_eq!(set.escaped.len(), set.order.len());
-        let needles = set.needles.as_ref().expect("needles");
+        let needles = set.line_needles().expect("needles");
         assert_eq!(
-            hdriver_support::redact::redact_str(needles, "tok\\\"en-0000 tok\\\"en-0006"),
+            redact_str(&needles, "tok\\\"en-0000 tok\\\"en-0006"),
             "tok\\\"en-0000 [redacted]"
         );
     }
@@ -1296,12 +1395,9 @@ mod tests {
         assert!(set.add("b", &["value-three-0123"], 2));
         assert!(!set.holds(["value-one-0123"]));
         assert!(set.holds(["value-two-0123", "value-three-0123"]));
-        let needles = set.needles.as_ref().expect("needles");
+        let needles = set.line_needles().expect("needles");
         assert_eq!(
-            hdriver_support::redact::redact_str(
-                needles,
-                "value-one-0123 value-two-0123 value-three-0123"
-            ),
+            redact_str(&needles, "value-one-0123 value-two-0123 value-three-0123"),
             "value-one-0123 [redacted] [redacted]"
         );
     }
@@ -1331,9 +1427,9 @@ mod tests {
         assert!(!set.rotate("cred", [], &[tok(998).as_str()], 1024));
         // Nor does adding one, as a hand-out of it does.
         assert!(!set.add("cred", &[tok(997).as_str()], 1024));
-        let needles = set.needles.as_ref().expect("needles");
+        let needles = set.line_needles().expect("needles");
         assert_eq!(
-            hdriver_support::redact::redact_str(needles, &format!("{} {}", tok(995), tok(996))),
+            redact_str(&needles, &format!("{} {}", tok(995), tok(996))),
             format!("{} [redacted]", tok(995))
         );
     }
@@ -1381,7 +1477,65 @@ mod tests {
         assert!(set.holds([t0]), "b still holds it");
         rotate_six(&mut set, "b");
         assert!(!set.holds([t0]), "nothing holds it");
-        let needles = set.needles.as_ref().expect("needles");
-        assert_eq!(hdriver_support::redact::redact_str(needles, t0), t0);
+        let needles = set.line_needles().expect("needles");
+        assert_eq!(redact_str(&needles, t0), t0);
+    }
+
+    /// Two runs can hold one value: it leaves with the last of them. The values
+    /// do not use up the limit of the material, and leave no part of a longer
+    /// value that contains the material.
+    #[test]
+    fn a_held_value_stays_until_its_last_holder_and_pushes_no_material_out() {
+        let mut set = super::LiveRedactions::default();
+        let material = "material-0123";
+        assert!(set.add("cred", &[material], 2));
+        let held: Vec<super::Arc<str>> = (0..40)
+            .map(|i| format!("{material}\"held-{i:02}").into())
+            .collect();
+        set.hold(&held);
+        set.hold(&held[..1]);
+        let shown = |set: &super::LiveRedactions, text: &str| {
+            let line = redact_str(&set.line_needles().expect("needles"), text);
+            let error = redact_str(&set.all_needles().expect("needles"), text);
+            assert_eq!(line, error);
+            line
+        };
+        let text = format!("{material} {} {:?} {}", held[0], held[0], held[39]);
+        assert_eq!(
+            shown(&set, &text),
+            "[redacted] [redacted] \"[redacted]\" [redacted]"
+        );
+
+        set.release(&held);
+        let text = format!("{material} {} {}", held[0], held[39]);
+        assert_eq!(
+            shown(&set, &text),
+            "[redacted] [redacted] [redacted]\"held-39"
+        );
+        set.release(&held[..1]);
+        assert!(set.held.is_empty());
+        assert!(set.holds([material]));
+    }
+
+    /// A log line is scrubbed of a value from when a guard gets it until the
+    /// guard is dropped. A value that is added twice is released all the same.
+    #[test]
+    fn a_guard_holds_its_values_until_it_is_dropped() {
+        let value = "guarded-value-0123";
+        let shown = || {
+            let seen = capture("plugtest_guard=info", || {
+                log(3, "plugtest_guard", &format!("a {value} short"));
+            });
+            messages(seen).join("\n")
+        };
+        let mut guard = super::HeldRedactions::default();
+        guard.add([value, "short"]);
+        guard.add([value]);
+        assert_eq!(format!("{guard:?}"), "HeldRedactions(1 values)");
+        assert!(super::log_redaction_holds(value));
+        assert_eq!(shown(), "a [redacted] short plugin=plugtest_guard");
+        drop(guard);
+        assert!(!super::log_redaction_holds(value));
+        assert_eq!(shown(), format!("a {value} short plugin=plugtest_guard"));
     }
 }

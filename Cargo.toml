@@ -216,6 +216,8 @@ hcore = { package = "core", path = "crates/core" }
 hwalk = { package = "walk", path = "crates/walk" }
 hproc = { package = "proc", path = "crates/proc" }
 hexecrunner = { package = "execrunner", path = "crates/execrunner" }
+# `heph __auth-helper` asks the helper socket through `credential_client`.
+hdriver-support = { package = "driver-support", path = "crates/driver-support" }
 hmodel = { package = "model", path = "crates/model" }
 hattach = { package = "attach", path = "crates/attach" }
 hsandboxfuse = { package = "sandboxfuse", path = "crates/sandboxfuse", default-features = false }
@@ -298,8 +300,7 @@ sha2 = "0.10"
 proc-macro2 = "1"
 # `engine::fault_provider` for the command tests.
 hengine = { package = "engine", path = "crates/engine", features = ["test-support"] }
-# The libraries of `tests/fixture/` use these two.
-hdriver-support = { package = "driver-support", path = "crates/driver-support" }
+# The library of `tests/fixture/` uses this and `hdriver-support`.
 plugin-sdk = { path = "crates/plugin-sdk", features = ["unstable-relay"] }
 # `built::example` finds those libraries.
 hplugin-runtime = { package = "plugin-runtime", path = "crates/plugin-runtime", features = ["test-support"] }

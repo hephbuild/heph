@@ -267,11 +267,82 @@ target(
         .expect("an uncovered host must fail");
     let msg = format!("{err:#}");
     assert!(
-        msg.contains("no declared credential covers host \"127.0.0.1\""),
+        msg.contains("no credential in `credentials` can authenticate GET to \"127.0.0.1\""),
         "{msg}"
     );
     assert!(!msg.contains("netrc-e2e-token"), "material leaked: {msg}");
     assert_eq!(hits.load(Ordering::SeqCst), 0, "nothing reached the server");
+    Ok(())
+}
+
+/// Serves `body` to one request as `Content-Encoding: <coding>`. Returns the
+/// server's URL, and a receiver for the head of that request.
+fn serve_encoded(coding: &str, body: Vec<u8>) -> (String, std::sync::mpsc::Receiver<String>) {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", listener.local_addr().expect("addr"));
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Encoding: {coding}\r\nContent-Length: {}\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let Ok((mut sock, _)) = listener.accept() else {
+            return;
+        };
+        let mut buf = [0u8; 4096];
+        let n = sock.read(&mut buf).unwrap_or(0);
+        let _ = tx.send(String::from_utf8_lossy(buf.get(..n).unwrap_or_default()).to_lowercase());
+        let _ = sock.write_all(head.as_bytes());
+        let _ = sock.write_all(&body);
+    });
+    (url, rx)
+}
+
+/// heph stores a body as the server sent it, whatever its `Content-Encoding`.
+/// It asks for no encoding unless the target does.
+///
+/// This test cannot be in `plugin-http`. The HTTP client decodes only the
+/// encodings that some crate in the build turns on, and this suite links the
+/// same crates as the binary.
+#[tokio::test]
+async fn an_encoded_body_is_stored_as_sent() -> anyhow::Result<()> {
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(SCRIPT)?;
+    let mut deflated = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+    deflated.write_all(SCRIPT)?;
+    // The `br` body is not real brotli. A client that decodes would fail on it.
+    for (coding, body) in [
+        ("gzip", gz.finish()?),
+        ("br", b"not really brotli".to_vec()),
+        ("deflate", deflated.finish()?),
+        ("zstd", zstd::encode_all(SCRIPT, 0)?),
+    ] {
+        for asked in [false, true] {
+            let (url, head) = serve_encoded(coding, body.clone());
+            let headers = if asked {
+                format!(r#"headers = {{"Accept-Encoding": "{coding}"}},"#)
+            } else {
+                String::new()
+            };
+            let ws = Workspace::new();
+            ws.write_build_file(
+                "enc",
+                &format!(
+                    r#"target(name = "dl", driver = "http_fetch", url = "{url}/tool", {headers})"#
+                ),
+            );
+            let result = ws.run("//enc:dl").await?;
+            assert!(
+                common::artifact_bytes(&result) == body,
+                "{coding} (asked: {asked}): the body was not stored as sent"
+            );
+            let head = head.recv()?;
+            let sent = head.lines().find(|l| l.starts_with("accept-encoding:"));
+            let want = asked.then(|| format!("accept-encoding: {coding}"));
+            assert_eq!(sent, want.as_deref(), "{head}");
+        }
+    }
     Ok(())
 }
 

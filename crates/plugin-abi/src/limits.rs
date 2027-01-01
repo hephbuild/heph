@@ -240,9 +240,22 @@ limits! {
     /// Of a request to a listener. Over it, heph refuses the tool that sent it, not the plugin.
     LISTENER_BODY_MAX_BYTES = 64 * KIB, Bytes, Heph, Refused, Up,
         [("credential.proto", "heph answers 413 to one over 64 KiB")];
-    /// Of what a tool writes to a helper.
+    /// Of what a tool writes to a helper, and of what a driver asks one.
     HELPER_INPUT_MAX_BYTES = 64 * KIB, Bytes, Heph, Refused, Up,
-        [("credential.proto", "heph reads it: at most 64 KiB")];
+        [
+            ("credential.proto", "heph reads it: at most 64 KiB"),
+            ("attached.proto", "At most 64 KiB of UTF-8"),
+        ];
+    /// Of the word that a driver adds to what it asks a credential.
+    CREDENTIAL_OPERATION_MAX_BYTES = 256, Bytes, Heph, Refused, Up,
+        [("attached.proto", "`get`, `store`. At most 256 bytes")];
+    /// Of a presenter's answer to a tool or to a driver. heph refuses a longer one of the presenter's,
+    /// so no driver gets it.
+    CREDENTIAL_ANSWER_MAX_BYTES = MIB, Bytes, Heph, Refused, Up,
+        [
+            ("attached.proto", "The presenter's answer, byte for byte, at most 1 MiB"),
+            ("credential.proto", "heph refuses an answer of over 1 MiB"),
+        ];
     /// Of the credentials in a run's environment. Over it, heph refuses the target, not a message of
     /// a plugin.
     CREDENTIAL_ENV_MAX_BYTES = 32 * KIB, Bytes, Heph, Refused, UpFreely, [];

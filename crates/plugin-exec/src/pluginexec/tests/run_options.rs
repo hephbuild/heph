@@ -122,6 +122,54 @@ async fn run_opts(driver: &Driver, def: &EngineTargetDef, options: RunOptions) -
     (ran, sbx)
 }
 
+/// A helper that no test asks.
+struct NeverAsked;
+
+#[async_trait::async_trait]
+impl hplugin::credential::AnswerHelper for NeverAsked {
+    async fn ask(&self, _operation: Option<&str>, _input: &[u8]) -> anyhow::Result<Vec<u8>> {
+        anyhow::bail!("a command's credential is not asked")
+    }
+}
+
+/// A command cannot ask a credential, so a credential that only answers requests
+/// fails the target. One that also sets a variable is for a command.
+#[tokio::test]
+async fn a_credential_that_only_answers_requests_is_refused() -> anyhow::Result<()> {
+    let sbx = Sandbox::new()?;
+    let def = sh("printf %s \"$TOOL_CONFIG\"");
+    let mount = |env| CredentialMount {
+        addr: parse_addr("//auth:download").expect("addr"),
+        env,
+        helper: Some(hplugin::credential::CredentialHelper::new(Arc::new(
+            NeverAsked,
+        ))),
+        ..CredentialMount::default()
+    };
+    for (driver, def) in [
+        (Driver::new_exec(), &def),
+        (
+            Driver::new_bash(),
+            &exec_def(&["printf %s \"$TOOL_CONFIG\""]),
+        ),
+    ] {
+        let driver = driver.with_host_path();
+        let run = |env| {
+            let options = RunOptions::default();
+            run_with(&driver, def, &sbx, options, vec![], vec![mount(env)])
+        };
+        let err = run(BTreeMap::new()).await.err();
+        assert!(
+            err.contains("credential //auth:download only answers requests of a driver")
+                && err.contains("the presentation of the tool that this target runs"),
+            "the error must say what to declare: {err}"
+        );
+        let env = BTreeMap::from([("TOOL_CONFIG".to_string(), "path".to_string())]);
+        assert_eq!(run(env).await.ok(), "path", "a credential with a variable");
+    }
+    Ok(())
+}
+
 fn canonical(p: &std::path::Path) -> String {
     std::fs::canonicalize(p)
         .expect("canonicalize")
@@ -296,6 +344,7 @@ async fn exec_run_options_table() -> anyhow::Result<()> {
             path_prefix: vec![],
             redact: vec![],
             netrc: None,
+            helper: None,
         }],
     )
     .await;
@@ -344,6 +393,7 @@ async fn exec_run_options_table() -> anyhow::Result<()> {
             path_prefix: vec!["/cred/bin".into()],
             redact: vec![],
             netrc: None,
+            helper: None,
         }],
     )
     .await;
@@ -378,6 +428,7 @@ async fn exec_run_options_table() -> anyhow::Result<()> {
                 path_prefix: vec![],
                 redact: vec![],
                 netrc: None,
+                helper: None,
             }],
         )
         .await;

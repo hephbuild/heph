@@ -2588,6 +2588,27 @@ pub struct CredentialMount {
     /// (`http_fetch`, for its messages) reads this one instead. A path, never
     /// material, and never hashed.
     pub netrc: Option<std::path::PathBuf>,
+    /// Asks this credential's presenter for an answer while the target runs.
+    /// The host sets it for each presenter that
+    /// [`responds`](crate::credential::PresenterDecl::responds), and the
+    /// presenter does nothing for it. It is never hashed.
+    ///
+    /// The format of the answer is the presenter's own: what one tool expects of
+    /// its credential helper, or the headers of an HTTP request
+    /// ([`HttpHelperRequest`](crate::credential::kit::HttpHelperRequest)). So a
+    /// driver knows only from the answer whether it can use this credential.
+    pub helper: Option<crate::credential::CredentialHelper>,
+}
+
+impl CredentialMount {
+    /// Whether a target that runs a command can find nothing of this
+    /// credential, because only a driver can use its [`helper`](Self::helper).
+    ///
+    /// A command finds a file only through a variable in [`env`](Self::env), so
+    /// a file that no variable names does not count.
+    pub fn is_only_helper(&self) -> bool {
+        self.helper.is_some() && self.env.is_empty() && self.path_prefix.is_empty()
+    }
 }
 
 impl std::fmt::Debug for CredentialMount {
@@ -2598,6 +2619,7 @@ impl std::fmt::Debug for CredentialMount {
             path_prefix,
             redact,
             netrc,
+            helper,
         } = self;
         f.debug_struct("CredentialMount")
             .field("addr", addr)
@@ -2605,6 +2627,7 @@ impl std::fmt::Debug for CredentialMount {
             .field("path_prefix", path_prefix)
             .field("redact_count", &redact.len())
             .field("netrc", netrc)
+            .field("has_helper", &helper.is_some())
             .finish()
     }
 }

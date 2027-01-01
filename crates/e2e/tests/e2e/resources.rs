@@ -1333,7 +1333,7 @@ target(name = "y", driver = "bash", run = "echo y > $OUT", out = "y.txt", resour
 
 /// A `MakeWriter` into a shared buffer, for capturing log lines in-test.
 #[derive(Clone, Default)]
-struct Captured(Arc<std::sync::Mutex<Vec<u8>>>);
+pub(crate) struct Captured(pub(crate) Arc<std::sync::Mutex<Vec<u8>>>);
 
 impl std::io::Write for Captured {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {

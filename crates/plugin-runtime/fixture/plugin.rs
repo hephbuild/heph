@@ -117,6 +117,7 @@ fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
                 heph::ARTIFACT_LOCAL_PATH,
                 heph::FAILURE_LOG_ID,
                 heph::PLUGIN_ASSETS,
+                heph::RUN_ASK_CREDENTIAL,
                 heph::RUN_ATTACHED,
             ];
             let has = asked.map(|it| format!("{}: {}", it.name(), cx.heph.has(it)));

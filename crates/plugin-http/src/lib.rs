@@ -1,5 +1,6 @@
-//! The `http_fetch` managed driver: downloads a file off the internet as a
-//! cacheable target output. Depends on the contract + `heph-driver-support`.
+//! The `http_fetch` plugin. Its managed driver downloads a file from the
+//! internet as a cacheable target output. Its presenter (`pluginhttp::bearer`)
+//! authenticates such a request.
 #![cfg_attr(
     test,
     expect(
