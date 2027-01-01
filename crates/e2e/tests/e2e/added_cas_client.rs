@@ -43,7 +43,7 @@ impl OsStore for Admin {
 
 /// The config of a heph on a machine with the added CAs `added` and one public CA,
 /// [`CA_2`]. The environment of this heph is empty.
-fn machine(added: &[&str]) -> anyhow::Result<MachineConfig> {
+pub(super) fn machine(added: &[&str]) -> anyhow::Result<MachineConfig> {
     let certs = |pem: &str| parse(pem.as_bytes());
     let added: Vec<_> = added.iter().map(|ca| certs(ca)).collect::<Result<_, _>>()?;
     let cas = OsCas {
@@ -302,7 +302,7 @@ impl ExecRunner for Asked {
 }
 
 /// The target `runner`, whose `runner.json` names the exec runner `runs_in`.
-fn runner_target(runs_in: &str) -> String {
+pub(super) fn runner_target(runs_in: &str) -> String {
     format!(
         "target(name = \"runner\", driver = \"bash\", out = \"runner.json\", run = '''echo '{{\"version\": 1, \"fingerprint\": \"fp\", \"runner\": \"{runs_in}\", \"config\": {{}}}}' > $OUT''')\n"
     )
@@ -310,7 +310,7 @@ fn runner_target(runs_in: &str) -> String {
 
 /// A runner that does not say whose network its targets are on, like any runner
 /// that keeps the default `network`.
-struct Silent;
+pub(super) struct Silent;
 
 #[async_trait::async_trait]
 impl ExecRunner for Silent {
