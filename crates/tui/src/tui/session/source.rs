@@ -104,6 +104,13 @@ pub trait SessionSource: Send + Sync + std::fmt::Debug {
     /// [`CAPABILITY_INFLIGHT`] or is not live.
     async fn inflight(&self, id: SessionId, timeout: Duration) -> anyhow::Result<String>;
 
+    /// The directory of session `id`, where its saved notices are. `None` by
+    /// default: a source that is not a directory has none.
+    fn dir(&self, id: SessionId) -> Option<PathBuf> {
+        let _ = id;
+        None
+    }
+
     /// How a viewer of session `attached` names a lock holder's pid: from
     /// the sessions this source lists, never naming `attached` itself, as the
     /// run's own view never names its own session. Nothing by default: the
@@ -136,6 +143,10 @@ impl FileSource {
 
 #[async_trait]
 impl SessionSource for FileSource {
+    fn dir(&self, id: SessionId) -> Option<PathBuf> {
+        Some(self.root.join(id.encode()))
+    }
+
     fn holder_names(&self, attached: SessionId) -> super::HolderNames {
         super::HolderNames::new(Some(super::SessionRoot::new(&self.root)), Some(attached))
     }

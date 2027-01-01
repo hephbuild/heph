@@ -16,6 +16,7 @@
 //! that recorded another code (an older heph's) mirrors as 1, and `attach`
 //! names the code on stderr. See [`SessionExit`].
 
+pub(crate) mod approvals;
 mod attach;
 pub(crate) mod list;
 pub(crate) mod lsp;
@@ -115,6 +116,18 @@ pub enum SessionCommands {
     ///
     /// `heph session inflight 02kf5`
     Inflight(InflightArgs),
+    /// What targets asked to be approved, and how each request ended
+    ///
+    /// One line per request, also once it was approved or rejected. With an
+    /// address, prints what that target's notices said. A notice can hold
+    /// secrets: the session keeps its text until the session is cleaned up.
+    ///
+    /// Examples:
+    ///
+    /// `heph session approvals 02kf5`
+    ///
+    /// `heph session approvals 02kf5 //infra:apply`
+    Approvals(ApprovalsArgs),
 }
 
 #[derive(Args, Clone, Debug)]
@@ -152,6 +165,19 @@ pub struct InflightArgs {
     /// `--json` is `{id, report}`.
     #[command(flatten)]
     pub out: output::JsonArgs<InflightView<'static>>,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct ApprovalsArgs {
+    /// Session id, its last 4–5 characters, or a live session's pid (any
+    /// unique prefix or suffix of an id works).
+    pub id: String,
+    /// Only this target's requests, with the text of their notices.
+    pub addr: Option<String>,
+    /// `--json` is an array of requests, in the order they were made. A notice's
+    /// `text` is filled only when an address is given.
+    #[command(flatten)]
+    pub out: output::JsonArgs<approvals::ApprovalRow>,
 }
 
 /// Where a viewer prints, and how its JSON is laid out there (a test asks
@@ -226,6 +252,14 @@ fn execute(
         SessionCommands::Inflight(a) => {
             bootstrap::block_on(inflight(&sources, opts, &a.id, &a.out, out))?
         }
+        SessionCommands::Approvals(a) => bootstrap::block_on(approvals::approvals(
+            &sources,
+            opts,
+            &a.id,
+            a.addr.as_deref(),
+            &a.out,
+            out,
+        ))?,
         SessionCommands::Attach(a) => {
             drop(stdout);
             bootstrap::block_on(attach::attach(&sources, opts, &a.id, sink, session, global))?

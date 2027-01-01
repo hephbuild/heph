@@ -36,7 +36,7 @@ fn opts() -> ViewOpts {
     }
 }
 
-fn meta(id: SessionId, pid: u32, argv: &[&str]) -> SessionMeta {
+pub(super) fn meta(id: SessionId, pid: u32, argv: &[&str]) -> SessionMeta {
     SessionMeta {
         format: crate::tui::session::META_FORMAT,
         id,
@@ -164,7 +164,7 @@ impl SessionSource for FakeSource {
 }
 
 /// The output flags as `--json` gives them, or as none does.
-fn json_args<R: output::Record + 'static>(json: bool) -> output::JsonArgs<R> {
+pub(super) fn json_args<R: output::Record + 'static>(json: bool) -> output::JsonArgs<R> {
     if json {
         output::JsonArgs::try_parse_from(["--json"]).expect("--json parses")
     } else {
@@ -2210,7 +2210,7 @@ async fn shown_text_never_carries_control_bytes() {
 // ---- Against the real files ----
 
 /// Write a session directory as a recorder would, without one.
-fn write_session(
+pub(super) fn write_session(
     root: &Path,
     meta: &SessionMeta,
     records: &[SessionRecord],
@@ -2241,7 +2241,7 @@ fn write_session(
 }
 
 /// Hold `dir`'s lock as a live owner does.
-fn hold_lock(dir: &Path) -> std::fs::File {
+pub(super) fn hold_lock(dir: &Path) -> std::fs::File {
     let f = std::fs::File::open(dir.join(files::LOCK)).expect("open lock");
     // SAFETY: `f` owns a valid fd for the call.
     let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };

@@ -98,9 +98,9 @@ impl RowState {
     }
 }
 
-/// A list tab. `Approvals` is shown, right after All, only while a request
-/// is pending. The model holds no row of it: the view gives the pending
-/// requests to the list, see `ListState::set_approvals`.
+/// A list tab. `Approvals` is shown, right after All, once a target asked for
+/// approval. The model holds no row of it: the view gives the requests to the
+/// list, see `ListState::set_approvals` and `ListState::set_past`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Tab {
     All,
@@ -142,7 +142,7 @@ impl Tab {
     ];
 
     /// The tabs the tab row draws, in order: `Approvals` right after All
-    /// while `approvals` (a request is pending).
+    /// when `approvals` (a request was made).
     pub fn shown(approvals: bool) -> impl Iterator<Item = Tab> {
         let (first, rest) = Tab::LIST.split_at(1);
         first
@@ -346,6 +346,9 @@ pub struct TabCounts {
     /// Pending approval requests: the view's, not the model's (0 from
     /// [`Model::counts`]). Not a state, so not in [`Self::all`].
     pub approvals: usize,
+    /// Whether the Approvals tab shows: it stays once its requests are over, so
+    /// that they can still be opened.
+    pub approvals_tab: bool,
     /// The glyph the Approvals tab draws this frame: `✦` or `❖` while it
     /// flashes. Empty reads as `✦`.
     pub approval_glyph: &'static str,
@@ -1108,6 +1111,7 @@ impl Model {
             cached: n(RowState::Cached),
             stopped: n(RowState::Stopped),
             approvals: 0,
+            approvals_tab: false,
             approval_glyph: APPROVAL_GLYPH,
         }
     }

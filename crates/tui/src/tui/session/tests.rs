@@ -581,6 +581,13 @@ fn events_cap_keeps_the_ending_view_records() {
             })),
             standing: None,
         },
+        SessionRecordKind::ApprovalRequested(Box::default()),
+        SessionRecordKind::ApprovalNoticeNotSaved {
+            seq: 1,
+            index: 0,
+            reason: crate::tui::session::NoticeNotSaved::SessionLimit,
+        },
+        SessionRecordKind::ApprovalDecided(Box::default()),
         SessionRecordKind::Label {
             label: "run //a:... (4 matched)".into(),
         },

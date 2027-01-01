@@ -265,6 +265,9 @@ pub struct ListState {
     /// The pending approval requests, oldest first, as the view last set
     /// them: the Approvals tab's rows, and the rows that lead All.
     approvals: Vec<ApprovalRow>,
+    /// The requests that are over, newest first: rows of the Approvals tab only,
+    /// under the pending ones.
+    past: Vec<ApprovalRow>,
     /// Where each of `approvals`' targets sits in the model's All, sorted.
     /// All skips them there, because it already shows them first.
     skips: Vec<usize>,
@@ -272,15 +275,28 @@ pub struct ListState {
     glyph: &'static str,
 }
 
-/// A pending approval request's row: its target, its number, how long it
-/// has waited and what notices it declared.
+/// An approval request's row: its target, its number, how long it has waited
+/// (or waited, once over) and what notices it declared.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApprovalRow {
     pub id: Id,
     pub seq: u64,
-    pub waited_ms: u64,
-    /// `notices: plan, changelog`, or empty.
+    /// `None` when the run ended first: nothing says how long it waited.
+    pub waited_ms: Option<u64>,
+    /// `notices: plan, changelog`, or empty. Once over, what decided it comes
+    /// first.
     pub notices: String,
+    /// How a request that is over ended; `None` while it is pending.
+    pub outcome: Option<Outcome>,
+}
+
+/// How a request ended, as its row shows it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Outcome {
+    pub glyph: &'static str,
+    /// `approved`, `rejected`, ….
+    pub word: &'static str,
+    pub color: Color,
 }
 
 /// Where a dashboard frame put what a click can hit, in the frame's rows.
@@ -317,6 +333,7 @@ impl Default for ListState {
             page: 1,
             drawn: Drawn::default(),
             approvals: Vec::new(),
+            past: Vec::new(),
             skips: Vec::new(),
             glyph: super::model::APPROVAL_GLYPH,
         }
@@ -329,7 +346,7 @@ impl ListState {
     }
 
     pub fn set_tab(&mut self, tab: Tab) {
-        if tab == Tab::Approvals && self.approvals.is_empty() {
+        if tab == Tab::Approvals && !self.has_approvals() {
             return;
         }
         if tab != self.tab {
@@ -339,17 +356,29 @@ impl ListState {
     }
 
     pub fn cycle_tab(&mut self, forward: bool) {
-        self.set_tab(self.tab.cycle(forward, !self.approvals.is_empty()));
+        self.set_tab(self.tab.cycle(forward, self.has_approvals()));
+    }
+
+    /// Whether the Approvals tab has a row: a request was made, pending or over.
+    pub fn has_approvals(&self) -> bool {
+        !self.approvals.is_empty() || !self.past.is_empty()
+    }
+
+    /// The requests that are over, newest first. Set before
+    /// [`Self::set_approvals`], which closes an Approvals tab with no row.
+    pub fn set_past(&mut self, rows: Vec<ApprovalRow>) {
+        self.past = rows;
     }
 
     /// The pending approval requests, oldest first, and this frame's
     /// approval glyph. Set before every frame and key that reads the list:
     /// the requests come first in All and are the rows of the Approvals tab.
-    /// When none is left, an open Approvals tab switches to All.
+    /// With none and nothing in [`Self::set_past`], an open Approvals tab
+    /// switches to All.
     pub fn set_approvals(&mut self, model: &Model, rows: Vec<ApprovalRow>, glyph: &'static str) {
         self.glyph = glyph;
         self.approvals = rows;
-        if self.approvals.is_empty() && self.tab == Tab::Approvals {
+        if !self.has_approvals() && self.tab == Tab::Approvals {
             self.tab = Tab::All;
             self.offset = 0;
         }
@@ -375,17 +404,31 @@ impl ListState {
         self.glyph
     }
 
-    /// The approval request `id`'s row shows, when it is one.
+    /// The approval request `id`'s row shows, when it is one. A request that is
+    /// over is one on the Approvals tab only: elsewhere the row is the target's.
     pub fn approval_of(&self, id: Id) -> Option<&ApprovalRow> {
-        self.approvals.iter().find(|a| a.id == id)
+        self.approvals
+            .iter()
+            .chain(past_on(self.tab, &self.past))
+            .find(|a| a.id == id)
     }
 
     /// The rows that lead this tab: every pending request on All and on
-    /// Approvals, none elsewhere.
-    fn lead(&self) -> &[ApprovalRow] {
-        match self.tab {
+    /// Approvals, there followed by those that are over, and none elsewhere.
+    fn lead(&self) -> impl Iterator<Item = &ApprovalRow> {
+        let pending: &[ApprovalRow] = match self.tab {
             Tab::All | Tab::Approvals => &self.approvals,
             _ => &[],
+        };
+        pending.iter().chain(past_on(self.tab, &self.past))
+    }
+
+    /// How many rows [`Self::lead`] has.
+    fn lead_len(&self) -> usize {
+        match self.tab {
+            Tab::All => self.approvals.len(),
+            Tab::Approvals => self.approvals.len() + self.past.len(),
+            _ => 0,
         }
     }
 
@@ -437,8 +480,7 @@ impl ListState {
     /// Rows in the list as the last frame filtered it.
     fn len(&self, model: &Model) -> usize {
         if self.filter.is_empty() {
-            (model.tab_len(self.tab, self.scope) + self.lead().len())
-                .saturating_sub(self.skips.len())
+            (model.tab_len(self.tab, self.scope) + self.lead_len()).saturating_sub(self.skips.len())
         } else {
             self.matches.len()
         }
@@ -448,12 +490,11 @@ impl ListState {
         if !self.filter.is_empty() {
             return self.matches.get(k).copied();
         }
-        let lead = self.lead();
-        if let Some(a) = lead.get(k) {
+        if let Some(a) = self.lead().nth(k) {
             return Some(a.id);
         }
         // Past the lead, the model's rows with the lead's own skipped.
-        let mut at = k - lead.len();
+        let mut at = k - self.lead_len();
         for &s in &self.skips {
             if s <= at {
                 at += 1;
@@ -468,13 +509,12 @@ impl ListState {
         if !self.filter.is_empty() {
             return self.matches.iter().position(|&m| m == id);
         }
-        let lead = self.lead();
-        if let Some(k) = lead.iter().position(|a| a.id == id) {
+        if let Some(k) = self.lead().position(|a| a.id == id) {
             return Some(k);
         }
         let at = model.index_of(self.tab, self.scope, id)?;
         let skipped = self.skips.iter().filter(|&&s| s < at).count();
-        Some(at - skipped + lead.len())
+        Some(at - skipped + self.lead_len())
     }
 
     /// Move the selection by `delta` rows.
@@ -540,6 +580,7 @@ impl ListState {
                 cache,
                 matches,
                 approvals,
+                past,
                 tab,
                 ..
             } = self;
@@ -548,7 +589,8 @@ impl ListState {
             let lead = matches!(tab, Tab::All | Tab::Approvals);
             let led = |id: Id| lead && approvals.iter().any(|a| a.id == id);
             if lead {
-                matches.extend(approvals.iter().map(|a| a.id).filter(|&id| cache.hit(id)));
+                let rows = approvals.iter().chain(past_on(tab, past));
+                matches.extend(rows.map(|a| a.id).filter(|&id| cache.hit(id)));
             }
             matches.extend(
                 model
@@ -702,8 +744,13 @@ fn dim() -> Style {
     Style::default().fg(Color::DarkGray)
 }
 
-/// A pending approval's row: `✦ //x  awaits approval  12s notices: plan`,
-/// its glyph the frame's.
+/// The requests that are over, as rows of `tab`: the Approvals tab's only.
+fn past_on(tab: Tab, past: &[ApprovalRow]) -> &[ApprovalRow] {
+    if tab == Tab::Approvals { past } else { &[] }
+}
+
+/// An approval's row: `✦ //x  awaits approval  12s notices: plan` while it is
+/// pending, its glyph the frame's, and `✓ //x  approved  12s by key (y)` after.
 fn approval_row(
     inp: &ListInputs<'_>,
     a: &ApprovalRow,
@@ -714,7 +761,11 @@ fn approval_row(
     let addr = clean_inline(inp.model.addr(a.id));
     let target = cut_left(&addr, c.target);
     let target_gap = c.target.saturating_sub(width(&target));
-    let yellow = Style::default().fg(Color::Yellow);
+    let (glyph, phase, color) = match &a.outcome {
+        Some(o) => (o.glyph, o.word, o.color),
+        None => (glyph, "awaits approval", Color::Yellow),
+    };
+    let state = Style::default().fg(color);
     let row_style = if selected {
         Style::default().add_modifier(Modifier::BOLD)
     } else {
@@ -723,11 +774,15 @@ fn approval_row(
     let last = cut_right(&clean_inline(&a.notices), c.last.saturating_sub(1)).into_owned();
     Line::from(vec![
         Span::styled(if selected { " ▸ " } else { "   " }, row_style),
-        Span::styled(glyph, yellow.add_modifier(Modifier::BOLD)),
+        Span::styled(glyph, state.add_modifier(Modifier::BOLD)),
         Span::raw(" "),
         Span::styled(format!("{target}{} ", " ".repeat(target_gap)), row_style),
-        Span::styled(pad("awaits approval", c.phase), yellow),
-        Span::raw(format!("{:>tw$} ", whole(a.waited_ms), tw = c.time - 1)),
+        Span::styled(pad(phase, c.phase), state),
+        Span::raw(format!(
+            "{:>tw$} ",
+            a.waited_ms.map(whole).unwrap_or_default(),
+            tw = c.time - 1
+        )),
         Span::styled(last, dim()),
     ])
 }
@@ -818,7 +873,7 @@ pub fn list_lines(
         out.push(Line::default());
         let shown = st.visible.len();
         let total =
-            (inp.model.tab_len(st.tab, st.scope) + st.lead().len()).saturating_sub(st.skips.len());
+            (inp.model.tab_len(st.tab, st.scope) + st.lead_len()).saturating_sub(st.skips.len());
         let text = if !st.filter.is_empty() {
             format!("{len} of {total} match")
         } else if shown == 0 {

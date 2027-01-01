@@ -1,16 +1,16 @@
 //! Approval notices, read from the artifact store.
 //!
-//! heph never writes a notice to disk and never holds a whole one in memory. When
-//! a target waits for approval, the engine records where the text of its notice
-//! is: one [`NoticeSource`] per artifact of the input groups that the notice
-//! names. If an artifact is only in the memory of the run (an uncached input),
-//! the engine first moves it into heph's local cache.
+//! When a target waits for approval, the engine records where the text of its
+//! notice is: one [`NoticeSource`] per artifact of the input groups that the
+//! notice names. If an artifact is only in the memory of the run (an uncached
+//! input), the engine first moves it into heph's local cache.
 //!
-//! Every reader, also the live approval view, renders the text from those
-//! sources through a [`ReadNotice`]. The engine supplies that function, because
-//! this crate cannot call the engine. It writes nothing and stops at
-//! [`NOTICE_READ_CAP`] bytes. For a source that it cannot read, the reader shows
-//! [`NOTICE_UNAVAILABLE`].
+//! The front end reads the text from those sources once, to save it in the
+//! run's session (`docs/SESSIONS.md`). A reader without that copy renders the
+//! text from the same sources. Both go through a [`ReadNotice`]. The engine
+//! supplies that function, because this crate cannot call the engine. It writes
+//! nothing and stops at [`NOTICE_READ_CAP`] bytes. For a source that it cannot
+//! read, the reader shows [`NOTICE_UNAVAILABLE`].
 //!
 //! **Diagnostics only.** A notice is for the person who decides an approval.
 //! Nothing here reaches a cache key, a def hash, a sandbox, or a target's env,

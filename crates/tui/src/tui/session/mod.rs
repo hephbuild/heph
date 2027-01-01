@@ -29,6 +29,7 @@
 //! environment, because the session runner and `pass_env = ["*"]` would carry
 //! them into targets.
 
+pub mod approvals;
 pub mod cleanup;
 pub mod feed;
 pub mod format;
@@ -55,11 +56,14 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 
+pub use approvals::{ApprovalEntry, ApprovalHistory, SavedNotices};
 pub use feed::{EndKind, Routed, SessionEnd, SessionFeed};
 pub use format::{
-    ApprovalPrompt, ApprovalPromptNotice, ApprovalQueued, ApprovalStanding, CAPABILITY_INFLIGHT,
-    HeaderKind, META_FORMAT, NoticeUnavailable, RunLogRecord, SNAPSHOT_VERSION, STATUS_LIST_CAP,
-    SessionHeader, SessionMeta, SessionRecord, SessionRecordKind, SessionSnapshot, files,
+    ApprovalDecidedRecord, ApprovalPrompt, ApprovalPromptNotice, ApprovalQueued,
+    ApprovalRequestedRecord, ApprovalStanding, ApprovalVerdict, CAPABILITY_APPROVALS,
+    CAPABILITY_INFLIGHT, DecidedBy, HeaderKind, META_FORMAT, NoticeNotSaved, NoticeUnavailable,
+    RunLogRecord, SNAPSHOT_VERSION, STATUS_LIST_CAP, SessionHeader, SessionMeta, SessionRecord,
+    SessionRecordKind, SessionSnapshot, files,
 };
 pub use holder::{HolderNames, holder_session};
 pub use id::SessionId;
@@ -196,6 +200,7 @@ pub struct Session {
     id: SessionId,
     dir: PathBuf,
     recorder: Recorder,
+    notices: std::sync::Arc<approvals::NoticeWriter>,
     /// Under a private root: removed when finished.
     private: bool,
 }
@@ -284,7 +289,10 @@ impl Session {
             label: start.header.label,
             header: start.header.kind,
             interactive: start.interactive,
-            capabilities: vec![CAPABILITY_INFLIGHT.to_owned()],
+            capabilities: vec![
+                CAPABILITY_INFLIGHT.to_owned(),
+                CAPABILITY_APPROVALS.to_owned(),
+            ],
         };
         recorder::write_atomically(&dir, files::META, &meta).context("writing meta.json")?;
         let events = OpenOptions::new()
@@ -307,6 +315,9 @@ impl Session {
             id,
             dir,
             recorder,
+            notices: std::sync::Arc::new(approvals::NoticeWriter::new(
+                faults.notices_cap.unwrap_or(approvals::NOTICES_CAP),
+            )),
             private: root.is_private(),
         })
     }
@@ -324,8 +335,10 @@ impl Session {
     }
 
     /// Write `End` and release the lock. See [`Recorder::finish`]. A private
-    /// session's directory is then removed: nothing reads it after its owner.
+    /// session's directory is then removed: nothing reads it after its owner. A
+    /// notice still being saved is given up, so it does not appear after the end.
     pub fn finish(&self, exit_code: Option<i32>, panicked: bool) {
+        self.notices.close();
         self.recorder
             .finish(exit_code, panicked, recorder::FINISH_TIMEOUT);
         if self.private
@@ -586,6 +599,36 @@ impl SessionSlot {
     /// The open session's tap, if any.
     fn tap(&self) -> Option<SessionTap> {
         self.with(|s| s.session.as_ref().map(|x| x.tap()))
+    }
+
+    /// Record one step of an approval request: one channel push. The caller holds
+    /// the approval center's lock, so a stop that this latched comes back for it
+    /// to report after the unlock.
+    #[must_use = "a latched stop must be reported outside the center's lock"]
+    pub fn record_approval(&self, at_unix_ms: u64, kind: SessionRecordKind) -> Option<StopNotice> {
+        self.tap()?.approval(at_unix_ms, kind)
+    }
+
+    /// Whether a session records now. When it does not, nobody needs to read a
+    /// notice to save it.
+    pub fn is_recording(&self) -> bool {
+        self.tap().is_some_and(|tap| !tap.is_stopped())
+    }
+
+    /// Write the text of notice `index` of request `seq` to the open session's
+    /// directory. It becomes the notice's file with
+    /// [`StagedNotice::keep`](approvals::StagedNotice::keep). Blocking.
+    pub fn stage_notice(
+        &self,
+        seq: u64,
+        index: usize,
+        text: &str,
+    ) -> Result<approvals::StagedNotice, NoticeNotSaved> {
+        // Cloned out, so that the write does not hold the slot's lock.
+        let session = self
+            .with(|s| s.session.clone())
+            .ok_or(NoticeNotSaved::WriteFailed)?;
+        session.notices.stage(&session.dir, seq, index, text)
     }
 
     /// Record that the in-flight report was just rewritten.

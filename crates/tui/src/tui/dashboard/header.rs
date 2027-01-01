@@ -273,7 +273,7 @@ fn tabs_row(
     let mut range = 0..0;
     let mut hits = TabHits::with_capacity(Tab::LIST.len() + 1);
     let gap = if level == 0 { "    " } else { "  " };
-    let approvals = counts.approvals > 0;
+    let approvals = counts.approvals_tab;
     let tab_text = |tab: Tab, named: bool| -> String {
         let n = counts.tab(tab);
         // The glyph of the Approvals tab flashes, so it comes from the frame's
@@ -503,6 +503,7 @@ mod tests {
         cached: 96,
         stopped: 0,
         approvals: 0,
+        approvals_tab: false,
         approval_glyph: "",
     };
 

@@ -984,8 +984,8 @@ struct RunApp {
     /// cache. Implies a forced rebuild, which the engine applies.
     scratch_off: bool,
     /// Shared approval queue: attached to the TUI view (so prompts render) and to
-    /// the TUI approval handler (so keypresses resolve them). Unused in non-TUI
-    /// mode, which prompts on the terminal instead.
+    /// the TUI approval handler (so keypresses resolve them). Without a TUI the
+    /// queue stays empty, and it only numbers and records the requests.
     approval: tui::ApprovalCenter,
     /// The TUI header's label: "Running …", or "Invoking …" once the target
     /// turns out to be an entrypoint.
@@ -1541,6 +1541,7 @@ impl App for RunApp {
             ))
         } else {
             Arc::new(crate::commands::approval::CliApprovalHandler::new(
+                self.approval.clone(),
                 self.auto_approve,
             ))
         };
@@ -2038,7 +2039,7 @@ async fn execute_async(
         fail_fast: global.fail_fast,
         auto_approve: global.auto_approve,
         scratch_off: global.no_scratch,
-        approval: tui::ApprovalCenter::new(),
+        approval: tui::ApprovalCenter::for_session(Arc::clone(session)),
         label: SharedLabel::new(String::new()),
     };
     // Under `--json` only the document may go to stdout, so there is no TUI.

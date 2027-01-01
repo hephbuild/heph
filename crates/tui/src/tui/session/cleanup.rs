@@ -364,6 +364,26 @@ mod tests {
         drop(lock);
     }
 
+    /// The notices that a session saved count toward the byte budget, and go with
+    /// the session: a notice can hold a secret.
+    #[test]
+    fn cleanup_counts_and_removes_notices() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let now = SystemTime::now();
+        let old = ended(root.path(), now, MIN, 1, 10);
+        let new = ended(root.path(), now, Duration::ZERO, 2, 10);
+        let notice = crate::tui::session::approvals::notice_file(1, 0);
+        std::fs::write(root.path().join(old.encode()).join(notice), vec![b'x'; 700])
+            .expect("notice");
+        let retention = Retention {
+            max_bytes: 600,
+            ..Retention::default()
+        };
+        let report = cleanup(root.path(), now, retention).expect("cleanup");
+        assert_eq!(report.removed, vec![old]);
+        assert_eq!(remaining(root.path()), vec![new.encode()]);
+    }
+
     /// Cleanup decides on the lock and mtimes alone. A `meta.json` that is garbage,
     /// or of a format this heph cannot read, changes nothing. A session with a held
     /// lock and a garbage `meta.json` is live.

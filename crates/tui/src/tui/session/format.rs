@@ -37,6 +37,11 @@ pub const SNAPSHOT_VERSION: u32 = 1;
 /// that does not list it, because the viewer would only wait until a timeout.
 pub const CAPABILITY_INFLIGHT: &str = "inflight";
 
+/// The capability of a session that records every approval request and its
+/// decision. Without it, no such record means that an older heph wrote the
+/// session, not that nothing asked.
+pub const CAPABILITY_APPROVALS: &str = "approvals";
+
 /// File names inside a session directory. Frozen for every format: cleanup and
 /// `list` of a newer format's directory depend on `lock` meaning the same thing.
 pub mod files {
@@ -240,9 +245,9 @@ pub enum SessionRecordKind {
     /// The approval prompt the TUI shows, or `None` when none is pending, and the
     /// standing Y/N decision in force. The prompt's keys act on the run, so a
     /// viewer shows the prompt without them. The record does not hold a notice's
-    /// text: a viewer reads it from the store by the recorded sources. Written past
-    /// the cap too, so that a viewer of a long build still finds the notice sources
-    /// and the standing decision.
+    /// text: that is in a file beside the log, see [`super::approvals`]. Written
+    /// past the cap too, so that a viewer of a long build still finds the notice
+    /// sources and the standing decision.
     Approval {
         #[serde(default)]
         prompt: Option<Box<ApprovalPrompt>>,
@@ -278,9 +283,135 @@ pub enum SessionRecordKind {
     /// lock is held and no `ExecuteEnd` for the addr follows it. Read it through
     /// [`super::run_logs`], and never join `file` to a path directly.
     RunLog(Box<RunLogRecord>),
+    /// A target asked for approval. Every request has one, also a request that no
+    /// prompt showed (a standing Y/N, `--auto-approve`, a run with no terminal).
+    /// Written past the cap too, like `ApprovalDecided`.
+    ApprovalRequested(Box<ApprovalRequestedRecord>),
+    /// The text of notice `index` of request `seq` is not in the session's
+    /// directory. A notice with no such record, and no file, was not saved because
+    /// the request was cancelled first, or the process or its recorder stopped.
+    ApprovalNoticeNotSaved {
+        #[serde(default)]
+        seq: u64,
+        #[serde(default)]
+        index: usize,
+        #[serde(default)]
+        reason: NoticeNotSaved,
+    },
+    /// A request is over. A request without one is pending while the session is
+    /// live, and was never decided once it ended.
+    ApprovalDecided(Box<ApprovalDecidedRecord>),
     /// A record a newer heph writes.
     #[serde(other)]
     Unknown,
+}
+
+/// [`SessionRecordKind::ApprovalRequested`]: the request's number, unique in
+/// the session, its target, and its notices with the sources they were read
+/// from. The text is in a file beside the log, see [`super::approvals`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRequestedRecord {
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub addr: String,
+    #[serde(default)]
+    pub notices: Vec<ApprovalPromptNotice>,
+}
+
+/// [`SessionRecordKind::ApprovalDecided`]: how request `seq` ended.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalDecidedRecord {
+    #[serde(default)]
+    pub seq: u64,
+    #[serde(default)]
+    pub verdict: ApprovalVerdict,
+    /// Absent for a cancelled request, which nobody decided.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub by: Option<DecidedBy>,
+    /// The notices that were on screen before the decision, by name.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read: Vec<String>,
+}
+
+/// How an approval request ended.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalVerdict {
+    Approved,
+    Rejected,
+    /// The target was cancelled while it waited.
+    Cancelled,
+    /// A verdict a newer heph writes.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+/// What decided an approval request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DecidedBy {
+    /// y or n, on that request.
+    Key,
+    /// A standing Y or N.
+    Standing,
+    /// `--auto-approve`.
+    AutoApprove,
+    /// The run had no terminal to ask in, and no `--auto-approve`.
+    NoPrompt,
+    /// A decider a newer heph writes.
+    #[serde(other)]
+    Unknown,
+}
+
+impl DecidedBy {
+    /// What decided, as the decision line, the Approvals tab, the approval view
+    /// and `heph session approvals` say it: `by key (y)`. For
+    /// [`NoPrompt`](Self::NoPrompt) it is the reason, and what to do about it.
+    pub fn words(self, approved: bool) -> &'static str {
+        match (self, approved) {
+            (Self::Key, true) => "by key (y)",
+            (Self::Key, false) => "by key (n)",
+            (Self::Standing, true) => "by standing approval (Y)",
+            (Self::Standing, false) => "by standing rejection (N)",
+            (Self::AutoApprove, _) => "by --auto-approve",
+            (Self::NoPrompt, _) => "no terminal to ask in (--auto-approve lets it run)",
+            (Self::Unknown, _) => "by a newer heph",
+        }
+    }
+}
+
+/// Why a notice's text is not in the session's directory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoticeNotSaved {
+    /// The session already holds [`super::approvals::NOTICES_CAP`] bytes of them.
+    SessionLimit,
+    /// The text could not be read when the target asked.
+    ReadFailed,
+    /// The file could not be written.
+    WriteFailed,
+    /// Reading and writing it took longer than the target may wait for it
+    /// ([`SAVE_WAIT`](crate::tui::approval::SAVE_WAIT)).
+    TimedOut,
+    /// A reason a newer heph writes.
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl NoticeNotSaved {
+    /// The reason in words, after "notice unavailable: ".
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::SessionLimit => "not saved, this session reached its 64 MiB limit for notices",
+            Self::ReadFailed => "not saved, heph could not read it when the target asked",
+            Self::WriteFailed => "not saved, heph could not write it to the session",
+            Self::TimedOut => "not saved, to read and write it took more than 2 seconds",
+            Self::Unknown => "not saved",
+        }
+    }
 }
 
 /// A pending approval prompt as [`SessionRecordKind::Approval`] records it.
@@ -295,7 +426,7 @@ pub struct ApprovalPrompt {
 }
 
 /// One pending request of [`ApprovalPrompt::queue`]: its number, its target and
-/// its notices. A notice says where its text is kept, never the text itself.
+/// its notices. A notice says where its text comes from, never the text itself.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalQueued {
     #[serde(default)]
@@ -309,16 +440,28 @@ pub struct ApprovalQueued {
     pub notices: Vec<ApprovalPromptNotice>,
 }
 
-/// One notice of an [`ApprovalPrompt`]: where its text is kept, not what it says.
-/// A session never writes the text. A reader uses these sources to read it from
-/// the store: heph's local cache, or a source file in the workspace.
+/// One notice of an approval request: where its text comes from, not what it
+/// says. The session saves the text in a file of its own
+/// ([`super::approvals`]). A reader that finds no such file uses these sources to
+/// read it from the store: heph's local cache, or a source file in the workspace.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ApprovalPromptNotice {
     #[serde(default)]
     pub name: String,
-    /// The artifacts the notice's text is kept in, in order.
-    #[serde(default)]
+    /// The artifacts the notice's text is kept in, in order. Empty when another
+    /// heph wrote a source that this one does not know.
+    #[serde(default, deserialize_with = "known_sources")]
     pub sources: Vec<hcore::approval_notice::NoticeSource>,
+}
+
+/// A notice's sources, or none when one of them has an unknown shape. Without
+/// this, one such source would lose the whole record, and with it the request.
+fn known_sources<'de, D>(d: D) -> Result<Vec<hcore::approval_notice::NoticeSource>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let sources = serde_json::Value::deserialize(d)?;
+    Ok(serde_json::from_value(sources).unwrap_or_default())
 }
 
 impl ApprovalPromptNotice {
