@@ -206,8 +206,9 @@ impl hplugin::htspec::FromSpecValue for ExecutableArg {
     }
 }
 
-/// The error for a wrong `executable` value. `heph.gh.release_asset` takes
-/// the same option and gives the same text (`crates/plugin-gh/src/release.rs`).
+/// The error for a wrong `executable` value. `crates/fetch-declare` has the same
+/// text for the functions that declare an extract. A user can set this option in
+/// both places, so keep the two texts equal.
 const EXECUTABLE_TYPE_ERROR: &str =
     "`executable` must be a bool, a glob pattern or a list of glob patterns";
 

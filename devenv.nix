@@ -288,6 +288,7 @@ let
     "tui"
     "lock"
     "fetch"
+    "fetch-declare"
     "selfupdate"
     "cache-objstore"
     "engine"

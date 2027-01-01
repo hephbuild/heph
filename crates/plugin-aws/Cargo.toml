@@ -29,6 +29,10 @@ sha1 = "0.11"
 sha2 = "0.11"
 hex = "0.4"
 chrono = "0.4"
+# For `s3_object`: what it shares with the other functions that download a file,
+# and the percent-encoding of an object's key.
+fetch-declare = { path = "../fetch-declare" }
+percent-encoding = "2.3"
 
 [dev-dependencies]
 hplugin = { package = "plugin", path = "../plugin", features = ["test-support"] }

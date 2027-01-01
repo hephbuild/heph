@@ -2220,6 +2220,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "fetch-declare"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "archive",
+ "core",
+ "percent-encoding",
+ "plugin",
+]
+
+[[package]]
 name = "filedescriptor"
 version = "0.8.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -5261,10 +5272,12 @@ dependencies = [
  "cache-objstore",
  "chrono",
  "core",
+ "fetch-declare",
  "hex",
  "model",
  "object_store",
  "parking_lot 0.13.0",
+ "percent-encoding",
  "plugin",
  "plugin-testkit",
  "serde",
@@ -5478,13 +5491,13 @@ name = "plugin-gh"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "archive",
  "async-trait",
  "aws-lc-rs",
  "base64 0.22.1",
  "chrono",
  "core",
  "driver-support",
+ "fetch-declare",
  "model",
  "percent-encoding",
  "plugin",

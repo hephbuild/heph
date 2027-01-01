@@ -447,7 +447,7 @@ async fn helper_failures_quote_no_material() {
     let headers = helper.ask("https://files.example/").await.expect("headers");
     let opts = hfetch::RequestOptions {
         auth: Some(hfetch::Auth::PerUrl(&helper)),
-        headers: &[],
+        ..Default::default()
     };
     let shown = format!("{helper:?} {headers:?} {opts:?}");
     assert!(
@@ -493,16 +493,19 @@ async fn refusal_messages() {
     let rejected = ": the server rejected the credential: check that it is current and meant \
                     for this server; if it comes from a login, run `heph auth login //auth:t`";
     let part = ": a part of the file, though the request set no `Range`";
-    let hidden = ": the credential has no access to it, or it does not exist (a server may \
-                  answer 403 rather than say so)";
+    let expired = "<Error><Code>ExpiredToken</Code><Message>s1gn3d</Message></Error>";
+    let refused = ": the server refused the request: the key or signature was rejected, the \
+                   credential has no access, or nothing is there (the code, when shown, says \
+                   which). `heph auth explain //auth:t` shows which source won";
     let missing = ": nothing exists at this url, or nothing the credential may see; check the \
                    url, then the credential's access";
     let moved = ": this is not the file; check the url's host, and the region if the url or the \
                  credential names one";
     for (line, body, status, after) in [
         ("400 Bad Request", "", "400", request),
+        ("400 Bad Request", expired, "400 ExpiredToken", request),
         ("401 Unauthorized", "no <Code>", "401", rejected),
-        ("403 Forbidden", xml, "403 AccessDenied", hidden),
+        ("403 Forbidden", xml, "403 AccessDenied", refused),
         ("404 Not Found", "", "404", missing),
         ("301 Moved Permanently", "", "301", moved),
         ("503 Service Unavailable", "", "503", ""),
@@ -553,7 +556,7 @@ async fn refusal_messages() {
     assert!(
         msg.contains("not consulted: //auth:env")
             && msg.contains("declare a second one with the same `sources`")
-            && msg.contains("`present = heph.http_fetch.bearer([\"<host>\"])`"),
+            && msg.contains("`heph.http_fetch.bearer([\"<host>\"])`"),
         "{msg}"
     );
     assert_quotes_nothing(&msg);

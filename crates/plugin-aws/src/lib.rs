@@ -24,7 +24,13 @@ use std::sync::Arc;
 
 pub mod backend;
 pub mod functions;
+pub mod s3;
+mod s3_object;
 pub mod sso_account;
+
+// The `htspec` derive macros expand to `crate::htvalue` / `crate::htspec`.
+pub(crate) use hcore::htvalue;
+pub(crate) use hplugin::htspec;
 
 pub use backend::cache_backends;
 
@@ -34,13 +40,23 @@ pub fn sources(plugin: &str) -> Vec<Arc<dyn hplugin::credential::source::Credent
     vec![Arc::new(sso_account::SsoAccountSource::new(plugin))]
 }
 
-/// This plugin's name: its presenter is the component `aws`, its `s3://`
-/// cache backend `aws.s3`.
+/// This plugin's name. Its presenters are the components `aws` and `aws.s3`,
+/// and its `s3://` cache backend is `aws.s3` too.
 pub const PLUGIN: &str = "aws";
 
 /// Every presenter this plugin provides.
 pub fn presenters() -> Vec<Arc<dyn CredentialPresenter>> {
-    vec![Arc::new(Aws)]
+    vec![Arc::new(Aws), Arc::new(s3::S3Auth)]
+}
+
+/// The material that both presenters take: a key pair, and a session token if
+/// the credentials are temporary.
+pub(crate) fn aws_accepts() -> Vec<AcceptedField> {
+    vec![
+        accepts("access_key_id", AWS_ACCESS_KEY_ID, true),
+        accepts("secret_access_key", AWS_SECRET_ACCESS_KEY, true),
+        accepts("session_token", AWS_SESSION_TOKEN, false),
+    ]
 }
 
 /// The section a credential presented with no `profile` claims.
@@ -272,11 +288,7 @@ impl CredentialPresenter for Aws {
             ]),
             config_keys: strings(AWS_KEYS),
             merged_files: strings(&[AWS_CONFIG_NAME, AWS_CREDENTIALS_NAME]),
-            accepts: vec![
-                accepts("access_key_id", AWS_ACCESS_KEY_ID, true),
-                accepts("secret_access_key", AWS_SECRET_ACCESS_KEY, true),
-                accepts("session_token", AWS_SESSION_TOKEN, false),
-            ],
+            accepts: aws_accepts(),
             responds: true,
             // STS answers in PascalCase (`AccessKeyId`, …): the host's kind
             // check accepts material spelled either way, as this plugin reads it.

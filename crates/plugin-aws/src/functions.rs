@@ -1,14 +1,19 @@
-//! `heph.aws.*`: the aws plugin's BUILD functions.
+//! `heph.aws.*`: the BUILD functions of the aws plugin.
 //!
-//! The sources `sso_profile` and `ecr_login` each expand to the
-//! `heph.auth.exec(...)` source an author would write by hand over the AWS
-//! CLI. The CLI comes from a tool target the workspace declares: heph never
-//! runs a host `aws`. The presentations (`process`, `web_identity`) expand to
-//! the dict an author would write for this plugin's `aws` presenter, or to the
-//! web-identity variables the AWS SDKs read. These functions hold only AWS's
-//! conventions: the argv, the field names, ECR's `AWS` username, the variable
-//! names. They are pure: they read only their arguments.
+//! `sso_profile` and `ecr_login` are sources. Each one expands to the
+//! `heph.auth.exec(...)` that an author would write by hand for the AWS CLI. The
+//! CLI comes from a tool target that the workspace declares: heph never runs the
+//! host's `aws`. `sso_account` expands to the source of the same name.
+//!
+//! `process`, `web_identity` and `s3_auth` are presentations. They expand to the
+//! settings of one of this plugin's presenters, or to the web-identity variables
+//! that the AWS SDKs read.
+//!
+//! These functions hold only AWS's conventions: the argv, the field names, ECR's
+//! `AWS` username, the variable names. They are pure: they read only their
+//! arguments. `s3_object` declares targets, and is in [`crate::s3_object`].
 
+use anyhow::Context as _;
 use hcore::htvalue::Value;
 use hcore::htvalue::signature::{Param, ParamType};
 use hplugin::credential::declare::{
@@ -191,7 +196,47 @@ pub fn functions(plugin: &str) -> Vec<PluginFnDef> {
              the same profile as its `heph.aws.process(profile = …)` laptop half.",
             web_identity,
         ),
+        pure_fn(
+            plugin,
+            "s3_auth",
+            vec![
+                Param::optional("endpoint", ParamType::String, Value::Null()),
+                Param::optional("region", ParamType::String, Value::Null()),
+            ],
+            presentation_ty_with(helper_dict_ty(
+                crate::s3::COMPONENT,
+                &crate::s3::s3_helper_fields(),
+            )),
+            "Sign the S3 downloads that heph's own drivers send (`http_fetch`) with the \
+             credential's key pair, and its session token when it has one. Each request gets \
+             a signature of its own; the keys are never sent, nor written to a file. A URL that \
+             the credential does not cover fails instead of being fetched without it. For a \
+             target that runs the aws CLI or an AWS SDK, use `heph.aws.process`.\n\n\
+             Without `endpoint` it signs for AWS's own S3 hosts, over https, in the region the \
+             host names. `region` is only needed for `s3.amazonaws.com`, which names none and \
+             is signed as `us-east-1`.\n\n\
+             With `endpoint` (`https://objects.acme.dev`) it signs for that S3-compatible \
+             store: any path on that scheme, host and port, and the same with a bucket name as \
+             one more label before the host. `region` is the one the store signs for (default \
+             `us-east-1`). Only a loopback `endpoint` may use http.",
+            s3_auth,
+        ),
+        crate::s3_object::function(plugin),
     ]
+}
+
+/// `heph.aws.s3_auth(endpoint, region)`: the `aws.s3` helper.
+fn s3_auth(plugin: &str, args: &FnArgs) -> anyhow::Result<Value> {
+    let func = display(plugin, "s3_auth");
+    let config = crate::s3::S3Config {
+        endpoint: opt_string(args, &func, "endpoint")?,
+        region: opt_string(args, &func, "region")?,
+    };
+    config.scope().with_context(|| func)?;
+    let mut helper = vec![("presenter", s(crate::s3::COMPONENT))];
+    helper.extend(config.endpoint.map(|v| ("endpoint", s(v))));
+    helper.extend(config.region.map(|v| ("region", s(v))));
+    Ok(map(vec![("helper", map(helper))]))
 }
 
 /// `profile` and `default`, which both presentation functions take.

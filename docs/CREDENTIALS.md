@@ -55,6 +55,12 @@ The account behind it is the identity of that credential, and the contract above
 already keeps the identity out of the output. A profile in the *ambient* config
 is still a selector: it picks an account that nothing declared.
 
+The `region` and `endpoint` of
+[`heph.aws.s3_auth`](plugins/aws.md#hephawss3_auth) are the other exception.
+They are in no key, because they only scope the signature. `region` is the
+region the signature is made for, and `endpoint` is the server it may go to. The
+URL that `heph.aws.s3_object` writes selects the content, and that URL is hashed.
+
 **How far heph enforces the rule.** A presentation accepts exactly four keys
 (`env`, `files`, `helper` and `netrc`), so `present = {"region": …}` is rejected.
 A *value* that selects content is not caught:
@@ -130,7 +136,7 @@ them in a real setup:
 
 | Plugin | Manifest | Provides | Page |
 |---|---|---|---|
-| `aws` | `plugin-aws` | the `aws` presenter and kind; `heph.aws.sso_account`, `sso_profile`, `ecr_login`, `process`, `web_identity` | [docs/plugins/aws.md](plugins/aws.md) |
+| `aws` | `plugin-aws` | the `aws` and `aws.s3` presenters and the `aws` kind; `heph.aws.sso_account`, `sso_profile`, `ecr_login`, `process`, `web_identity`, `s3_auth`; the download function `s3_object` | [docs/plugins/aws.md](plugins/aws.md) |
 | `gcp` | `plugin-gcp` | the `gcp` presenter; `heph.gcp.access_token`, `token_env`, `workload_identity` | [docs/plugins/gcp.md](plugins/gcp.md) |
 | `k8s` | `plugin-k8s` | the `k8s.kubernetes` presenter; `heph.k8s.exec_credential` | [docs/plugins/k8s.md](plugins/k8s.md) |
 | `oci` | `plugin-oci` | the `oci.docker` presenter; `heph.oci.docker`; the registry drivers' credentials | [docs/plugins/oci.md](plugins/oci.md) |
@@ -751,7 +757,7 @@ read as "not given".
 
 | Plugin | Its functions, written out |
 |---|---|
-| `aws` | [`sso_account`, `sso_profile`, `ecr_login`, `process`, `web_identity`](plugins/aws.md#credentials) |
+| `aws` | [`sso_account`, `sso_profile`, `ecr_login`, `process`, `web_identity`](plugins/aws.md#credentials), [`s3_auth`](plugins/aws.md#hephawss3_auth) |
 | `gcp` | [`access_token`, `token_env`, `workload_identity`](plugins/gcp.md#credentials) |
 | `k8s` | [`exec_credential`](plugins/k8s.md#credentials), and why GKE and EKS need none |
 | `oci` | [`docker`](plugins/oci.md#credentials) |
@@ -1383,6 +1389,7 @@ presenter has a pinned conformance test.
 | `gh.git` | [docs/plugins/gh.md](plugins/gh.md#the-ghgit-presenter) |
 | `k8s.kubernetes` | [docs/plugins/k8s.md](plugins/k8s.md#the-k8skubernetes-presenter) |
 | `http_fetch.bearer` | [`heph.http_fetch.bearer`](#hephhttp_fetchbearer): `http_fetch` asks it directly, with no process between them |
+| `aws.s3` | [`heph.aws.s3_auth`](plugins/aws.md#hephawss3_auth): `http_fetch` asks it in the same way |
 
 Each presenter belongs to the plugin that owns its format. It needs that plugin
 in `.hephconfig`, unless the plugin is builtin, as `http_fetch` is (see "Sources
@@ -1598,15 +1605,15 @@ heph waits for any other call until it answers or the run is cancelled.
 | `http_fetch.bearer` | `http_fetch` (builtin) | the bearer header of one `http_fetch` request, `heph.http_fetch.bearer` |
 | `gh.git` | `gh` | the git credential helper, `heph.gh.git`, and the helper half of `heph.gh.present` |
 | `aws` | `aws` | the AWS credential process, `heph.aws.process` and `web_identity`, and the merge of every AWS credential of a consumer into one config |
+| `aws.s3` | `aws` | the signature of one S3 download, `heph.aws.s3_auth` |
 | `gcp` | `gcp` | the executable credential source of an `external_account` file |
 | `k8s.kubernetes` | `k8s` | the client-go `ExecCredential` |
 | `oci.docker` | `oci` | the Docker credential helper, `heph.oci.docker` |
 
 A presenter is named like any component: `<plugin>.<local>`, or the bare
 plugin name when the plugin registers it with no local name. `aws` and `gcp`
-each have one presenter and give it no local name, so a `helper` names it
-`"aws"` or `"gcp"`. `gh`, `k8s` and `oci` name theirs after the format they
-write.
+give their main presenter no local name, so a `helper` names it `"aws"` or
+`"gcp"`. `gh`, `k8s` and `oci` name theirs after the format they write.
 
 `auth` has only the two generic presenters. Each vendor preset is a BUILD
 function of the plugin that owns its presenter, and needs that plugin
@@ -3489,17 +3496,17 @@ client already understands:
 - The `oci` plugin's registry drivers (`oci.pull`, `oci.push`, `oci.exists`,
   `oci.tag`) read the Docker helper. See
   [Registry drivers](plugins/oci.md#registry-drivers-ocipull-ocipush-ociexists-and-ocitag).
-- The builtin `http_fetch` takes a bearer token or a netrc, as the next section
-  explains.
+- The next section lists the presentations that the builtin `http_fetch` takes.
 
 ## `http_fetch`
 
-`http_fetch` also downloads in-process. It takes a credential in one of two
+`http_fetch` also downloads in-process. It takes a credential in one of these
 presentations:
 
 | Presentation | Sends | Use it for |
 |---|---|---|
 | [`heph.http_fetch.bearer`](#hephhttp_fetchbearer) | `Authorization: Bearer <token>` | a server that takes a bearer token |
+| [`heph.aws.s3_auth`](plugins/aws.md#downloading-s3-objects) | a signature of the request | an object in S3 or an S3-compatible store; `heph.aws.s3_object` declares the fetch |
 | [`heph.auth.netrc`](#hephauthnetrc) | basic auth | a server that takes a username and password, or one target with several hosts that each have their own credential |
 
 ### `heph.http_fetch.bearer`

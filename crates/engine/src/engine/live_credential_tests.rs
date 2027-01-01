@@ -373,6 +373,56 @@ async fn an_answers_header_values_are_scrubbed_until_the_run_ends() {
     drop(run.teardown);
 }
 
+/// A signature is one of the header's `key=value` parts, and a log may show it
+/// without the rest of the header. The ordinary words in the other parts must
+/// stay readable.
+#[tokio::test]
+async fn an_answers_bare_signature_is_scrubbed_and_not_the_words_beside_it() {
+    let home = tempfile::tempdir().expect("home");
+    let engine = engine(home.path());
+    let key = "answer-signature-key";
+    let held = acquired(token("answer-signature-token", 3600), key);
+    let run = present(&engine, home.path(), &held).await;
+    let live = live_on(
+        &Arc::default(),
+        counting(&Arc::default(), key, 7200),
+        home.path(),
+        held.material.clone(),
+        key,
+        run.live_run(),
+    );
+    let signature = "0123456789abcdeffedcba98765432100123456789abcdeffedcba9876543210";
+    let quoted = "c2lnbmVkLXdpdGgvYS1zbGFzaCs9PQ==";
+    let scope = "KEYIDEXAMPLE/20130524/north-region-1/files";
+    // It is as long as a secret, but it is the same in every answer.
+    let names = "host;x-amz-content-sha256;x-amz-date";
+    // One part is too long to be a header name, so it may be a secret.
+    let list = "host;0123456789abcdeffedcba98";
+    live.redact_answer([
+        format!("Scheme Id={scope}, Names={names}, Signature={signature}").as_str(),
+        format!("Other realm=\"files.example\",sig=\"{quoted}\",list={list}").as_str(),
+    ]);
+    for bare in [signature, quoted, scope, list] {
+        assert!(log_redaction_holds(bare), "{bare}");
+        assert!(run.scrubs(bare), "{bare}");
+        assert!(
+            run.scrubs(&format!("expected {bare}, got another")),
+            "{bare}"
+        );
+    }
+    for word in [
+        "20130524",
+        "north-region-1",
+        names,
+        "files.example",
+        "Signature=",
+    ] {
+        assert!(!log_redaction_holds(word), "{word}");
+        assert!(!run.scrubs(word), "{word}");
+    }
+    drop(run.teardown);
+}
+
 /// Run A refreshes and publishes in the cell. Run B's helper, asked next,
 /// adopts the cell's material before it serves it, so the material is in the
 /// failure scrub of B's consumer and in B's files. Without this, B's consumer

@@ -85,6 +85,7 @@ fn get_through<'u>(
     let opts = RequestOptions {
         auth,
         headers: &own,
+        ..Default::default()
     };
     let base = || {
         let builder = reqwest::Client::builder();
@@ -427,5 +428,20 @@ fn an_error_code_is_a_plain_word() {
         let answer = status_error(&err).expect("a status");
         assert_eq!((answer.status(), answer.code()), (403, want), "{body}");
         assert_eq!(answer.answered_by(), None);
+    }
+}
+
+#[test]
+fn the_code_of_an_anonymous_refusal_is_read_only_when_asked_for() {
+    for (refusal_code, want) in [(false, None), (true, Some("AccessDenied"))] {
+        let (l, url) = bind();
+        let _seen = serve(l, |_| status("403 Forbidden", "<Code>AccessDenied</Code>"));
+        let opts = RequestOptions {
+            refusal_code,
+            ..Default::default()
+        };
+        let err = block_on(Fetcher::default().open_with(&url, opts)).expect_err("refused");
+        let answer = status_error(&err).expect("a status");
+        assert_eq!((answer.status(), answer.code()), (403, want));
     }
 }

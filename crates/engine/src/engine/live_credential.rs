@@ -1018,7 +1018,8 @@ impl LiveCredential {
     /// consumer's recorded failure and the run's live log. Call it before the
     /// answer is sent. A value can be derived from the material, such as a
     /// signature, and scrubbing the material does not cover it. The part after
-    /// a scheme (`Bearer x`) is also scrubbed by itself.
+    /// a scheme (`Bearer x`) is also scrubbed by itself. So is each value that
+    /// [`long_part_values`] finds in it.
     ///
     /// The logs are scrubbed of every answer of this run until it ends, and the
     /// recorded failure for the whole request. So a line costs more to scrub
@@ -1028,7 +1029,9 @@ impl LiveCredential {
             .into_iter()
             .flat_map(|v| {
                 let after_scheme = v.split_once(' ').map(|(_, rest)| rest.trim());
-                std::iter::once(v).chain(after_scheme)
+                std::iter::once(v)
+                    .chain(after_scheme)
+                    .chain(long_part_values(after_scheme.unwrap_or(v)))
             })
             .collect();
         self.answers.lock().add(secrets.iter().copied());
@@ -1412,6 +1415,41 @@ async fn fetch(
         cell.publish(a.clone());
     }
     fetched
+}
+
+/// The shortest value of a header's `key=value` part that is scrubbed by
+/// itself. A value derived from a secret is at least this long. Shorter values
+/// are mostly ordinary words, such as a realm, a region or a date. Scrubbing one
+/// would remove that word from every log line that has it.
+const LONG_PART_VALUE: usize = 24;
+
+/// The long values in the comma-separated `key=value` parts of `credentials`. A
+/// signature is sent in such a part (`a=…, sig=…`), and a log may show it
+/// without its key and quotes. Scrubbing the whole header does not cover that.
+///
+/// A value is never split further. So the scope of a key ID is scrubbed as a
+/// whole, and the words in it stay readable. A list of header names
+/// ([`is_header_list`]) is left out.
+fn long_part_values(credentials: &str) -> impl Iterator<Item = &str> {
+    credentials
+        .split(',')
+        .filter_map(|part| part.split_once('='))
+        .map(|(_, value)| value.trim().trim_matches('"'))
+        .filter(|value| value.len() >= LONG_PART_VALUE && !is_header_list(value))
+}
+
+/// Whether `value` is a `;`-separated list of header names. A signature names the
+/// headers it covers this way. The list is the same for every request, so it is
+/// no secret. A part of [`LONG_PART_VALUE`] bytes or more may be a secret, so it
+/// does not count as a name.
+fn is_header_list(value: &str) -> bool {
+    let name = |s: &str| {
+        s.len() < LONG_PART_VALUE
+            && s.starts_with(|c: char| c.is_ascii_lowercase())
+            && s.bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+    };
+    value.contains(';') && value.split(';').all(name)
 }
 
 /// The stamp of `key`'s store entry (a stat), read on the blocking pool.

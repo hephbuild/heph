@@ -66,6 +66,7 @@ members = [
     "crates/tui",
     "crates/lock",
     "crates/fetch",
+    "crates/fetch-declare",
     "crates/selfupdate",
     "crates/cache-objstore",
     "crates/engine",

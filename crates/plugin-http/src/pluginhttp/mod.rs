@@ -414,6 +414,7 @@ impl ManagedDriver for Driver {
             hfetch::RequestOptions {
                 auth: identity.as_ref().map(Identity::auth),
                 headers: &def.headers,
+                refusal_code: true,
             },
             &def.sha256,
             def.executable,
@@ -518,6 +519,8 @@ struct Refused {
     status: u16,
     /// The url requested, without userinfo or query.
     url: String,
+    /// The server's own error code. Only an anonymous request has one.
+    code: Option<String>,
     /// The credential the request carried, `None` when it was anonymous.
     sent: Option<Sent>,
 }
@@ -534,11 +537,13 @@ impl Refused {
     /// it carried. `None` for any other failure: a checksum mismatch, a
     /// connection error or a cancel says nothing about identity.
     fn of(err: &anyhow::Error, selected: Option<&auth::Selected>, url: &str) -> Option<Self> {
-        let status = hfetch::http_status(err)
+        let answer = hfetch::status_error(err)?;
+        let status = Some(answer.status())
             .filter(|s| matches!(s, 401 | 403) || (*s == 404 && selected.is_some()))?;
         Some(Self {
             status,
             url: hfetch::redact_url(url).into_owned(),
+            code: answer.code().map(str::to_string),
             sent: selected.map(|s| Sent {
                 credential: s.credential.clone(),
                 host: s.host.clone(),
@@ -549,7 +554,12 @@ impl Refused {
 
 impl std::fmt::Display for Refused {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self { status, url, sent } = self;
+        let Self {
+            status,
+            url,
+            code,
+            sent,
+        } = self;
         match sent {
             Some(Sent { credential, .. }) if *status == 404 => write!(
                 f,
@@ -574,13 +584,15 @@ impl std::fmt::Display for Refused {
                     .as_ref()
                     .and_then(|u| u.host_str())
                     .unwrap_or_default();
+                let code = code.as_ref().map(|c| format!(" {c}")).unwrap_or_default();
                 write!(
                     f,
-                    "the server answered HTTP {status} for GET {url}, and the target names no \
-                     `credentials`. Declare an `auth.credential` target with \
-                     `present = heph.http_fetch.bearer([\"{host}\"])` (bearer token) or \
-                     `heph.auth.netrc([\"{machine}\"])` (username and password), and add it to \
-                     this target's `credentials`."
+                    "the server answered HTTP {status}{code} for GET {url}, and the target names \
+                     no `credentials`. Declare an `auth.credential` target and add it to this \
+                     target's `credentials`. Its `present` is the one that the server's own \
+                     plugin has for downloads (`heph inspect functions` lists them), or \
+                     `heph.http_fetch.bearer([\"{host}\"])` (bearer token), or \
+                     `heph.auth.netrc([\"{machine}\"])` (username and password)."
                 )
             }
         }
@@ -2357,8 +2369,8 @@ mod tests {
             ("user-agent".to_string(), "custom/1".to_string()),
         ];
         let opts = hfetch::RequestOptions {
-            auth: None,
             headers: &headers,
+            ..Default::default()
         };
         fetch(&url, opts, "", false, &dest, std::future::pending())
             .await
@@ -2690,7 +2702,8 @@ mod tests {
                 "the server answered HTTP 401 for GET https://files.example/tool, and the target \
                  names no `credentials`."
             ) && anonymous.contains("heph.http_fetch.bearer([\"files.example\"])")
-                && anonymous.contains("heph.auth.netrc([\"files.example\"])"),
+                && anonymous.contains("heph.auth.netrc([\"files.example\"])")
+                && anonymous.contains("plugin has for downloads (`heph inspect functions`"),
             "{anonymous}"
         );
         let declared = refused(&unauthorized, Some(&selected)).expect("refused");

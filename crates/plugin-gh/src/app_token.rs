@@ -465,7 +465,7 @@ impl<'a> Api<'a> {
     /// The app's installation on the owner, an organization or a user: GitHub
     /// documents one endpoint for each, and a login does not say which it is.
     fn installation(&self) -> anyhow::Result<Installation> {
-        let owner = utf8_percent_encode(&self.cfg.owner, crate::release::SEGMENT);
+        let owner = utf8_percent_encode(&self.cfg.owner, fetch_declare::SEGMENT);
         for kind in ["orgs", "users"] {
             let answer = self.send(
                 reqwest::Method::GET,

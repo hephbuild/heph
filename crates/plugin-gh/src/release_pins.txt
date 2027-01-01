@@ -1,0 +1,41 @@
+release_asset()
+  tool http_fetch {out: "t.tar.gz", url: "https://github.com/o/r/releases/download/v1/t.tar.gz"}
+release_asset(sha256 = "abc", executable = True, out = "t")
+  tool http_fetch {executable: True, out: "t", sha256: "abc", url: "https://github.com/o/r/releases/download/v1/t.tar.gz"}
+release_asset(sha256 = "abc", extract = True)
+  tool archive.extract {format: "tar.gz", src: ":tool_archive"}
+  tool_archive http_fetch {out: "t.tar.gz", sha256: "abc", url: "https://github.com/o/r/releases/download/v1/t.tar.gz"}
+release_asset(extract = True, format = "zip", strip_components = 1, include = ["bin/*", "a"], support_files = "lib/**", executable = ["bin/*"], max_bytes = 10, max_entries = 20, out = "dir")
+  tool archive.extract {executable: ["bin/*"], format: "zip", include: ["bin/*", "a"], max_bytes: 10, max_entries: 20, out: "dir", src: ":tool_archive", strip_components: 1, support_files: ["lib/**"]}
+  tool_archive http_fetch {out: "t.tar.gz", url: "https://github.com/o/r/releases/download/v1/t.tar.gz"}
+release_asset(extract = True, executable = True)
+  tool archive.extract {executable: True, format: "tar.gz", src: ":tool_archive"}
+  tool_archive http_fetch {out: "t.tar.gz", url: "https://github.com/o/r/releases/download/v1/t.tar.gz"}
+release_asset(server_url = "https://ghe.example")
+  tool http_fetch {out: "t.tar.gz", url: "https://ghe.example/o/r/releases/download/v1/t.tar.gz"}
+release_asset(credentials = ["//auth:gh"])
+  tool http_fetch {credentials: ["//auth:gh"], headers: {Accept: "application/octet-stream"}, out: "t.tar.gz", refresh: [":tool_release"], url: "${read://third_party:tool_url}"}
+  tool_release http_fetch {cache: {remote: False}, credentials: ["//auth:gh"], headers: {Accept: "application/vnd.github+json", X-GitHub-Api-Version: "2022-11-28"}, out: "tool_release.json", unpinned: True, url: "https://api.github.com/repos/o/r/releases/tags/v1"}
+  tool_url gh.asset_url {api: "https://api.github.com", asset: "t.tar.gz", src: ":tool_release"}
+release_asset(credentials = ["//auth:gh"], sha256 = "abc", extract = True)
+  tool archive.extract {format: "tar.gz", src: ":tool_archive"}
+  tool_archive http_fetch {credentials: ["//auth:gh"], headers: {Accept: "application/octet-stream"}, out: "t.tar.gz", refresh: [":tool_release"], sha256: "abc", url: "${read://third_party:tool_url}"}
+  tool_release http_fetch {cache: {remote: False}, credentials: ["//auth:gh"], headers: {Accept: "application/vnd.github+json", X-GitHub-Api-Version: "2022-11-28"}, out: "tool_release.json", unpinned: True, url: "https://api.github.com/repos/o/r/releases/tags/v1"}
+  tool_url gh.asset_url {api: "https://api.github.com", asset: "t.tar.gz", src: ":tool_release"}
+release_asset(credentials = ["//auth:gh"], api_url = "https://api.ghe.example")
+  tool http_fetch {credentials: ["//auth:gh"], headers: {Accept: "application/octet-stream"}, out: "t.tar.gz", refresh: [":tool_release"], url: "${read://third_party:tool_url}"}
+  tool_release http_fetch {cache: {remote: False}, credentials: ["//auth:gh"], headers: {Accept: "application/vnd.github+json", X-GitHub-Api-Version: "2022-11-28"}, out: "tool_release.json", unpinned: True, url: "https://api.ghe.example/repos/o/r/releases/tags/v1"}
+  tool_url gh.asset_url {api: "https://api.ghe.example", asset: "t.tar.gz", src: ":tool_release"}
+release_asset(credentials = ["//auth:gh"], cache = False)
+  tool http_fetch {cache: {enabled: False, history: 1, remote: False}, credentials: ["//auth:gh"], headers: {Accept: "application/octet-stream"}, out: "t.tar.gz", refresh: [":tool_release"], url: "${read://third_party:tool_url}"}
+  tool_release http_fetch {cache: {enabled: False, history: 1, remote: False}, credentials: ["//auth:gh"], headers: {Accept: "application/vnd.github+json", X-GitHub-Api-Version: "2022-11-28"}, out: "tool_release.json", unpinned: True, url: "https://api.github.com/repos/o/r/releases/tags/v1"}
+  tool_url gh.asset_url {api: "https://api.github.com", asset: "t.tar.gz", src: ":tool_release"}
+release_asset(credentials = ["//auth:gh"], cache = {remote: True})
+  tool http_fetch {cache: {enabled: True, history: 1, remote: True}, credentials: ["//auth:gh"], headers: {Accept: "application/octet-stream"}, out: "t.tar.gz", refresh: [":tool_release"], url: "${read://third_party:tool_url}"}
+  tool_release http_fetch {cache: {enabled: True, history: 1, remote: True}, credentials: ["//auth:gh"], headers: {Accept: "application/vnd.github+json", X-GitHub-Api-Version: "2022-11-28"}, out: "tool_release.json", unpinned: True, url: "https://api.github.com/repos/o/r/releases/tags/v1"}
+  tool_url gh.asset_url {api: "https://api.github.com", asset: "t.tar.gz", src: ":tool_release"}
+release_asset(credentials = ["//auth:gh"], extract = True, cache = {key_on: "inputs"})
+  tool archive.extract {cache: {enabled: True, history: 1, key_on: "inputs", remote: True}, format: "tar.gz", src: ":tool_archive"}
+  tool_archive http_fetch {cache: {enabled: True, history: 1, key_on: "inputs", remote: True}, credentials: ["//auth:gh"], headers: {Accept: "application/octet-stream"}, out: "t.tar.gz", refresh: [":tool_release"], url: "${read://third_party:tool_url}"}
+  tool_release http_fetch {cache: {enabled: True, history: 1, remote: False}, credentials: ["//auth:gh"], headers: {Accept: "application/vnd.github+json", X-GitHub-Api-Version: "2022-11-28"}, out: "tool_release.json", unpinned: True, url: "https://api.github.com/repos/o/r/releases/tags/v1"}
+  tool_url gh.asset_url {api: "https://api.github.com", asset: "t.tar.gz", src: ":tool_release"}

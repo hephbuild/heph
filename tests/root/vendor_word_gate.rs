@@ -67,6 +67,7 @@ const GENERIC: &[&str] = &[
     "crates/config",
     "crates/builtins",
     "crates/fetch",
+    "crates/fetch-declare",
     "crates/cache-objstore",
     "",
 ];

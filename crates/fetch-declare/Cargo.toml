@@ -1,0 +1,20 @@
+[package]
+name = "fetch-declare"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[dependencies]
+# With `in-tree`, a new field of `TargetSpecCache` or `DeclaredTarget` breaks the
+# build here. Without it, the declared targets would silently lose the field.
+hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
+hcore = { package = "core", path = "../core" }
+anyhow = "1.0.104"
+percent-encoding = "2.3"
+# Only `Format`, to check and infer `format` at the call. The host's
+# `archive.extract` unpacks, so this crate does not request the codec feature.
+# Cargo may still turn the feature on when it builds this crate with heph. The
+# linker then drops the codecs from a plugin's cdylib, because nothing calls them.
+harchive = { package = "archive", path = "../archive", default-features = false }
