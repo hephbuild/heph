@@ -66,6 +66,14 @@ message RunRequest {
   // Nothing here says whether a `captured` run has standard input: to the plugin, none and an empty one
   // look the same.
   RunOptions options = 15 [(heph.feature) = "run.attached"];
+  // The absolute path of one PEM file with every CA certificate that the run's commands should trust: the
+  // public ones, and those of the machine where the commands run. The path is valid there, for as long as
+  // the run lasts. heph sets no variable for it. The driver tells its own programs, each in its own way.
+  //
+  // Absent: there is nothing to add, or heph does not know the machine's CAs. The run goes on.
+  //
+  // The path and the CAs differ between machines, so neither may be in an output or in a key.
+  string ca_bundle = 16 [(heph.feature) = "run.ca_bundle"];
 }
 
 // One artifact of an input, which heph has unpacked into the sandbox: the plugin gets files, never the

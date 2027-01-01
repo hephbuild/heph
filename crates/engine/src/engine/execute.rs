@@ -1044,7 +1044,10 @@ impl Engine {
                     // can start a runner, whose future would otherwise be inlined
                     // into the future of every run.
                     let found = Box::pin(engine.ca_bundle(registered.id(), &target, &stop)).await;
-                    let refused = found.map(|outcome| req.ca_bundle = outcome.bundle()).err();
+                    let gets = driver.driver.gets_ca_bundle();
+                    let refused = found
+                        .map(|outcome| req.ca_bundle = outcome.bundle().filter(|_| gets))
+                        .err();
                     // A plain driver spawns straight from `run`. A managed one
                     // materializes its inputs first, and its layer fires the
                     // handover.

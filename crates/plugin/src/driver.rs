@@ -5315,6 +5315,12 @@ pub trait Driver: Send + Sync {
     fn arms_run_clock(&self) -> bool {
         false
     }
+    /// Whether [`RunRequest::ca_bundle`] reaches this driver. False only for a
+    /// loaded plugin whose connection cannot carry it. heph answers this for a
+    /// plugin, so a driver has no reason to implement it.
+    fn gets_ca_bundle(&self) -> bool {
+        true
+    }
     /// Whether a consumer of this driver's targets gets the `transitive` of the
     /// targets' deps, as it would by depending on those directly. True is for a
     /// driver that re-exports its deps, not for one that makes something from

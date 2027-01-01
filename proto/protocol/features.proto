@@ -175,4 +175,15 @@ option (heph.declare) = {
   }
   effect: "a hook cannot tell whether a failed target's log is a newer run's"
 };
+// `link`, because the path names a file on heph's file system.
+option (heph.declare) = {
+  name: "run.ca_bundle"
+  since: 3
+  side: PLUGIN
+  link: true
+  absent: {
+    drop: {old_meaning: "the driver's commands trust only what they trust without heph, as they always did"}
+  }
+  effect: "the commands of a plugin's targets do not get the CA certificates added to this machine"
+};
 option (heph.unused_op) = 43;

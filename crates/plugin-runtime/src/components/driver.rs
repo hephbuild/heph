@@ -16,6 +16,7 @@ use hplugin::driver::{
 use plugin_abi::convert::def::{target_def_from_pb, target_def_to_pb};
 use plugin_abi::convert::spec::{sandbox_to_pb, target_spec_to_pb_without_source};
 use plugin_abi::convert::value::driver_schema_from_pb;
+use plugin_abi::protocol::features::RUN_CA_BUNDLE;
 use plugin_abi::protocol::ops::driver;
 use plugin_abi::protocol::pb;
 
@@ -102,6 +103,10 @@ impl ManagedDriver for RemoteDriver {
     /// never times out.
     fn arms_run_clock(&self) -> bool {
         self.arms_run_clock
+    }
+
+    fn gets_ca_bundle(&self) -> bool {
+        self.caller.open.line().features().has(&RUN_CA_BUNDLE)
     }
 
     fn forwards_transitive(&self) -> bool {

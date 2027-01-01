@@ -96,6 +96,7 @@ fn run(target: &TargetDef) -> Run<'_> {
             ("memory".to_owned(), "1073741824".to_owned()),
         ])),
         options: None,
+        ca_bundle: Some("/h/cas.pem".into()),
     }
 }
 
@@ -200,6 +201,7 @@ fn comes_back(want: Run<'_>, sends: Run<'_>) {
     assert_eq!(got.templates, want.templates);
     assert_eq!(got.allotment, want.allotment);
     assert!(got.options.is_none());
+    assert_eq!(got.ca_bundle, want.ca_bundle);
     let of = |s: &ScratchMount| (s.addr.clone(), s.path.clone(), s.env.clone(), s.dir.clone());
     let of = |all: &[ScratchMount]| all.iter().map(of).collect::<Vec<_>>();
     assert_eq!(of(&got.scratch), of(&want.scratch));
@@ -250,7 +252,9 @@ fn what_is_absent_stays_absent() {
     m.allotment = Default::default();
     m.inputs[0].hashout = None;
     m.credentials[0].netrc = None;
+    m.ca_bundle = None;
     let got = run_from_pb(sent(&m)).expect("read");
+    assert_eq!(got.ca_bundle, None);
     assert_eq!(got.request_id, None);
     assert_eq!(got.source_map_file, None);
     assert_eq!(got.allotment, None);
@@ -364,6 +368,10 @@ fn a_run_that_breaks_a_rule_is_refused() {
         (
             |m| m.inputs[0].source_addr = Default::default(),
             "RunRequest.inputs[0]: RunInput.source_addr is missing",
+        ),
+        (
+            |m| m.ca_bundle = Some("cas.pem".to_owned()),
+            "RunRequest.ca_bundle is \"cas.pem\", which is no absolute path",
         ),
         (
             |m| m.scratch[0].addr = Default::default(),

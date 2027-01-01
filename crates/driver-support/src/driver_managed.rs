@@ -422,6 +422,13 @@ pub trait ManagedDriver: Send + Sync {
     fn arms_run_clock(&self) -> bool {
         false
     }
+    /// Whether `req.request.ca_bundle` reaches this driver. Forwarded by the
+    /// bridge's
+    /// [`Driver::gets_ca_bundle`](hplugin::driver::Driver::gets_ca_bundle),
+    /// which has the contract.
+    fn gets_ca_bundle(&self) -> bool {
+        true
+    }
     /// Whether a consumer of this driver's targets gets the `transitive` of
     /// their deps. Forwarded by the bridge's
     /// [`Driver::forwards_transitive`](hplugin::driver::Driver::forwards_transitive),
