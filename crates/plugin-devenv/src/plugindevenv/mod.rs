@@ -43,6 +43,10 @@
 //! With a pinned input environment the output is deterministic. That is why it
 //! is sound to take the whole captured environment, minus per-process noise.
 //!
+//! The CAs of the machine are no input. Where there are any, `devenv` runs twice:
+//! first with them, to download, and then without them, to record
+//! (see [`capture_env`](Driver::capture_env)).
+//!
 //! # Keeping what `runner.json` names alive
 //!
 //! A `wrap` runner's `runner.json` names this host's nix store paths, and it is
@@ -102,21 +106,18 @@ const FORMAT_VERSION: u32 = 4;
 const OUT_FILE: &str = "runner.json";
 
 /// Host variables `devenv` itself needs to resolve an environment: to find the
-/// nix store and channels, to validate TLS for flake fetches, and to route
-/// through a corporate proxy. Mirrors the list `plugin-nix` passes to `nix`.
+/// nix store and channels, and to route through a corporate proxy.
 ///
 /// These are the *default* `pass_env`. They are snapshotted and hashed at parse
 /// like any other `pass_env`, so the capture stays a pure function of declared
 /// inputs. A switch of nixpkgs channel therefore re-derives the runner.
+///
+/// The names in [`CA_VARS`] are not here, because these values are hashed.
 const DEFAULT_PASS_ENV: &[&str] = &[
     "HOME",
     "USER",
     "PATH",
     "NIX_PATH",
-    "NIX_SSL_CERT_FILE",
-    "SSL_CERT_FILE",
-    "SSL_CERT_DIR",
-    "CURL_CA_BUNDLE",
     "XDG_CACHE_HOME",
     "XDG_CONFIG_HOME",
     "HTTPS_PROXY",
@@ -126,6 +127,28 @@ const DEFAULT_PASS_ENV: &[&str] = &[
     "http_proxy",
     "no_proxy",
 ];
+
+/// The variables that tell devenv, nix and curl which CAs to trust.
+///
+/// Their values differ between machines. Unless `pass_env` names one, only the
+/// run that fills the store gets it (see [`Driver::capture_env`]).
+const CA_VARS: &[&str] = &[
+    "NIX_SSL_CERT_FILE",
+    "SSL_CERT_FILE",
+    "SSL_CERT_DIR",
+    "CURL_CA_BUNDLE",
+];
+
+/// The variables of [`CA_VARS`] that name the CA bundle of a run. Nix reads the
+/// second one only if the first one is not set.
+const CA_BUNDLE_VARS: &[&str] = &["NIX_SSL_CERT_FILE", "SSL_CERT_FILE"];
+
+/// Why the recorded run can fail after the run with the CAs passed.
+const RECORDED_RUN_WHY: &str = "The same command passed just before with the CAs of this machine. \
+                                This run, which heph records, has no CA settings on purpose, so \
+                                that the result is the same on each machine. A download in \
+                                `enterShell` must not need the added CAs, or must be skipped when \
+                                the first run has already made it.";
 
 /// Variables dropped from the *captured* environment.
 ///
@@ -334,6 +357,8 @@ pub(crate) struct TargetSpec {
     pub deps: Vec<String>,
     /// Host environment variables `devenv` may see, hashed at parse.
     /// Defaults to the set devenv needs to reach the nix store and the network.
+    /// A variable that names CAs, such as `SSL_CERT_FILE`, is not in that set:
+    /// if you add it, its value is part of the key.
     pub pass_env: Vec<String>,
     /// What the target reserves from the resource pools while it runs, e.g.
     /// `{"cpu": 2}`. Defaults to 1 cpu. Never hashed.
@@ -431,6 +456,8 @@ pub struct Driver {
     gcroots_dir: PathBuf,
     /// The store `runner.json` is scanned for; [`NIX_STORE_DIR`] outside tests.
     store_dir: String,
+    /// What a test sets as heph's own environment. `None` outside tests.
+    host_env: Option<BTreeMap<String, OsString>>,
 }
 
 impl Driver {
@@ -441,7 +468,39 @@ impl Driver {
             nix_bin: "nix".to_string(),
             gcroots_dir: state_dir.join(GCROOTS_SUBDIR),
             store_dir: NIX_STORE_DIR.to_string(),
+            host_env: None,
         }
+    }
+
+    /// The variable `name` of heph's own environment.
+    fn host_var(&self, name: &str) -> Option<OsString> {
+        match &self.host_env {
+            Some(env) => env.get(name).cloned(),
+            None => std::env::var_os(name),
+        }
+    }
+
+    /// The CA variables for the commands that may download: those of the run's
+    /// bundle, or else the host's own. A variable that `pass_env` passes keeps
+    /// its value.
+    ///
+    /// Read at run and never at parse, because nothing of it may be in the def.
+    fn ca_settings(&self, def: &DevenvDef, ca_bundle: Option<&Path>) -> Vec<(OsString, OsString)> {
+        let names = match ca_bundle {
+            Some(_) => CA_BUNDLE_VARS,
+            None => CA_VARS,
+        };
+        names
+            .iter()
+            .filter(|name| !def.pass_env.contains_key(**name))
+            .filter_map(|name| {
+                let value = match ca_bundle {
+                    Some(bundle) => bundle.as_os_str().to_owned(),
+                    None => self.host_var(name)?,
+                };
+                Some((OsString::from(name), value))
+            })
+            .collect()
     }
 
     pub fn from_options(opts: &hplugin::config::Options, state_dir: &Path) -> anyhow::Result<Self> {
@@ -487,7 +546,10 @@ impl ManagedDriver for Driver {
         // instead of serving one captured against the old channel.
         let pass_env: BTreeMap<String, String> = names
             .into_iter()
-            .filter_map(|n| std::env::var(&n).ok().map(|v| (n, v)))
+            .filter_map(|n| {
+                let value = self.host_var(&n)?.into_string().ok()?;
+                Some((n, value))
+            })
             .collect();
 
         let def = DevenvDef {
@@ -587,8 +649,9 @@ impl ManagedDriver for Driver {
             req.sandbox_pkg_dir.join(&def.root)
         };
 
+        let cas = self.ca_settings(&def, req.request.ca_bundle.as_deref());
         let captured = self
-            .capture_env(&root, &def, log.as_mut(), ctoken)
+            .capture_env(&root, &def, &cas, log.as_mut(), ctoken)
             .await
             .with_context(|| {
                 format!(
@@ -616,7 +679,7 @@ impl ManagedDriver for Driver {
         let host_paths = self
             .root_store_paths(
                 &bytes,
-                &def,
+                child_env(&def, &cas),
                 &req.request.target.addr.hash_str(),
                 &req.sandbox_dir,
                 log.as_mut(),
@@ -680,7 +743,37 @@ impl Driver {
         }
     }
 
-    /// Ask devenv what environment it provides.
+    /// The environment that devenv provides, as `runner.json` records it.
+    ///
+    /// With `cas`, devenv runs twice. The first run has them, so nix can download
+    /// on a network that intercepts TLS, and its stdout is thrown away. The second
+    /// run has none of them and finds everything in the store. Only its stdout is
+    /// recorded: neither the CAs nor whether there are any reach `runner.json`.
+    async fn capture_env(
+        &self,
+        root: &Path,
+        def: &DevenvDef,
+        cas: &[(OsString, OsString)],
+        mut log: Option<&mut RunLog<'_>>,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<BTreeMap<String, String>> {
+        if cas.is_empty() {
+            return self.shell_env(root, def, cas, log, ctoken).await;
+        }
+        self.shell_env(root, def, cas, log.as_deref_mut(), ctoken)
+            .await?;
+        self.shell_env(root, def, &[], log, ctoken)
+            .await
+            .map_err(|e| {
+                if ctoken.is_cancelled() {
+                    e
+                } else {
+                    e.context(RECORDED_RUN_WHY)
+                }
+            })
+    }
+
+    /// Run `env -0` in the devenv shell, with `cas` beside the `pass_env` values.
     ///
     /// `env -0`, not `env`: a value may contain a newline, and a capture split by
     /// line would hand targets a truncated variable.
@@ -690,10 +783,11 @@ impl Driver {
     /// then the exit status with no log path. An older host keeps no log. The
     /// stdout is the environment, which can hold any `pass_env` value, so it
     /// never goes to the log on either host.
-    async fn capture_env(
+    async fn shell_env(
         &self,
-        root: &std::path::Path,
+        root: &Path,
         def: &DevenvDef,
+        cas: &[(OsString, OsString)],
         log: Option<&mut RunLog<'_>>,
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<BTreeMap<String, String>> {
@@ -710,13 +804,9 @@ impl Driver {
         let spec = proc_exec::Spec {
             program: PathBuf::from(&self.devenv_bin),
             args,
-            // Only the hashed snapshot. This makes the capture reproducible:
-            // the shell that ran the build does not reach it.
-            env: def
-                .pass_env
-                .iter()
-                .map(|(k, v)| (OsString::from(k), OsString::from(v)))
-                .collect(),
+            // Without `cas`, only the hashed snapshot. This makes the capture
+            // reproducible: the shell that ran the build does not reach it.
+            env: child_env(def, cas),
             cwd: root.to_path_buf(),
             stdin: proc_exec::StdioSpec::Null,
             stdout: proc_exec::StdioSpec::Piped,
@@ -775,7 +865,7 @@ impl Driver {
     async fn root_store_paths(
         &self,
         doc: &[u8],
-        def: &DevenvDef,
+        env: Vec<(OsString, OsString)>,
         addr_hash: &str,
         sandbox_dir: &Path,
         log: Option<&mut RunLog<'_>>,
@@ -839,12 +929,10 @@ impl Driver {
                 OsString::from("--print-out-paths"),
             ],
             // The hashed snapshot devenv ran under, so `nix` is the one on the
-            // runner's PATH and talks to the same store.
-            env: def
-                .pass_env
-                .iter()
-                .map(|(k, v)| (OsString::from(k), OsString::from(v)))
-                .collect(),
+            // runner's PATH and talks to the same store. The CAs too, because
+            // `builtins.storePath` downloads a path that the store does not
+            // hold as valid. They do not change what this command returns.
+            env,
             cwd: sandbox_dir.to_path_buf(),
             stdin: proc_exec::StdioSpec::Null,
             stdout: proc_exec::StdioSpec::Piped,
@@ -915,6 +1003,16 @@ impl Driver {
         );
         Ok(vec![HostPath::new(root)?])
     }
+}
+
+/// The environment of a command that the driver starts: the hashed `pass_env`
+/// values and `cas`.
+fn child_env(def: &DevenvDef, cas: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
+    def.pass_env
+        .iter()
+        .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+        .chain(cas.iter().cloned())
+        .collect()
 }
 
 /// The devenv root in the *real* tree, relative to the workspace's root: the
@@ -1230,6 +1328,9 @@ mod tests {
 #[cfg(test)]
 mod linked_tests;
 
+#[cfg(test)]
+mod ca_tests;
+
 /// Where devenv's output goes: its stderr is the run's log, its stdout (the
 /// environment) is data and never the log.
 #[cfg(test)]
@@ -1264,6 +1365,10 @@ mod log_tests {
         driver.devenv_bin = bin.to_string_lossy().into_owned();
         driver.nix_bin = dir.join("nix").to_string_lossy().into_owned();
         driver.store_dir = dir.join("store").to_string_lossy().into_owned();
+        // The machine of a test may set a CA variable, and then devenv runs twice.
+        let host = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v)));
+        let host = host.filter(|(k, _)| !CA_VARS.contains(&k.as_str()));
+        driver.host_env = Some(host.collect());
         driver
     }
 
@@ -1274,7 +1379,7 @@ mod log_tests {
     }
 
     /// The runner target `addr`, parsed from `config`.
-    async fn parse_config(
+    pub(super) async fn parse_config(
         driver: &dyn ManagedDriver,
         addr: &str,
         config: impl IntoIterator<Item = (&str, hcore::htvalue::Value)>,
@@ -1394,6 +1499,18 @@ mod log_tests {
         def: &TargetDef,
     ) -> (anyhow::Result<ManagedRunResponse>, String, String) {
         let ctoken = StdCancellationToken::new();
+        run_with_cas(driver, dir, log_capture, def, None, &ctoken).await
+    }
+
+    /// [`run_def`], with the CA bundle that the engine gives the run.
+    pub(super) async fn run_with_cas(
+        driver: &dyn ManagedDriver,
+        dir: &std::path::Path,
+        log_capture: bool,
+        def: &TargetDef,
+        ca_bundle: Option<&Path>,
+        ctoken: &StdCancellationToken,
+    ) -> (anyhow::Result<ManagedRunResponse>, String, String) {
         let id = "test".to_string();
         let sandbox = dir.join("sandbox");
         let pkg = sandbox.join("ws").join(def.addr.package.as_str());
@@ -1405,6 +1522,7 @@ mod log_tests {
         // plugin's driver is refused.
         request.hashin = Some("k");
         request.log_capture = log_capture;
+        request.ca_bundle = ca_bundle.map(Path::to_owned);
         request.stdout = Some(&mut out);
         request.stderr = Some(&mut err);
         let req = ManagedRunRequest {
@@ -1414,7 +1532,7 @@ mod log_tests {
             sandbox_pkg_dir: pkg,
             inputs: vec![],
         };
-        let res = driver.run(req, &ctoken).await;
+        let res = driver.run(req, ctoken).await;
         (
             res,
             String::from_utf8_lossy(&out).into_owned(),

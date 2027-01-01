@@ -808,7 +808,53 @@ environment and not only its source files.
 heph caches a devenv runner locally, never remotely, because the captured
 environment names the nix store paths of this machine.
 
-heph keeps those paths alive. Each run does three things:
+### `pass_env`
+
+`devenv` starts from an empty environment and gets the variables that `pass_env`
+names. Their values are part of the key. A `pass_env` replaces this default list:
+
+| Variables | What for |
+|---|---|
+| `HOME`, `USER`, `PATH`, `NIX_PATH` | find `devenv`, `nix`, the store and the channels |
+| `XDG_CACHE_HOME`, `XDG_CONFIG_HOME` | the caches and the config of nix |
+| `HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`, and the same in lower case | reach the network |
+
+### devenv and the CAs of the machine
+
+Nix needs the CAs added to the machine to download on a network that intercepts
+TLS. But a machine with such CAs and one without them must have the same key and the
+same `runner.json`. So `NIX_SSL_CERT_FILE`, `SSL_CERT_FILE`, `SSL_CERT_DIR` and
+`CURL_CA_BUNDLE` are not in the default `pass_env`, and heph runs
+`devenv shell -- env -0` twice where there are CAs to pass:
+
+1. **The run that downloads** has the CAs. `NIX_SSL_CERT_FILE` and `SSL_CERT_FILE` name
+   the bundle of the run (see [above](#the-cas-added-to-this-machine)). If there is no
+   bundle, the four variables have the values of heph's own environment. heph throws
+   the captured environment away. If this run fails, the target fails.
+2. **The recorded run** has none of the four variables. Nix finds everything in its
+   store. Only this environment goes into `runner.json`.
+
+Without a bundle, and with none of the four variables in heph's environment, there is
+only the recorded run.
+
+What follows from this:
+
+- **`enterShell` runs twice** on a machine with CAs. The log has the output of both
+  runs.
+- **A download in `enterShell` can fail in the recorded run**, because that run has no
+  CA settings. Skip the download if the first run has already made it, or move it to a
+  target. The error says which of the two runs failed.
+- **`runner.json` has no CA variables of the host**, so targets do not get them from
+  the runner. They get `SSL_CERT_FILE` from heph if there is a bundle. A variable that
+  `devenv.nix` itself sets is recorded as before.
+- **The launch of a session** gets its CAs from heph, as for every session runner.
+  `launch_env` has none of the four variables.
+- **A name that you put in `pass_env` yourself** is an input like any other. Both runs
+  have its value, and its value is part of the key and of `runner.json`.
+
+### Store paths and gcroots
+
+heph keeps the store paths that `runner.json` names alive. Each run does three things:
 
 1. It builds one store path whose closure covers every store path that its
    `runner.json` names.

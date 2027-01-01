@@ -1,9 +1,11 @@
 //! The driver as heph has it over the plugin interface, with the same
 //! stand-ins for `devenv`, `nix` and the store as the driver's own tests.
 
-use super::log_tests::{fake, faked, parse, run_mode, script};
+use super::ca_tests::{note_cas, noted};
+use super::log_tests::{fake, faked, parse, run_mode, run_with_cas, script};
 use super::root_tests::{an_earlier_root, env_naming_store_paths, fake_nix, root_path};
 use super::*;
+use hcore::hasync::StdCancellationToken;
 use plugin_testkit::{Loaded, Plugin, same};
 
 /// [`fake`] as the plugin has it, loaded.
@@ -69,6 +71,29 @@ async fn a_loaded_driver_answers_as_the_driver_itself() {
             same::result(of_here, ran(there, dir.path(), mode).await);
         }
     }
+}
+
+/// The bundle that heph gives a run reaches the first `devenv` of a loaded
+/// driver, and not the recorded one.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_loaded_driver_downloads_with_the_cas_and_records_without() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let runs = dir.path().join("runs");
+    let loaded = linked(dir.path(), &format!("{}\nenv -0", note_cas(&runs)));
+    let driver = driver(&loaded);
+    let def = parse(driver, None).await;
+    let bundle = dir.path().join("cas.pem");
+    std::fs::write(&bundle, "").expect("write the bundle");
+    let ctoken = StdCancellationToken::new();
+    let run = run_with_cas(driver, dir.path(), true, &def, Some(&bundle), &ctoken);
+    run.await.0.expect("run");
+
+    let path = bundle.to_str().expect("UTF-8");
+    let first = noted(&[("NIX_SSL_CERT_FILE", path), ("SSL_CERT_FILE", path)]);
+    let seen = std::fs::read_to_string(&runs).expect("runs");
+    assert_eq!(seen, format!("{first}\n{}\n", noted(&[])));
+    let json = std::fs::read_to_string(runner_json(dir.path())).expect("runner.json");
+    assert!(!json.contains("cas.pem"), "{json}");
 }
 
 /// A loaded driver links in the plugin's own directory. The link that an

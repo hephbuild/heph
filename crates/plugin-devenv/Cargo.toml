@@ -25,4 +25,4 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 plugin-testkit = { path = "../plugin-testkit" }
 serde_yaml = "0.9"
 tempfile = "3"
-tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros"] }
+tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "time"] }
