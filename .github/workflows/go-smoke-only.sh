@@ -3,7 +3,7 @@
 # never runs, from the checkout of a CI job.
 #
 # The profile filters tests after cargo has compiled them. The darwin/arm64 job then
-# links more than 15 test binaries and runs none, at close to a minute each.
+# links 15 test binaries and runs none, at close to a minute each.
 #
 # Cargo has no flag that leaves out one test binary. Naming all the others with
 # `--test` is not the same build: it makes test harnesses of the examples that

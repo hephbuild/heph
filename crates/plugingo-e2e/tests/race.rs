@@ -66,8 +66,12 @@ async fn race_detects_a_real_data_race() -> anyhow::Result<()> {
 /// under it is race-instrumented, so a link without `-race` fails on undefined
 /// `__tsan_*` symbols.
 ///
+/// A race binary of a program with no imports links and runs too: `runtime/race`
+/// does not import `runtime`, which the linker needs.
+///
 /// macOS only: `target_bin::check_race_binary` refuses a race binary for any
-/// other OS, where the link would need cgo and a C toolchain.
+/// other OS, where the link would need cgo and a C toolchain. So CI runs it in the
+/// `Test darwin/arm64` job, by its name in the `ci-go-smoke` nextest profile.
 #[cfg(target_os = "macos")]
 #[tokio::test]
 async fn a_race_binary_links_and_detects_a_race() -> anyhow::Result<()> {
@@ -76,15 +80,26 @@ async fn a_race_binary_links_and_detects_a_race() -> anyhow::Result<()> {
     require_go!();
     let dir = fixture("race")?;
     let ws = make_workspace(dir)?;
-    let addr = "//racymain:build@race=1,v=host";
-    let bytes = common::artifact_bytes(&*ws.run(addr).await?);
     let tmp = tempfile::tempdir()?;
-    let bin = tmp.path().join("racymain");
-    std::fs::write(&bin, bytes)?;
-    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
-    let out = std::process::Command::new(&bin)
-        .output()
-        .with_context(|| format!("running the binary {addr} built"))?;
+    let mut outputs = Vec::new();
+    for pkg in ["none", "racymain"] {
+        let addr = format!("//{pkg}:build@race=1,v=host");
+        let bytes = common::artifact_bytes(&*ws.run(&addr).await?);
+        let bin = tmp.path().join(pkg);
+        std::fs::write(&bin, bytes)?;
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))?;
+        let out = std::process::Command::new(&bin)
+            .output()
+            .with_context(|| format!("running the binary {addr} built"))?;
+        outputs.push(out);
+    }
+    let [none, out] = &outputs[..] else {
+        anyhow::bail!("two binaries ran");
+    };
+    assert!(
+        none.status.success(),
+        "a race binary without a race must exit zero: {none:?}"
+    );
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
         !out.status.success(),

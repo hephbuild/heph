@@ -1251,6 +1251,20 @@ fn test_plus_go_e2e_covers_the_workspace() {
     }
 }
 
+/// The tests in `source` under `#[cfg(target_os = "macos")]`, by name.
+fn macos_only_tests(source: &str) -> Vec<&str> {
+    source
+        .split("\n#[cfg(target_os = \"macos\")]\n")
+        .skip(1)
+        .filter_map(|item| {
+            let (attributes, rest) = item.split_once("fn ")?;
+            attributes
+                .contains("test")
+                .then(|| rest.split('(').next())?
+        })
+        .collect()
+}
+
 /// The Go smoke tests run inside the `tst` pass on every leg but
 /// linux/amd64 (which runs all of `plugingo-e2e` in `go_e2e`). The
 /// `ci-go-smoke` nextest profile keeps them and drops the rest of the crate.
@@ -1311,6 +1325,29 @@ fn go_smoke_runs_inside_tst() {
         ),
         "ci-go-smoke keeps split_export's link smoke: {smoke}"
     );
+
+    // A test that exists only on macOS runs in the darwin leg or nowhere.
+    let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("crates/plugingo-e2e/tests");
+    let mut macos_only = 0;
+    for entry in std::fs::read_dir(&tests).expect("list plugingo-e2e's tests") {
+        let path = entry.expect("an entry").path();
+        if path.extension().is_none_or(|e| e != "rs") {
+            continue;
+        }
+        let binary = path.file_stem().and_then(|s| s.to_str()).expect("a name");
+        let source = std::fs::read_to_string(&path).expect("read a test file");
+        for name in macos_only_tests(&source) {
+            macos_only += 1;
+            assert!(
+                smoke.contains(&format!(
+                    "binary_id(plugingo-e2e::{binary}) & test(={name})"
+                )) || smoke.contains(&format!("| binary_id(plugingo-e2e::{binary}) |")),
+                "{binary}.rs: `{name}` exists only on macOS, and ci-go-smoke filters it \
+                 out there, so CI never runs it"
+            );
+        }
+    }
+    assert!(macos_only > 0, "the race binary test is macOS only");
 
     // The step that leaves the other test binaries out of the build takes its list
     // from every `binary_id(...)` in the file.
