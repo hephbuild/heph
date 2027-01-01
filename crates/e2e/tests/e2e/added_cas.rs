@@ -16,7 +16,6 @@ use heph::{pluginbuildfile, pluginexec};
 use hexecrunner::machine::settings::{MachineConfig, Mode};
 use hexecrunner::machine::store::{OsCas, OsStore};
 use hexecrunner::machine::variables::CaVars;
-use hplugin::diagnostic::NetworkFrame;
 use htestkit::{Workspace, WorkspaceBuilder, artifact_string};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -302,7 +301,7 @@ async fn a_run_cancelled_while_heph_looks_stops_at_once() -> anyhow::Result<()> 
 }
 
 /// The failure of `addr`, as `heph inspect failure --json` has it.
-async fn failure_of(
+pub(super) async fn failure_of(
     engine: &Arc<heph::engine::Engine>,
     addr: &str,
 ) -> anyhow::Result<serde_json::Value> {
@@ -316,17 +315,9 @@ async fn failure_of(
     Ok(serde_json::to_value(view.expect("a recorded failure"))?)
 }
 
-/// The `network` of the failure of `addr`.
-pub(super) async fn failed_with(
-    engine: &Arc<heph::engine::Engine>,
-    addr: &str,
-) -> anyhow::Result<serde_json::Value> {
-    let network = failure_of(engine, addr).await?.get("network").cloned();
-    network.ok_or_else(|| anyhow::anyhow!("no key `network`"))
-}
-
 /// A failure is not cached, so a cache hit cannot show that its key stays the
-/// same. This compares the keys that the failures record.
+/// same. This compares the keys that the failures record. The exit code says whether
+/// the command had the bundle.
 #[tokio::test]
 async fn no_setting_reaches_the_key_of_a_failure() -> anyhow::Result<()> {
     let (_dir, one, two) = cas()?;
@@ -334,8 +325,9 @@ async fn no_setting_reaches_the_key_of_a_failure() -> anyhow::Result<()> {
     let build = [
         wrap("runner", "{}"),
         r#"
-target(name = "plain", driver = "bash", run = "exit 3")
-target(name = "wrapped", driver = "bash", run = "exit 3", runner = "//p:runner")
+fails = '[ -z "${SSL_CERT_FILE:-}" ] || exit 4; exit 3'
+target(name = "plain", driver = "bash", run = fails)
+target(name = "wrapped", driver = "bash", run = fails, runner = "//p:runner")
 "#
         .to_string(),
     ];
@@ -345,27 +337,27 @@ target(name = "wrapped", driver = "bash", run = "exit 3", runner = "//p:runner")
         ..machine(&Arc::default(), &one)
     };
     let settings = [
-        (off, "off"),
-        (machine(&Arc::default(), &one), "given"),
-        (machine(&Arc::default(), &two), "given"),
+        (off, "exit status 3"),
+        (machine(&Arc::default(), &one), "exit status 4"),
+        (machine(&Arc::default(), &two), "exit status 4"),
     ];
     for addr in ["//p:plain", "//p:wrapped"] {
         let unset = failure_of(&ws.engine, addr).await?;
         assert!(unset["hashin"].is_string(), "{addr}: {unset:#}");
-        for (cfg, state) in &settings {
+        for (cfg, exit) in &settings {
             let engine = builder(cfg.clone())?.build_beside(&ws)?;
             let failure = failure_of(&engine, addr).await?;
-            assert_eq!(failure["network"]["state"], *state, "{addr}");
-            assert_eq!(failure["hashin"], unset["hashin"], "{addr}: {state}");
+            assert_eq!(failure["message"], *exit, "{addr}");
+            assert_eq!(failure["hashin"], unset["hashin"], "{addr}: {exit}");
         }
     }
     Ok(())
 }
 
-/// A user who stops a run must not read that the network is a possible reason. The
-/// command has the bundle when the run stops, so heph knows what it got.
+/// The command has the bundle when the run stops. The run is then cancelled, and
+/// records no failure.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cancelled_run_does_not_say_what_the_command_got() -> anyhow::Result<()> {
+async fn a_stopped_run_with_the_bundle_is_cancelled_and_not_failed() -> anyhow::Result<()> {
     let (dir, one, _) = cas()?;
     let started = dir.path().join("started");
     let ws = builder(machine(&Arc::default(), &one))?.build()?;
@@ -382,52 +374,11 @@ async fn a_cancelled_run_does_not_say_what_the_command_got() -> anyhow::Result<(
     let run = tokio::time::timeout(std::time::Duration::from_secs(30), run).await?;
     let err = run.res.as_ref().expect_err("cancelled");
     assert!(hplugin::error::is_cancelled(err), "{err:#}");
-    let frames = hcore::hmemoizer::frames(err);
-    let network = frames.iter().find_map(|f| f.downcast_ref::<NetworkFrame>());
-    assert!(network.is_none(), "{network:?}");
     let entry = run.entry("//p:t");
     assert_eq!(entry["outcome"], "cancelled", "{entry:#}");
-    assert!(entry["network"].is_null(), "{entry:#}");
     ws.engine.failure_slots().writes_drained().await;
     let view = heph::commands::inspect::failure::inspect_view(&ws.engine, &addr)?;
     assert!(view.is_none(), "{view:?}");
-    Ok(())
-}
-
-/// A failure records what heph gave its run. An engine that nobody configured for
-/// this records nothing, because its user turned nothing off.
-#[tokio::test]
-async fn a_failure_records_what_the_run_was_given() -> anyhow::Result<()> {
-    struct Broken;
-    impl OsStore for Broken {
-        fn read(&self) -> anyhow::Result<OsCas> {
-            anyhow::bail!("no store")
-        }
-    }
-    let (_dir, one, _) = cas()?;
-    let with = |mode, store| MachineConfig {
-        mode,
-        store,
-        ..MachineConfig::default()
-    };
-    let empty = || Arc::new(Empty::default()) as Arc<dyn OsStore>;
-    let state = |state: &str| serde_json::json!({"state": state});
-
-    let ws = builder(MachineConfig::default())?.build()?;
-    ws.write_build_file(
-        "p",
-        "target(name = \"t\", driver = \"bash\", run = \"exit 3\")\n",
-    );
-    assert!(failed_with(&ws.engine, "//p:t").await?.is_null());
-    for (cfg, expected) in [
-        (machine(&Arc::default(), &one), "given"),
-        (with(Mode::Auto, empty()), "nothing_to_add"),
-        (with(Mode::Off, empty()), "off"),
-        (with(Mode::Auto, Arc::new(Broken)), "discovery_failed"),
-    ] {
-        let engine = builder(cfg)?.build_beside(&ws)?;
-        assert_eq!(failed_with(&engine, "//p:t").await?, state(expected));
-    }
     Ok(())
 }
 

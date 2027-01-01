@@ -243,28 +243,14 @@ impl fmt::Display for RefreshEventsFrame {
 
 impl std::error::Error for RefreshEventsFrame {}
 
-/// What a failed command got of the CAs added to this machine. The failure's
-/// record keeps it, and a rendered message leaves the frame out.
-#[derive(Debug, Clone)]
-pub struct NetworkFrame(pub hcore::failure::NetworkData);
-
-impl fmt::Display for NetworkFrame {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "network: {}", self.0.state)
-    }
-}
-
-impl std::error::Error for NetworkFrame {}
-
 /// Whether `f` is an engine frame a rendered message leaves out: a
-/// [`StageFrame`], a [`DriverCall`], a [`HintFrame`], a
-/// [`RefreshEventsFrame`] or a [`NetworkFrame`].
+/// [`StageFrame`], a [`DriverCall`], a [`HintFrame`] or a
+/// [`RefreshEventsFrame`].
 pub fn is_internal_frame(f: &hcore::hmemoizer::ErrorFrame<'_>) -> bool {
     f.downcast_ref::<StageFrame>().is_some()
         || f.downcast_ref::<DriverCall>().is_some()
         || f.downcast_ref::<HintFrame>().is_some()
         || f.downcast_ref::<RefreshEventsFrame>().is_some()
-        || f.downcast_ref::<NetworkFrame>().is_some()
 }
 
 /// `e` under a [`StageFrame`] for `boundary` and `addr`.

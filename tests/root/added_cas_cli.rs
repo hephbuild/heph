@@ -585,7 +585,7 @@ fn help_does_not_look_for_cas() {
     let ws = tempfile::tempdir().expect("tempdir");
     let env = [("HEPH_ADDED_CAS", "of"), ("SSL_CERT_FILE", "/missing")];
     let out = inspect(ws.path(), &["--help"], &env);
-    assert!(stdout(&out).contains("Show the CAs added to this machine"));
+    assert!(stdout(&out).contains("CERTIFICATE_VERIFY_FAILED"));
     assert_eq!(String::from_utf8_lossy(&out.stderr), "");
 }
 
@@ -621,74 +621,6 @@ fn the_hidden_check_trusts_the_bundle_it_is_given() {
     let report = read_report(&String::from_utf8_lossy(&out.stdout)).expect("a report");
     assert_eq!(report.result, CheckResult::Verified, "{report:?}");
     assert_eq!(report.ca_file.as_deref(), bundle.to_str());
-}
-
-/// The target names a file of its own, so its command does not get the bundle. The
-/// record still says what heph gave to the run.
-#[test]
-fn run_json_says_what_a_failed_run_was_given() {
-    let ws = tempfile::tempdir().expect("tempdir");
-    let write = |name: &str, text: &str| std::fs::write(ws.path().join(name), text).expect("write");
-    std::fs::create_dir(ws.path().join("p")).expect("mkdir");
-    write("ca.pem", CA);
-    write(
-        ".hephconfig",
-        "plugins:\n  - builtin: buildfile\n  - builtin: exec\n  - builtin: bash\n",
-    );
-    write(
-        "p/BUILD",
-        "target(name = \"t\", driver = \"bash\", run = \"exit 3\", env = {\"SSL_CERT_FILE\": \"/own.pem\"})\n",
-    );
-    for (mode, network) in [
-        ("on", serde_json::json!({"state": "given"})),
-        ("off", serde_json::json!({"state": "off"})),
-    ] {
-        let out = run(ws.path(), mode, &["--json"]);
-        assert_eq!(out.status.code(), Some(1), "{mode}: {out:?}");
-        let entries: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
-        let entries = entries.as_array().expect("a list");
-        let failed = entries.iter().find(|e| e["addr"] == "//p:t");
-        let failed = failed.unwrap_or_else(|| panic!("no //p:t in {entries:#?}"));
-        assert_eq!(failed["exit_code"], 3, "{mode}: {failed:#}");
-        assert_eq!(failed["network"], network, "{mode}");
-    }
-}
-
-/// A person sees the command that explains the network. A program reads the
-/// `network` field, so the JSON `error` does not repeat it.
-#[test]
-fn a_failed_target_names_the_network_command_in_text_only() {
-    let ws = tempfile::tempdir().expect("tempdir");
-    let write = |name: &str, text: &str| std::fs::write(ws.path().join(name), text).expect("write");
-    std::fs::create_dir(ws.path().join("p")).expect("mkdir");
-    write("ca.pem", CA);
-    write(
-        ".hephconfig",
-        "plugins:\n  - builtin: buildfile\n  - builtin: exec\n  - builtin: bash\n",
-    );
-    write(
-        "p/BUILD",
-        "target(name = \"t\", driver = \"bash\", run = \"exit 3\")\n",
-    );
-    let row = "network: the run was given the CAs added to this machine · for a certificate error: \
-               heph inspect network //p:t --check <host>";
-
-    let out = run(ws.path(), "on", &[]);
-    assert_eq!(out.status.code(), Some(1), "{out:?}");
-    let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(stderr.contains(row), "{stderr}");
-
-    let out = run(ws.path(), "on", &["--json"]);
-    let entries: serde_json::Value = serde_json::from_slice(&out.stdout).expect("JSON");
-    let entries = entries.as_array().expect("a list");
-    let failed = entries.iter().find(|e| e["addr"] == "//p:t");
-    let failed = failed.unwrap_or_else(|| panic!("no //p:t in {entries:#?}"));
-    assert_eq!(failed["network"]["state"], "given");
-    let error = failed["error"].as_str().expect("an error");
-    assert!(!error.contains("network"), "{error}");
-
-    let text = stdout(&heph(ws.path(), &["inspect", "failure", "//p:t"], &[]));
-    assert!(text.contains(row), "{text}");
 }
 
 /// The target uses `bash`, and fails if it does not get the variable that the

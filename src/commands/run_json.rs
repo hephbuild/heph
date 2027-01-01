@@ -38,7 +38,6 @@ use hcore::diagnostic::{Hint, SourceLoc, Stage};
 use hcore::events::{
     BuildEvent, BuildEventKind, CacheOutcomeKind, EventReceiver, EventSender, FailureRecord,
 };
-use hcore::failure::NetworkData;
 use hplugin::error::{Culprit, TargetFailure};
 use serde::Serialize;
 
@@ -222,10 +221,6 @@ pub struct RunEntry {
     /// runner has no route to it. It names the credential, endpoint and
     /// runner, and gives the runner's reason. Null elsewhere.
     pub client_unreachable: Option<ClientUnreachable>,
-    /// On a failed culprit whose run started or was about to: what heph gave to
-    /// the run of the CAs added to this machine. Its driver can ignore them. Null
-    /// elsewhere.
-    pub network: Option<FailureNetwork>,
     /// On a failed culprit that needs a feature its plugin and this heph do
     /// not have between them: which plugin, and which feature. Null
     /// elsewhere.
@@ -552,61 +547,6 @@ impl ClientUnreachable {
     }
 }
 
-/// What heph gave to a failed run of the CAs added to this machine: `run --json`'s
-/// and `inspect failure --json`'s `network`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, output::Shape)]
-pub struct FailureNetwork {
-    pub state: FailureNetworkState,
-}
-
-/// [`FailureNetwork::state`]: the states of `heph inspect network --json`, and
-/// `unknown`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, output::Shape)]
-#[serde(rename_all = "snake_case")]
-pub enum FailureNetworkState {
-    Given,
-    NothingToAdd,
-    Off,
-    RunnerUnanswered,
-    DiscoveryFailed,
-    /// A state from a newer heph.
-    Unknown,
-}
-
-impl FailureNetworkState {
-    /// The state that a record names `state`.
-    fn of(state: &str) -> Self {
-        match state {
-            NetworkData::GIVEN => Self::Given,
-            NetworkData::NOTHING_TO_ADD => Self::NothingToAdd,
-            NetworkData::OFF => Self::Off,
-            NetworkData::RUNNER_UNANSWERED => Self::RunnerUnanswered,
-            NetworkData::DISCOVERY_FAILED => Self::DiscoveryFailed,
-            _ => Self::Unknown,
-        }
-    }
-
-    /// The name that `--json` has for it.
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Given => NetworkData::GIVEN,
-            Self::NothingToAdd => NetworkData::NOTHING_TO_ADD,
-            Self::Off => NetworkData::OFF,
-            Self::RunnerUnanswered => NetworkData::RUNNER_UNANSWERED,
-            Self::DiscoveryFailed => NetworkData::DISCOVERY_FAILED,
-            Self::Unknown => "unknown",
-        }
-    }
-}
-
-impl FailureNetwork {
-    pub fn of(data: &NetworkData) -> Self {
-        Self {
-            state: FailureNetworkState::of(&data.state),
-        }
-    }
-}
-
 /// A target that needs a feature its plugin and this heph do not have
 /// between them: `run --json`'s and `inspect failure --json`'s
 /// `plugin_feature_absent`. The failure's `error` says who lacks it and what
@@ -772,7 +712,6 @@ fn blank(addr: Option<Addr>, outcome: Outcome) -> RunEntry {
         boundary: None,
         credential_walk: None,
         client_unreachable: None,
-        network: None,
         plugin_feature_absent: None,
         family_unbound: None,
         credential_refresh: Vec::new(),
@@ -840,7 +779,6 @@ impl Fold {
             .client_unreachable
             .as_ref()
             .map(|c| ClientUnreachable::of(c, |s| self.line(s)));
-        entry.network = rec.network.as_ref().map(FailureNetwork::of);
         entry.plugin_feature_absent = rec
             .plugin_feature_absent
             .as_ref()
@@ -2038,9 +1976,6 @@ mod tests {
                 endpoint: "127.0.0.1:1".to_string(),
                 runner: "//r:r".to_string(),
                 reason: "elsewhere".to_string(),
-            }),
-            network: Some(FailureNetwork {
-                state: FailureNetworkState::Given,
             }),
             plugin_feature_absent: Some(PluginFeatureAbsent {
                 plugin: "acme".to_string(),

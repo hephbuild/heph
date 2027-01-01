@@ -46,7 +46,7 @@ use unicode_width::UnicodeWidthChar;
 
 use crate::tui::failure_rows::{
     LogRow, TailRows, fixes_rows, kept_outputs, left_behind_rows_in, log_line_count, log_readable,
-    network_row, reached_by_rows, shell_quote, tail_rows, took_down_row,
+    reached_by_rows, shell_quote, tail_rows, took_down_row,
 };
 use crate::tui::text::{
     ELLIPSIS, Redact, TAB_STOP, WorkspaceRel, clean_inline, cut_right, escape_control,
@@ -324,12 +324,6 @@ pub fn gap_rows(rec: &FailureRecord, own: bool, ctx: &RenderCtx) -> Vec<String> 
     rows
 }
 
-/// The [`network_row`] of `rec`.
-fn network(rec: &FailureRecord) -> Option<String> {
-    let network = rec.network.as_ref()?;
-    network_row(log_addr(rec), &network.state)
-}
-
 /// One failure's box, ending in a newline. See the module docs for the
 /// layout:
 /// 1. the header, `✗ //t · exit status 1` (or `✗ d/BUILD`);
@@ -345,8 +339,7 @@ fn network(rec: &FailureRecord) -> Option<String> {
 /// 4. the other hints, then a `--frozen` diff;
 /// 5. `reached by:`;
 /// 6. the log, as [`tail_rows`] decides, or why it is not this failure's;
-/// 7. what the command got of this machine's added CAs ([`network_row`]);
-/// 8. what the run left behind, with what failed after the exit in rows of
+/// 7. what the run left behind, with what failed after the exit in rows of
 ///    its own, because the message never says it.
 pub fn render_box(rec: &FailureRecord, ctx: &RenderCtx) -> String {
     let mut b = BoxWriter::new(ctx);
@@ -411,9 +404,6 @@ pub fn render_box(rec: &FailureRecord, ctx: &RenderCtx) -> String {
     }
     if let Some(log) = &rec.log {
         b.log(rec, log);
-    }
-    if let Some(row) = network(rec) {
-        b.row(&row);
     }
     if let Some(left) = &rec.left_behind {
         // A failure before the run never had a log: no `log:` row, not even
@@ -679,8 +669,8 @@ pub fn one_line(rec: &FailureRecord, ctx: &RenderCtx) -> String {
 /// output, in the header's red bold under `color`.
 ///
 /// It never hides a driver's own diagnostic. The message's lines, its causes
-/// (`- ` each), its hints, then its [`network_row`] follow, each on an indented
-/// line of its own, as the box would show them. They get `ctx`'s home redaction and
+/// (`- ` each), then its hints follow, each on an indented line of its own,
+/// as the box would show them. They get `ctx`'s home redaction and
 /// workspace-relative paths, as a box words them. Only `ctx.color` and those
 /// two are read. No newline after the last.
 pub fn streamed_exec_line(rec: &FailureRecord, ctx: &RenderCtx) -> String {
@@ -712,10 +702,6 @@ pub fn streamed_exec_line(rec: &FailureRecord, ctx: &RenderCtx) -> String {
     for h in &d.hints {
         line.push_str("\n  ");
         line.push_str(&hint_text(h, ctx));
-    }
-    if let Some(row) = network(rec) {
-        line.push_str("\n  ");
-        line.push_str(&row);
     }
     line
 }

@@ -16,7 +16,6 @@ use crate::engine::network_check::runner_of;
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ResultOptions;
 use anyhow::Context as _;
-use hcore::failure::NetworkData;
 use hcore::hasync::Cancellable;
 use hexecrunner::config::{RUNNER_JSON, RunnerConfig};
 use hexecrunner::machine::attempts::Attempts;
@@ -369,30 +368,6 @@ impl NetworkOutcome {
             Self::Bundle(path) => Some(path),
             Self::Nothing(_) | Self::RunnerUnanswered(_) => None,
         }
-    }
-
-    /// The [`NetworkData::state`] of a failure's record. `None` if the engine has no
-    /// config for the CAs: then the record says nothing about them.
-    pub(crate) fn state(&self) -> Option<&'static str> {
-        match self {
-            Self::Bundle(_) => Some(NetworkData::APPLIED),
-            Self::RunnerUnanswered(_) => Some(NetworkData::RUNNER_UNANSWERED),
-            Self::Nothing(Nothing::ToAdd) => Some(NetworkData::NOTHING_TO_ADD),
-            Self::Nothing(Nothing::Off) => Some(NetworkData::OFF),
-            Self::Nothing(Nothing::Unset) => None,
-            Self::Nothing(Nothing::Failed(_)) => Some(NetworkData::DISCOVERY_FAILED),
-        }
-    }
-}
-
-/// `e`, the failure of a run that got the CAs as `state` says. A stopped run is no
-/// failure and gets nothing.
-pub(crate) fn with_network(e: anyhow::Error, state: Option<&'static str>) -> anyhow::Error {
-    match state {
-        Some(state) if !hplugin::error::is_cancelled(&e) => {
-            e.context(hplugin::diagnostic::NetworkFrame(NetworkData::new(state)))
-        }
-        _ => e,
     }
 }
 

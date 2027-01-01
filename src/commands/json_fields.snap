@@ -276,14 +276,6 @@ inspect failure	log_replaced	bool	free	default
 inspect failure	message	string	free	default
 inspect failure	message_is_end	bool	free	default
 inspect failure	message_without_end	string?	free	default
-inspect failure	network	object?	free	default
-inspect failure	network.state	"discovery_failed"	free	default
-inspect failure	network.state	"given"	free	default
-inspect failure	network.state	"nothing_to_add"	free	default
-inspect failure	network.state	"off"	free	default
-inspect failure	network.state	"runner_unanswered"	free	default
-inspect failure	network.state	"unknown"	free	default
-inspect failure	network.state	string	free	default
 inspect failure	not_kept	[string]?	free	default
 inspect failure	out	string?	free	default
 inspect failure	plugin_feature_absent	object?	free	default
@@ -681,14 +673,6 @@ run	location.line	number?	free	default
 run	location.stale	bool	free	default
 run	log_replaced	bool	free	default
 run	more	number?	free	default
-run	network	object?	free	default
-run	network.state	"discovery_failed"	free	default
-run	network.state	"given"	free	default
-run	network.state	"nothing_to_add"	free	default
-run	network.state	"off"	free	default
-run	network.state	"runner_unanswered"	free	default
-run	network.state	"unknown"	free	default
-run	network.state	string	free	default
 run	outcome	"cached"	free	default
 run	outcome	"cancelled"	free	default
 run	outcome	"failed"	free	default

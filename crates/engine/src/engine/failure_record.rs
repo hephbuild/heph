@@ -23,8 +23,7 @@ use hcore::hmemoizer::{MultiError, downcast_chain_ref};
 use hdriver_support::redact::{Needles, redact_str};
 use hmodel::htaddr::Addr;
 use hplugin::diagnostic::{
-    Diagnostic, NetworkFrame, Stage, StageFrame, diagnostic_causes_bounded, find_diagnostic,
-    member_cause,
+    Diagnostic, Stage, StageFrame, diagnostic_causes_bounded, find_diagnostic, member_cause,
 };
 use hplugin::error::{
     Culprit, Exit, FailureLog, FrozenCheckError, MissingDep, ProcessFailed, RemoteProcessFailed,
@@ -425,7 +424,6 @@ pub(crate) fn compact_as(
     // box would print it twice.
     rec.client_unreachable =
         downcast_chain_ref::<ClientUnreachable>(e).map(client_unreachable_data);
-    rec.network = downcast_chain_ref::<NetworkFrame>(e).map(|f| f.0.clone());
     rec.plugin_feature_absent =
         downcast_chain_ref::<TargetLacks>(e).map(plugin_feature_absent_data);
 
@@ -644,9 +642,9 @@ pub(crate) fn process_ended(e: &anyhow::Error) -> bool {
 }
 
 /// What a terminal wrapper is told of `addr`'s run the moment its process
-/// failed. The record holds the addr, the exit, the timeout, its
-/// [`network`](FailureRecord::network), [`FailedIn::Exec`] and the diagnostic,
-/// which [`compact`] made and scrubbed of `scrub`. That is enough for the line a streamed run gets
+/// failed. The record holds the addr, the exit, the timeout,
+/// [`FailedIn::Exec`] and the diagnostic, which [`compact`] made and scrubbed
+/// of `scrub`. That is enough for the line a streamed run gets
 /// (`tui::failure_report::streamed_exec_line`). The line shows a driver's own
 /// diagnostic and hints, because no box will.
 ///
@@ -670,7 +668,6 @@ pub(crate) fn exec_failure(addr: &Addr, e: &anyhow::Error, scrub: &Scrub) -> Opt
     rec.failed_in = FailedIn::Exec;
     rec.entry = full.entry;
     rec.addr = full.addr;
-    rec.network = full.network;
     Some(rec)
 }
 
@@ -841,8 +838,6 @@ fn scrubbed(mut rec: FailureRecord, clean: &impl Fn(&str) -> String) -> FailureR
         // Addresses, file names, typed outcomes and times: the timer's
         // events carry no material.
         credential_refresh: _,
-        // Names of states and of variables that heph knows.
-        network: _,
         left_behind,
         diagnostic,
         causes,

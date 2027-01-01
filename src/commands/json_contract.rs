@@ -569,10 +569,6 @@ mod tests {
             "PluginFeatureAbsent" => {
                 Derived(crate::commands::run_json::PluginFeatureAbsent::__OUTPUT_SHAPE)
             }
-            "FailureNetwork" => Derived(crate::commands::run_json::FailureNetwork::__OUTPUT_SHAPE),
-            "FailureNetworkState" => {
-                Derived(crate::commands::run_json::FailureNetworkState::__OUTPUT_SHAPE)
-            }
             "ClientEndpointKind" => {
                 Derived(crate::commands::run_json::ClientEndpointKind::__OUTPUT_SHAPE)
             }
@@ -1066,13 +1062,6 @@ mod tests {
                 ("client_unreachable.endpoint", "string"),
                 ("client_unreachable.runner", "string"),
                 ("client_unreachable.reason", "string"),
-                ("network", "object?"),
-                ("network.state", "\"given\""),
-                ("network.state", "\"nothing_to_add\""),
-                ("network.state", "\"off\""),
-                ("network.state", "\"runner_unanswered\""),
-                ("network.state", "\"discovery_failed\""),
-                ("network.state", "\"unknown\""),
                 ("plugin_feature_absent", "object?"),
                 ("plugin_feature_absent.plugin", "string"),
                 ("plugin_feature_absent.version", "string?"),
@@ -1105,8 +1094,6 @@ mod tests {
                 ("client_unreachable", "object?"),
                 ("client_unreachable.kind", "\"helper_socket\""),
                 ("client_unreachable.reason", "string"),
-                ("network", "object?"),
-                ("network.state", "\"given\""),
                 ("plugin_feature_absent", "object?"),
                 ("plugin_feature_absent.feature", "string"),
             ] {

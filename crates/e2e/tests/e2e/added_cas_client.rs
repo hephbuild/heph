@@ -8,9 +8,7 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
-use super::added_cas::{
-    Beside, CA_1, CA_2, builder, builder_with, failed_with, mark, target, wrap,
-};
+use super::added_cas::{Beside, CA_1, CA_2, builder, builder_with, failure_of, mark, target, wrap};
 use hcore::process::Exit;
 use heph::engine::driver::{NetworkCheck, Timeout};
 use heph::engine::execrunner_host::NetworkOutcome;
@@ -728,16 +726,13 @@ async fn a_check_leaves_the_failure_of_the_target_and_caches_nothing() -> anyhow
         "target(name = \"t\", driver = \"bash\", run = \"exit 3\")\n",
     );
     let addr = parse_addr("//p:t")?;
-    let recorded = || -> anyhow::Result<_> {
-        let view = heph::commands::inspect::failure::inspect_view(&ws.engine, &addr)?;
-        Ok(serde_json::to_value(view.expect("a recorded failure"))?)
-    };
-    failed_with(&ws.engine, "//p:t").await?;
-    let before = recorded()?;
+    let before = failure_of(&ws.engine, "//p:t").await?;
     ran(check(&ws, "//p:t", "true").await?);
     ws.engine.failure_slots().writes_drained().await;
-    assert_eq!(recorded()?, before);
-    failed_with(&ws.engine, "//p:t").await?;
+    let view = heph::commands::inspect::failure::inspect_view(&ws.engine, &addr)?;
+    let after = serde_json::to_value(view.expect("a recorded failure"))?;
+    assert_eq!(after, before);
+    failure_of(&ws.engine, "//p:t").await?;
     Ok(())
 }
 
@@ -859,30 +854,6 @@ async fn a_runner_that_does_not_say_its_network_gives_its_targets_nothing() -> a
     assert_eq!(artifact_string(&*ws.run("//p:silent").await?), "at none\n");
     let plain = artifact_string(&*ws.run("//p:plain").await?);
     assert!(plain.contains(mark(CA_1)), "{plain}");
-    Ok(())
-}
-
-/// `asked` fails to answer, and `silent` has no answer.
-#[tokio::test]
-async fn a_failure_records_that_its_runner_did_not_answer() -> anyhow::Result<()> {
-    let asked = Asked {
-        times: Arc::default(),
-        fails: true,
-    };
-    let ws = builder(machine(&[CA_1])?)?
-        .with_exec_runner(Arc::new(Silent))
-        .with_exec_runner(Arc::new(asked))
-        .build()?;
-    for runner in ["silent", "asked"] {
-        let failing =
-            "target(name = \"t\", driver = \"bash\", run = \"exit 3\", runner = \":runner\")\n";
-        ws.write_build_file(runner, &(runner_target(runner) + failing));
-        assert_eq!(
-            failed_with(&ws.engine, &format!("//{runner}:t")).await?,
-            serde_json::json!({"state": "runner_unanswered"}),
-            "{runner}"
-        );
-    }
     Ok(())
 }
 

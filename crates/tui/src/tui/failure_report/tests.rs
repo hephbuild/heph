@@ -53,47 +53,6 @@ const MODES: [RenderMode; 2] = [RenderMode::Line, RenderMode::Report];
 
 const P_BUILD: &str = "target(\n    name = \"t\",\n    driver = \"exec\",\n    dep = [],\n)\n";
 
-/// The box and the line of a streamed run lead to `heph inspect network`, once.
-/// They do not if the machine has nothing to add, or for a state that this heph
-/// does not know.
-#[test]
-fn a_failure_leads_to_the_network_command() {
-    use hcore::failure::NetworkData as D;
-
-    let mut rec = target("//p:t", Diagnostic::new(Stage::Run, "boom"));
-    let shown = |rec: &FailureRecord| {
-        let ctx = RenderCtx::default();
-        [render_box(rec, &ctx), streamed_exec_line(rec, &ctx)]
-    };
-    for (state, what) in [
-        (
-            D::APPLIED,
-            "network: with the CAs added to this machine · for a certificate error: \
-             heph inspect network //p:t --check <host>",
-        ),
-        (D::RUNNER_UNANSWERED, "because of its runner"),
-        (D::DISCOVERY_FAILED, "because heph could not prepare them"),
-        (D::OFF, "because HEPH_ADDED_CAS is `off`"),
-    ] {
-        rec.network = Some(D::new(state));
-        for text in shown(&rec) {
-            assert!(text.contains(what), "{state}: {text}");
-            let leads = text.matches("heph inspect network //p:t").count();
-            assert_eq!(leads, 1, "{state}: {text}");
-        }
-    }
-    for silent in [
-        None,
-        Some(D::new(D::NOTHING_TO_ADD)),
-        Some(D::new("from_the_future")),
-    ] {
-        rec.network = silent;
-        for text in shown(&rec) {
-            assert!(!text.contains("network"), "{text}");
-        }
-    }
-}
-
 /// A workspace holding the fixtures' source files, and the fixtures: one
 /// per kind of failure a renderer has to explain.
 fn fixtures(ws: &Path) -> Vec<FailureRecord> {

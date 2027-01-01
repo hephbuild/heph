@@ -424,8 +424,9 @@ of that target: the CAs that the runner's environment names, or that the runner 
 not say which network it is on. The command builds the runner if it needs to, but
 never the target. You can also name a runner target itself.
 
-When a target fails, its failure records what its run was given, and names this command
-in a `network:` line: see [FAILURE_OUTPUTS.md](FAILURE_OUTPUTS.md).
+heph does not know whether a target failed because of a certificate, so the failure of a
+target never names this command. Use it when the log of the target has a certificate
+error: see [Certificate errors](#certificate-errors).
 
 The report says what heph gives a run. The driver decides what to do with it:
 
@@ -528,6 +529,47 @@ heph also does not know the result if:
 
 The command exits 0 only for the first result, and 1 for all others. A `<host>` that
 is not a name or an address, such as a URL, exits 2.
+
+#### Certificate errors
+
+Use this section when the log of a target has one of these messages, or one like them.
+The usual reason is that the tool does not trust the CA that signed the server's
+certificate.
+
+| Tool | Message | Variable of its own |
+|---|---|---|
+| Go | `x509: certificate signed by unknown authority`; on macOS also `x509: "…" certificate is not trusted` | none |
+| curl | `SSL certificate problem: unable to get local issuer certificate` | `CURL_CA_BUNDLE` |
+| git | `SSL certificate problem: unable to get local issuer certificate` | `GIT_SSL_CAINFO` |
+| Node | `UNABLE_TO_VERIFY_LEAF_SIGNATURE`, `SELF_SIGNED_CERT_IN_CHAIN`, `UNABLE_TO_GET_ISSUER_CERT_LOCALLY` | `NODE_EXTRA_CA_CERTS` |
+| Python | `CERTIFICATE_VERIFY_FAILED` | `REQUESTS_CA_BUNDLE`, for the `requests` library |
+| Nix | `SSL peer certificate or SSH remote key was not OK` | `NIX_SSL_CERT_FILE` |
+
+First, check the server as the target connects to it. Take the host from the message, or
+from the URL near it in the log:
+
+```bash
+heph inspect network //pkg:name --check example.com
+```
+
+Then find the result in the report:
+
+- **The target accepts the certificate, but the tool still fails.** The tool probably
+  does not read `SSL_CERT_FILE`. Add the variable of the tool to `caVariables`, as shown in
+  [The CAs added to this machine](#the-cas-added-to-this-machine). If the tool reads no
+  variable, see [What is not covered](#what-is-not-covered).
+- **The target gets no CA file.** The first part of the report says why. For example,
+  `HEPH_ADDED_CAS` is `off`, the runner does not say which network it is on, or heph
+  found no added CA.
+- **The target does not accept the certificate.** Compare the name after "signed by"
+  with the names of the added CAs in the report. If it is not there, this machine lacks
+  the CA of the network: ask your admin for it.
+- **heph could not check.** The reason follows. If the driver of the target refuses the
+  check, run the command without the target. It then checks as a target without a
+  runner.
+
+The table in [Checking one server](#checking-one-server) has all results, and what to do
+for each.
 
 #### Which value wins
 
@@ -1077,6 +1119,8 @@ A plugin can also *be* a runner (`ExecRunner`). Its author must know three thing
   the target and says what it produced instead.
 - If a spawn fails under a runner, the error names the runner and the program that
   was *actually* executed. Under a wrapper, that is not the program of the target.
+- If a tool refuses the certificate of a server, see
+  [Certificate errors](#certificate-errors).
 
 ## Known gaps
 
