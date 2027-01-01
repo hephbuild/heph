@@ -733,6 +733,19 @@ pub fn new_reader_engine(
     Ok((Arc::new(engine), home))
 }
 
+/// An engine over this workspace that loads no plugin, for a command about the
+/// machine and not about a target. Like [`new_engine`], it refuses a malformed
+/// variable.
+pub fn new_engine_without_plugins(
+    global: &super::GlobalOptions,
+) -> anyhow::Result<Arc<engine::Engine>> {
+    let root = workspace_root()?;
+    let (_file, config) = engine_config(&root, global, BadEnv::Refuse, std::env::vars_os())
+        .context("resolving the workspace's config")?;
+    let engine = engine::Engine::new(config).context("building an engine without plugins")?;
+    Ok(Arc::new(engine))
+}
+
 /// What a malformed `HEPH_RESOURCE_<NAME>` does to engine construction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum BadEnv {

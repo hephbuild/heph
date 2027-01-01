@@ -437,7 +437,7 @@ mod tests {
     /// fails `field_tables_snapshot`, so a new nested type cannot go
     /// unpinned.
     fn nested(name: &str) -> Option<Nested> {
-        use crate::commands::{auth, inspect, session, tool};
+        use crate::commands::{auth, inspect, net_check, session, tool};
         use Nested::{Derived, Hand};
         Some(match name {
             // `Serialize` as one string.
@@ -467,6 +467,16 @@ mod tests {
             "SignOutOutcome" => Derived(auth::SignOutOutcome::__OUTPUT_SHAPE),
             "StateRow" => Derived(inspect::states::StateRow::__OUTPUT_SHAPE),
             "DepOrigin" => Derived(inspect::deps::DepOrigin::__OUTPUT_SHAPE),
+            "NetworkState" => Derived(inspect::network::NetworkState::__OUTPUT_SHAPE),
+            "AddedCaView" => Derived(inspect::network::AddedCaView::__OUTPUT_SHAPE),
+            "CaSourceView" => Derived(inspect::network::CaSourceView::__OUTPUT_SHAPE),
+            "CaSourceKind" => Derived(inspect::network::CaSourceKind::__OUTPUT_SHAPE),
+            "ProxyView" => Derived(inspect::network::ProxyView::__OUTPUT_SHAPE),
+            "CheckView" => Derived(inspect::network::CheckView::__OUTPUT_SHAPE),
+            "CheckedFrom" => Derived(inspect::network::CheckedFrom::__OUTPUT_SHAPE),
+            "PresentedView" => Derived(inspect::network::PresentedView::__OUTPUT_SHAPE),
+            "SignedByView" => Derived(inspect::network::SignedByView::__OUTPUT_SHAPE),
+            "CheckResult" => Derived(net_check::CheckResult::__OUTPUT_SHAPE),
             "BlockedOn" => Derived(session::BlockedOn::__OUTPUT_SHAPE),
             "SessionState" => Derived(session::SessionState::__OUTPUT_SHAPE),
             "Progress" => Derived(session::list::Progress::__OUTPUT_SHAPE),
@@ -558,6 +568,10 @@ mod tests {
             }
             "PluginFeatureAbsent" => {
                 Derived(crate::commands::run_json::PluginFeatureAbsent::__OUTPUT_SHAPE)
+            }
+            "FailureNetwork" => Derived(crate::commands::run_json::FailureNetwork::__OUTPUT_SHAPE),
+            "FailureNetworkState" => {
+                Derived(crate::commands::run_json::FailureNetworkState::__OUTPUT_SHAPE)
             }
             "ClientEndpointKind" => {
                 Derived(crate::commands::run_json::ClientEndpointKind::__OUTPUT_SHAPE)
@@ -1052,6 +1066,13 @@ mod tests {
                 ("client_unreachable.endpoint", "string"),
                 ("client_unreachable.runner", "string"),
                 ("client_unreachable.reason", "string"),
+                ("network", "object?"),
+                ("network.state", "\"given\""),
+                ("network.state", "\"nothing_to_add\""),
+                ("network.state", "\"off\""),
+                ("network.state", "\"runner_unanswered\""),
+                ("network.state", "\"discovery_failed\""),
+                ("network.state", "\"unknown\""),
                 ("plugin_feature_absent", "object?"),
                 ("plugin_feature_absent.plugin", "string"),
                 ("plugin_feature_absent.version", "string?"),
@@ -1084,6 +1105,8 @@ mod tests {
                 ("client_unreachable", "object?"),
                 ("client_unreachable.kind", "\"helper_socket\""),
                 ("client_unreachable.reason", "string"),
+                ("network", "object?"),
+                ("network.state", "\"given\""),
                 ("plugin_feature_absent", "object?"),
                 ("plugin_feature_absent.feature", "string"),
             ] {

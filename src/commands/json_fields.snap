@@ -276,6 +276,14 @@ inspect failure	log_replaced	bool	free	default
 inspect failure	message	string	free	default
 inspect failure	message_is_end	bool	free	default
 inspect failure	message_without_end	string?	free	default
+inspect failure	network	object?	free	default
+inspect failure	network.state	"discovery_failed"	free	default
+inspect failure	network.state	"given"	free	default
+inspect failure	network.state	"nothing_to_add"	free	default
+inspect failure	network.state	"off"	free	default
+inspect failure	network.state	"runner_unanswered"	free	default
+inspect failure	network.state	"unknown"	free	default
+inspect failure	network.state	string	free	default
 inspect failure	not_kept	[string]?	free	default
 inspect failure	out	string?	free	default
 inspect failure	plugin_feature_absent	object?	free	default
@@ -448,6 +456,68 @@ inspect hashin	support_files[].kind	string	free	default
 inspect hashin	support_files[].path	string	free	default
 inspect hashout	hashout	string	free	default
 inspect labels	label	string	free	default
+inspect network	added	[object]	free	default
+inspect network	added[].from	[object]	free	default
+inspect network	added[].from[].kind	"outer_runner"	free	default
+inspect network	added[].from[].kind	"runner_variable"	free	default
+inspect network	added[].from[].kind	"system"	free	default
+inspect network	added[].from[].kind	"variable"	free	default
+inspect network	added[].from[].kind	string	free	default
+inspect network	added[].from[].path	string?	free	default
+inspect network	added[].from[].place	string?	free	default
+inspect network	added[].from[].variable	string?	free	default
+inspect network	added[].name	string?	free	default
+inspect network	added[].sha256	string	free	default
+inspect network	bundle	string?	free	default
+inspect network	check	object?	free	default
+inspect network	check.ca_file	string?	free	default
+inspect network	check.connected_from	"heph"	free	default
+inspect network	check.connected_from	"runner"	free	default
+inspect network	check.connected_from	"this_machine"	free	default
+inspect network	check.connected_from	string	free	default
+inspect network	check.host	string	free	default
+inspect network	check.lacks_root	bool	free	default
+inspect network	check.not_tested	[string]	free	default
+inspect network	check.presented	[object]	free	default
+inspect network	check.presented[].issuer	string?	free	default
+inspect network	check.presented[].name	string?	free	default
+inspect network	check.presented[].sha256	string	free	default
+inspect network	check.proxy	string?	free	default
+inspect network	check.reason	string?	free	default
+inspect network	check.result	"no_bundle"	free	default
+inspect network	check.result	"not_run"	free	default
+inspect network	check.result	"proxy_refused"	free	default
+inspect network	check.result	"unreachable"	free	default
+inspect network	check.result	"untrusted"	free	default
+inspect network	check.result	"verified"	free	default
+inspect network	check.result	string	free	default
+inspect network	check.signed_by	object?	free	default
+inspect network	check.signed_by.from	[object]	free	default
+inspect network	check.signed_by.from[].kind	"outer_runner"	free	default
+inspect network	check.signed_by.from[].kind	"runner_variable"	free	default
+inspect network	check.signed_by.from[].kind	"system"	free	default
+inspect network	check.signed_by.from[].kind	"variable"	free	default
+inspect network	check.signed_by.from[].kind	string	free	default
+inspect network	check.signed_by.from[].path	string?	free	default
+inspect network	check.signed_by.from[].place	string?	free	default
+inspect network	check.signed_by.from[].variable	string?	free	default
+inspect network	check.signed_by.name	string?	free	default
+inspect network	check.signed_by.public	bool	free	default
+inspect network	check.signed_by.sha256	string	free	default
+inspect network	check.system_trusts	bool?	free	default
+inspect network	looked_in	[string]	free	default
+inspect network	proxies	[object]	free	default
+inspect network	proxies[].url	string?	free	default
+inspect network	proxies[].variable	string	free	default
+inspect network	reason	string?	free	default
+inspect network	runner	string?	free	default
+inspect network	state	"discovery_failed"	free	default
+inspect network	state	"given"	free	default
+inspect network	state	"nothing_to_add"	free	default
+inspect network	state	"off"	free	default
+inspect network	state	"runner_unanswered"	free	default
+inspect network	state	string	free	default
+inspect network	target	string?	free	default
 inspect outputs	addr	string	free	default
 inspect outputs	paths	[string]	free	default
 inspect outputs	support_paths	[string]	free	default
@@ -611,6 +681,14 @@ run	location.line	number?	free	default
 run	location.stale	bool	free	default
 run	log_replaced	bool	free	default
 run	more	number?	free	default
+run	network	object?	free	default
+run	network.state	"discovery_failed"	free	default
+run	network.state	"given"	free	default
+run	network.state	"nothing_to_add"	free	default
+run	network.state	"off"	free	default
+run	network.state	"runner_unanswered"	free	default
+run	network.state	"unknown"	free	default
+run	network.state	string	free	default
 run	outcome	"cached"	free	default
 run	outcome	"cancelled"	free	default
 run	outcome	"failed"	free	default

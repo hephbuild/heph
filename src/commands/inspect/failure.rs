@@ -14,7 +14,7 @@ use crate::commands::GlobalOptions;
 use crate::commands::bootstrap;
 use crate::commands::completion::complete_target_addr;
 use crate::commands::run_json::{
-    ClientUnreachable, CredentialRefreshEntry, CredentialWalk, PluginFeatureAbsent,
+    ClientUnreachable, CredentialRefreshEntry, CredentialWalk, FailureNetwork, PluginFeatureAbsent,
 };
 use crate::commands::utils::{parse_addr_arg, require_target};
 use crate::engine::Engine;
@@ -86,6 +86,9 @@ pub struct FailureView {
     /// has no route to an endpoint on this host a credential is presented
     /// through, as `run --json`'s `client_unreachable`. Null otherwise.
     pub client_unreachable: Option<ClientUnreachable>,
+    /// What heph gave to the run of the CAs added to this machine, as
+    /// `run --json`'s `network`. Null if the target did not get to run.
+    pub network: Option<FailureNetwork>,
     /// The target needs a feature its plugin and this heph do not have
     /// between them, as `run --json`'s `plugin_feature_absent`. Null
     /// otherwise.
@@ -275,6 +278,10 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
         .as_ref()
         .and_then(|r| r.client_unreachable.as_ref())
         .map(|c| ClientUnreachable::of(c, |s| line(s, text)));
+    let network = record
+        .as_ref()
+        .and_then(|r| r.network.as_ref())
+        .map(FailureNetwork::of);
     let plugin_feature_absent = record
         .as_ref()
         .and_then(|r| r.plugin_feature_absent.as_ref())
@@ -303,6 +310,7 @@ fn slot_view(dir: &Path, manifest: SlotManifest, text: &ViewText) -> anyhow::Res
         boundary,
         credential_walk,
         client_unreachable,
+        network,
         plugin_feature_absent,
         credential_refresh,
         hashin: manifest.hashin.filter(|_| !before_run),
@@ -379,6 +387,12 @@ fn render_text(view: &FailureView) -> String {
     }
     if view.before_run() {
         out.push_str("run: never (it failed before running)\n");
+    }
+    if let (Some(addr), Some(network)) = (&view.addr, &view.network)
+        && let Some(row) = crate::tui::failure_rows::network_row(addr, network.state.as_str())
+    {
+        out.push_str(&row);
+        out.push('\n');
     }
     out.push_str(&format!("slot: {}\n", view.slot.display()));
     for (label, part) in [
@@ -719,6 +733,7 @@ mod tests {
             boundary: None,
             credential_walk: None,
             client_unreachable: None,
+            network: None,
             plugin_feature_absent: None,
             credential_refresh: Vec::new(),
             hashin: Some("h".into()),
@@ -764,6 +779,7 @@ mod tests {
                 "boundary": null,
                 "credential_walk": null,
                 "client_unreachable": null,
+                "network": null,
                 "plugin_feature_absent": null,
                 "credential_refresh": [],
                 "hashin": "h1",

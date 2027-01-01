@@ -83,6 +83,14 @@ const UNNAMED: &[(&str, &str)] = &[
         "the protocol has no op for it yet, so heph asks only its own runners",
     ),
     (
+        "hplugin::driver::NetworkCheck",
+        "the protocol has no op for it yet, so heph asks only its own drivers for a check",
+    ),
+    (
+        "hplugin::driver::NetworkCheckRequest",
+        "the protocol has no op for it yet, so heph asks only its own drivers for a check",
+    ),
+    (
         "hplugin::provider::SourceIndex",
         "heph asks only its own providers for one",
     ),

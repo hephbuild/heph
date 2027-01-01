@@ -7,6 +7,7 @@ pub mod functions;
 mod hashin;
 mod hashout;
 mod labels;
+pub(crate) mod network;
 mod outputs;
 mod packages;
 mod path;
@@ -222,6 +223,42 @@ pub enum InspectCommands {
     ///
     /// `heph inspect file cmd/server/main.go --explain`
     File(file::Args),
+    /// Show the CAs added to this machine, and what targets get of them
+    ///
+    /// Some networks intercept TLS with a CA that an admin adds to each
+    /// machine. This lists those CAs, where each one comes from, and the file
+    /// that targets get with them. It also shows the proxy variables of heph's
+    /// own environment, without user name or password. heph gives targets no
+    /// proxy variable.
+    ///
+    /// With a target, the report is for runs in the runner of that target, or
+    /// on this machine without one. The target can also be a runner. This can
+    /// build the runner, but never the target.
+    ///
+    /// The report does not promise that the target uses the file. Its driver
+    /// decides that, and which variables name the file. The target or a
+    /// credential can also set the same variables. To see the variables of a
+    /// target, run `env` in it. To prove the connection, use `--check`.
+    ///
+    /// With `--check`, heph also connects to a server as a target would, and
+    /// says whether the target accepts its certificate. It sends no request.
+    /// The port is 443 unless you give one. Without a target, heph connects as
+    /// a target without a runner would. The driver of a target decides how the
+    /// check connects, and some drivers refuse. The command of the target does
+    /// not run. Variables whose value needs a build or a sign-in are not
+    /// tested, and the report lists them.
+    ///
+    /// Set `HEPH_ADDED_CAS` to `on` or `off` in the environment of heph to
+    /// change what targets get. docs/EXEC_RUNNERS.md has the details.
+    ///
+    /// Examples:
+    ///
+    /// `heph inspect network`
+    ///
+    /// `heph inspect network //web:e2e --json`
+    ///
+    /// `heph inspect network //web:e2e --check example.com`
+    Network(network::Args),
     /// Show the `provider_state(...)` declared across the package tree
     ///
     /// A `provider_state(provider="X", …)` call in a BUILD file configures
@@ -293,6 +330,7 @@ impl InspectCommands {
             InspectCommands::Path(args) => path::execute(args, sink, session, global),
             InspectCommands::Failure(args) => failure::execute(args, sink, session, global),
             InspectCommands::File(args) => file::execute(args, sink, session, global),
+            InspectCommands::Network(args) => network::execute(args, sink, session, global),
             InspectCommands::States(args) => states::execute(args, sink, session, global),
             InspectCommands::Functions(args) => functions::execute(args, sink, session, global),
         }

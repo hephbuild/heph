@@ -1146,12 +1146,13 @@ pub(crate) fn render_anyhow_in(
 /// stays: only it names the target whose step failed. Each frame is heph's
 /// message: workspace paths are relative, and control bytes are shown escaped.
 fn render_chain(e: &anyhow::Error, ctx: &RenderCtx) -> Option<String> {
-    use hplugin::diagnostic::{DriverCall, HintFrame, RefreshEventsFrame};
+    use hplugin::diagnostic::{DriverCall, HintFrame, NetworkFrame, RefreshEventsFrame};
     let frames: Vec<String> = hcore::hmemoizer::frames(e)
         .into_iter()
         .filter(|f| {
             f.downcast_ref::<HintFrame>().is_none()
                 && f.downcast_ref::<RefreshEventsFrame>().is_none()
+                && f.downcast_ref::<NetworkFrame>().is_none()
                 && f.downcast_ref::<DriverCall>().is_none()
         })
         .map(|f| f.error().to_string())
