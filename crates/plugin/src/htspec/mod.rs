@@ -377,7 +377,10 @@ impl FromSpecValue for std::collections::BTreeMap<String, Vec<String>> {
 /// into them, so a reference there would never be substituted and would become a
 /// variable literally named `${read://a:b}`. This function refuses it for every
 /// driver.
-fn ordered_map<T>(
+///
+/// Public for a field that is a map of structs, which has no [`FromSpecValue`]
+/// of its own: call this from the field's `#[spec(parse = …)]`.
+pub fn ordered_map<T>(
     v: &Value,
     expected: &str,
     value: impl Fn(&Value) -> anyhow::Result<T>,

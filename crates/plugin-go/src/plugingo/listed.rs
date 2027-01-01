@@ -22,6 +22,11 @@ pub(crate) const TEST_RACE: &[&str] = &["test-race", "go-test-race"];
 /// [`TEST`]: they are uncached and run in the caller's environment, so
 /// `label(test)` must not reach them.
 pub(crate) const TEST_ENTRYPOINT: &[&str] = &["test-entrypoint", "go-test-entrypoint"];
+/// `test_gen`, which runs the tests to rewrite the files they own. Not
+/// [`TEST`]: running the tests must not rewrite what they check. Not `codegen`
+/// either: a repo's `label(codegen)` keeps meaning its own generators, and must
+/// not start running tests.
+pub(crate) const TEST_GEN: &[&str] = &["test-gen"];
 /// The attach hint of every target attached to a test binary's files: a glob
 /// over the names `go list` reports, which all end in `_test.go`.
 pub(crate) const TEST_FILES_HINT: &[&str] = &["*_test.go"];
@@ -119,6 +124,10 @@ pub(crate) fn facts(name: &str, bare: bool, cx: ListContext) -> ListedFacts {
         ),
         // A race run carries no meta: the lenses run the ordinary binary.
         "test_race" | "xtest_race" => ((TEST_RACE, cx.test_driver, Some(false)), NOT_ATTACHED),
+        // Always `bash`: it may run two binaries, whatever the `pre_run`.
+        crate::plugingo::test_gen::TEST_GEN => {
+            ((TEST_GEN, Some(DRIVER_BASH), Some(true)), NOT_ATTACHED)
+        }
         // The entrypoint families, named in one place
         // (`target_attached::family`).
         name if crate::plugingo::target_attached::family(name).is_some() => (
@@ -190,6 +199,8 @@ mod tests {
             ("xtest", true, false, Some("exec"), Some(TEST), Some("exec"), Some(false), hint, false),
             ("test_race", true, false, Some("exec"), Some(TEST_RACE), Some("exec"), Some(false), none, false),
             ("xtest_race", true, false, Some("bash"), Some(TEST_RACE), Some("bash"), Some(false), none, false),
+            ("test_gen", true, false, Some("exec"), Some(TEST_GEN), Some("bash"), Some(true), none, false),
+            ("test_gen", false, false, None, Some(TEST_GEN), Some("bash"), Some(true), none, false),
             ("test_run", false, false, Some("exec"), Some(TEST_ENTRYPOINT), Some("exec"), Some(false), hint, true),
             ("test_file", false, false, Some("bash"), Some(TEST_ENTRYPOINT), Some("bash"), Some(false), hint, true),
             ("xtest_run", false, false, Some("bash"), Some(TEST_ENTRYPOINT), Some("bash"), Some(false), hint, true),

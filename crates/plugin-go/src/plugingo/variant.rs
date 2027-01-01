@@ -37,7 +37,7 @@ use std::collections::BTreeMap;
 
 /// The go provider name, used to filter states fetched via the executor (which
 /// returns states for all providers).
-const GO_PROVIDER: &str = "go";
+pub(crate) const GO_PROVIDER: &str = "go";
 
 /// Keys accepted inside a single variant definition struct.
 pub(crate) const VARIANT_KEYS: &[&str] = &[
