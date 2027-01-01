@@ -111,10 +111,12 @@ mod tests {
     use crate::machine::certs::tests::der;
     use std::ffi::OsStr;
 
-    fn bundle(home: &Path, own: &OwnEnv, copied: &[&str], runner: &[u8]) -> PathBuf {
+    /// The bundle of a heph that sets `SSL_CERT_FILE` and the variables `more`.
+    fn bundle(home: &Path, own: &OwnEnv, more: &[&str], runner: &[u8]) -> PathBuf {
         let runner: CertSet = runner.iter().map(|n| der(*n)).collect();
         let all = runner.union(&[der(100)].into_iter().collect());
-        bundle::Bundle::new(own, copied.iter().copied(), all, runner)
+        let names = ["SSL_CERT_FILE"].into_iter().chain(more.iter().copied());
+        bundle::Bundle::new(own, names, all, runner)
             .write(&home.join(bundle::MACHINE_DIR))
             .expect("write")
     }
@@ -137,12 +139,13 @@ mod tests {
             ("SSL_CERT_FILE".into(), "/corp.pem".into()),
             ("SOME_TOOL_CERT_FILE".into(), "/public.pem".into()),
         ]);
-        let path = bundle(home.path(), &own, &["SOME_TOOL_CERT_FILE"], &[5]);
+        let more = ["SOME_TOOL_CERT_FILE", "NOT_SET", "REPLACED_SINCE"];
+        let path = bundle(home.path(), &own, &more, &[5]);
         let (changes, inherited) = changes_of(&[
             ("SSL_CERT_FILE", path.as_os_str()),
             ("SOME_TOOL_CERT_FILE", path.as_os_str()),
-            ("REQUESTS_CA_BUNDLE", path.as_os_str()),
-            ("CURL_CA_BUNDLE", OsStr::new("/my-own.pem")),
+            ("NOT_SET", path.as_os_str()),
+            ("REPLACED_SINCE", OsStr::new("/my-own.pem")),
             // A program copied this one, so the bundle does not name it.
             ("MY_CA", path.as_os_str()),
         ]);
@@ -151,7 +154,7 @@ mod tests {
             [
                 change("SSL_CERT_FILE", Some("/corp.pem")),
                 change("SOME_TOOL_CERT_FILE", Some("/public.pem")),
-                change("REQUESTS_CA_BUNDLE", None),
+                change("NOT_SET", None),
                 change("MY_CA", None),
             ]
         );

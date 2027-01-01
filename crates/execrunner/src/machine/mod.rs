@@ -27,6 +27,7 @@ pub mod store;
 pub mod table;
 #[cfg(any(test, target_os = "macos"))]
 mod trust_settings;
+pub mod variables;
 
 /// The environment of heph itself, or the part of it that matters here.
 pub type OwnEnv = std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>;

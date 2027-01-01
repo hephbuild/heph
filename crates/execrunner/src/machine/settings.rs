@@ -7,7 +7,8 @@ use super::handoff::Handoff;
 use super::inherit::Inherited;
 use super::runner_json::RunnerJsonCheck;
 use super::store::{OsCas, OsStore, SystemStore};
-use super::table::{CA_VARS, CaVarKind, SYSTEM_BUNDLES};
+use super::table::{MAIN_CA_VAR, SYSTEM_BUNDLES};
+use super::variables::CaVars;
 use super::{OwnEnv, bundle};
 use crate::config::RunnerConfig;
 use anyhow::Context as _;
@@ -55,6 +56,8 @@ impl Mode {
 pub struct MachineConfig {
     pub mode: Mode,
     pub store: Arc<dyn OsStore>,
+    /// The variables that commands get.
+    pub ca_vars: CaVars,
     /// heph's own environment.
     pub env: OwnEnv,
     pub inherited: Inherited,
@@ -62,10 +65,11 @@ pub struct MachineConfig {
 
 impl MachineConfig {
     /// The config for this process: its environment and this machine's store.
-    pub fn of_process(inherited: Inherited) -> anyhow::Result<Self> {
+    pub fn of_process(ca_vars: CaVars, inherited: Inherited) -> anyhow::Result<Self> {
         Ok(Self {
             mode: Mode::parse(std::env::var_os(MODE_ENV).as_deref())?,
             store: Arc::new(SystemStore),
+            ca_vars,
             env: std::env::vars_os().collect(),
             inherited,
         })
@@ -77,6 +81,7 @@ impl Default for MachineConfig {
         Self {
             mode: Mode::Off,
             store: Arc::new(SystemStore),
+            ca_vars: CaVars::default(),
             env: OwnEnv::new(),
             inherited: Inherited::default(),
         }
@@ -88,6 +93,7 @@ impl std::fmt::Debug for MachineConfig {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MachineConfig")
             .field("mode", &self.mode)
+            .field("ca_vars", &self.ca_vars)
             .field("inherited", &self.inherited)
             .finish_non_exhaustive()
     }
@@ -97,6 +103,7 @@ impl PartialEq for MachineConfig {
     fn eq(&self, other: &Self) -> bool {
         self.mode == other.mode
             && Arc::ptr_eq(&self.store, &other.store)
+            && self.ca_vars == other.ca_vars
             && self.env == other.env
             && self.inherited == other.inherited
     }
@@ -116,8 +123,8 @@ pub enum Nothing {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Applied {
     pub bundle: PathBuf,
-    /// The [`CA_VARS`] whose value the target or a credential decided.
-    pub overridden: Vec<&'static str>,
+    /// The [`CaVars`] whose value the target or a credential decided.
+    pub overridden: Vec<String>,
 }
 
 /// The CAs of a machine that has some to add.
@@ -152,7 +159,7 @@ pub struct Machine {
 /// The CAs that a runner's environment names ([`Machine::of_runner`]).
 #[derive(Clone, Default)]
 pub struct RunnerCas {
-    /// The CAs in the files that its [`CA_VARS`] name.
+    /// The CAs in the files that its [`CaVars`] name.
     cas: CertSet,
     /// Its other variables that have the same value as in heph's environment.
     copied: Vec<(OsString, OsString)>,
@@ -193,7 +200,7 @@ impl Machine {
         let (known, mut copied): (Vec<_>, Vec<_>) = env
             .into_iter()
             .filter(|(_, v)| !v.is_empty())
-            .partition(|(k, _)| CA_VARS.iter().any(|var| k == var.name));
+            .partition(|(k, _)| self.cfg.ca_vars.contains(k));
         copied.retain(|(k, v)| self.cfg.env.get(k) == Some(v) && Path::new(v).is_absolute());
         if known.is_empty() {
             return Ok(RunnerCas {
@@ -269,7 +276,7 @@ impl Machine {
             Nothing::Failed(format!("{e:#}").into())
         })?;
         let mut env: Vec<(OsString, OsString)> = own
-            .filter(|(k, _): &(OsString, _)| CA_VARS.iter().all(|var| k != var.name))
+            .filter(|(k, _): &(OsString, _)| !self.cfg.ca_vars.contains(k))
             .collect();
         let applied = self.apply(&mut env, &runner.cas, &BTreeSet::new()).await?;
         let given = env.into_iter().filter(|(_, v)| *v == applied.bundle);
@@ -311,8 +318,7 @@ impl Machine {
     ///   those CAs. If heph cannot read its file, or finds no CA in it, the
     ///   variable keeps its value and does not count as the target's own.
     /// - Any other value is the target's own and stays. A target that declares
-    ///   the [`CaVarKind::Main`] variable has chosen its list. It gets no variable
-    ///   that replaces a tool's list.
+    ///   [`MAIN_CA_VAR`] has chosen its list, so heph adds no variable.
     pub async fn apply(
         &self,
         env: &mut Vec<(OsString, OsString)>,
@@ -323,28 +329,26 @@ impl Machine {
         let (copied, without_cas) = self.copied(env, stays).await;
         let bundle = self.bundle(&machine, runner, &copied).await?;
 
-        let declared: Vec<_> = CA_VARS
+        let ca_vars = &self.cfg.ca_vars;
+        let overridden: Vec<String> = ca_vars
             .iter()
-            .filter(|v| !copied.contains_key(v.name) && !without_cas.contains(v.name))
-            .filter(|v| env.iter().any(|(k, _)| k == v.name))
+            .filter(|name| !copied.contains_key(*name) && !without_cas.contains(*name))
+            .filter(|name| env.iter().any(|(k, _)| k == name))
+            .map(str::to_string)
             .collect();
-        let chose_its_list = declared.iter().any(|v| v.kind == CaVarKind::Main);
         for (_, value) in env
             .iter_mut()
             .filter(|(k, _)| k.to_str().is_some_and(|k| copied.contains_key(k)))
         {
             *value = bundle.clone().into_os_string();
         }
-        for var in CA_VARS {
-            let left_out = chose_its_list && var.kind == CaVarKind::Replaces;
-            if !left_out && !env.iter().any(|(k, _)| k == var.name) {
-                env.push((var.name.into(), bundle.clone().into_os_string()));
+        let chose_its_list = overridden.iter().any(|name| name == MAIN_CA_VAR);
+        for name in ca_vars.iter().filter(|_| !chose_its_list) {
+            if !env.iter().any(|(k, _)| k == name) {
+                env.push((name.into(), bundle.clone().into_os_string()));
             }
         }
-        Ok(Applied {
-            bundle,
-            overridden: declared.iter().map(|v| v.name).collect(),
-        })
+        Ok(Applied { bundle, overridden })
     }
 
     async fn cas(&self) -> Result<Machine, Nothing> {
@@ -369,7 +373,7 @@ impl Machine {
     /// heph's environment, and are not in `stays`.
     ///
     /// The second result names the copies that give no CAs: heph could not read
-    /// the file, or a variable of [`CA_VARS`] names a file without any.
+    /// the file, or one of the [`CaVars`] names a file without any.
     async fn copied(
         &self,
         env: &[(OsString, OsString)],
@@ -392,7 +396,7 @@ impl Machine {
                 continue;
             };
             // The name of a known variable says that its file lists CAs.
-            let known = CA_VARS.iter().any(|v| v.name == name);
+            let known = self.cfg.ca_vars.contains(name);
             if file.is_ca_list || (known && !file.certs.is_empty()) {
                 copied.insert(name.to_string(), file.certs);
             } else if known {
@@ -445,13 +449,13 @@ impl Machine {
                 .without(&machine.all)
                 .without(&machine.denied);
             let (own, dir) = (self.cfg.env.clone(), self.dir.clone());
-            let copied = copied.clone();
+            let (ca_vars, copied) = (self.cfg.ca_vars.clone(), copied.clone());
             let written = on_a_thread("write the CA bundle", move || {
                 let all = copied
                     .values()
                     .fold(machine.all.union(&runner), |all, file| all.union(file))
                     .without(&machine.denied);
-                let names = copied.keys().map(String::as_str);
+                let names = ca_vars.iter().chain(copied.keys().map(String::as_str));
                 let path = bundle::Bundle::new(&own, names, all, runner).write(&dir)?;
                 if first {
                     bundle::sweep(&dir, SystemTime::now());
@@ -514,24 +518,24 @@ fn find(cfg: &MachineConfig, root: &Path) -> anyhow::Result<Option<Machine>> {
 
     let mut something =
         cfg.mode == Mode::On || !added.is_empty() || !cfg.inherited.runner.is_empty();
-    // Most of the variables replace a tool's list, so the bundle needs the public
-    // CAs. They come from the system, or from a file that already replaces a
-    // whole list.
+    // The bundle replaces a tool's list, so it needs the public CAs. They come from
+    // the system, or from the file of `MAIN_CA_VAR`, which is a whole list. The file
+    // of another variable can hold only the CAs that a tool adds to its list.
     let mut complete = !public.is_empty();
     let mut files: HashMap<&OsStr, CertSet> = HashMap::new();
-    for var in CA_VARS {
-        let value = cfg.env.get(OsStr::new(var.name));
+    for name in cfg.ca_vars.iter() {
+        let value = cfg.env.get(OsStr::new(name));
         let Some(value) = value.filter(|v| !v.is_empty()) else {
             continue;
         };
         let path = Path::new(value);
         let certs = files
             .entry(value)
-            .or_insert_with(|| read_source_or_skip(var.name, path).into_iter().collect());
+            .or_insert_with(|| read_source_or_skip(name, path).into_iter().collect());
         if certs.is_empty() {
             continue;
         }
-        complete |= var.kind != CaVarKind::Adds;
+        complete |= name == MAIN_CA_VAR;
         something |= !is_the_systems(root, path);
     }
     if !something {
@@ -557,6 +561,8 @@ mod tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     const SSL: &str = "SSL_CERT_FILE";
+    /// A variable that the config adds.
+    const ADDED: &str = "ADDED_CERT_FILE";
     /// A variable that heph does not know.
     const UNKNOWN: &str = "SOME_TOOL_CERT_FILE";
 
@@ -600,11 +606,13 @@ mod tests {
         machine: Machine,
     }
 
-    /// heph on a machine with `store`, with the environment `own`.
+    /// heph on a machine with `store`, with the environment `own` and a config that
+    /// adds [`ADDED`].
     fn world(store: Fake, own: &[(&str, &Path)]) -> World {
         let cfg = MachineConfig {
             mode: Mode::Auto,
             store: Arc::new(store),
+            ca_vars: CaVars::new([ADDED.to_string()]),
             env: own.iter().map(|(k, v)| (k.into(), v.into())).collect(),
             inherited: Inherited::default(),
         };
@@ -621,7 +629,7 @@ mod tests {
         env: BTreeMap<String, String>,
         bundle: String,
         certs: CertSet,
-        overridden: Vec<&'static str>,
+        overridden: Vec<String>,
     }
 
     impl World {
@@ -665,10 +673,22 @@ mod tests {
             .run(&[("PATH", "/bin")], &[], &[])
             .await;
         assert_eq!(got.certs, set(&[1, 100]));
-        assert!(CA_VARS.iter().all(|v| got.env[v.name] == got.bundle));
-        assert_eq!(got.env["PATH"], "/bin");
-        assert_eq!(got.env.len(), CA_VARS.len() + 1);
+        let (bundle, path) = (got.bundle, "/bin".to_string());
+        let expected = [(SSL, bundle.clone()), (ADDED, bundle), ("PATH", path)];
+        let expected = expected.map(|(k, v)| (k.to_string(), v));
+        assert_eq!(got.env, expected.into());
         assert!(got.overridden.is_empty());
+    }
+
+    #[tokio::test]
+    async fn without_config_a_target_gets_one_variable() {
+        let cfg = MachineConfig {
+            mode: Mode::Auto,
+            store: Arc::new(store(&[1], &[])),
+            ..MachineConfig::default()
+        };
+        let got = world_of(cfg).run(&[], &[], &[]).await;
+        assert_eq!(got.env, [(SSL.to_string(), got.bundle)].into());
     }
 
     #[tokio::test]
@@ -677,9 +697,7 @@ mod tests {
             .run(&[(SSL, "/mine")], &[], &[])
             .await;
         assert_eq!(got.overridden, [SSL]);
-        assert_eq!(got.env[SSL], "/mine");
-        assert_eq!(got.env["NODE_EXTRA_CA_CERTS"], got.bundle);
-        assert_eq!(got.env.len(), 2, "{:?}", got.env);
+        assert_eq!(got.env, [(SSL.to_string(), "/mine".to_string())].into());
     }
 
     /// The bundle has the runner's CAs. A variable that the runner copied from
@@ -710,9 +728,7 @@ mod tests {
         let got = world.machine.apply_under(&mut env, &runner, &none).await;
         let bundle = got.expect("applied").bundle;
         let names: BTreeSet<_> = env.iter().filter_map(|(k, _)| k.to_str()).collect();
-        let mut expected: BTreeSet<_> = CA_VARS.iter().map(|v| v.name).collect();
-        expected.extend(["A", UNKNOWN]);
-        assert_eq!(names, expected);
+        assert_eq!(names, ["A", SSL, ADDED, UNKNOWN].into());
         assert!(env.iter().all(|(k, v)| k == "A" || v == bundle.as_os_str()));
         let certs: CertSet = read_source(&bundle).expect("read").into_iter().collect();
         assert_eq!(certs, set(&[1, 5, 7, 100]));
@@ -739,10 +755,11 @@ mod tests {
         ]);
         let got = world.machine.launch(&declared).await.expect("a handoff");
         let was: BTreeMap<_, _> = got.was.into_iter().collect();
-        let mut expected: BTreeMap<OsString, Option<OsString>> =
-            CA_VARS.iter().map(|v| (v.name.into(), None)).collect();
-        expected.insert(SSL.into(), Some(text("runner.pem").into()));
-        expected.insert(UNKNOWN.into(), Some(text("host.pem").into()));
+        let expected: BTreeMap<OsString, Option<OsString>> = BTreeMap::from([
+            (SSL.into(), Some(text("runner.pem").into())),
+            (ADDED.into(), None),
+            (UNKNOWN.into(), Some(text("host.pem").into())),
+        ]);
         assert_eq!(was, expected);
         let certs: CertSet = read_source(&got.bundle)
             .expect("read")
@@ -793,10 +810,10 @@ mod tests {
     #[tokio::test]
     async fn a_target_that_declares_one_tools_list_gets_the_others() {
         let got = world(store(&[1], &[]), &[])
-            .run(&[("CURL_CA_BUNDLE", "/mine")], &[], &[])
+            .run(&[(ADDED, "/mine")], &[], &[])
             .await;
-        assert_eq!(got.overridden, ["CURL_CA_BUNDLE"]);
-        assert_eq!(got.env["CURL_CA_BUNDLE"], "/mine");
+        assert_eq!(got.overridden, [ADDED]);
+        assert_eq!(got.env[ADDED], "/mine");
         assert_eq!(got.env[SSL], got.bundle);
     }
 
@@ -815,7 +832,7 @@ mod tests {
                 (UNKNOWN, &path("public.pem")),
                 ("CLIENT", &path("client.pem")),
                 ("NOTES", &path("notes")),
-                ("AWS_CA_BUNDLE", &path("public.pem")),
+                (ADDED, &path("public.pem")),
             ],
         );
         let (public, client, notes) = (text("public.pem"), text("client.pem"), text("notes"));
@@ -835,12 +852,12 @@ mod tests {
         assert_eq!(got.env["MINE"], public);
 
         // A value that the target or a credential sets stays too.
-        let env = [("AWS_CA_BUNDLE", public.as_str())];
-        let got = world.run(&env, &[], &["AWS_CA_BUNDLE"]).await;
-        assert_eq!(got.env["AWS_CA_BUNDLE"], public);
-        assert_eq!(got.overridden, ["AWS_CA_BUNDLE"]);
+        let env = [(ADDED, public.as_str())];
+        let got = world.run(&env, &[], &[ADDED]).await;
+        assert_eq!(got.env[ADDED], public);
+        assert_eq!(got.overridden, [ADDED]);
         let got = world.run(&env, &[], &[]).await;
-        assert_eq!(got.env["AWS_CA_BUNDLE"], got.bundle);
+        assert_eq!(got.env[ADDED], got.bundle);
         assert!(got.overridden.is_empty());
     }
 
@@ -877,7 +894,7 @@ mod tests {
         let world = world(store(&[1], &[]), &[(SSL, &gone)]);
         let got = world.run(&env, &[], &[]).await;
         assert_eq!(got.env[SSL], env[0].1);
-        assert_eq!(got.env["CURL_CA_BUNDLE"], got.bundle);
+        assert_eq!(got.env[ADDED], got.bundle);
         assert!(got.overridden.is_empty(), "{:?}", got.overridden);
     }
 
@@ -903,7 +920,7 @@ mod tests {
             (&later_text, &never_text)
         );
         assert!(got.overridden.is_empty(), "{:?}", got.overridden);
-        assert_eq!(got.env["CURL_CA_BUNDLE"], got.bundle);
+        assert_eq!(got.env[ADDED], got.bundle);
 
         std::fs::remove_file(&later).expect("remove");
         std::fs::write(&later, pem(&der(7))).expect("write");
@@ -922,7 +939,7 @@ mod tests {
     async fn a_ca_that_the_machine_denies_is_never_in_the_bundle() {
         let dir = files(&[("corp.pem", pem(&der(2)) + &pem(&der(3)))]);
         let corp = dir.path().join("corp.pem");
-        let own = [("REQUESTS_CA_BUNDLE", corp.as_path()), (UNKNOWN, &corp)];
+        let own = [(ADDED, corp.as_path()), (UNKNOWN, &corp)];
         let world = world(store(&[], &[3]), &own);
         let env = [(UNKNOWN, corp.to_str().expect("utf-8"))];
         assert_eq!(world.run(&[], &[], &[]).await.certs, set(&[2, 100]));
@@ -968,7 +985,7 @@ mod tests {
                 mode: Mode::Auto,
                 store: Arc::new(store(added, &[])),
                 env: OwnEnv::from([(SSL.into(), path.into())]),
-                inherited: Inherited::default(),
+                ..MachineConfig::default()
             };
             find(&cfg, root.path()).expect("find").map(|m| m.all)
         };
@@ -992,10 +1009,19 @@ mod tests {
 
     #[tokio::test]
     async fn a_list_without_the_public_cas_replaces_nothing() {
-        let mut only_added = store(&[1], &[]);
-        only_added.cas.public = CertSet::default();
-        let got = world(only_added, &[]).machine.check().await;
-        assert!(matches!(got, Err(Nothing::Failed(_))), "{got:?}");
+        let dir = files(&[("corp.pem", pem(&der(7)))]);
+        let corp = dir.path().join("corp.pem");
+        let look = async |own: &[(&str, &Path)]| {
+            let mut only_added = store(&[1], &[]);
+            only_added.cas.public = CertSet::default();
+            world(only_added, own).machine.check().await
+        };
+        // A tool can read `ADDED` as CAs to add, so its file may not be a whole list.
+        for own in [&[][..], &[(ADDED, corp.as_path())]] {
+            let got = look(own).await;
+            assert!(matches!(got, Err(Nothing::Failed(_))), "{own:?}: {got:?}");
+        }
+        assert_eq!(look(&[(SSL, &corp)]).await, Ok(()));
     }
 
     #[tokio::test]

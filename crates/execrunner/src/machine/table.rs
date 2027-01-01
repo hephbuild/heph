@@ -1,43 +1,12 @@
-//! What tools and distributions do about CAs, as data. This is the only place that
-//! names any of them.
+//! What systems and distributions do about CAs, as data. This is the only place
+//! that names any of them.
 //!
-//! A variable that only a plugin's tools read does not belong here, and needs no
-//! entry. If such a variable reaches a target with the value that heph itself has,
-//! heph recognizes it by that value (see [`super::settings::Machine::apply`]).
+//! A variable that only some tools read does not belong here. The workspace's
+//! config names it ([`super::variables::CaVars`]).
 
-/// A variable that names a CA file for some tools.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct CaVar {
-    pub name: &'static str,
-    pub kind: CaVarKind,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CaVarKind {
-    /// The file replaces the CA list of most tools. A target that declares this
-    /// variable has chosen its list.
-    Main,
-    /// The file replaces the list of one tool.
-    Replaces,
-    /// The file adds to a tool's list.
-    Adds,
-}
-
-const fn var(name: &'static str, kind: CaVarKind) -> CaVar {
-    CaVar { name, kind }
-}
-
-/// The CA variables that heph sets. heph also merges the files that its own values
-/// of them name.
-pub const CA_VARS: [CaVar; 7] = [
-    var("SSL_CERT_FILE", CaVarKind::Main),
-    var("REQUESTS_CA_BUNDLE", CaVarKind::Replaces),
-    var("CURL_CA_BUNDLE", CaVarKind::Replaces),
-    var("GIT_SSL_CAINFO", CaVarKind::Replaces),
-    var("NODE_EXTRA_CA_CERTS", CaVarKind::Adds),
-    var("AWS_CA_BUNDLE", CaVarKind::Replaces),
-    var("CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE", CaVarKind::Replaces),
-];
+/// The one CA variable that heph sets without any config. Its file replaces the CA
+/// list of most programs, so a target that declares it has chosen its list.
+pub const MAIN_CA_VAR: &str = "SSL_CERT_FILE";
 
 /// The variables that hold a proxy, in upper or lower case.
 pub(super) const PROXY_VARS: [&str; 3] = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"];

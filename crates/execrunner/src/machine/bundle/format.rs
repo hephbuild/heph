@@ -94,14 +94,13 @@ mod tests {
     use super::*;
     use crate::machine::OwnEnv;
     use crate::machine::certs::tests::der;
-    use crate::machine::table::CA_VARS;
 
     fn set(certs: &[u8]) -> CertSet {
         certs.iter().map(|n| der(*n)).collect()
     }
 
-    fn bundle(own: &OwnEnv, copied: &[&str], runner: &[u8]) -> Bundle {
-        Bundle::new(own, copied.iter().copied(), set(&[1, 2, 3]), set(runner))
+    fn bundle(own: &OwnEnv, names: &[&str], runner: &[u8]) -> Bundle {
+        Bundle::new(own, names.iter().copied(), set(&[1, 2, 3]), set(runner))
     }
 
     #[test]
@@ -112,14 +111,13 @@ mod tests {
             ("OTHER_CA".into(), odd.clone()),
             ("TOKEN".into(), "secret".into()),
         ]);
-        let text = write(&bundle(&own, &["OTHER_CA"], &[2])).expect("write");
+        let names = ["SSL_CERT_FILE", "NOT_SET", "OTHER_CA"];
+        let text = write(&bundle(&own, &names, &[2])).expect("write");
         let opened = read(text.as_bytes()).expect("read");
         assert_eq!(opened.runner, set(&[2]));
-        assert_eq!(opened.replaced.len(), CA_VARS.len() + 1);
-        for (name, value) in opened.replaced {
-            let set = ["SSL_CERT_FILE", "OTHER_CA"].contains(&&*name);
-            assert_eq!(value, set.then(|| odd.clone()), "{name}");
-        }
+        let expected = [Some(odd.clone()), None, Some(odd)];
+        let expected = names.map(str::to_string).into_iter().zip(expected);
+        assert_eq!(opened.replaced, expected.collect());
     }
 
     /// Tools read the file, and they need the lines of PEM. The comment may not hide
@@ -130,7 +128,7 @@ mod tests {
             "SSL_CERT_FILE".into(),
             "/x\n-----BEGIN CERTIFICATE-----\n".into(),
         )]);
-        let text = write(&bundle(&own, &[], &[2])).expect("write");
+        let text = write(&bundle(&own, &["SSL_CERT_FILE"], &[2])).expect("write");
         let found: CertSet = certs::parse(text.as_bytes())
             .expect("parse")
             .into_iter()

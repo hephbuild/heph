@@ -18,6 +18,8 @@ use crate::engine::config_yaml::{
     ConfigYaml, FuseConfig, LockBackendConfig, MemCacheConfig, ScratchConfig,
 };
 use crate::engine::result_lock::LockBackend;
+use hexecrunner::machine::settings::MachineConfig;
+use hexecrunner::machine::variables::CaVars;
 
 /// Expand a configured scope, resolving `${git:branch}` against `root`.
 ///
@@ -166,7 +168,7 @@ pub struct Config {
     /// Where the engine finds the CAs added to this machine, which the commands
     /// of targets get. They reach no cache key. Off by default: the front end
     /// turns this on.
-    pub machine: hexecrunner::machine::settings::MachineConfig,
+    pub machine: MachineConfig,
 }
 
 /// Resolved scratch-lineage policy. The config's `${git:branch}` is already
@@ -346,7 +348,15 @@ impl ConfigYamlExt for ConfigYaml {
             keep_failed_sandboxes: defaults.keep_failed_sandboxes,
             // Not workspace policy: the user's own `HOME`.
             user_home: defaults.user_home,
-            machine: defaults.machine,
+            machine: MachineConfig {
+                ca_vars: CaVars::new(
+                    self.network
+                        .iter()
+                        .flat_map(|n| &n.ca_variables)
+                        .map(|name| name.as_str().to_string()),
+                ),
+                ..defaults.machine
+            },
             lock_backend: self
                 .lock
                 .and_then(|l| l.backend)

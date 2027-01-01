@@ -6,6 +6,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use crate::cache_uri::shown_cache_uri;
+use crate::network::NetworkConfig;
 use crate::options::Options;
 
 /// Default cap on in-flight requests to one remote cache (object_store
@@ -144,6 +145,9 @@ pub struct ConfigYaml {
     /// per pool; a pool's unit cannot change across profiles.
     #[serde(default)]
     pub resources: ResourcesConfig,
+    /// How the tools of targets learn of the CAs that are added to this machine.
+    #[serde(default)]
+    pub network: Option<NetworkConfig>,
 }
 
 /// `resources:` in `.hephconfig`: pool name to its [`PoolDecl`], as written.
@@ -718,6 +722,7 @@ impl ConfigYaml {
     /// An optional field overrides only when it is present in `other`. `caches`
     /// merge by key and then by field, so a profile can change `read`/`write` and
     /// inherit the base `uri`. `resources` merge by pool and then by field.
+    /// `network.caVariables` keeps the names of both, each once.
     /// `plugins` merge by identifier: a matching entry is replaced, and new ones
     /// are appended in order.
     pub fn merge(&mut self, other: ConfigYaml) {
@@ -757,6 +762,9 @@ impl ConfigYaml {
         }
         // This does not refuse a unit conflict; `try_merge` does.
         self.resources.merge(other.resources);
+        if let Some(network) = other.network {
+            self.network.get_or_insert_default().merge(network);
+        }
 
         merge_plugins(&mut self.plugins, other.plugins);
     }

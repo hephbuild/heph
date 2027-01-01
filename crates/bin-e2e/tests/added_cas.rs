@@ -15,7 +15,7 @@ mod common;
 
 use anyhow::{Context as _, Result};
 use common::pty::{Ended, Pty};
-use common::{Dist, RUN_DEADLINE, Workspace, describe, wait_output, with_cas};
+use common::{BASE_CONFIG, Dist, RUN_DEADLINE, Workspace, describe, wait_output, with_cas};
 use std::path::PathBuf;
 use std::process::{Output, Stdio};
 
@@ -107,6 +107,9 @@ const IN_SESSION: &str = r#"runner = "//p:runner""#;
 #[test]
 fn a_session_has_the_bundle_and_its_targets_do_not_inherit_it() -> Result<()> {
     let w = World::new()?;
+    w.ws.config(&format!(
+        "{BASE_CONFIG}network:\n  caVariables: [REQUESTS_CA_BUNDLE, CURL_CA_BUNDLE, GIT_SSL_CAINFO]\n"
+    ))?;
     let two = w.path("2.pem").display().to_string();
     let launch = w.path("launch.txt");
     let setup = format!(

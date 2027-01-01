@@ -12,7 +12,6 @@ mod store;
 
 use super::OwnEnv;
 use super::certs::CertSet;
-use super::table::CA_VARS;
 use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -41,17 +40,16 @@ pub(crate) struct Opened {
 }
 
 impl Bundle {
-    /// A bundle for the [`CA_VARS`] and the variables `copied`, in a heph with the
-    /// environment `own`.
+    /// A bundle for the variables `names`, in a heph with the environment `own`.
     pub(crate) fn new<'a>(
         own: &OwnEnv,
-        copied: impl IntoIterator<Item = &'a str>,
+        names: impl IntoIterator<Item = &'a str>,
         certs: CertSet,
         runner: CertSet,
     ) -> Self {
-        let names = CA_VARS.iter().map(|v| v.name).chain(copied);
         Self {
             replaced: names
+                .into_iter()
                 .map(|name| (name.to_string(), own.get(OsStr::new(name)).cloned()))
                 .collect(),
             certs,

@@ -14,7 +14,7 @@ use heph::engine::{Engine, InvokeOutcome, InvokeRequest};
 use hexecrunner::machine::certs::parse;
 use hexecrunner::machine::settings::{MachineConfig, Mode};
 use hexecrunner::machine::store::{OsCas, OsStore};
-use hexecrunner::machine::table::CA_VARS;
+use hexecrunner::machine::variables::CaVars;
 use hexecrunner::registry::{ExecRunner, Network, RunnerCtx};
 use hmodel::htaddr::parse_addr;
 use htestkit::artifact_string;
@@ -184,6 +184,7 @@ async fn an_entrypoints_environment_changes_only_in_ca_variables() -> anyhow::Re
         ("EMPTY", ""),
     ];
     let mut on = machine(&[CA_1])?;
+    on.ca_vars = CaVars::new(["ADDED_CERT_FILE".to_string()]);
     on.env = caller.iter().map(|(k, v)| (k.into(), v.into())).collect();
     let off = MachineConfig {
         mode: Mode::Off,
@@ -210,8 +211,7 @@ async fn an_entrypoints_environment_changes_only_in_ca_variables() -> anyhow::Re
     let is_bundle = |v: &str| v.contains("/machine/") && v.ends_with(".pem");
     let bundles = on.iter().filter(|(_, v)| is_bundle(v));
     let bundles: BTreeSet<&str> = bundles.map(|(k, _)| k.as_str()).collect();
-    let mut expected: BTreeSet<&str> = CA_VARS.iter().map(|v| v.name).collect();
-    expected.insert(UNKNOWN);
+    let expected: BTreeSet<&str> = ["SSL_CERT_FILE", "ADDED_CERT_FILE", UNKNOWN].into();
     assert_eq!(bundles, expected);
 
     // Each invocation has a folder of its own, which some variables name.

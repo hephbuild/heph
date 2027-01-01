@@ -11,9 +11,11 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
+use heph::engine::{ConfigYamlExt as _, config_yaml};
 use heph::{pluginbuildfile, pluginexec};
 use hexecrunner::machine::settings::{MachineConfig, Mode};
 use hexecrunner::machine::store::{OsCas, OsStore};
+use hexecrunner::machine::variables::CaVars;
 use htestkit::{Workspace, WorkspaceBuilder, artifact_string};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -136,9 +138,44 @@ async fn a_target_gets_the_bundle_and_heph_looks_once() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The CAs reach no cache key: without CAs, with one and with another one, the
-/// keys are equal. A cache hit shows this, because each engine returns what the
-/// first one wrote.
+/// The variables of a heph whose `.hephconfig` is `yaml`.
+fn configured(yaml: &str) -> anyhow::Result<CaVars> {
+    let dir = tempfile::tempdir()?;
+    let file = dir.path().join(".hephconfig");
+    std::fs::write(&file, yaml)?;
+    Ok(config_yaml::load(&file)?
+        .resolve(dir.path())?
+        .machine
+        .ca_vars)
+}
+
+/// A variable in the config names the bundle too, but not for a target that
+/// declares `SSL_CERT_FILE`.
+#[tokio::test]
+async fn a_configured_variable_reaches_a_target() -> anyhow::Result<()> {
+    let (_dir, one, _) = cas()?;
+    let mut machine = machine(&Arc::default(), &one);
+    machine.ca_vars = configured("network:\n  caVariables: [TOOL_CERT_FILE]\n")?;
+    let ws = builder(machine)?.build()?;
+    let names = |name: &str, extra: &str| {
+        format!(
+            "target(name = \"{name}\", driver = \"bash\", out = \"{name}.txt\", run = '''echo \"${{SSL_CERT_FILE:-none}}|${{TOOL_CERT_FILE:-none}}\" > $OUT''', {extra})\n"
+        )
+    };
+    let declares = names("declares", r#"env = {"SSL_CERT_FILE": "/mine.pem"}"#);
+    ws.write_build_file("p", &(names("plain", "") + &declares));
+
+    let plain = show(&ws, "//p:plain").await?;
+    let (main, tool) = plain.trim_end().split_once('|').expect("two values");
+    assert!(main.contains("/machine/"), "{plain}");
+    assert_eq!(main, tool);
+    assert_eq!(show(&ws, "//p:declares").await?, "/mine.pem|none\n");
+    Ok(())
+}
+
+/// The CAs and the names of their variables reach no cache key: without CAs, with
+/// one, with another one and with a configured name, the keys are equal. A cache
+/// hit shows this, because each engine returns what the first one wrote.
 #[tokio::test]
 async fn no_setting_reaches_a_key() -> anyhow::Result<()> {
     let (_dir, one, two) = cas()?;
@@ -160,8 +197,17 @@ async fn no_setting_reaches_a_key() -> anyhow::Result<()> {
     for addr in ADDRS {
         assert_eq!(show(&ws, addr).await?, "at none\n", "{addr}");
     }
-    for ca in [&one, &two] {
-        let engine = builder(machine(&store, ca))?.build_beside(&ws)?;
+    let named = configured("network:\n  caVariables: [TOOL_CERT_FILE]\n")?;
+    for (ca, ca_vars) in [
+        (&one, CaVars::default()),
+        (&two, CaVars::default()),
+        (&one, named),
+    ] {
+        let machine = MachineConfig {
+            ca_vars,
+            ..machine(&store, ca)
+        };
+        let engine = builder(machine)?.build_beside(&ws)?;
         let ws = Beside { engine };
         for addr in ADDRS {
             assert_eq!(ws.show(addr).await?, "at none\n", "{addr}: not a cache hit");

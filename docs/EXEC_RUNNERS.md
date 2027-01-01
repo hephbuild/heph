@@ -335,7 +335,7 @@ with a CA of its own, which an admin adds to each machine. A target starts from
 an empty environment, so its tools do not learn of that CA and refuse the
 connection.
 
-heph solves this without any setup. It merges three sources into one file, the
+heph solves this for most tools without any setup. It merges three sources into one file, the
 bundle, at `<heph home>/machine/<hash>.pem`:
 
 - the CAs added to this machine: on macOS from the trust settings, on Linux from
@@ -343,22 +343,37 @@ bundle, at `<heph home>/machine/<hash>.pem`:
 - the CA files that the variables below name in heph's own environment;
 - the public CAs that the system trusts.
 
-Each `exec` or `bash` target, and each entrypoint, then gets these variables,
-which name the bundle:
+Each `exec` or `bash` target, and each entrypoint, then gets `SSL_CERT_FILE`, which
+names the bundle. Most tools read this variable. heph always sets it with the bundle,
+without any config. "Which value wins" below has the exceptions.
 
-| Variable | What the file does |
-|---|---|
-| `SSL_CERT_FILE` | replaces the CA list of most tools |
-| `REQUESTS_CA_BUNDLE`, `CURL_CA_BUNDLE`, `GIT_SSL_CAINFO`, `AWS_CA_BUNDLE`, `CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE` | replaces the CA list of one tool |
-| `NODE_EXTRA_CA_CERTS` | adds to the CA list of Node |
+A tool that reads another variable needs that variable in `network.caVariables` in
+`.hephconfig`. heph then points it at the bundle too. For example, some builds of git
+and Node do not read `SSL_CERT_FILE`, and this covers them:
+
+```yaml
+network:
+  caVariables:
+    - NODE_EXTRA_CA_CERTS
+    - GIT_SSL_CAINFO
+```
+
+- A name in the list does no harm to a tool that does not need it.
+- The list adds to `SSL_CERT_FILE` and cannot remove it. The names in a profile add
+  to those in the base file.
+- Each entry is the exact name of one environment variable. heph refuses any other
+  value when it loads the config.
+- heph sets no `SSL_CERT_DIR`, because that variable names a folder and the bundle is
+  a file. heph refuses it in the list.
 
 A machine with nothing to add sees no change. heph looks once, when the first
 command starts. If it cannot find the CAs, it warns, and targets run without the
 bundle.
 
-**The key of a target does not depend on this**: not on the CAs, the path, or whether
-there is a bundle. A laptop behind an interceptor and a CI machine share cache
-entries. The one exception is a heph that runs inside a runner (see "Runners" below).
+**The key of a target does not depend on this**: not on the CAs, the path, the names in
+`caVariables`, or whether there is a bundle. A laptop behind an interceptor and a CI
+machine share cache entries. The one exception is a heph that runs inside a runner
+(see "Runners" below).
 
 #### `HEPH_ADDED_CAS`
 
@@ -380,8 +395,9 @@ public ones, so it finds nothing to add.
 
 - A value that the target declares in `env` or `runtime_env`, or that a credential
   presents, stays. It stays also if heph's own environment has the same value.
-- A target that declares `SSL_CERT_FILE` has chosen its CA list. heph then sets
-  none of the other variables that replace a list, only `NODE_EXTRA_CA_CERTS`.
+- A target that declares `SSL_CERT_FILE` has chosen its CAs. heph then adds none of
+  the variables in `caVariables`. The next rule still holds for a variable that the
+  target copies from the host.
 - A variable that a target copies from the host is not a declaration. This is any
   other variable with the same value as in heph's own environment. If it names a
   file with CAs, heph points it at the bundle and adds those CAs to it.
@@ -397,7 +413,7 @@ out of `runtime_pass_env`.
 
 - Java, which reads a trust store in its own format.
 - Programs with a built-in CA list or a pinned certificate.
-- Tools that read only a variable that is not in the table, unless the target
+- Tools that read only a variable that is not in `caVariables`, unless the target
   copies that variable from the host.
 - Proxies. heph gives targets no proxy variable: pass `HTTPS_PROXY` yourself.
 - Targets of other drivers than `exec` and `bash`.
