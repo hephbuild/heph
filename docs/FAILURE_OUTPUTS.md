@@ -611,6 +611,16 @@ keys and `--jq` filters it, as on every command (`docs/JSON_OUTPUT.md`):
   - `run --json` and `inspect failure --json` carry it as `client_unreachable`
     (`docs/JSON_OUTPUT.md`). The text form does not print it separately, since the
     message says the same, then the presenter's remedy.
+- `network` is what the failed run was given of the CAs added to this machine
+  (`docs/EXEC_RUNNERS.md`, "The CAs added to this machine").
+  - It is `{state}`, one of the states of `heph inspect network --json`. A newer heph may
+    add a state, which `--json` reads as `unknown`.
+  - `given` does not mean that the command used the CAs. Its driver, the target or a
+    credential can decide otherwise.
+  - The field is absent for a run that was stopped.
+  - The failure's text has a `network:` line that names `heph inspect network <target>`.
+    There is no line if the machine has nothing to add.
+  - No key, environment or log has any of this.
 - `plugin_feature_absent` is set for a target that needs a feature that its plugin
   and this heph do not both have.
   - It is `{plugin, version, host, feature, reason, upgrade}`.

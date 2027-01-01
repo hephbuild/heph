@@ -404,6 +404,131 @@ You need `on` if your system writes added CAs straight into its own bundle, such
 as `/etc/ssl/certs/ca-certificates.crt`. heph cannot tell those CAs from the
 public ones, so it finds nothing to add.
 
+#### `heph inspect network`
+
+This command shows what heph found on this machine, and what targets get:
+
+- each added CA, by name, and where it comes from. This is a place of the operating
+  system, or a file that a variable names;
+- the path of the bundle;
+- the proxy variables of heph's own environment. The command prints only the
+  scheme, host and port of a proxy, never a user name or password. It says so if it
+  cannot read a value.
+
+If heph finds nothing to add, the command shows where it looked. `--json` prints the
+same facts: see [JSON_OUTPUT.md](JSON_OUTPUT.md#heph-inspect-network).
+
+Without a target, the command loads no plugin. It thus works also when a plugin
+cannot be downloaded from this network. With a target, it also reports on the runner
+of that target: the CAs that the runner's environment names, or that the runner does
+not say which network it is on. The command builds the runner if it needs to, but
+never the target. You can also name a runner target itself.
+
+When a target fails, its failure records what its run was given, and names this command
+in a `network:` line: see [FAILURE_OUTPUTS.md](FAILURE_OUTPUTS.md).
+
+The report says what heph gives a run. The driver decides what to do with it:
+
+- a driver can start no command, or not tell its command about the bundle;
+- with `exec` and `bash`, the target or a credential can set the same variables. See
+  "Which value wins" below.
+
+To see the variables of an `exec` or `bash` target, run `env` in it. To learn whether
+the target accepts a server, use `--check`.
+
+#### Checking one server
+
+`--check <host>` connects to a server and says whether a target accepts its
+certificate. The port is 443 unless you give one:
+
+```bash
+heph inspect network --check example.com               # as a target without a runner
+heph inspect network //pkg:name --check example.com    # as this target
+heph inspect network //pkg:runner --check example.com  # as a target in this runner
+heph inspect network --check example.com:8443 --json
+```
+
+With a target, the driver of the target decides how the check connects:
+
+- **`exec` and `bash`** start a helper of heph exactly as they start the target's
+  command: with the same environment, runner, network and CAs. The target's command
+  does not run.
+- **A driver that connects from heph itself**, such as `http_fetch`, says so. heph then
+  connects with the trust and the proxy of its own clients, and the report is about
+  "heph". On Linux, these clients read `SSL_CERT_FILE` and `SSL_CERT_DIR` in heph's own
+  environment. On macOS they read neither.
+- **Nix, credentials and the drivers of loaded plugins** refuse the check, and the
+  report has the reason.
+
+For a runner target, the check connects as a target in that runner would, if the target
+sets no variables of its own.
+
+The check builds only the runner. It does not build the target or its deps, and it does
+not sign in for a credential. So it does not have everything that the target has:
+
+- The report lists the variables whose value needs a build or a sign-in, after "not
+  tested". If one of them is a proxy variable or `SSL_CERT_FILE`, heph could not check.
+- The variables and the `PATH` entries that come from the target's deps and tools are
+  not there either. The report does not list them.
+
+The check goes through the proxy that the environment names, if that is an `http` proxy.
+It completes the TLS handshake, closes the connection and sends no HTTP request to the
+server. After 10 seconds without a result it gives up.
+
+Except when heph itself connects, the check trusts the CAs in the file that
+`SSL_CERT_FILE` names, and no others. If the target gets no CA file, only the public CAs
+count, because many tools have a list of their own. Here, a public CA is one in
+Mozilla's list. heph carries this list, so it is the same on every system. A CA that only the system trusts is not public, also
+if an admin wrote it straight into the system's own list. A public CA that an admin
+added too is still public.
+
+The report shows the certificates that the server sent, and the CA that signed them.
+On a network that intercepts TLS, this is the CA of the network. The last lines have
+the result. In place of "The target", they have "Targets" without a target, "A target in
+this runner" for a runner target, and "heph" if heph itself connected:
+
+| Result | Meaning | What to do |
+|---|---|---|
+| "The target accepts the certificate" | a tool that reads `SSL_CERT_FILE` can connect. If the target gets no CA file, a public CA signed the certificate | if a tool still fails, see "What is not covered" below |
+| "The target does not accept the certificate" | the server answered, but its certificate does not verify. The reason follows | if no CA in the file signed it, compare the name after "signed by" with the added CAs. Ask your admin for a CA that is missing. If heph cannot read the file, correct `SSL_CERT_FILE` |
+| "The check got no TLS connection" | the name has no address, nothing answered, or the answer was not TLS | check the name, the port, and whether this network needs a proxy. heph gives targets no proxy variable |
+| "The proxy did not open a connection" | the proxy refused, for example because it wants a password | correct the proxy variable of the target or the runner |
+| "The target gets no CA file" | `SSL_CERT_FILE` is not set, and the certificate does not verify against the public CAs. The reason follows, for example that no public CA signed it, that it expired, or that this system refuses the CA. Each tool then uses its own list. The report says whether this system trusts the certificate | if the system trusts it but a tool does not, set `HEPH_ADDED_CAS=on`. If `HEPH_ADDED_CAS` is `off`, unset it |
+| "heph could not check" | heph does not know whether the target accepts the certificate. The reason follows | see the cases below |
+
+TLS libraries do not agree on two kinds of certificates:
+
+- **The CA file has the CA that signed the certificate, but not the root CA above
+  it.** The target accepts the certificate, and the report says that the root is
+  missing. Some programs, such as Node and Python before 3.13, accept the certificate
+  only if the file has the root too. Add the root to the file for them.
+- **The server's own certificate is a CA**, for example one that a server made for
+  itself. heph cannot verify such a certificate, so the check does not succeed, also
+  if the CA file has it. Some programs accept it. Give the server a certificate that a
+  CA signed.
+
+heph cannot check in the way that the target connects if:
+
+- the runner does not say which network it is on, for example a container;
+- the runner cannot start heph, or the check does not end there within a minute;
+- the driver of the target refuses the check;
+- the value of `SSL_CERT_FILE` or of a proxy variable needs a build or a sign-in;
+- the file that `SSL_CERT_FILE` names does not exist where the check runs. The check
+  does not build what the target depends on;
+- the proxy variable names a proxy that is not `http`, or heph cannot read its value.
+
+heph also does not know the result if:
+
+- the CA that seems to have signed the certificate has a kind of key or signature that
+  heph cannot verify, for example a P-521 key. The report names the CA. A tool can
+  accept the certificate;
+- the target gets no CA file, the certificate does not verify against the public CAs,
+  and heph cannot read the system's list of CAs or finds no public CA in it. If the
+  certificate verifies against the public CAs, the system's list does not matter.
+
+The command exits 0 only for the first result, and 1 for all others. A `<host>` that
+is not a name or an address, such as a URL, exits 2.
+
 #### Which value wins
 
 - A value that the target declares in `env` or `runtime_env`, or that a credential

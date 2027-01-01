@@ -164,7 +164,7 @@ same order.
 
 | Code | When |
 |---|---|
-| the command's own | The document was printed. A command's exit code is the same with or without the flags. `auth status` is non-zero unless every credential is `ok`, including the derived ones it lists only under `--all`. `tool codegen … --check` exits 1 on findings and still prints its record. `tool clean` exits 1 when `errored` is not 0 and still prints its record |
+| the command's own | The document was printed. A command's exit code is the same with or without the flags. `auth status` is non-zero unless every credential is `ok`, including the derived ones it lists only under `--all`. `tool codegen … --check` exits 1 on findings and still prints its record. `tool clean` exits 1 when `errored` is not 0 and still prints its record. `inspect network --check` exits 1 unless the target accepts the certificate, and still prints its record |
 | 0 | `--fields help`; a reader closed the pipe; `inspect failure` of an existing target with no recorded failure, which prints `null` (its text form exits 1, the one command whose code differs) |
 | 1 | a `--jq` filter that does not compile, before anything runs; a `--jq` filter that failed while it ran; an exact address that does not exist, after `[]` or `null` (see "An address that does not exist" under Commands) |
 | 2 | Usage errors, all refused before anything runs: an unknown `--fields` name; an output flag on a command without JSON; `--json`, `--fields` or `--jq` without `--json-out` on a `run` of an entrypoint; a `--json-out` path that cannot be opened |
@@ -233,7 +233,7 @@ meant to branch on. Each command's doc names that field.
 | Shape | Commands |
 |---|---|
 | list | `query`; `run` (below); `inspect packages`, `labels`, `hashout`, `deps`, `revdeps`, `path`, `states`, `functions`; `auth status`, `auth login`; `session list`; `tool plugin list`, `tool cache measure-latency`, `tool scratch ls`, `push`, `pull` |
-| record | `version`, `validate`; `inspect hashin`, `outputs`, `failure` (`null` when none), `file`; `auth explain`, `auth logout`; `session show`, `session inflight`; `tool gc`, `clean`, `build-fmt`, `resolve-plugins`, `plugin pack`, `plugin check`, `telemetry status`, `coreutils list`, `coreutils which`, `scratch head`, `path`, `rm`; every `tool codegen` command; `tool build-lsp --explain` |
+| record | `version`, `validate`; `inspect hashin`, `outputs`, `failure` (`null` when none), `file`, `network`; `auth explain`, `auth logout`; `session show`, `session inflight`; `tool gc`, `clean`, `build-fmt`, `resolve-plugins`, `plugin pack`, `plugin check`, `telemetry status`, `coreutils list`, `coreutils which`, `scratch head`, `path`, `rm`; every `tool codegen` command; `tool build-lsp --explain` |
 | always JSON, unstable | `inspect spec`, `inspect def` |
 | always JSON | `tool config-schema` |
 
@@ -289,6 +289,7 @@ Each record is output contract 2 (`heph version --json` reports
 | `boundary` | yes | on a failed culprit: the innermost engine boundary its failure crossed. It is `get_spec`, `get_def`, `link`, `meta`, `execute`, `run`, or one of a run's own steps: `resolve_scratch`, `acquire_scratch`, `resolve_deferred`, `resolve_credentials`, `credentials`, `admit`. Null when it crossed none (for example a source file that did not evaluate) and elsewhere. The set of names is open: a newer heph may add one, and a reader treats one it does not know as opaque. `credentials` is a failure to acquire or present a credential the target holds |
 | `credential_walk` | yes | on a failed culprit that needed a credential none of whose sources applies here: `{addr, sources, more}`. Null on every other failure (a source that applied and then failed, a sign-in a human must run) and elsewhere. `addr` is that credential's address. `sources` is its chain's walk as `heph auth explain --json` reports it, without the material-kind fields `explain` adds: `[{index, source, chosen, skipped, hint}]` in chain order. `index` counts from 0. `source` is named as `heph auth status` names it (`env(TOKEN)`, a workspace path relative). `chosen` is false on each, since none applies. `skipped` is why the source does not apply, and `hint` what to do about it. There are at most 16 sources. `more` counts those left out, 0 when none were: those past 16, and those dropped to keep the record within its cap (`truncated` is then true). The texts are facts a probe states (a variable's name, a path, a program), never a value, and their wording is not contract. `error` then names the credential once and holds no walk |
 | `client_unreachable` | yes | on a failed culprit refused before its command started, because its exec runner has no route to an endpoint on this host through which a credential is presented (`docs/CREDENTIALS.md`, "Runners"): `{credential, component, kind, endpoint, runner, reason}`. Null on every other failure and elsewhere. `credential` is the credential's address, `component` the presenter serving it (`<plugin>.<local>`), `runner` the runner target's address. `kind` is `loopback` (`endpoint` is `127.0.0.1:<port>`), `helper_socket` (`endpoint` is the socket's path) or `unknown` (a kind this heph does not know). `reason` is what the runner said, and its wording is not contract. `endpoint` and `reason` are on one line and scrubbed as `error` is. Never material. Added within contract 2: an additive field |
+| `network` | yes | on a failed culprit, what its run was given of the CAs added to this machine (`docs/EXEC_RUNNERS.md`, "The CAs added to this machine"): `{state}`. Null on every other entry. `state` is a state of `heph inspect network` (`given`, `nothing_to_add`, `off`, `runner_unanswered`, `discovery_failed`) or `unknown` (a state that this heph does not know) |
 | `plugin_feature_absent` | yes | on a failed culprit that needs a feature its plugin and this heph do not have between them, or that its plugin does not implement: `{plugin, version, host, feature, reason, upgrade}`. Null on every other failure and elsewhere. `plugin` is its name in the config, `version` its own (null when no manifest gave one). `host` is the host it runs on (`text.lines`; null unless another plugin provides that). `feature` is the feature's name, an open set. `reason` is why, a code: `plugin_lacks_feature`, `heph_lacks_feature`, `host_lacks_feature`, `not_implemented`; an open set. `upgrade` is the side whose upgrade helps, `heph` or `plugin`, null when neither does. `error` says who lacks the feature and what to do. A plugin refused while heph loads is not a failed target: the run ends before its first record, with a message on stderr and exit code 1. Added within contract 2: an additive field |
 | `family_unbound` | yes | on a failed culprit that is a family requested without a value for each of its required params: `{missing, attach}`. Null on every other failure and elsewhere. `missing` lists the required params without a value, in name order. `attach` lists the paths and globs that the family's `attach` entries name, sorted: `heph inspect file` on such a file gives the values. See `docs/ENTRYPOINTS.md` |
 | `error_is_end` | yes | on a failed culprit: its `error` says how its process ended and nothing else (`exit status 1`). False elsewhere. `exit_code` and `timed_out` hold that end, typed. The text box leaves such an error out, because its header says it. heph knows this from where the error was made, never from its words |
@@ -666,6 +667,7 @@ has the example).
 | `boundary` | the engine boundary the failure crossed innermost, as `run --json`'s `boundary`; null when it crossed none, and on a slot with no `diagnostic.json` this heph reads (see `stage`) |
 | `credential_walk` | `{addr, sources, more}` when no source of a credential it needed applies here, as `run --json`'s `credential_walk` (at most 16 sources, `more` the rest); null otherwise, and on a slot with no `diagnostic.json` this heph reads |
 | `client_unreachable` | `{credential, component, kind, endpoint, runner, reason}`, as `run --json`'s `client_unreachable`: the run was refused before its command started, because its runner has no route to an endpoint on this host through which a credential is presented. Null otherwise, and on a slot with no `diagnostic.json` this heph reads |
+| `network` | `{state}`, what the run was given of the CAs added to this machine, as `run --json`'s `network`; null on a slot with no `diagnostic.json` this heph reads |
 | `plugin_feature_absent` | `{plugin, version, host, feature, reason, upgrade}` when the target needs a feature its plugin and this heph do not have between them, as `run --json`'s `plugin_feature_absent`; null otherwise, and on a slot with no `diagnostic.json` this heph reads |
 | `credential_refresh` | what refreshing its presented credential files ahead of expiry did during the failed run, as `run --json`'s `credential_refresh`. It holds the last 32 events, counted within the record's cap; the oldest are dropped first (`truncated` is then true). Empty when nothing was refreshed ahead, and on a slot with no `diagnostic.json` this heph reads |
 | `hashin` | the input hash of the run that failed; null for a failure before the run |
@@ -849,6 +851,79 @@ A target with a declared dep that does not exist still lists its deps. The
 list holds every ref of the target's own def, with `missing` set on each that
 does not resolve, and is closed. The command then exits 1 with the first
 missing ref's error. Every `missing` is null on a run that exits 0.
+
+### `heph inspect network`
+
+What a run is given of the CAs added to this machine
+([EXEC_RUNNERS.md](EXEC_RUNNERS.md#the-cas-added-to-this-machine)). Every field is
+always written. With a target, the fields outside `check` are about its run. They do
+not promise that its command uses these CAs: the driver can start no command, and the
+target or a credential can set the same variables.
+
+| Field | Meaning |
+|---|---|
+| `target` | the target's address; null without one |
+| `runner` | the address of the target's runner; null if it has none. For a runner target, its own address |
+| `state` | what the run is given, one of the values below |
+| `reason` | why the run is given nothing, for `runner_unanswered` and `discovery_failed`; null for the others |
+| `added` | the CAs that are not among the system's public ones, `{name, sha256, from}`. `name` is null if heph cannot read it. `sha256` is of the certificate in DER form |
+| `looked_in` | the operating system's places where heph looked for added CAs |
+| `proxies` | the proxy variables of heph's own environment, `{variable, url}`. `url` has only the scheme, host and port, and is null if heph cannot read the value. heph does not pass these variables to targets |
+| `bundle` | the file with the public and the added CAs; null if the run is given none |
+| `check` | the result of `--check`, described below; null without it |
+
+| `state` | Meaning |
+|---|---|
+| `given` | the run is given the bundle |
+| `nothing_to_add` | heph found no added CA, so the run is given no bundle |
+| `off` | `HEPH_ADDED_CAS` is `off`. heph did not look, so `added` and `looked_in` are empty |
+| `runner_unanswered` | the runner does not say which network it is on, or did not answer |
+| `discovery_failed` | heph could not find the CAs, or could not write the bundle |
+
+Only `given` means that the run is given the added CAs. A later version of heph can add
+states, so treat a state that you do not know as "no added CAs".
+
+An entry of `from` is `{kind, place, variable, path}`. The fields that its `kind`
+does not use are null:
+
+| `kind` | The CA comes from |
+|---|---|
+| `system` | the operating system. `place` is one of `looked_in`, or `the system` if the place is not known |
+| `variable` | the file `path`, which `variable` names in heph's own environment |
+| `runner_variable` | the file `path`, which `variable` names in the environment of the runner |
+| `outer_runner` | the runner that heph itself runs in |
+
+`--check <host>` connects to a server as the target would
+([EXEC_RUNNERS.md](EXEC_RUNNERS.md#checking-one-server)). `check` then has these
+fields:
+
+| Field | Meaning |
+|---|---|
+| `host` | the host, with its port if that is not 443 |
+| `connected_from` | `heph` if the driver of the target connects from heph itself. Else `runner` if the target has a runner or is one, and `this_machine` if not. If `result` is `not_run`, perhaps nothing connected |
+| `result` | one of the values below |
+| `reason` | why `result` is not `verified`; null after a success |
+| `ca_file` | the file with the CAs that the target accepts; null if it has none. From `heph`, the file that `SSL_CERT_FILE` names in heph's own environment; null on macOS, where heph's own clients do not read it |
+| `proxy` | the scheme, host and port of the proxy that the check used; null without one |
+| `not_tested` | the names of the target's variables that the check did not have, sorted, because their value needs a build or a sign-in. If one of them is a proxy variable or `SSL_CERT_FILE`, `result` is `not_run`. Variables that come from the target's deps and tools are not there either, and are not in this list |
+| `presented` | the certificates that the server sent, its own first: `{name, issuer, sha256}`. `name` and `issuer` are null if heph cannot read them |
+| `signed_by` | the CA that signed them, `{name, sha256, public, from}`; null if it is not in `ca_file`, or if heph cannot verify its kind of key or signature. Without a `ca_file`, it is a public CA or one that the system trusts. `public` is whether it is in Mozilla's list of public CAs, which heph carries. The system's own list does not change it. `from` is as in `added`, and is empty for a CA that is not there |
+| `lacks_root` | whether `ca_file` has `signed_by` but not the root CA above it. Some programs then refuse the certificate. False if the certificate does not verify, and without a `ca_file` |
+| `system_trusts` | whether the system trusts the certificate. Null with a `ca_file`, without a certificate, from `heph`, or if heph cannot tell |
+
+| `result` | Meaning |
+|---|---|
+| `verified` | the target accepts the certificate. It verifies against `ca_file`. Without a `ca_file`, it verifies against the public CAs. From `heph`, it verifies with the CAs of heph's own clients |
+| `untrusted` | the certificate does not verify against `ca_file`. From `heph`, it does not verify with the CAs of heph's own clients |
+| `unreachable` | the check got no TLS connection |
+| `proxy_refused` | the proxy did not open the connection |
+| `no_bundle` | the target has no `ca_file`, and the certificate does not verify against the public CAs |
+| `not_run` | heph does not know the result: it could not connect as the target would, the file that `SSL_CERT_FILE` names does not exist where the check ran, it could not verify the kind of key or signature of the CA, or could not read the system's list of CAs. `reason` says why |
+
+With `--check`, the command exits 0 only if `result` is `verified`. Otherwise it
+prints the record and exits 1.
+
+A target that does not exist prints `null` and exits 1.
 
 ### `heph inspect hashin`
 
