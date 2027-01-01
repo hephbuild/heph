@@ -12,13 +12,15 @@ use crate::engine::driver::TargetAddr;
 use crate::engine::driver::targetdef::{Input, InputOrigin, TargetDef};
 use crate::engine::expand::{HashinRunner, RunnerGroupSelection, keyed_on_hashin};
 use crate::engine::meta::keyed_entries;
+use crate::engine::network_check::runner_of;
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ResultOptions;
 use anyhow::Context as _;
+use hcore::failure::NetworkData;
 use hcore::hasync::Cancellable;
 use hexecrunner::config::{RUNNER_JSON, RunnerConfig};
 use hexecrunner::machine::attempts::Attempts;
-use hexecrunner::machine::certs::CertSet;
+use hexecrunner::machine::settings::{Found, Machine, Nothing, RunnerCas};
 use hexecrunner::registry::{Network, RunnerRegistry};
 use hexecrunner::{PrepareOutcome, RunnerHost, SpecRewrite};
 use hmodel::htaddr::Addr;
@@ -78,8 +80,11 @@ pub(crate) struct LiveRun {
 }
 
 /// The CAs of a runner that is on this machine's network
-/// ([`RunnerRegistry::network`]). `None` if the runner does not say.
-type NetworkAnswer = Arc<Attempts<Option<CertSet>>>;
+/// ([`RunnerRegistry::network`]). `None` if the runner does not say. The error is
+/// why heph could not find out, which it has logged as a warning.
+pub(crate) type RunnerAnswer = Result<Option<Arc<RunnerCas>>, Arc<str>>;
+
+type NetworkAnswer = Arc<Attempts<Option<Arc<RunnerCas>>>>;
 
 /// Holds a run in [`LiveRuns`], until the driver's `run` returned or was
 /// dropped.
@@ -145,8 +150,7 @@ impl EngineRunnerHost {
         }
     }
 
-    /// The CAs of the runner at `addr`, which the run `run_id` declares. With
-    /// `None`, its targets do not get the CAs added to this machine.
+    /// The CAs of the runner at `addr`, which the run `run_id` declares.
     ///
     /// Fails only where the spawn would fail too: heph cannot read the runner, or
     /// the runner does not start.
@@ -156,28 +160,42 @@ impl EngineRunnerHost {
         run_id: &str,
         addr: &TargetAddr,
         ctoken: &(dyn Cancellable + Send + Sync),
-    ) -> anyhow::Result<Option<CertSet>> {
+    ) -> anyhow::Result<RunnerAnswer> {
         let (cfg, _) = self.resolve(run_id, addr).await?;
+        self.cas_of(engine, &addr.r#ref, &cfg, ctoken).await
+    }
+
+    /// The CAs of the runner at `addr`, whose config is `cfg`. Fails only if the
+    /// runner does not start.
+    async fn cas_of(
+        &self,
+        engine: &Engine,
+        addr: &Addr,
+        cfg: &RunnerConfig,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<RunnerAnswer> {
         // Outside the attempt below, whose failure is only a warning. A runner
         // that does not start fails the target.
-        let runner = addr.r#ref.format();
-        self.registry.start(&runner, &cfg, ctoken).await?;
+        let runner = addr.format();
+        self.registry.start(&runner, cfg, ctoken).await?;
         let answer = {
             let mut networks = self.networks.lock().unwrap_or_else(PoisonError::into_inner);
-            match networks.get(&addr.r#ref) {
-                Some((of, answer)) if *of == cfg => Arc::clone(answer),
+            match networks.get(addr) {
+                Some((of, answer)) if of == cfg => Arc::clone(answer),
                 _ => {
                     let answer = NetworkAnswer::default();
                     let asked = (cfg.clone(), Arc::clone(&answer));
-                    networks.insert(addr.r#ref.clone(), asked);
+                    networks.insert(addr.clone(), asked);
                     answer
                 }
             }
         };
         let answer = answer.get(|| async {
             let cas = async {
-                match self.registry.network(&runner, &cfg, ctoken).await? {
-                    Network::ThisMachine { env } => Ok(Some(engine.machine.of_runner(env).await?)),
+                match self.registry.network(&runner, cfg, ctoken).await? {
+                    Network::ThisMachine { env } => {
+                        Ok(Some(Arc::new(engine.machine.of_runner(env).await?)))
+                    }
                     Network::Unanswered => {
                         tracing::debug!(
                             runner,
@@ -197,8 +215,7 @@ impl EngineRunnerHost {
                 );
             })
         });
-        // The warning above gives the reason for a failure.
-        Ok(answer.await.unwrap_or_default())
+        Ok(answer.await)
     }
 
     /// The live run this exec belongs to.
@@ -321,6 +338,131 @@ impl EngineRunnerHost {
         .map_err(|e| anyhow::anyhow!("{e:#}"))?;
         resolved().insert(addr.clone(), cfg.clone());
         Ok((cfg, run))
+    }
+}
+
+/// What commands get of the CAs added to this machine: see
+/// [`Engine::network_report`].
+#[derive(Debug)]
+pub struct NetworkReport {
+    /// `None` if heph did not look, or could not.
+    pub found: Option<Found>,
+    /// The runner of the target.
+    pub runner: Option<Addr>,
+    pub outcome: NetworkOutcome,
+}
+
+/// What a run gets.
+#[derive(Debug)]
+pub enum NetworkOutcome {
+    /// The path of its bundle.
+    Bundle(PathBuf),
+    Nothing(Nothing),
+    /// The runner does not say which network it is on, or heph could not find out,
+    /// for this reason.
+    RunnerUnanswered(Option<Arc<str>>),
+}
+
+impl NetworkOutcome {
+    pub(crate) fn bundle(self) -> Option<PathBuf> {
+        match self {
+            Self::Bundle(path) => Some(path),
+            Self::Nothing(_) | Self::RunnerUnanswered(_) => None,
+        }
+    }
+
+    /// The [`NetworkData::state`] of a failure's record. `None` if the engine has no
+    /// config for the CAs: then the record says nothing about them.
+    pub(crate) fn state(&self) -> Option<&'static str> {
+        match self {
+            Self::Bundle(_) => Some(NetworkData::APPLIED),
+            Self::RunnerUnanswered(_) => Some(NetworkData::RUNNER_UNANSWERED),
+            Self::Nothing(Nothing::ToAdd) => Some(NetworkData::NOTHING_TO_ADD),
+            Self::Nothing(Nothing::Off) => Some(NetworkData::OFF),
+            Self::Nothing(Nothing::Unset) => None,
+            Self::Nothing(Nothing::Failed(_)) => Some(NetworkData::DISCOVERY_FAILED),
+        }
+    }
+}
+
+/// `e`, the failure of a run that got the CAs as `state` says. A stopped run is no
+/// failure and gets nothing.
+pub(crate) fn with_network(e: anyhow::Error, state: Option<&'static str>) -> anyhow::Error {
+    match state {
+        Some(state) if !hplugin::error::is_cancelled(&e) => {
+            e.context(hplugin::diagnostic::NetworkFrame(NetworkData::new(state)))
+        }
+        _ => e,
+    }
+}
+
+impl Engine {
+    /// What a run gets on a machine with added CAs, in a runner with the answer
+    /// `cas`.
+    async fn bundle_with(&self, cas: RunnerAnswer) -> NetworkOutcome {
+        match cas {
+            // `machine` has already warned about a failure.
+            Ok(Some(cas)) => match self.machine.bundle(&cas.cas).await {
+                Ok(path) => NetworkOutcome::Bundle(path),
+                Err(why) => NetworkOutcome::Nothing(why),
+            },
+            Ok(None) => NetworkOutcome::RunnerUnanswered(None),
+            Err(why) => NetworkOutcome::RunnerUnanswered(Some(why)),
+        }
+    }
+
+    /// The started runner at `addr`: its config, and its CAs.
+    pub(crate) async fn runner_answer(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        addr: &TargetAddr,
+    ) -> anyhow::Result<(RunnerConfig, RunnerAnswer)> {
+        let host = self.runner_host.get();
+        let host = host.context("no host for exec runners is installed")?;
+        let cfg = resolve_config(self, Arc::clone(rs), addr, &self.exec_runners, None).await?;
+        let cas = host.cas_of(self, &addr.r#ref, &cfg, rs.ctoken()).await?;
+        Ok((cfg, cas))
+    }
+
+    /// The CAs added to this machine, and what a run gets of them. The search is the
+    /// one that runs themselves go through.
+    ///
+    /// With `target`, the run is that target's, or one in that target if it is a
+    /// runner. Which variables its commands get is up to its driver, so the report
+    /// does not say it. This builds at most the runner, and only on a machine that
+    /// has something to add. An error is one that would fail the target too.
+    pub async fn network_report(
+        self: &Arc<Self>,
+        target: Option<(&Arc<RequestState>, &Addr)>,
+    ) -> anyhow::Result<NetworkReport> {
+        let runner = match target {
+            Some((rs, addr)) => {
+                let def = Arc::clone(self).get_def(Arc::clone(rs), addr).await?;
+                runner_of(&def.target_def).map(|runner| (Arc::clone(rs), runner))
+            }
+            None => None,
+        };
+        let runner_addr = runner.as_ref().map(|(_, r)| r.r#ref.clone());
+        let checked = self.machine.check().await;
+        let cas = match (&checked, &runner) {
+            (Ok(()), Some((rs, addr))) => self.runner_answer(rs, addr).await?.1,
+            _ => Ok(Some(Arc::default())),
+        };
+        let of_runner = cas.clone().ok().flatten().unwrap_or_default();
+        let outcome = match checked {
+            Ok(()) => self.bundle_with(cas).await,
+            Err(why) => NetworkOutcome::Nothing(why),
+        };
+        Ok(NetworkReport {
+            found: self.machine.found(&of_runner).await.ok(),
+            runner: runner_addr,
+            outcome,
+        })
+    }
+
+    /// Where this engine looks for the CAs added to this machine.
+    pub fn machine(&self) -> &Machine {
+        &self.machine
     }
 }
 
@@ -521,32 +663,30 @@ impl Engine {
     ///
     /// Fails only after a cancel, and where the spawn would fail too: heph cannot
     /// read the target's runner, or the runner does not start. A failure to find the
-    /// CAs is a warning and gives `None`.
+    /// CAs is a warning and gives no bundle.
     pub(crate) async fn ca_bundle(
         &self,
         run_id: &str,
         target: &TargetDef,
         ctoken: &(dyn Cancellable + Send + Sync),
-    ) -> anyhow::Result<Option<PathBuf>> {
+    ) -> anyhow::Result<NetworkOutcome> {
         let find = async {
             // This comes first, so that heph asks no runner on a machine with
             // nothing to add.
-            if self.machine.check().await.is_err() {
-                return Ok(None);
+            if let Err(why) = self.machine.check().await {
+                return Ok(NetworkOutcome::Nothing(why));
             }
             let mut inputs = target.inputs.iter();
             let runner = inputs.find(|i| i.origin == InputOrigin::Runner);
             let cas = match (runner, self.runner_host.get()) {
-                (None, _) => Some(CertSet::default()),
+                (None, _) => Ok(Some(Arc::default())),
                 (Some(runner), Some(host)) => {
                     host.runner_cas(self, run_id, &runner.r#ref, ctoken).await?
                 }
                 // The spawn says that no host is installed.
-                (Some(_), None) => None,
+                (Some(_), None) => Ok(None),
             };
-            let Some(cas) = cas else { return Ok(None) };
-            // `machine` has already warned about a failure.
-            Ok(self.machine.bundle(&cas).await.ok())
+            Ok(self.bundle_with(cas).await)
         };
         tokio::select! {
             biased;

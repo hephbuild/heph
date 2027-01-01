@@ -404,6 +404,16 @@ pub trait ManagedDriver: Send + Sync {
             "run_shell called on a ManagedDriver with supports_shell()=false; the bridge must dispatch to the shell fallback"
         )
     }
+    /// Connect to a server from where the target connects. Forwarded by the
+    /// bridge's [`Driver::check_network`](hplugin::driver::Driver::check_network),
+    /// which has the contract.
+    async fn check_network(
+        &self,
+        _req: hplugin::driver::NetworkCheckRequest<'_>,
+        _ctoken: &(dyn hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<hplugin::driver::NetworkCheck> {
+        Ok(hplugin::driver::NetworkCheck::FromHeph)
+    }
     /// Whether `run` starts and stops `req.request.clock` around the
     /// target's process. Forwarded by the bridge's
     /// [`Driver::arms_run_clock`](hplugin::driver::Driver::arms_run_clock),

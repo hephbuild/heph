@@ -27,7 +27,7 @@ const TEMP_PREFIX: &str = ".tmp-";
 const MAX_BUNDLE_BYTES: u64 = 8 * certs::MAX_SOURCE_BYTES;
 
 /// Whether `path` has the form of a bundle's path, in the home of any heph.
-pub(crate) fn is_bundle_path(path: &Path) -> bool {
+pub fn is_bundle_path(path: &Path) -> bool {
     path.is_absolute()
         && path.extension().is_some_and(|e| e == EXTENSION)
         && path

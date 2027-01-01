@@ -270,6 +270,16 @@ signal-hook-registry = "1.4"
 mimalloc = { version = "0.1", default-features = false }
 object_store = { version = "0.14.2", features = ["http", "tokio"] }
 url = "2.5.8"
+# `heph inspect network --check` (`src/commands/net_check.rs`): a TLS handshake
+# that keeps the certificates it refuses. `ring`, as everything else here.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+# The verifier that reqwest gives to heph's own clients.
+rustls-platform-verifier = "0.7"
+x509-parser = "0.18"
+# The public CAs, the same on every system.
+webpki-root-certs = "1"
+base64 = "0.23"
+percent-encoding = "2"
 
 [features]
 # The FUSE sandbox is on by default. The FUSE code, and its link to `fuser` and
@@ -292,6 +302,8 @@ mach2 = "0.7"
 syn = { version = "3", features = ["full"] }
 # A made-up connection for the rows of `heph tool plugin list`.
 hplugin-abi = { package = "plugin-abi", path = "crates/plugin-abi" }
+# A network that intercepts TLS, for `net_check`.
+tls-testkit = { path = "crates/tls-testkit" }
 tempfile = "3"
 hex = "0.4"
 sha2 = "0.10"

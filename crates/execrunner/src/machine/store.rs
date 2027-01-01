@@ -18,6 +18,17 @@ pub struct OsCas {
     pub public: CertSet,
     /// The CAs that this machine marks "deny". They are in neither of the others.
     pub denied: CertSet,
+    /// Every place that can hold an added CA, whether it has one or not.
+    pub looked_in: Vec<Place>,
+}
+
+/// A place where the operating system keeps added CAs.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Place {
+    /// A folder, or a name that the user can look for.
+    pub name: String,
+    /// The CAs added there.
+    pub added: CertSet,
 }
 
 /// Where the CAs of the operating system come from. A test gives its own.
@@ -50,15 +61,22 @@ const MAX_DEPTH: usize = 8;
 /// The store of the Linux distribution whose files are under `root`.
 #[cfg(any(test, not(target_os = "macos")))]
 fn read_distribution(root: &Path) -> OsCas {
-    let mut files = Vec::new();
-    for AddedDir { dir, only } in ADDED_DIRS {
+    let looked_in = ADDED_DIRS.map(|AddedDir { dir, only }| {
         let depth = if only.is_some() { MAX_DEPTH } else { 0 };
-        list_files(&root.join(dir), only, depth, &mut files);
-    }
-    let added = files
+        let dir = root.join(dir);
+        let mut files = Vec::new();
+        list_files(&dir, only, depth, &mut files);
+        Place {
+            name: dir.display().to_string(),
+            added: files
+                .iter()
+                .flat_map(|f| read_source_or_skip("the system's folder of added CAs", f))
+                .collect(),
+        }
+    });
+    let added = looked_in
         .iter()
-        .flat_map(|f| read_source_or_skip("the system's folder of added CAs", f))
-        .collect();
+        .fold(CertSet::default(), |all, place| all.union(&place.added));
     let public = SYSTEM_BUNDLES
         .iter()
         .map(|b| root.join(b))
@@ -71,6 +89,7 @@ fn read_distribution(root: &Path) -> OsCas {
         added,
         public,
         denied: CertSet::default(),
+        looked_in: looked_in.into(),
     }
 }
 
@@ -118,6 +137,11 @@ mod tests {
                 dir.dir
             );
             assert!(read.public.is_empty());
+            assert_eq!(read.looked_in.len(), ADDED_DIRS.len());
+            for place in read.looked_in {
+                let holds_them = Path::new(&place.name) == root.path().join(dir.dir);
+                assert_eq!(!place.added.is_empty(), holds_them, "{}", place.name);
+            }
         }
     }
 

@@ -116,6 +116,7 @@ mod cache_db_space;
 #[cfg(test)]
 pub(crate) mod local_cache_test_double;
 mod local_cache_tmp;
+pub mod network_check;
 mod not_found;
 pub use not_found::MissingTarget;
 mod packages;

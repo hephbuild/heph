@@ -9,9 +9,10 @@ use super::runner_json::RunnerJsonCheck;
 use super::store::{OsCas, OsStore, SystemStore};
 use super::table::{MAIN_CA_VAR, SYSTEM_BUNDLES};
 use super::variables::CaVars;
-use super::{OwnEnv, bundle};
+use super::{OwnEnv, bundle, certs};
 use crate::config::RunnerConfig;
 use anyhow::Context as _;
+use rustls_pki_types::CertificateDer;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -32,7 +33,11 @@ pub enum Mode {
     Auto,
     /// Also when heph finds nothing to add.
     On,
+    /// Never, because the user asked for that.
     Off,
+    /// Never, because the engine has no config for this. The user did not ask for
+    /// it, so no message may say so.
+    Unset,
 }
 
 impl Mode {
@@ -50,8 +55,8 @@ impl Mode {
     }
 }
 
-/// Where an engine looks for CAs. The default is off, so that a test that does not
-/// ask for them runs the same on every machine.
+/// Where an engine looks for CAs. The default is [`Mode::Unset`], so that a test
+/// that does not ask for CAs runs the same on every machine.
 #[derive(Clone)]
 pub struct MachineConfig {
     pub mode: Mode,
@@ -76,7 +81,7 @@ impl MachineConfig {
 impl Default for MachineConfig {
     fn default() -> Self {
         Self {
-            mode: Mode::Off,
+            mode: Mode::Unset,
             store: Arc::new(SystemStore),
             env: OwnEnv::new(),
             inherited: Inherited::default(),
@@ -108,17 +113,105 @@ impl PartialEq for MachineConfig {
 pub enum Nothing {
     /// The machine has only the public CAs.
     ToAdd,
+    /// [`Mode::Off`].
     Off,
+    /// [`Mode::Unset`].
+    Unset,
     /// heph could not find the CAs or could not write the bundle, for this reason.
     Failed(Arc<str>),
 }
 
-/// The CAs of a machine that has some to add.
+/// The CAs in the file that a variable names.
 #[derive(Debug, Clone)]
+struct CaFile {
+    variable: String,
+    path: PathBuf,
+    /// Whether it is a system's own bundle, which adds nothing.
+    system: bool,
+    cas: CertSet,
+}
+
+impl CaFile {
+    /// `root` is `/` outside tests.
+    fn read(root: &Path, variable: String, path: PathBuf) -> Self {
+        Self {
+            cas: read_source_or_skip(&variable, &path).into_iter().collect(),
+            system: is_the_systems(root, &path),
+            variable,
+            path,
+        }
+    }
+}
+
+/// The CAs that a runner's environment trusts already ([`Machine::of_runner`]).
+#[derive(Debug, Clone, Default)]
+pub struct RunnerCas {
+    pub cas: CertSet,
+    files: Vec<CaFile>,
+}
+
+/// The CAs of this machine.
+#[derive(Debug)]
 struct MachineCas {
+    /// Whether runs get a bundle.
+    applies: bool,
     /// The public and the added CAs, without the denied ones.
     all: CertSet,
-    denied: CertSet,
+    store: OsCas,
+    /// The file that heph's own environment names, if it has a CA.
+    file: Option<CaFile>,
+}
+
+/// Where an added CA comes from.
+#[derive(Debug, Clone, PartialEq)]
+pub enum CaSource {
+    /// A [`Place`](super::store::Place) of the operating system, by its name.
+    Store(String),
+    /// The file that a variable of heph's own environment names.
+    File { variable: String, path: PathBuf },
+    /// The file that a variable of the runner names.
+    RunnerFile { variable: String, path: PathBuf },
+    /// The runner that heph itself runs in.
+    OuterRunner,
+}
+
+/// A CA that is not one of the system's public ones.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AddedCa {
+    pub cert: CertificateDer<'static>,
+    /// At least one.
+    pub from: Vec<CaSource>,
+}
+
+impl AddedCa {
+    /// The SHA-256 of the certificate, in hex.
+    pub fn sha256(&self) -> String {
+        certs::hex(&certs::sha256(&self.cert))
+    }
+}
+
+/// What heph found, and where it looked: see [`Machine::found`].
+#[derive(Debug, Clone)]
+pub struct Found {
+    pub added: Vec<AddedCa>,
+    /// The operating system's places, whether they have an added CA or not.
+    pub looked_in: Vec<String>,
+}
+
+/// Collects the sources of each CA.
+#[derive(Default)]
+struct Added(BTreeMap<Sha, AddedCa>);
+
+impl Added {
+    fn add(&mut self, cas: &CertSet, from: &CaSource) {
+        for (sha, cert) in cas.iter() {
+            let ca = self.0.entry(*sha).or_insert_with(|| AddedCa {
+                cert: cert.clone(),
+                from: Vec::new(),
+            });
+            ca.from.push(from.clone());
+        }
+    }
 }
 
 /// Finds the CAs for one engine, and writes the bundles for its runs.
@@ -128,8 +221,7 @@ pub struct Machine {
     /// runner's environment, they name the files of the CAs that it trusts.
     vars: CaVars,
     dir: PathBuf,
-    /// `None` when there is nothing to add.
-    cas: Attempts<Option<MachineCas>>,
+    cas: Attempts<Arc<MachineCas>>,
     /// By the CAs of the runner.
     bundles: Mutex<HashMap<Sha, Arc<Attempts<PathBuf>>>>,
     runner_json: RunnerJsonCheck,
@@ -167,18 +259,72 @@ impl Machine {
 
     /// The CAs that `env`, the environment of a runner, trusts already. This reads
     /// the files, so call it once for each runner.
-    pub async fn of_runner(&self, mut env: Vec<(OsString, OsString)>) -> anyhow::Result<CertSet> {
+    pub async fn of_runner(&self, mut env: Vec<(OsString, OsString)>) -> anyhow::Result<RunnerCas> {
         env.retain(|(k, v)| !v.is_empty() && self.vars.contains(k));
         if env.is_empty() {
-            return Ok(CertSet::default());
+            return Ok(RunnerCas::default());
         }
         on_a_thread("read a runner's CA files", move || {
-            let files = env.iter();
-            Ok(files
-                .flat_map(|(k, v)| read_source_or_skip(&k.to_string_lossy(), Path::new(v)))
-                .collect())
+            let files = env.into_iter().map(|(name, path)| {
+                let name = name.to_string_lossy().into_owned();
+                CaFile::read(Path::new("/"), name, path.into())
+            });
+            let files: Vec<_> = files.collect();
+            let all = files.iter();
+            let cas = all.fold(CertSet::default(), |all, file| all.union(&file.cas));
+            Ok(RunnerCas { cas, files })
         })
         .await
+    }
+
+    /// The CAs that `heph inspect network` shows: those of this machine and those
+    /// of `runner`. [`Nothing::ToAdd`] is never the error.
+    pub async fn found(&self, runner: &RunnerCas) -> Result<Found, Nothing> {
+        let machine = self.look().await?;
+        let store = &machine.store;
+        let public = store.public.without(&store.added);
+        // A file that a variable names often repeats the public list.
+        let new = |cas: &CertSet| cas.without(&public).without(&store.denied);
+        let mut added = Added::default();
+        let mut placed = CertSet::default();
+        for place in &store.looked_in {
+            let cas = place.added.without(&store.denied);
+            added.add(&cas, &CaSource::Store(place.name.clone()));
+            placed = placed.union(&cas);
+        }
+        let unplaced = store.added.without(&store.denied).without(&placed);
+        added.add(&unplaced, &CaSource::Store("the system".to_string()));
+        // A system's own bundle can differ from the public list, for example on
+        // macOS. Its CAs were not added.
+        for file in machine.file.iter().filter(|f| !f.system) {
+            let from = CaSource::File {
+                variable: file.variable.clone(),
+                path: file.path.clone(),
+            };
+            added.add(&new(&file.cas), &from);
+        }
+        added.add(&new(&self.cfg.inherited.runner), &CaSource::OuterRunner);
+        for file in runner.files.iter().filter(|f| !f.system) {
+            let from = CaSource::RunnerFile {
+                variable: file.variable.clone(),
+                path: file.path.clone(),
+            };
+            added.add(&new(&file.cas), &from);
+        }
+        Ok(Found {
+            added: added.0.into_values().collect(),
+            looked_in: store.looked_in.iter().map(|p| p.name.clone()).collect(),
+        })
+    }
+
+    /// heph's own environment.
+    pub fn own_env(&self) -> &OwnEnv {
+        &self.cfg.env
+    }
+
+    /// The store of this machine.
+    pub fn store(&self) -> Arc<dyn OsStore> {
+        Arc::clone(&self.cfg.store)
     }
 
     /// What the command that opens a session gets, whose own environment is
@@ -198,7 +344,7 @@ impl Machine {
                 bundle: self.dir.parent().unwrap_or(&self.dir).to_path_buf(),
                 was: Vec::new(),
             }),
-            Err(Nothing::ToAdd | Nothing::Off) => None,
+            Err(Nothing::ToAdd | Nothing::Off | Nothing::Unset) => None,
         }
     }
 
@@ -209,7 +355,7 @@ impl Machine {
             warn_no_settings(&e);
             Nothing::Failed(format!("{e:#}").into())
         })?;
-        let bundle = self.bundle(&runner).await?;
+        let bundle = self.bundle(&runner.cas).await?;
         let was = |name: &str| (name.into(), declared.get(name).map(OsString::from));
         Ok(Handoff {
             was: self.vars.iter().map(was).collect(),
@@ -231,22 +377,26 @@ impl Machine {
         self.cas().await.map(drop)
     }
 
-    async fn cas(&self) -> Result<MachineCas, Nothing> {
-        if self.cfg.mode == Mode::Off {
-            return Err(Nothing::Off);
+    async fn cas(&self) -> Result<Arc<MachineCas>, Nothing> {
+        let machine = self.look().await?;
+        machine.applies.then_some(machine).ok_or(Nothing::ToAdd)
+    }
+
+    /// The CAs of this machine, whether there is something to add or not.
+    async fn look(&self) -> Result<Arc<MachineCas>, Nothing> {
+        match self.cfg.mode {
+            Mode::Off => return Err(Nothing::Off),
+            Mode::Unset => return Err(Nothing::Unset),
+            Mode::Auto | Mode::On => {}
         }
         let found = self.cas.get(|| async {
             let cfg = self.cfg.clone();
             let found = on_a_thread("find this machine's CAs", move || {
-                find(&cfg, Path::new("/"))
+                find(&cfg, Path::new("/")).map(Arc::new)
             });
             found.await.inspect_err(warn_no_settings)
         });
-        match found.await {
-            Ok(Some(machine)) => Ok(machine),
-            Ok(None) => Err(Nothing::ToAdd),
-            Err(why) => Err(Nothing::Failed(why)),
-        }
+        found.await.map_err(Nothing::Failed)
     }
 
     /// The path of the bundle for commands on this machine, in an environment that
@@ -266,7 +416,7 @@ impl Machine {
             let runner = runner
                 .union(&self.cfg.inherited.runner)
                 .without(&machine.all)
-                .without(&machine.denied);
+                .without(&machine.store.denied);
             let all = machine.all.union(&runner);
             let (own, vars, dir) = (self.cfg.env.clone(), self.vars.clone(), self.dir.clone());
             let written = on_a_thread("write the CA bundle", move || {
@@ -321,37 +471,34 @@ fn is_the_systems(root: &Path, path: &Path) -> bool {
     })
 }
 
-/// The CAs of this machine, or `None` when they are only the public ones.
-/// `root` is `/` outside tests.
-fn find(cfg: &MachineConfig, root: &Path) -> anyhow::Result<Option<MachineCas>> {
-    let OsCas {
-        added,
-        public,
-        denied,
-    } = cfg.store.read().context("read the system's CA store")?;
+/// The CAs of this machine. `root` is `/` outside tests.
+fn find(cfg: &MachineConfig, root: &Path) -> anyhow::Result<MachineCas> {
+    let store = cfg.store.read().context("read the system's CA store")?;
 
     let named = cfg.env.get(OsStr::new(MAIN_CA_VAR));
-    let named = named.filter(|v| !v.is_empty()).map(Path::new);
-    let of_the_file: CertSet = named
-        .into_iter()
-        .flat_map(|path| read_source_or_skip(MAIN_CA_VAR, path))
-        .collect();
-    let something = cfg.mode == Mode::On
-        || !added.is_empty()
+    let named = named.filter(|v| !v.is_empty()).map(PathBuf::from);
+    let file = named.map(|path| CaFile::read(root, MAIN_CA_VAR.to_string(), path));
+    let file = file.filter(|f| !f.cas.is_empty());
+    let applies = cfg.mode == Mode::On
+        || !store.added.is_empty()
         || !cfg.inherited.runner.is_empty()
-        || (!of_the_file.is_empty() && named.is_some_and(|path| !is_the_systems(root, path)));
-    if !something {
-        return Ok(None);
-    }
+        || file.as_ref().is_some_and(|f| !f.system);
     // The bundle replaces a tool's list, so it needs the public CAs. They come from
     // the system, or from the file of `MAIN_CA_VAR`, which is a whole list.
     anyhow::ensure!(
-        !public.is_empty() || !of_the_file.is_empty(),
+        !applies || !store.public.is_empty() || file.is_some(),
         "found CAs added to this machine, but not the public ones. Without those, a tool would \
          trust no public server"
     );
-    let all = public.union(&added).union(&of_the_file).without(&denied);
-    Ok(Some(MachineCas { all, denied }))
+    let of_the_file = file.as_ref().map(|f| f.cas.clone()).unwrap_or_default();
+    let all = store.public.union(&store.added).union(&of_the_file);
+    let all = all.without(&store.denied);
+    Ok(MachineCas {
+        applies,
+        all,
+        store,
+        file,
+    })
 }
 
 #[cfg(test)]
@@ -359,6 +506,7 @@ mod tests {
     use super::*;
     use crate::machine::certs::read_source;
     use crate::machine::certs::tests::{der, pem};
+    use crate::machine::store::Place;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     const SSL: &str = "SSL_CERT_FILE";
@@ -397,6 +545,10 @@ mod tests {
                 added: set(added),
                 public: set(&[100]),
                 denied: set(denied),
+                looked_in: vec![Place {
+                    name: "a folder".to_string(),
+                    added: set(added),
+                }],
             },
             ..Fake::default()
         }
@@ -469,13 +621,79 @@ mod tests {
             os("EMPTY", Path::new("")),
         ]);
         let runner = runner.await.expect("runner");
-        assert_eq!(runner, set(&[5, 6]));
-        let bundle = world.machine.bundle(&runner).await.expect("a bundle");
+        assert_eq!(runner.cas, set(&[5, 6]));
+        let bundle = world.machine.bundle(&runner.cas).await.expect("a bundle");
         assert_eq!(read(&bundle), set(&[1, 5, 6, 7, 100]));
     }
 
     /// A file that another variable of heph's environment names adds nothing to this
     /// machine, also if the config lists the variable.
+    /// Each added CA, by its number, with its sources.
+    fn sources(found: Found) -> Vec<(CertificateDer<'static>, Vec<CaSource>)> {
+        found.added.into_iter().map(|a| (a.cert, a.from)).collect()
+    }
+
+    #[tokio::test]
+    async fn every_added_ca_is_found_with_all_its_sources() {
+        let dir = files(&[
+            ("host.pem", [1, 2, 9, 100].map(|n| pem(&der(n))).concat()),
+            ("runner.pem", [3, 100].map(|n| pem(&der(n))).concat()),
+        ]);
+        let host = dir.path().join("host.pem");
+        let runner = dir.path().join("runner.pem");
+        let world = world(store(&[1], &[9]), &[(SSL, &host)]);
+        let of_runner = world
+            .machine
+            .of_runner(vec![(SSL.into(), runner.clone().into())]);
+        let of_runner = of_runner.await.expect("read the runner's files");
+        let found = world.machine.found(&of_runner).await.expect("found");
+        assert_eq!(found.looked_in, ["a folder"]);
+
+        let folder = CaSource::Store("a folder".to_string());
+        let variable = SSL.to_string();
+        let file = CaSource::File {
+            variable: variable.clone(),
+            path: host,
+        };
+        let runners = CaSource::RunnerFile {
+            variable,
+            path: runner,
+        };
+        let mut want = vec![
+            (der(1), vec![folder, file.clone()]),
+            (der(2), vec![file]),
+            (der(3), vec![runners]),
+        ];
+        let mut got = sources(found);
+        got.sort_by(|a, b| a.0.cmp(&b.0));
+        want.sort_by(|a, b| a.0.cmp(&b.0));
+        assert_eq!(got, want);
+    }
+
+    /// Without this, a variable that names the system's own bundle lists public CAs
+    /// as added.
+    #[tokio::test]
+    async fn the_cas_of_the_systems_own_bundle_are_not_added() {
+        let mut systems = SYSTEM_BUNDLES.iter().map(|f| Path::new("/").join(f));
+        let Some(system) = systems.find(|f| f.is_file()) else {
+            eprintln!("skipped: this machine has none of {SYSTEM_BUNDLES:?}");
+            return;
+        };
+        let world = world(store(&[], &[]), &[(SSL, &system)]);
+        let found = world.machine.found(&RunnerCas::default()).await;
+        assert_eq!(sources(found.expect("found")), []);
+    }
+
+    #[tokio::test]
+    async fn without_an_added_ca_the_places_are_still_known() {
+        let world = world(store(&[], &[]), &[]);
+        assert_eq!(world.machine.check().await, Err(Nothing::ToAdd));
+        let found = world.machine.found(&RunnerCas::default()).await;
+        let found = found.expect("found");
+        assert!(found.added.is_empty());
+        assert_eq!(found.looked_in, ["a folder"]);
+    }
+
     #[tokio::test]
     async fn only_the_main_variable_names_cas_of_this_machine() {
         let dir = files(&[("corp.pem", pem(&der(7)))]);
@@ -583,7 +801,8 @@ mod tests {
                 env: OwnEnv::from([(SSL.into(), path.into())]),
                 ..MachineConfig::default()
             };
-            find(&cfg, root.path()).expect("find").map(|m| m.all)
+            let machine = find(&cfg, root.path()).expect("find");
+            machine.applies.then_some(machine.all)
         };
         let system = put("etc/ssl/cert.pem");
         let suse = put("etc/ssl/ca-bundle.pem");
@@ -628,8 +847,11 @@ mod tests {
 
         let unread = Arc::new(store(&[1], &[]));
         cfg.store = unread.clone();
-        cfg.mode = Mode::Off;
-        assert_eq!(world_of(cfg).machine.check().await, Err(Nothing::Off));
+        for (mode, why) in [(Mode::Off, Nothing::Off), (Mode::Unset, Nothing::Unset)] {
+            cfg.mode = mode;
+            let got = world_of(cfg.clone()).machine.check().await;
+            assert_eq!(got, Err(why), "{mode:?}");
+        }
         assert_eq!(unread.reads.load(Ordering::SeqCst), 0);
     }
 

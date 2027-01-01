@@ -9667,6 +9667,32 @@ fn every_presentation(rc: &ResolvedCredential) -> impl Iterator<Item = &Presenta
         .chain(rc.def.present.as_ref())
 }
 
+impl Engine {
+    /// The variables that the credentials in `inputs` can present to
+    /// `consumer`, by their declarations. This signs in nowhere.
+    pub(crate) async fn credential_env_names(
+        self: &Arc<Self>,
+        rs: &Arc<RequestState>,
+        consumer: &Addr,
+        inputs: &[Input],
+    ) -> anyhow::Result<BTreeSet<String>> {
+        let mut names = BTreeSet::new();
+        for rc in self.resolve_credentials(rs, consumer, inputs).await? {
+            for present in every_presentation(&rc) {
+                names.extend(present.env.keys().cloned());
+                for call in present.calls()? {
+                    let decl = self.presenters.get(call.component)?.declaration();
+                    names.extend(decl.env.iter().map(|name| match name {
+                        hplugin::credential::EnvName::Exact(name) => name.clone(),
+                        hplugin::credential::EnvName::Indexed(prefix) => format!("{prefix}<n>"),
+                    }));
+                }
+            }
+        }
+        Ok(names)
+    }
+}
+
 /// What each presenter call of one source's presentation reads, in call order.
 /// The list ends with the first call that fails, so a check that goes through
 /// it gets that failure at the same place. The outer error means that the

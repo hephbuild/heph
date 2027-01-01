@@ -163,6 +163,11 @@ pub struct FailureRecord {
     /// names them too, and ends with the presenter's remedy.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_unreachable: Option<ClientUnreachableData>,
+    /// What the failed run got of the CAs added to this machine. The driver decides
+    /// what it does with them. `None` if the target did not get to run, or if the
+    /// engine has no config for the CAs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network: Option<NetworkData>,
     /// Set when the target needs a feature that its plugin or this heph lacks:
     /// which plugin, and which feature. The message says who lacks it and what
     /// to do.
@@ -246,6 +251,34 @@ impl ClientUnreachableData {
             + endpoint.len()
             + runner.len()
             + reason.len()
+    }
+}
+
+/// What a command got of the CAs added to this machine
+/// ([`FailureRecord::network`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NetworkData {
+    /// One of the constants of [`NetworkData`]. This is text, so that a state from
+    /// a newer heph still decodes.
+    pub state: String,
+}
+
+impl NetworkData {
+    /// The run got a file with the public and the added CAs.
+    pub const APPLIED: &'static str = "applied";
+    /// The machine has only the public CAs.
+    pub const NOTHING_TO_ADD: &'static str = "nothing_to_add";
+    /// The user turned this off.
+    pub const OFF: &'static str = "off";
+    /// The runner did not say which network it is on, or heph could not find out.
+    pub const RUNNER_UNANSWERED: &'static str = "runner_unanswered";
+    /// heph could not find the CAs, or could not write them to a file.
+    pub const DISCOVERY_FAILED: &'static str = "discovery_failed";
+
+    pub fn new(state: &str) -> Self {
+        Self {
+            state: state.to_owned(),
+        }
     }
 }
 
@@ -390,6 +423,7 @@ impl FailureRecord {
             family_unbound: None,
             credential_walk: None,
             client_unreachable: None,
+            network: None,
             plugin_feature_absent: None,
             credential_refresh: Vec::new(),
         }
@@ -484,6 +518,7 @@ impl FailureRecord {
                 .client_unreachable
                 .as_ref()
                 .map_or(0, ClientUnreachableData::text_len)
+            + self.network.as_ref().map_or(0, |n| n.state.len())
             + self
                 .plugin_feature_absent
                 .as_ref()
@@ -1068,6 +1103,22 @@ mod tests {
             r#"{"diagnostic":{"stage":"run","message":"m"},"failed_in":3}"#,
         );
         assert!(bad.is_err(), "only a value that is not a string fails");
+    }
+
+    /// A record from before `network` still loads, and so does one with a state
+    /// from a newer heph.
+    #[test]
+    fn network_loads_from_an_older_and_a_newer_heph() {
+        let load = |network: &str| {
+            let json = format!(r#"{{"diagnostic":{{"stage":"run","message":"m"}}{network}}}"#);
+            let rec: FailureRecord = serde_json::from_str(&json).expect("decode");
+            rec.network
+        };
+        assert_eq!(load(""), None);
+        assert_eq!(
+            load(r#","network":{"state":"from_the_future"}"#),
+            Some(NetworkData::new("from_the_future"))
+        );
     }
 
     /// A record without the typed facts decodes, and encodes without their

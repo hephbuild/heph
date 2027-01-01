@@ -26,7 +26,7 @@
 
 use crate::engine::Engine;
 use crate::engine::InteractiveWrapper;
-use crate::engine::driver::targetdef::Workdir;
+use crate::engine::driver::targetdef::{Entrypoint, Workdir};
 use crate::engine::driver::{
     Disposition, Foreground, Handover, RunOptions, RunStdio, Signal, SignalReceiver, ToolExited,
 };
@@ -43,7 +43,7 @@ use hcore::process::Exit;
 use hmodel::htaddr::Addr;
 use hplugin::diagnostic::{Boundary, StageContext};
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// What the CLI asks for: an address, and everything about the caller.
@@ -886,6 +886,30 @@ impl Engine {
         Ok((inputs, linked))
     }
 
+    /// Where the entrypoint `addr` runs, and on which environment: `env`, that of
+    /// the caller in `cwd`, with the workspace's root as `HEPH_ROOT`. That root has a
+    /// name of its own because `$WORKSPACE_ROOT` is the root in the sandbox.
+    pub(crate) fn entrypoint_options(
+        &self,
+        addr: &Addr,
+        entrypoint: &Entrypoint,
+        cwd: &Path,
+        mut env: Vec<(OsString, OsString)>,
+    ) -> RunOptions {
+        let root = &self.cfg.root;
+        env.push((OsString::from("HEPH_ROOT"), root.clone().into_os_string()));
+        let options = RunOptions::default().with_base_env(env);
+        match entrypoint.workdir {
+            Workdir::Caller => options.with_cwd(cwd),
+            Workdir::TreeRoot => options.with_cwd(root),
+            Workdir::TreePackage => options.with_cwd(match addr.package.as_str() {
+                "" => root.clone(),
+                pkg => root.join(pkg),
+            }),
+            Workdir::Sandbox => options,
+        }
+    }
+
     /// Everything after resolution. The outer `Err` is heph's; the inner one
     /// is the driver's run.
     async fn invoke_resolved(
@@ -1052,32 +1076,17 @@ impl Engine {
             pending,
         );
 
-        let cwd = match entrypoint.workdir {
-            Workdir::Caller => Some(req.cwd.clone()),
-            Workdir::TreeRoot => Some(self.cfg.root.clone()),
-            Workdir::TreePackage => Some(match addr.package.as_str() {
-                "" => self.cfg.root.clone(),
-                pkg => self.cfg.root.join(pkg),
-            }),
-            Workdir::Sandbox => None,
-        };
+        let mut options = self.entrypoint_options(addr, &entrypoint, &req.cwd, req.env);
         let args = entrypoint.accepts_args.then_some(req.args);
         tracing::debug!(
             addr = %addr,
             args = ?args,
-            cwd = ?cwd,
+            cwd = ?options.cwd,
             sandbox = %sandbox.dir().display(),
             accepts_args = entrypoint.accepts_args,
             shell = req.shell,
             "invoking",
         );
-        // The caller's env, then the real root under a name of its own:
-        // `$WORKSPACE_ROOT` is the sandbox's, consistent with `$SRC_x`.
-        let mut base_env = req.env;
-        base_env.push((
-            OsString::from("HEPH_ROOT"),
-            self.cfg.root.clone().into_os_string(),
-        ));
         let mut foreground = Foreground::new(req.signals, req.dispositions)
             .with_nofile(req.nofile)
             .with_blocked(req.blocked)
@@ -1088,12 +1097,7 @@ impl Engine {
         if let Some(on_exit) = req.on_exit {
             foreground = foreground.with_on_exit(on_exit);
         }
-        let mut options = RunOptions::default()
-            .with_base_env(base_env)
-            .with_stdio(RunStdio::Inherit(foreground));
-        if let Some(cwd) = cwd {
-            options = options.with_cwd(cwd);
-        }
+        options = options.with_stdio(RunStdio::Inherit(foreground));
         if let Some(args) = args {
             options = options.with_args(args);
         }

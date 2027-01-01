@@ -368,6 +368,7 @@ fn failure_to_pb(t: Told<'_>) -> pb::Failure {
         family_unbound: _,
         credential_walk: _,
         client_unreachable: _,
+        network: _,
         plugin_feature_absent: _,
         credential_refresh: _,
     } = record;

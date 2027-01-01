@@ -7,6 +7,7 @@
 //! so the two cannot word them differently.
 
 use hcore::events::{FixesData, LeftBehindData};
+use hcore::failure::NetworkData;
 
 /// How many written-back paths the rows name before they point at
 /// `fixes.txt`.
@@ -116,6 +117,36 @@ pub fn left_behind_rows_in(
         }
     }
     out
+}
+
+/// The row that leads from the failure of `addr` to `heph inspect network`. It
+/// says what the run got of the CAs added to this machine. `state` is that of a
+/// [`NetworkData`].
+///
+/// `None` if the machine has nothing to add, because the network is then the same
+/// as without heph. Also `None` for a state from a newer heph.
+pub fn network_row(addr: &str, state: &str) -> Option<String> {
+    let what = match state {
+        NetworkData::APPLIED => {
+            return Some(format!(
+                "network: with the CAs added to this machine · for a certificate error: \
+                 heph inspect network {} --check <host>",
+                shell_quote(addr)
+            ));
+        }
+        NetworkData::RUNNER_UNANSWERED => {
+            "without the CAs added to this machine, because of its runner"
+        }
+        NetworkData::DISCOVERY_FAILED => {
+            "without the CAs added to this machine, because heph could not prepare them"
+        }
+        NetworkData::OFF => {
+            "without the CAs added to this machine, because HEPH_ADDED_CAS is `off`"
+        }
+        _ => return None,
+    };
+    let addr = shell_quote(addr);
+    Some(format!("network: {what} · heph inspect network {addr}"))
 }
 
 /// The kept `failure_out` matches, as the box's `outputs:` row and a
