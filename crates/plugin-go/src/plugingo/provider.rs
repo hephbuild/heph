@@ -4242,6 +4242,9 @@ impl ProviderInner {
         // and of all units, tests included. A file that one variant's constraints
         // exclude is linted under another, so it can get a fix. The engine writes
         // a fix back only to a declared output.
+        //
+        // A file that another target builds is left out: written into the tree,
+        // it would go stale there.
         let addrs_per_variant =
             futures::future::try_join_all(analyzed.iter().map(|(_, _, golist_addr, _)| {
                 self.read_golist_package_addrs(Arc::clone(&req.executor), golist_addr)
@@ -4263,7 +4266,12 @@ impl ProviderInner {
                     LintVariant::Xtest => (&pkg.xtest_go_files, &pkg_addrs.xtest_go_files),
                 };
                 for (file, src) in files.iter().zip(srcs) {
-                    by_file.entry(file.clone()).or_insert_with(|| src.clone());
+                    let from = hplugin::driver::TargetAddr::parse(src, &PkgBuf::from(""))
+                        .with_context(|| format!("parse the source addr of {file}: {src}"))
+                        .map_err(GetError::Other)?;
+                    if pluginfs::is_fs_addr(&from.r#ref) {
+                        by_file.entry(file.clone()).or_insert_with(|| src.clone());
+                    }
                 }
             }
         }

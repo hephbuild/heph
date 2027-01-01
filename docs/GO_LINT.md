@@ -50,6 +50,16 @@ option. heph's own repository does this with `//tools/heph-govet:build`. A plugi
 you build yourself has no heph-govet until you build that too. `install-go-plugin`
 builds both. Without heph-govet, everything except lint and format works.
 
+## Generated files
+
+Which generated files are linted is golangci-lint's rule: by default it leaves
+out the findings in a file with a `// Code generated … DO NOT EDIT.` header.
+For a generator that writes no header, exclude its files in the config with
+`linters.exclusions.paths`, as you would for golangci-lint.
+
+`lint` fixes only the files it reads from the tree. It never writes a file that
+another target builds there, as it would go stale.
+
 ## Why a finding was or was not reported
 
 `//pkg:lint-inspect` says what the lint of the package does. It shows:
@@ -79,6 +89,13 @@ outputs, the text first. When `lint-check` fails and its reports suppressed anyt
 its message ends with the count and the first command above.
 
 ## Release notes
+
+### `lint` writes no built file into the tree
+
+**Action:** older versions of `lint` wrote the `.go` files that other targets
+build into the tree. heph does not remove them: delete them, but keep the files
+of `codegen = "copy"` outputs. A leftover that no target builds any more is
+treated as your own source.
 
 ### golangci-lint parity (layer 1)
 
