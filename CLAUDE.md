@@ -67,6 +67,22 @@ for a live TUI, `kache explain <crate>` to explain a miss, `kache key explain` /
 for a real miss-then-hit) when something looks wrong. `KACHE_DISABLED=1` bypasses
 it entirely.
 
+### CI caches
+
+CI keeps its other caches in the same R2 bucket, not in GitHub's cache, whose 10 GB per repository was full. `.github/workflows/r2-cache.sh` reads and writes them with `curl`.
+
+| Entry (`ci-cache/v1/<name>`) | Holds | Key |
+|---|---|---|
+| `nix-<os>-<arch>` | the Nix store, the evaluated devenv shell and devenv (`nix-cache.sh`) | `devenv.lock`, `devenv.nix`, `devenv.yaml` |
+| `cargo` | the sources of every crate in `Cargo.lock`, one entry for all platforms | `Cargo.lock` |
+| `govet-go` | the Go build and test cache of `Build heph-govet` | `tools/heph-govet/**` |
+
+- **Only `master` saves**; a PR reads. A bucket does not isolate branches as GitHub's cache does, so a PR that could save could change what a release is built from. `tests/root/r2_cache.rs` holds the condition on every save.
+- Without an entry for the key, a job starts from the last one saved. A cache never fails a job: a missing or damaged one only makes it slower. `hit=none` in the log of a `Restore …` step is the sign.
+- A fork's PR has no secret and starts cold.
+- Nothing in CI deletes an entry. A lifecycle rule on the bucket does: delete objects under `ci-cache/` 30 days after upload. An entry that is still in use is then saved again by the next run on `master`.
+- The hostname of every runner is set to `heph-ci`, because it is an input of the evaluated shell.
+
 ### Out of disk
 
 `No space left on device` / `os error 28` (a plugingo-e2e Go download is often
@@ -184,7 +200,7 @@ It builds `--release`, so it is slow and disk-hungry on a cold tree. Don't run i
 ### What CI runs where
 
 - **Every platform** has a `Lint <os>/<arch>` and a `Test <os>/<arch>` check. `Test` runs the workspace minus `bin-e2e` and `plugingo-e2e`.
-- **`plugingo-e2e`** runs on linux/amd64: compiled once (`Go E2E build`) and run in three shards (`Go E2E k/3`), whose run counts `Go E2E count` checks against the archive. On darwin/arm64 and linux/arm64, `Test` runs three of its test binaries (`testmain`, `devenv_host_toolchain`, `staged_toolchain`) and one test of a fourth (`split_export`'s `split_binary_with_asm_and_x_sys_links`) as Go smoke tests in the same `tst` pass: their scope keeps `plugingo-e2e`, and the `ci-go-smoke` nextest profile (`.config/nextest.toml`) filters the crate down to those.
+- **`plugingo-e2e`** runs on linux/amd64: compiled once (`Go E2E build`) and run in three shards (`Go E2E k/3`), whose run counts `Go E2E count` checks against the archive. On darwin/arm64 and linux/arm64, `Test` runs three of its test binaries (`testmain`, `devenv_host_toolchain`, `staged_toolchain`) and one test of a fourth (`split_export`'s `split_binary_with_asm_and_x_sys_links`) as Go smoke tests in the same `tst` pass: their scope keeps `plugingo-e2e`, and the `ci-go-smoke` nextest profile (`.config/nextest.toml`) filters the crate down to those. `.github/workflows/go-smoke-only.sh` first deletes the other test files from the runner's checkout, so that cargo does not compile them.
 - **bin-e2e** runs on all three, and gates only promotion to mainline. Artifacts reach the pre-release as each build finishes.
 
 - **`C layer <os>/<arch>`** and **`C layer Miri`** run the plugin interface's C layer under the sanitizers and Miri (`tools/c-layer/run.sh`, also by hand). They run every time, and pass at once when the run changed nothing they check: the `filters` of the `gate` job in `heph.yml` list those paths, and compare with `master`, not with the PR's base.
@@ -592,9 +608,10 @@ Plain `gh stack submit` opens an editor for PR titles — pass `--auto` from a s
 - **A stack builds its bottom and its top; the middle layers skip.** The `gate` job in `.github/workflows/heph.yml` builds a push, a PR whose base is `master` (the bottom), and a stacked PR that no open PR is based on (the top). Every layer in between is skipped: every check reports "skipped", and the gate's notice and the `Summary` job name the PR stacked on it.
   - **Why: GitHub Actions concurrency is limited on this account.** One CI run is ~29 jobs, more than can run at once, so every extra run queues behind the others and slows every iteration. A `gh stack sync` pushes every layer at once. Building each one would queue one full run per layer for a single change.
   - The top's tree contains every layer below it, so its run tests the whole stack. A stack costs two runs per push, whatever its depth. A failure there is pinned to a layer by reading it, not by building each layer.
-  - Merging stays safe: required status checks live in the `master` ruleset, whose condition is `~DEFAULT_BRANCH`, and the gate builds every `master`-targeting PR unconditionally. A stacked PR merges with skipped checks because nothing is required of it, and its code cannot reach `master` without first becoming a `master`-targeting PR, which builds.
+  - Merging stays safe: required status checks live in the `master` ruleset, whose condition is `~DEFAULT_BRANCH`, and the gate builds every `master`-targeting PR that does not carry `ci/skip`. A stacked PR merges with skipped checks because nothing is required of it, and its code cannot reach `master` without first becoming a `master`-targeting PR, which builds.
   - The top is worked out when the gate runs, so it can go stale. Opening a new layer on top leaves the old top's run in flight; `gh run cancel` it if the queue matters. Closing the top leaves the layer under it unbuilt until its next push or edit. `gh stack submit` edits every PR body, which re-runs the gate on every layer, so after a submit each layer has the right answer.
 - **`ci/force-ci` builds a middle layer anyway. It is almost never the right call.** Each forced layer is another full run in the queue, and its result tells you nothing the top's run doesn't. It does nothing on the top or on a `master`-targeting PR, which build already. On a `master`-targeting PR, adding or removing any label also restarts its CI from zero. Labelling starts the run on its own; removing the label (`unlabeled`) cancels the forced run in flight. On 2026-11-15 two layers of a 3-layer stack (#590 and #592) carried it, and every sync queued a run for each of them, for eleven hours.
+- **`ci/skip` stops CI on a PR**, whatever its base, and wins over `ci/force-ci`. Adding it cancels the run in progress; removing it starts a full run. Such a PR cannot merge into `master`: the required matrix checks are missing, which blocks it. On the top of a stack it leaves the whole stack untested.
 - **Sync after the base merges.** GitHub retargets the child at `master` itself, and that retarget *is* an `edited` event, so it now starts a full run — but the tree it builds still carries the base's commits. `gh stack sync` force-pushes the rebased branch (`synchronize` → another run), and that is the run whose result means anything. You need the rebase regardless, since `master` is squash-only.
 - **Don't add a `branches:` filter to `pull_request:`.** It matches the PR's *base*, so stacked PRs got zero runs and an empty check list that reads like a pass (fixed in #240) — invisible, and not overridable by a label. That is why the skip lives in `gate` instead. `tests/root/ci_gate.rs` guards this, plus the rule that every job hangs off `gate`.
 

@@ -28,7 +28,10 @@ take a minute to appear, and `gh pr checks` meanwhile prints "no checks reported
 Wait with `gh run watch "$RUN" --exit-status`, using `run_in_background`, never a sleep loop. Read the
 result from `gh run view "$RUN" --json conclusion,jobs`, not from the watcher alone.
 
-If the run was skipped, the PR is a middle layer of a stack: its base is not `master`, and another
+If the `gate` job's notice names the `ci/skip` label, someone turned CI off for this PR: there is
+nothing to triage. Don't remove the label without being asked; removing it starts a full run.
+
+If the run was skipped otherwise, the PR is a middle layer of a stack: its base is not `master`, and another
 open PR is stacked on it. The `gate` job's notice names that PR. Its run builds this layer's
 changes too, so triage that PR instead. Don't rerun the skip, and don't add `ci/force-ci`: Actions
 concurrency is limited, and a forced middle layer is one more full run in the queue that tells you

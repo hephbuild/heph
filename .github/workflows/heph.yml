@@ -13,12 +13,13 @@ on:
   # events and three more. The gate needs these three:
   #
   #   - `labeled`: adding `ci/force-ci` or `ci/perf-test` starts a run without a
-  #     push.
+  #     push. Adding `ci/skip` starts one that cancels the run in progress and
+  #     then skips.
   #   - `unlabeled`: removing `ci/force-ci` from a middle layer stops its build.
   #     The new run is in the same concurrency group, so it cancels the forced
   #     run, and the gate then skips. Without this event the forced run
   #     continues to the end: ~29 jobs that count against the account's limit
-  #     of concurrent jobs.
+  #     of concurrent jobs. Removing `ci/skip` starts the run that it held back.
   #   - `edited`: when the base of a stack merges, GitHub itself changes the
   #     base of the child to master. No `synchronize` event reports that.
   #     Without `edited`, the child targets `master` and still has its `skipped`
@@ -113,6 +114,13 @@ jobs:
   # Only the middle layers skip. The `ci/force-ci` label builds a middle layer
   # anyway; it is rarely the right choice.
   #
+  # The `ci/skip` label stops the build of any PR, and wins over `ci/force-ci`. A
+  # PR with it cannot merge into master untested: most of the required checks are
+  # legs of a matrix, and a skipped matrix job reports its name unexpanded
+  # (`Test ${{ matrix.os }}/...`). So `Test darwin/arm64` and the others are
+  # missing, not skipped, and a missing check blocks the merge. `tests/root/ci_gate.rs`
+  # holds that every job with a required matrix check is skipped as a whole.
+  #
   # The middle layers skip because Actions concurrency is limited. One run is
   # ~29 jobs, more than the account can run at once, so a second run queues
   # behind the first. `gh stack sync` pushes every layer at once, and building
@@ -172,6 +180,7 @@ jobs:
           HEAD: ${{ github.event.pull_request.head.ref }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           FORCED: ${{ contains(github.event.pull_request.labels.*.name, 'ci/force-ci') }}
+          SKIP: ${{ contains(github.event.pull_request.labels.*.name, 'ci/skip') }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
@@ -179,6 +188,9 @@ jobs:
           if [ "$EVENT" != "pull_request" ]; then
             run=true
             why="event is '$EVENT', not a pull request."
+          elif [ "$SKIP" = "true" ]; then
+            run=false
+            why="this PR carries the 'ci/skip' label. Remove the label to run CI. Until then its required checks are missing, so it cannot merge into '$DEFAULT_BRANCH'."
           elif [ "$BASE" = "$DEFAULT_BRANCH" ]; then
             run=true
             why="this PR targets '$DEFAULT_BRANCH'."
@@ -356,6 +368,8 @@ jobs:
 
       - name: Setup Nix + devenv
         uses: ./.github/actions/setup-nix
+        with:
+          r2-secret: ${{ secrets.CF_SSCACHE }}
 
       - name: Compute version
         id: version
@@ -414,17 +428,14 @@ jobs:
 
       # Go's build cache, which holds test results too, and the module cache.
       # The key covers everything that decides what this job compiles and tests.
-      # A change to any of it saves a new entry and starts from the closest older
-      # one. An entry is about 1 GB.
-      - uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cache/go-build
-            ~/go/pkg/mod
-          key: govet-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/heph-govet/go.sum') }}-${{ hashFiles('tools/heph-govet/**', '.github/workflows/content-mtimes.sh') }}
-          restore-keys: |
-            govet-go-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('tools/heph-govet/go.sum') }}-
-            govet-go-${{ runner.os }}-${{ runner.arch }}-
+      # A change to any of it saves a new entry and starts from the last one
+      # saved. An entry is about 1 GB.
+      - name: Restore Go cache
+        id: go_cache
+        env:
+          R2_SECRET: ${{ secrets.CF_SSCACHE }}
+          KEY: ${{ hashFiles('tools/heph-govet/**', '.github/workflows/content-mtimes.sh') }}
+        run: .github/workflows/r2-cache.sh restore govet-go "$KEY"
 
       # Without this, `go test` cannot reuse the results in that cache.
       - name: Set mtimes from content
@@ -500,6 +511,15 @@ jobs:
 
       # Every build and every test run must finish before the upload.
       - wait-all:
+
+      # Only master saves, and only what passed: a PR that changes this folder runs
+      # its changed tests again on each push.
+      - name: Save Go cache
+        if: github.ref == 'refs/heads/master' && steps.go_cache.outputs.hit != 'exact'
+        env:
+          R2_SECRET: ${{ secrets.CF_SSCACHE }}
+          KEY: ${{ hashFiles('tools/heph-govet/**', '.github/workflows/content-mtimes.sh') }}
+        run: .github/workflows/r2-cache.sh save govet-go "$KEY" --zstd .cache/go-build go/pkg/mod
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v7
@@ -1120,6 +1140,8 @@ jobs:
       - name: Setup Nix + devenv
         if: needs.gate.outputs.c_layer != 'false'
         uses: ./.github/actions/setup-nix
+        with:
+          r2-secret: ${{ secrets.CF_SSCACHE }}
 
       - name: Gen
         if: needs.gate.outputs.c_layer != 'false'
@@ -1160,6 +1182,8 @@ jobs:
       - name: Setup Nix + devenv
         if: needs.gate.outputs.protocol != 'false'
         uses: ./.github/actions/setup-nix
+        with:
+          r2-secret: ${{ secrets.CF_SSCACHE }}
 
       # Cargo cannot load the workspace without the files that this step writes.
       - name: Gen
@@ -1259,11 +1283,6 @@ jobs:
         uses: ./.github/actions/setup-nix
         with:
           cargo-target: ${{ matrix.target }}
-          # The build and test jobs use the same target triples, so this job needs
-          # a key of its own. actions/cache does not save when the exact key
-          # exists. If two jobs share a key, the first one to save fixes the entry,
-          # and the crate downloads of the other are never saved.
-          cache-suffix: "-lint"
           r2-secret: ${{ secrets.CF_SSCACHE }}
 
       - name: Lint
@@ -1414,8 +1433,13 @@ jobs:
         uses: ./.github/actions/setup-nix
         with:
           cargo-target: ${{ matrix.target }}
-          cache-suffix: "-test"
           r2-secret: ${{ secrets.CF_SSCACHE }}
+
+      # The profile runs a few of `plugingo-e2e`'s test binaries. This leaves out
+      # the rest before cargo compiles them.
+      - name: Keep only the Go smoke tests
+        if: matrix.nextest-profile == 'ci-go-smoke'
+        run: .github/workflows/go-smoke-only.sh
 
       - name: Test
         id: test
@@ -1544,7 +1568,6 @@ jobs:
         uses: ./.github/actions/setup-nix
         with:
           cargo-target: x86_64-unknown-linux-gnu
-          cache-suffix: "-go-e2e"
           r2-secret: ${{ secrets.CF_SSCACHE }}
 
       # The archive may have at most 2 GB. It holds every plugingo-e2e test binary
@@ -1697,6 +1720,8 @@ jobs:
 
       - name: Setup Nix + devenv
         uses: ./.github/actions/setup-nix
+        with:
+          r2-secret: ${{ secrets.CF_SSCACHE }}
 
       - name: Test shard
         shell: devenv shell bash -- -e {0}
@@ -1830,7 +1855,6 @@ jobs:
         uses: ./.github/actions/setup-nix
         with:
           cargo-target: ${{ matrix.target }}
-          cache-suffix: "-bin-e2e"
           r2-secret: ${{ secrets.CF_SSCACHE }}
 
       - name: Compile test binaries
@@ -1973,7 +1997,6 @@ jobs:
         uses: ./.github/actions/setup-nix
         with:
           cargo-target: ${{ matrix.target }}
-          cache-suffix: "-bin-e2e"
           r2-secret: ${{ secrets.CF_SSCACHE }}
 
       - name: E2E
