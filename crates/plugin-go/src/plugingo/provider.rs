@@ -26,7 +26,7 @@ use crate::plugingo::target_lib;
 use crate::plugingo::target_modfiles;
 use crate::plugingo::target_std;
 use crate::plugingo::target_test;
-use crate::plugingo::test_gen::{self, TEST_GEN, XTEST_BINARY_TARGET};
+use crate::plugingo::test_gen::{self, TEST_GEN, XTEST_BINARY_TARGET, as_written};
 use crate::plugingo::thirdparty;
 use crate::plugingo::toolchain;
 use crate::plugingo::toolchain_probe;
@@ -41,10 +41,12 @@ use hbuiltins::pluginfs;
 use hcore::hasync::Cancellable;
 use hcore::hmemoizer::{Memoizer, downcast_chain_ref, unwrap_arc_err};
 use hcore::htvalue::signature::{FnSignature, Param, ParamType};
-use hcore::htvalue::{Value, parse_map_string_strings, parse_strings};
+use hcore::htvalue::{Value, parse_strings};
 use hmodel::htaddr::Addr;
 use hmodel::htpkg::{PkgBuf, join_rel_checked_pkg};
+use hplugin::driver::Deferred;
 use hplugin::function::{FnArgs, FnCallContext, FnOutcome, PluginFn, PluginFnDef};
+use hplugin::htspec::{FromSpecValue, KeyedType, SpecStruct, UnknownOptions};
 use hplugin::provider::{
     ConfigRequest, ConfigResponse, GetError, GetRequest, GetResponse, ListPackageResponse,
     ListPackagesRequest, ListRequest, ListResponse, ListedFacts, Provider as ProviderTrait,
@@ -949,7 +951,7 @@ impl Provider {
             fields: vec![
                 field(
                     "variants",
-                    ParamType::map(variant_ty()),
+                    ParamType::map(variant::RawVariant::keyed_param_type()),
                     "Named Go build variants for this package (and its descendants, via \
                      closest-ancestor lookup). Maps a variant name to a static factor set: \
                      `goos`/`goarch` (required, unless inherited), plus optional `tags` \
@@ -992,7 +994,7 @@ impl Provider {
                 ),
                 field(
                     "test",
-                    ParamType::union(vec![ParamType::Bool, test_state_ty()]),
+                    ParamType::union(vec![ParamType::Bool, TestState::keyed_param_type()]),
                     "Test settings for this package. `test = False` skips its tests, \
                      `test = True` (or unset) runs them. \
                      The struct form configures the generated `test`/`xtest` run \
@@ -1036,7 +1038,7 @@ impl Provider {
                 ),
                 field(
                     "link",
-                    link_state_ty(),
+                    LinkState::keyed_param_type(),
                     "Link settings for a `main` package's `build` (binary) target. \
                      `flags` are passed to `go tool link` after the variant's `ldflags`, \
                      one entry per argument, as written: nothing splits or expands them, \
@@ -1931,36 +1933,35 @@ fn state_disables(states: &[State], addr_pkg: &str, key: &str) -> bool {
     matches!(state.state.get(key), Some(Value::Bool(false)))
 }
 
-/// Parse a `map[string]string` Starlark value into a sorted map. A value that is
-/// not a string (e.g. an int) is an error.
-pub(crate) fn parse_str_map(v: &Value) -> anyhow::Result<BTreeMap<String, String>> {
-    let Value::Map(m) = v else {
-        anyhow::bail!("expected map[string], got: {v:?}");
-    };
-    m.iter()
-        .map(|(k, val)| match val {
-            Value::String(s) => Ok((k.clone(), s.clone())),
-            other => Err(anyhow::anyhow!(
-                "expected string value for key `{k}`, got: {other:?}"
-            )),
-        })
-        .collect()
+/// The struct form of `test`, as one state writes it. It cannot disable tests:
+/// the bool `test = False` does that. The run target's driver resolves the
+/// references in the [`Deferred`] fields.
+#[derive(SpecStruct)]
+struct TestState {
+    env: BTreeMap<String, Deferred<String>>,
+    pass_env: Vec<String>,
+    runtime_env: BTreeMap<String, Deferred<String>>,
+    runtime_pass_env: Vec<String>,
+    pre_run: Vec<Deferred<String>>,
+    runner: Option<String>,
+    /// Kept raw: states merge per pool, then [`check_test_resources`] parses
+    /// the result.
+    #[spec(parse = as_is, ty = hplugin::driver::Resources::spec_param_type())]
+    resources: Option<Value>,
+    /// `test_gen::gen_of` alone reads it: a mistake in it is `test_gen`'s to
+    /// report, and must not break `test`.
+    #[spec(rename = "gen", parse = unread, ty = test_gen::GenState::keyed_param_type())]
+    #[expect(dead_code, reason = "only its key and its type are used")]
+    test_gen: (),
 }
 
-/// Keys accepted inside a `test = {...}` go provider_state map. Any other key is
-/// an error. The map cannot disable tests: the bool `test = False` does that.
-const TEST_STATE_KEYS: &[&str] = &[
-    "env",
-    "runtime_env",
-    "pass_env",
-    "runtime_pass_env",
-    "pre_run",
-    "runner",
-    "resources",
-    // Read by `test_gen::gen_of` alone: a mistake in it is `test_gen`'s to
-    // report, and must not break `test`.
-    "gen",
-];
+fn as_is(v: &Value) -> anyhow::Result<Option<Value>> {
+    Ok(Some(v.clone()))
+}
+
+fn unread(_: &Value) -> anyhow::Result<()> {
+    Ok(())
+}
 
 /// Whether a state's per-package config also applies to descendant packages
 /// (`recursive = True`). The engine passes only the states of the target's
@@ -2014,68 +2015,55 @@ fn list_context(
     }
 }
 
-/// Collect the test settings ([`TEST_STATE_KEYS`]) from the `test = {...}`
-/// provider_states that apply to `addr_pkg`: its own, and those of ancestors
-/// with `recursive = True`.
+/// The `test = {...}` settings of a package's run targets: its own, over those
+/// of its ancestors with `recursive = True`. `test` as a bool sets none.
 fn pick_test_env(states: &[State], addr_pkg: &str) -> anyhow::Result<target_test::TestEnv> {
     let mut out = target_test::TestEnv::default();
     for state in applicable_states(states, addr_pkg, "test") {
-        let Some(Value::Map(test_map)) = state.state.get("test") else {
+        let Some(value @ Value::Map(_)) = state.state.get("test") else {
             continue;
         };
-        // An unknown key is an error, so the BUILD author sees the mistake. For
-        // example, `test = {"skip": True}` does not disable tests:
-        // `test = False` does.
-        for key in test_map.keys() {
-            if !TEST_STATE_KEYS.contains(&key.as_str()) {
-                anyhow::bail!(
-                    "unknown key `{key}` in go provider_state `test` map (allowed: {}); \
-                     to disable tests use `test = False`",
-                    TEST_STATE_KEYS.join(", "),
-                );
+        let written = TestState::from_spec_value(value).map_err(|e| {
+            let at = state_option(state, "test");
+            // `test = {"skip": True}` is the likely mistake.
+            if downcast_chain_ref::<UnknownOptions>(&e).is_some() {
+                e.context(format!("{at} (to disable tests, use `test = False`)"))
+            } else {
+                e.context(at)
             }
+        })?;
+        out.env.extend(as_written(written.env));
+        out.runtime_env.extend(as_written(written.runtime_env));
+        out.pass_env.extend(written.pass_env);
+        out.runtime_pass_env.extend(written.runtime_pass_env);
+        out.pre_run
+            .extend(written.pre_run.iter().map(|line| line.raw().to_string()));
+        // An empty or null runner is not set, so it leaves an ancestor's.
+        if let Some(runner) = written.runner.filter(|r| !r.is_empty()) {
+            out.runner = Some(runner);
         }
-        if let Some(v) = test_map.get("env") {
-            out.env
-                .extend(parse_str_map(v).context("parsing test env from go provider_state")?);
-        }
-        if let Some(v) = test_map.get("runtime_env") {
-            out.runtime_env.extend(
-                parse_str_map(v).context("parsing test runtime_env from go provider_state")?,
-            );
-        }
-        if let Some(v) = test_map.get("pass_env") {
-            out.pass_env
-                .extend(parse_strings(v).context("parsing test pass_env from go provider_state")?);
-        }
-        if let Some(v) = test_map.get("runtime_pass_env") {
-            out.runtime_pass_env.extend(
-                parse_strings(v).context("parsing test runtime_pass_env from go provider_state")?,
-            );
-        }
-        if let Some(v) = test_map.get("pre_run") {
-            out.pre_run
-                .extend(parse_strings(v).context("parsing test pre_run from go provider_state")?);
-        }
-        if let Some(Value::String(runner)) = test_map.get("runner")
-            && !runner.is_empty()
-        {
-            out.runner = Some(runner.clone());
-        }
-        if let Some(v) = test_map.get(hplugin::driver::Resources::CONFIG_KEY) {
+        if let Some(deeper) = written.resources {
             // Per pool, deeper wins: a deeper map lays its pools over the
             // shallower ones. Anything but two maps is the deeper value as
             // written, so a bad shape still reaches `check_test_resources`.
-            out.resources = match (out.resources.take(), v) {
+            out.resources = match (out.resources.take(), deeper) {
                 (Some(Value::Map(mut acc)), Value::Map(deeper)) => {
-                    acc.extend(deeper.iter().map(|(k, v)| (k.clone(), v.clone())));
+                    acc.extend(deeper);
                     Some(Value::Map(acc))
                 }
-                _ => Some(v.clone()),
+                (_, deeper) => Some(deeper),
             };
         }
     }
     Ok(out)
+}
+
+/// Where an option of a state is written, for an error about it.
+pub(crate) fn state_option(state: &State, key: &str) -> String {
+    format!(
+        "`{key}` in the go provider_state of //{}",
+        state.package.as_str()
+    )
 }
 
 /// Check the run target's merged `test.resources` with the SDK's parser, so a
@@ -2093,80 +2081,30 @@ fn check_test_resources(test_env: &target_test::TestEnv, addr: &Addr) -> anyhow:
     Ok(())
 }
 
-/// Keys accepted inside a `link = {...}` go provider_state map. Any other key is
-/// an error. `runtime_deps` is refused too, but it is listed so that
-/// [`pick_link`] can say what to write instead.
-const LINK_STATE_KEYS: &[&str] = &["flags", "deps", "runtime_deps"];
-
-/// Schema for `link` `deps` (and the refused `runtime_deps`): a list of addresses, or a
-/// `{group: addr | [addr, …]}` map naming dep groups. Mirrors the exec plugin's
-/// `deps` union so BUILD authors get the same shape everywhere.
-fn link_deps_param_type() -> ParamType {
-    ParamType::union(vec![strs(), ParamType::map(strs())])
-}
-
 /// `string | list[string]`: what `parse_strings` takes (a bare string is a
 /// one-element list), which is what the spec decoding of a `Vec<String>` takes.
 fn strs() -> ParamType {
-    <Vec<String> as hplugin::htspec::FromSpecValue>::spec_param_type()
+    Vec::<String>::spec_param_type()
 }
 
-/// One entry of `variants`: the keys [`variant::VARIANT_KEYS`] lists, which a
-/// test holds to this.
-fn variant_ty() -> ParamType {
-    ParamType::strukt(vec![
-        ("goos", ParamType::String),
-        ("goarch", ParamType::String),
-        ("tags", strs()),
-        ("goexperiment", strs()),
-        ("gcflags", strs()),
-        ("ldflags", strs()),
-        ("buildmode", factors::BuildMode::param_type()),
-        ("inherit", ParamType::String),
-    ])
+/// `link`, as one state writes it. `go.link` resolves the references in `flags`.
+#[derive(SpecStruct)]
+struct LinkState {
+    flags: Vec<Deferred<String>>,
+    /// Addresses, or a `{group: addr | [addr, …]}` map naming dep groups.
+    deps: HashMap<String, Vec<String>>,
+    /// A field so that it is refused with its rewrite, not as an unknown key.
+    #[spec(parse = refuse_runtime_deps, ty = HashMap::<String, Vec<String>>::spec_param_type())]
+    #[expect(dead_code, reason = "only its key and its type are used")]
+    runtime_deps: (),
 }
 
-/// The struct form of `test`: the keys [`TEST_STATE_KEYS`] lists, which a test
-/// holds to this.
-fn test_state_ty() -> ParamType {
-    ParamType::strukt(vec![
-        ("env", ParamType::map(ParamType::String)),
-        ("pass_env", strs()),
-        ("runtime_env", ParamType::map(ParamType::String)),
-        ("runtime_pass_env", strs()),
-        ("pre_run", strs()),
-        ("runner", ParamType::String),
-        (
-            "resources",
-            ParamType::map(ParamType::union(vec![
-                ParamType::Int,
-                ParamType::Float,
-                ParamType::String,
-            ])),
-        ),
-        (
-            "gen",
-            <test_gen::GenState as hplugin::htspec::FromSpecValue>::spec_param_type(),
-        ),
-    ])
-}
-
-/// `link`: the keys [`LINK_STATE_KEYS`] lists, which a test holds to this.
-fn link_state_ty() -> ParamType {
-    ParamType::strukt(vec![
-        ("flags", strs()),
-        ("deps", link_deps_param_type()),
-        ("runtime_deps", link_deps_param_type()),
-    ])
-}
-
-/// Merge a parsed `{group: [addr, …]}` map into a link dep accumulator so that
-/// recursive ancestor states and the package's own state combine per group.
-fn extend_link_deps(out: &mut BTreeMap<String, Vec<String>>, v: &Value) -> anyhow::Result<()> {
-    for (group, addrs) in parse_map_string_strings(v)? {
-        out.entry(group).or_default().extend(addrs);
-    }
-    Ok(())
+fn refuse_runtime_deps(_: &Value) -> anyhow::Result<()> {
+    anyhow::bail!(
+        "`link.runtime_deps` is not supported: it never put anything beside the binary at run \
+         time. To stamp a value another target produces without keying the link on it, read it \
+         in a flag: `flags = [\"-X\", \"main.version=${{runtime_read://pkg:version}}\"]`"
+    )
 }
 
 /// Collect the link settings (`flags`, `deps`) from the `link = {...}`
@@ -2181,35 +2119,15 @@ fn extend_link_deps(out: &mut BTreeMap<String, Vec<String>>, v: &Value) -> anyho
 fn pick_link(states: &[State], addr_pkg: &str) -> anyhow::Result<target_bin::LinkConfig> {
     let mut out = target_bin::LinkConfig::default();
     for state in applicable_states(states, addr_pkg, "link") {
-        let Some(Value::Map(link_map)) = state.state.get("link") else {
-            anyhow::bail!(
-                "go provider_state `link` must be a struct, got: {:?}",
-                state.state.get("link")
-            );
+        let Some(value) = state.state.get("link") else {
+            continue;
         };
-        for key in link_map.keys() {
-            if !LINK_STATE_KEYS.contains(&key.as_str()) {
-                anyhow::bail!(
-                    "unknown key `{key}` in go provider_state `link` map (allowed: {})",
-                    LINK_STATE_KEYS.join(", "),
-                );
-            }
-        }
-        if link_map.contains_key("runtime_deps") {
-            anyhow::bail!(
-                "go provider_state `link.runtime_deps` is not supported: it never put anything \
-                 beside the binary at run time. To stamp a value another target produces \
-                 without keying the link on it, read it in a flag: \
-                 `flags = [\"-X\", \"main.version=${{runtime_read://pkg:version}}\"]`"
-            );
-        }
-        if let Some(v) = link_map.get("flags") {
-            let flags = parse_strings(v).context("parsing link flags from go provider_state")?;
-            out.flags.extend(flags);
-        }
-        if let Some(v) = link_map.get("deps") {
-            extend_link_deps(&mut out.deps, v)
-                .context("parsing link deps from go provider_state")?;
+        let written =
+            LinkState::from_spec_value(value).with_context(|| state_option(state, "link"))?;
+        out.flags
+            .extend(written.flags.iter().map(|flag| flag.raw().to_string()));
+        for (group, addrs) in written.deps {
+            out.deps.entry(group).or_default().extend(addrs);
         }
     }
     for group in out.deps.keys().filter(|g| !g.is_empty()) {
@@ -5169,31 +5087,6 @@ mod tests {
             pkg: "",
             root: std::path::Path::new("/"),
         }
-    }
-
-    /// The field names of a schema struct, sorted.
-    fn struct_keys(ty: &ParamType) -> Vec<String> {
-        let ParamType::Struct(fields) = ty else {
-            panic!("not a struct: {}", ty.render());
-        };
-        let mut keys: Vec<String> = fields.iter().map(|f| f.name.clone()).collect();
-        keys.sort_unstable();
-        keys
-    }
-
-    fn sorted(keys: &[&str]) -> Vec<String> {
-        let mut keys: Vec<String> = keys.iter().map(|k| k.to_string()).collect();
-        keys.sort_unstable();
-        keys
-    }
-
-    /// Each provider-state struct the LSP sees lists exactly the keys its
-    /// parser accepts (the lists the parsers check unknown keys against).
-    #[test]
-    fn state_schema_structs_list_exactly_the_keys_the_parsers_accept() {
-        assert_eq!(struct_keys(&variant_ty()), sorted(variant::VARIANT_KEYS));
-        assert_eq!(struct_keys(&test_state_ty()), sorted(TEST_STATE_KEYS));
-        assert_eq!(struct_keys(&link_state_ty()), sorted(LINK_STATE_KEYS));
     }
 
     /// A workspace with a nested module: `svc/go.mod` alongside the root one.
@@ -11379,6 +11272,93 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         )];
         let err = pick_test_env(&states, "foo").expect_err("typo must be rejected");
         assert!(format!("{err:#}").contains("runnr"), "{err:#}");
+        assert!(
+            format!("{err:#}").contains("the go provider_state of //foo"),
+            "{err:#}"
+        );
+    }
+
+    /// An empty or null `runner` is not set, so an ancestor's still applies; a
+    /// value that is no string is refused, not dropped.
+    #[test]
+    fn pick_test_env_runner_that_is_not_set_keeps_the_ancestors() {
+        let with = |runner: Value| {
+            let states = [
+                with_recursive(state_with_test_map(
+                    "foo",
+                    vec![("runner", Value::String("//tools:env".to_string()))],
+                )),
+                state_with_test_map("foo/bar", vec![("runner", runner)]),
+            ];
+            pick_test_env(&states, "foo/bar").map(|env| env.runner)
+        };
+        for unset in [Value::Null(), Value::String(String::new())] {
+            assert_eq!(with(unset).unwrap().as_deref(), Some("//tools:env"));
+        }
+        for wrong in [
+            Value::Int(1),
+            Value::List(vec![]),
+            Value::Map(HashMap::new()),
+        ] {
+            let err = format!("{:#}", with(wrong).unwrap_err());
+            assert!(err.contains("//foo/bar: parse `runner`"), "{err}");
+            assert!(!err.contains("test = False"), "{err}");
+        }
+    }
+
+    /// The run target's driver resolves references in these fields, so they
+    /// reach it as written. It refuses them in the others.
+    #[test]
+    fn pick_test_env_keeps_references_as_written() {
+        let r = "${read://pkg:v}";
+        let text = || Value::String(r.to_string());
+        let map = || Value::Map(HashMap::from([("V".to_string(), text())]));
+        let states = [state_with_test_map(
+            "foo",
+            vec![
+                ("env", map()),
+                ("runtime_env", map()),
+                ("pre_run", Value::List(vec![text()])),
+            ],
+        )];
+        let env = pick_test_env(&states, "foo").unwrap();
+        let expected = BTreeMap::from([("V".to_string(), r.to_string())]);
+        assert_eq!(env.env, expected);
+        assert_eq!(env.runtime_env, expected);
+        assert_eq!(env.pre_run, [r]);
+        for key in ["pass_env", "runtime_pass_env", "runner"] {
+            let states = [state_with_test_map("foo", vec![(key, text())])];
+            let err = format!("{:#}", pick_test_env(&states, "foo").unwrap_err());
+            assert!(err.contains("deferred value reference"), "{key}: {err}");
+        }
+    }
+
+    /// `test_gen` reports a mistake in `gen`; `test` still runs.
+    #[test]
+    fn pick_test_env_does_not_read_gen() {
+        for wrong in [
+            Value::Int(1),
+            Value::Map(HashMap::from([("outs".to_string(), Value::Int(1))])),
+        ] {
+            let states = [state_with_test_map(
+                "foo",
+                vec![("gen", wrong), env_entry("A", "1")],
+            )];
+            let env = pick_test_env(&states, "foo").expect("`gen` is not read");
+            assert_eq!(env.env["A"], "1");
+        }
+    }
+
+    /// A null `resources` declares nothing, over an ancestor's too.
+    #[test]
+    fn pick_test_env_null_resources_replace_the_ancestors() {
+        let states = [
+            state_with_test_resources("foo", true, vec![("cpu", Value::Int(4))]),
+            state_with_test_map("foo/bar", vec![("resources", Value::Null())]),
+        ];
+        let env = pick_test_env(&states, "foo/bar").unwrap();
+        assert_eq!(env.resources, Some(Value::Null()));
+        check_test_resources(&env, &make_addr("foo/bar", "test")).expect("null is accepted");
     }
 
     /// A go `provider_state` carrying `test.resources`, recursive or not.
@@ -11701,6 +11681,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
                 Value::String("//c:d".to_string()),
             )])),
             Value::List(vec![]),
+            Value::Null(),
         ] {
             let states = vec![state_with_link_map("foo", vec![("runtime_deps", value)])];
             let err = format!("{:#}", pick_link(&states, "foo").unwrap_err());
@@ -11709,7 +11690,7 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
                 err.contains(r#"flags = ["-X", "main.version=${runtime_read://pkg:version}"]"#),
                 "gives the rewrite: {err}"
             );
-            assert!(!err.contains("unknown key"), "{err}");
+            assert!(!err.contains("unknown option"), "{err}");
         }
     }
 
@@ -11860,6 +11841,25 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
             format!("{err:#}").contains("bogus"),
             "error must name the bad key"
         );
+    }
+
+    /// `test` may be a bool, which says nothing about settings. `link` may not:
+    /// skipping one would drop its flags without a word.
+    #[test]
+    fn a_state_that_is_no_map() {
+        let mut parent = state_with_test_map("", vec![("runner", Value::String("//x:y".into()))]);
+        parent.state.insert("recursive".into(), Value::Bool(true));
+        let mut own = state_with_test_map("foo", vec![]);
+        own.state.insert("test".into(), Value::Bool(true));
+        let env = pick_test_env(&[parent, own], "foo").expect("a bool is no mistake");
+        assert_eq!(env.runner.as_deref(), Some("//x:y"));
+
+        for value in [Value::String("-s".into()), Value::Bool(false)] {
+            let mut state = state_with_link_map("foo", vec![]);
+            state.state.insert("link".into(), value);
+            let err = format!("{:#}", pick_link(&[state], "foo").unwrap_err());
+            assert!(err.contains("expected a map"), "{err}");
+        }
     }
 
     #[tokio::test]
@@ -12622,6 +12622,28 @@ golang.org/x/oauth2 v0.0.0-20200107190931-bf48bf16ab8d h1:pE8b58s1HRDMi8RDc79m0H
         let env = pick_test_env(&[state], "p").expect("bare strings parse");
         assert_eq!(env.pre_run, vec!["echo hi".to_string()]);
         assert!(ty("test").matches(&test), "{}", ty("test").render());
+
+        // A mistake in `gen` breaks only `test_gen`, so the editor is where
+        // most people meet it: a wrong key must be flagged at any depth.
+        let generated = |keys: Vec<(&str, Value)>| m(vec![("gen", m(keys))]);
+        let good = generated(vec![
+            ("env", m(vec![("UPDATE", s("1"))])),
+            ("variants", m(vec![("oss", m(vec![("out", s("a.txt"))]))])),
+        ]);
+        assert!(ty("test").matches(&good), "{}", ty("test").render());
+        let typo = generated(vec![("outs", s("a.txt"))]);
+        assert_eq!(
+            ty("test").describe_mismatch(&typo),
+            "map (`gen.outs`: unknown field)"
+        );
+        let typo = generated(vec![(
+            "variants",
+            m(vec![("oss", m(vec![("outs", s("a.txt"))]))]),
+        )]);
+        assert_eq!(
+            ty("test").describe_mismatch(&typo),
+            "map (`gen.variants.oss.outs`: unknown field)"
+        );
         assert!(ty("link").matches(&m(vec![("flags", s("-s"))])));
         assert!(ty("go_embed_deps").matches(&s("//assets:bundle")));
     }

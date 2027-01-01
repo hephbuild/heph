@@ -7,7 +7,8 @@
 //! * `#[derive(SpecStruct)]` — on a struct, generates a [`FromSpecValue`] impl
 //!   for a *nested* object: a `Value::Map` with well-known keys, each parsed
 //!   into a field; unknown keys are rejected. Its `spec_param_type` renders as
-//!   `map[<union of field types>]`.
+//!   `map[<union of field types>]`; its `keyed_param_type` (the `KeyedType`
+//!   trait) names each key, so the editor flags an unknown one too.
 //! * `#[derive(SpecEnum)]` — on a unit-variant enum, generates a
 //!   [`FromSpecValue`] that parses a string into a variant (variant name lowered
 //!   to `snake_case` by default). `spec_param_type` is the union of the
@@ -22,7 +23,10 @@
 //!   * `default = EXPR`   — value used when the key is absent (else `Default`)
 //!   * `with = path`      — module exposing `from_spec_value`/`spec_param_type`
 //!   * `parse = path`     — function `&Value -> anyhow::Result<T>` for parsing
-//!   * `ty = EXPR`        — explicit `ParamType` for the schema
+//!   * `ty = EXPR`        — explicit `ParamType` for the schema. In
+//!     `keyed_param_type`, a field without it whose parser takes `None` gets
+//!     `| null`; an explicit type is used as written. A nested `SpecStruct`
+//!     names its keys there only with `ty = Nested::keyed_param_type()`
 //!
 //! Doc comments on a field become its schema `doc`.
 //!
@@ -146,12 +150,13 @@ fn snake_case(ident: &str) -> String {
 /// Codegen shared by `Spec` and `SpecStruct`: for each named field, a statement
 /// that reads its key in place from `__m: &HashMap<String, Value>` (parse or
 /// default) and counts a hit, the struct-init fragment, the schema
-/// `DriverField`, and the field's `ParamType`.
+/// `DriverField`, the field's `ParamType`, and the one `keyed_param_type` gives.
 struct FieldCodegen {
     parse_stmts: Vec<proc_macro2::TokenStream>,
     field_inits: Vec<proc_macro2::TokenStream>,
     schema_fields: Vec<proc_macro2::TokenStream>,
     param_tys: Vec<proc_macro2::TokenStream>,
+    keyed_tys: Vec<proc_macro2::TokenStream>,
     /// Whether any field is a `Deferred<…>`, which is what makes the whole
     /// driver accept `${read://…}` references.
     ///
@@ -206,6 +211,7 @@ fn field_codegen(
         field_inits: Vec::new(),
         schema_fields: Vec::new(),
         param_tys: Vec::new(),
+        keyed_tys: Vec::new(),
         any_deferred: false,
         keys: Vec::new(),
     };
@@ -280,6 +286,11 @@ fn field_codegen(
                 required: #required,
                 deferred: #deferred,
             }
+        });
+        out.keyed_tys.push(if opts.ty.is_some() {
+            param_ty.clone()
+        } else {
+            quote! { crate::htspec::keyed_field_type(#param_ty, |__v| #parse_call) }
         });
         out.param_tys.push(param_ty);
     }
@@ -425,6 +436,8 @@ fn expand_spec_struct(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
     let FieldCodegen {
         field_inits,
         param_tys,
+        keyed_tys,
+        keys,
         ..
     } = cg;
 
@@ -448,6 +461,14 @@ fn expand_spec_struct(input: DeriveInput) -> syn::Result<proc_macro2::TokenStrea
                 crate::htvalue::signature::ParamType::map(
                     crate::htvalue::signature::ParamType::union(::std::vec![ #(#param_tys),* ])
                 )
+            }
+        }
+
+        impl crate::htspec::KeyedType for #name {
+            fn keyed_param_type() -> crate::htvalue::signature::ParamType {
+                crate::htvalue::signature::ParamType::strukt(::std::vec![
+                    #((#keys, #keyed_tys)),*
+                ])
             }
         }
     })
