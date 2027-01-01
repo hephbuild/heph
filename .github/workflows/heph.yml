@@ -12,9 +12,9 @@ on:
   # `types:` replaces the default set, so the list names the three default
   # events and three more. The gate needs these three:
   #
-  #   - `labeled`: adding `ci/force-ci` or `ci/perf-test` starts a run without a
-  #     push. Adding `ci/skip` starts one that cancels the run in progress and
-  #     then skips.
+  #   - `labeled`: adding `ci/force-ci` to a middle layer starts its build
+  #     without a push. Adding `ci/skip` starts a run that cancels the one in
+  #     progress and then skips.
   #   - `unlabeled`: removing `ci/force-ci` from a middle layer stops its build.
   #     The new run is in the same concurrency group, so it cancels the forced
   #     run, and the gate then skips. Without this event the forced run
@@ -22,29 +22,35 @@ on:
   #     of concurrent jobs. Removing `ci/skip` starts the run that it held back.
   #   - `edited`: when the base of a stack merges, GitHub itself changes the
   #     base of the child to master. No `synchronize` event reports that.
-  #     Without `edited`, the child targets `master` and still has its `skipped`
-  #     checks, which branch protection reads as success. Code that no run
-  #     built could then reach master.
+  #     Without `edited`, the child targets `master` and no run has built it
+  #     against that base.
   #
-  # All three also fire without a code change: for any label, and for any edit
-  # of the title or the body. The gate cannot skip those runs, because on a PR
-  # that targets master a skip would replace its green required checks with
-  # skipped ones. So **adding or removing a label, or editing the body, on a PR
-  # that targets master runs CI again. This workflow cancels a PR's run in
-  # progress, so that run is lost and CI starts from zero.** Never add
-  # `ci/force-ci` to a PR that targets master, or remove it: it does nothing
-  # there. The most common case is `gh stack submit`, which pushes and rewrites
-  # the PR bodies seconds apart. Those runs share a concurrency group, so only
-  # one of them continues.
+  # All three also fire for any other label, and for any edit of the title or the
+  # body. **Those change nothing about CI.** GitHub cannot filter them here, so they
+  # still start a run, but one that does nothing:
+  #   - It has a concurrency group of its own, so it cannot cancel the PR's run.
+  #   - Its gate does not run, and so no other job does.
+  #   - It leaves the PR's required checks as they were. Branch protection takes the
+  #     newest check of a name and reads `skipped` as a pass, so a skipped check
+  #     under a required name would hide a failure. Most required jobs are matrix
+  #     legs, and a skipped matrix job reports its name unexpanded. The others
+  #     change their name when they are skipped. `Gate` keeps its name: when the
+  #     gate fails, no other required check exists, and that blocks the merge.
+  #
+  # So `ci/perf-test` and the `ci/premium-mac-runner-*` labels apply from the next
+  # run that a push starts. The same condition is in `concurrency` and in the gate's
+  # `if`, because GitHub has no place to share it. `tests/root/ci_gate.rs` holds that
+  # they are equal.
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled, edited]
 
 # On a PR, a new push cancels the run of the older push, so that it stops using
 # runners. On master, each commit has its own group (keyed by sha), so pushes
 # run concurrently and do not queue. The `release` job below serializes them, so
-# that the latest commit wins.
+# that the latest commit wins. An edit that changes nothing about CI has its own
+# group too (keyed by run id).
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  group: ci-${{ (github.event.action == 'edited' && !github.event.changes.base || contains(fromJSON('["labeled", "unlabeled"]'), github.event.action) && github.event.label.name != 'ci/skip' && (github.event.label.name != 'ci/force-ci' || github.event.pull_request.base.ref == github.event.repository.default_branch)) && github.run_id || github.event_name == 'pull_request' && github.ref || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 # The kache config of every job that compiles. The devenv shell sets
@@ -132,7 +138,7 @@ jobs:
   # The gate finds the top at run time: it asks which open PRs are based on the
   # head branch of its PR. That answer can become wrong without an event on that
   # PR. A new layer on top does not stop the run of the layer below, and closing
-  # the top leaves the layer below unbuilt until its next push or edit. Both
+  # the top leaves the layer below unbuilt until its next push. Both
   # cost time but not correctness, because no check is required on these PRs.
   #
   # Code that no run tested cannot reach master. The required status checks are
@@ -156,6 +162,8 @@ jobs:
   #     still has the commits of its base.
   gate:
     name: Gate
+    # Not for a label or an edit that changes nothing about CI: see `pull_request`.
+    if: ${{ !(github.event.action == 'edited' && !github.event.changes.base || contains(fromJSON('["labeled", "unlabeled"]'), github.event.action) && github.event.label.name != 'ci/skip' && (github.event.label.name != 'ci/force-ci' || github.event.pull_request.base.ref == github.event.repository.default_branch)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # All that this job needs: it lists the PRs stacked on its PR
@@ -190,7 +198,7 @@ jobs:
             why="event is '$EVENT', not a pull request."
           elif [ "$SKIP" = "true" ]; then
             run=false
-            why="this PR carries the 'ci/skip' label. Remove the label to run CI. Until then its required checks are missing, so it cannot merge into '$DEFAULT_BRANCH'."
+            why="this PR carries the 'ci/skip' label. Remove the label to run CI. A commit that no run has tested cannot merge into '$DEFAULT_BRANCH', because its required checks are missing."
           elif [ "$BASE" = "$DEFAULT_BRANCH" ]; then
             run=true
             why="this PR targets '$DEFAULT_BRANCH'."
@@ -1119,7 +1127,8 @@ jobs:
   # Runs the Rust tests of the C layer under Miri and the thread checker. One
   # platform is enough: Miri interprets the code, so the host hardly matters.
   c_layer_miri:
-    name: C layer Miri
+    # Another name when it is skipped: see `pull_request` at the top.
+    name: ${{ needs.gate.outputs.run == 'true' && 'C layer Miri' || 'C layer Miri (skipped)' }}
     needs: gate
     if: needs.gate.outputs.run == 'true'
     permissions:
@@ -1158,7 +1167,8 @@ jobs:
   # the script's tests can fail. The job compiles for less than a minute, so it
   # does not use the shared cache.
   protocol_frozen:
-    name: Protocol frozen
+    # Another name when it is skipped: see `pull_request` at the top.
+    name: ${{ needs.gate.outputs.run == 'true' && 'Protocol frozen' || 'Protocol frozen (skipped)' }}
     needs: gate
     if: needs.gate.outputs.run == 'true'
     permissions:
@@ -2146,7 +2156,7 @@ jobs:
   summary:
     name: Summary
     needs: [gate, gen, prerelease_create, manifests]
-    if: always()
+    if: always() && needs.gate.result != 'skipped'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:

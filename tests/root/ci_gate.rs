@@ -927,6 +927,60 @@ fn the_gate_script_decides_who_builds() {
     }
 }
 
+/// The condition for a label or an edit that changes nothing about CI.
+const CHANGES_NOTHING: &str = "github.event.action == 'edited' && !github.event.changes.base \
+     || contains(fromJSON('[\"labeled\", \"unlabeled\"]'), github.event.action) \
+     && github.event.label.name != 'ci/skip' \
+     && (github.event.label.name != 'ci/force-ci' \
+     || github.event.pull_request.base.ref == github.event.repository.default_branch)";
+
+/// Editing the title, the body or a label of a PR must not restart its CI, and
+/// must not touch its required checks.
+///
+/// Such an edit still starts a run. In the PR's concurrency group, that run would
+/// cancel the one in progress. With a gate that runs, it would build everything.
+/// With a job that is skipped under a required name, it would turn a failed check
+/// into a pass.
+#[test]
+fn an_edit_that_changes_nothing_leaves_ci_alone() {
+    let wf = parsed();
+    let group = wf
+        .get("concurrency")
+        .map(|c| field(c, "group"))
+        .unwrap_or_default();
+    assert_eq!(
+        group,
+        format!(
+            "ci-${{{{ ({CHANGES_NOTHING}) && github.run_id || github.event_name == \
+             'pull_request' && github.ref || github.sha }}}}"
+        )
+    );
+    let gate = job(&wf, "gate").expect("a `gate` job");
+    assert_eq!(
+        field(gate, "if"),
+        format!("${{{{ !({CHANGES_NOTHING}) }}}}")
+    );
+    for (id, name) in [
+        ("c_layer_miri", "C layer Miri"),
+        ("protocol_frozen", "Protocol frozen"),
+    ] {
+        assert_eq!(
+            field(job(&wf, id).expect("the job"), "name"),
+            format!(
+                "${{{{ needs.gate.outputs.run == 'true' && '{name}' || '{name} (skipped)' }}}}"
+            ),
+            "`{id}` is required and no matrix, so it must not be skipped under \
+             the required name"
+        );
+    }
+    let summary = job(&wf, "summary").expect("a `summary` job");
+    assert_eq!(
+        field(summary, "if"),
+        "always() && needs.gate.result != 'skipped'",
+        "`always()` alone would run a job for every edit"
+    );
+}
+
 /// A skipped run must leave required checks *missing*, so that `ci/skip` on a PR
 /// that targets master blocks its merge.
 ///

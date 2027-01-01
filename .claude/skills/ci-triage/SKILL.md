@@ -19,10 +19,11 @@ test name, the error line and `file:line`. No log dumps. Do not fix anything.
 
 ```bash
 BRANCH=$(git branch --show-current)
-RUN=$(gh run list --branch "$BRANCH" --workflow heph.yml --limit 1 --json databaseId,headSha --jq '.[0].databaseId')
+RUN=$(gh run list --branch "$BRANCH" --workflow heph.yml --limit 20 --json databaseId,conclusion --jq 'map(select(.conclusion != "skipped"))[0].databaseId')
 ```
 
-Check the run's `headSha` against `git rev-parse HEAD`. Right after a push the new run can
+Runs that concluded `skipped` are left out: each edit of the PR's title, body or labels makes one, and it
+says nothing about the code. Check the run's `headSha` against `git rev-parse HEAD`. Right after a push the new run can
 take a minute to appear, and `gh pr checks` meanwhile prints "no checks reported", which is not a pass.
 
 Wait with `gh run watch "$RUN" --exit-status`, using `run_in_background`, never a sleep loop. Read the
