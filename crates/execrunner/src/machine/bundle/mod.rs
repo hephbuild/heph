@@ -71,8 +71,3 @@ impl Bundle {
 pub(crate) fn open(path: &Path) -> Option<Opened> {
     format::read(&store::read(path)?)
 }
-
-/// Whether heph sets a variable called `name` to a bundle.
-pub(crate) fn is_plain_name(name: &str) -> bool {
-    !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-}

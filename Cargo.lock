@@ -2208,7 +2208,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "x509-parser",
  "xxhash-rust",
 ]
 
