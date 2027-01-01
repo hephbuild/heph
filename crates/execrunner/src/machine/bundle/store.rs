@@ -78,6 +78,25 @@ pub(super) fn read(path: &Path) -> Option<Vec<u8>> {
     (hex(&sha256(&bytes)) == name).then_some(bytes)
 }
 
+/// The folder of the bundles, opened to lock it. A drop ends the lock.
+///
+/// A close alone does not end it. A process that heph starts at that moment has a
+/// copy of the descriptor until its `exec`, and the copy keeps the lock.
+struct Folder(std::fs::File);
+
+impl Folder {
+    fn open(dir: &Path) -> std::io::Result<Self> {
+        std::fs::File::open(dir).map(Self)
+    }
+}
+
+impl Drop for Folder {
+    fn drop(&mut self) {
+        // This fails only where the filesystem has no locks.
+        _ = self.0.unlock();
+    }
+}
+
 /// Make sure that `dir` holds the bundle `text`, and return its path.
 ///
 /// An intact bundle only gets a new date, so that [`sweep`] keeps it. Otherwise
@@ -89,8 +108,8 @@ pub(super) fn read(path: &Path) -> Option<Vec<u8>> {
 pub(super) fn ensure(dir: &Path, text: &str) -> anyhow::Result<PathBuf> {
     let path = dir.join(format!("{}.{EXTENSION}", hex(&sha256(text.as_bytes()))));
     std::fs::create_dir_all(dir).with_context(|| format!("create {dir:?}"))?;
-    let folder = std::fs::File::open(dir).with_context(|| format!("open {dir:?}"))?;
-    if let Err(e) = folder.lock() {
+    let folder = Folder::open(dir).with_context(|| format!("open {dir:?}"))?;
+    if let Err(e) = folder.0.lock() {
         // Not every filesystem has locks. There, no heph sweeps the folder.
         tracing::debug!(dir = %dir.display(), error = %e, "could not lock the CA bundles");
     }
@@ -125,10 +144,10 @@ pub(super) fn ensure(dir: &Path, text: &str) -> anyhow::Result<PathBuf> {
 /// This does nothing if it cannot lock `dir` at once (see [`ensure`]). A later
 /// heph sweeps the folder then.
 pub(crate) fn sweep(dir: &Path, now: SystemTime) {
-    let Ok(folder) = std::fs::File::open(dir) else {
+    let Ok(folder) = Folder::open(dir) else {
         return;
     };
-    if let Err(e) = folder.try_lock() {
+    if let Err(e) = folder.0.try_lock() {
         tracing::debug!(dir = %dir.display(), error = %e, "did not look for old CA bundles");
         return;
     }
@@ -238,10 +257,26 @@ mod tests {
             .expect("age");
     }
 
-    fn lock(dir: &Path) -> std::fs::File {
-        let folder = std::fs::File::open(dir).expect("open");
-        folder.lock().expect("lock");
+    fn lock(dir: &Path) -> Folder {
+        let folder = Folder::open(dir).expect("open");
+        folder.0.lock().expect("lock");
         folder
+    }
+
+    /// A process that heph starts has a copy of the descriptor until its `exec`. If
+    /// the copy keeps the lock, the next sweep deletes nothing.
+    #[test]
+    fn a_lock_ends_while_a_new_process_still_has_the_folder_open() {
+        let home = tempfile::tempdir().expect("tempdir");
+        let dir = machine(home.path());
+        let path = ensure(&dir, "text").expect("write");
+        age(&path);
+        let used = lock(&dir);
+        let of_a_new_process = used.0.try_clone().expect("copy");
+        drop(used);
+        sweep(&dir, SystemTime::now());
+        assert!(!path.exists());
+        drop(of_a_new_process);
     }
 
     #[test]
