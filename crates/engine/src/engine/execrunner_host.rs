@@ -8,11 +8,11 @@
 //! list of hosts, as it does with `hproc`'s supervisor sink.
 
 use crate::engine::Engine;
-use crate::engine::driver::TargetAddr;
 use crate::engine::driver::targetdef::{Input, InputOrigin, TargetDef};
+use crate::engine::driver::{Driver, TargetAddr};
 use crate::engine::expand::{HashinRunner, RunnerGroupSelection, keyed_on_hashin};
 use crate::engine::meta::keyed_entries;
-use crate::engine::network_check::runner_of;
+use crate::engine::network_check::{is_runner, runner_of};
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ResultOptions;
 use anyhow::Context as _;
@@ -360,13 +360,24 @@ pub enum NetworkOutcome {
     /// The runner does not say which network it is on, or heph could not find out,
     /// for this reason.
     RunnerUnanswered(Option<Arc<str>>),
+    /// There is a bundle, but it cannot reach the driver
+    /// ([`Driver::gets_ca_bundle`]).
+    PluginCannotReceive,
 }
 
 impl NetworkOutcome {
+    /// What a run of `driver` gets.
+    pub(crate) fn for_driver(self, driver: &dyn Driver) -> Self {
+        match self {
+            Self::Bundle(_) if !driver.gets_ca_bundle() => Self::PluginCannotReceive,
+            other => other,
+        }
+    }
+
     pub(crate) fn bundle(self) -> Option<PathBuf> {
         match self {
             Self::Bundle(path) => Some(path),
-            Self::Nothing(_) | Self::RunnerUnanswered(_) => None,
+            Self::Nothing(_) | Self::RunnerUnanswered(_) | Self::PluginCannotReceive => None,
         }
     }
 }
@@ -410,12 +421,21 @@ impl Engine {
         self: &Arc<Self>,
         target: Option<(&Arc<RequestState>, &Addr)>,
     ) -> anyhow::Result<NetworkReport> {
-        let runner = match target {
+        let (runner, driver) = match target {
             Some((rs, addr)) => {
                 let def = Arc::clone(self).get_def(Arc::clone(rs), addr).await?;
-                runner_of(&def.target_def).map(|runner| (Arc::clone(rs), runner))
+                // The runs in a runner are those of other targets, and each has the
+                // driver of its own target.
+                let driver = if is_runner(&def.target_def) {
+                    None
+                } else {
+                    let driver = self.drivers_by_name.get(&def.driver);
+                    Some(driver.with_context(|| format!("find the driver of {addr}"))?)
+                };
+                let runner = runner_of(&def.target_def);
+                (runner.map(|runner| (Arc::clone(rs), runner)), driver)
             }
-            None => None,
+            None => (None, None),
         };
         let runner_addr = runner.as_ref().map(|(_, r)| r.r#ref.clone());
         let checked = self.machine.check().await;
@@ -427,6 +447,10 @@ impl Engine {
         let outcome = match checked {
             Ok(()) => self.bundle_with(cas).await,
             Err(why) => NetworkOutcome::Nothing(why),
+        };
+        let outcome = match driver {
+            Some(driver) => outcome.for_driver(&*driver.driver),
+            None => outcome,
         };
         Ok(NetworkReport {
             found: self.machine.found(&of_runner).await.ok(),

@@ -57,8 +57,8 @@ pub struct NetworkRecord {
     /// driver of `target` decides what its commands get of it, and through which
     /// variables.
     state: NetworkState,
-    /// Why such a run gets nothing, for `runner_unanswered` and
-    /// `discovery_failed`; null for the others.
+    /// Why such a run gets nothing, for `runner_unanswered`,
+    /// `plugin_cannot_receive` and `discovery_failed`; null for the others.
     reason: Option<String>,
     /// The CAs that are not among the system's public ones.
     added: Vec<AddedCaView>,
@@ -149,6 +149,8 @@ pub enum NetworkState {
     NothingToAdd,
     Off,
     RunnerUnanswered,
+    /// The plugin of the target's driver cannot receive the file.
+    PluginCannotReceive,
     DiscoveryFailed,
 }
 
@@ -547,6 +549,12 @@ fn record(
             );
             (NetworkState::RunnerUnanswered, Some(why), None)
         }
+        NetworkOutcome::PluginCannotReceive => {
+            let why = "the plugin was built before heph could give a run its CAs, or its host \
+                       cannot pass on the file. Update the plugin."
+                .to_string();
+            (NetworkState::PluginCannotReceive, Some(why), None)
+        }
     };
     let (added, looked_in) = found.map_or_else(Default::default, |f| (f.added, f.looked_in));
     NetworkRecord {
@@ -681,6 +689,11 @@ fn text(record: &NetworkRecord) -> Result<String, std::fmt::Error> {
         NetworkState::RunnerUnanswered => {
             writeln!(out, "\n{who} get none of them, because of the runner:")?;
         }
+        // Other targets in the same place can have a driver that receives the file.
+        NetworkState::PluginCannotReceive => writeln!(
+            out,
+            "\nThe target gets no CAs from heph, because of the plugin of its driver:"
+        )?,
         NetworkState::Given | NetworkState::Off | NetworkState::DiscoveryFailed => {}
     }
     if let Some(reason) = reason {
@@ -1015,6 +1028,24 @@ mod tests {
             let end = format!("get none of them, because of the runner:\n  {reason}\n");
             assert!(text.ends_with(&end), "{text}");
         }
+    }
+
+    /// Without the reason, the user looks for the fault in the machine's CAs.
+    #[test]
+    fn a_plugin_that_cannot_receive_the_file_is_the_reason_that_a_target_gets_nothing() {
+        let target = crate::htaddr::parse_addr("//p:t").expect("addr");
+        let report = report(NetworkOutcome::PluginCannotReceive);
+        let record = record(Some(target), report, &OwnEnv::new(), None);
+        let json = serde_json::to_value(&record).expect("json");
+        assert_eq!(json["state"], "plugin_cannot_receive");
+        assert_eq!(json["bundle"], serde_json::Value::Null);
+        let reason = json["reason"].as_str().expect("a reason");
+        assert!(reason.ends_with("Update the plugin."), "{reason}");
+        let text = text(&record).expect("text");
+        let end = format!(
+            "\nThe target gets no CAs from heph, because of the plugin of its driver:\n  {reason}\n"
+        );
+        assert!(text.ends_with(&end), "{text}");
     }
 
     /// The driver of the target can ignore the file, so the report does not promise it
