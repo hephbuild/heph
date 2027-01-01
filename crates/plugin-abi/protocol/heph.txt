@@ -1,5 +1,6 @@
 min 1
 provides artifact.local_path
 provides failure.log_id
+provides listed.has_copy
 provides plugin.assets
 provides run.attached

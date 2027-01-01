@@ -116,6 +116,7 @@ fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
             let asked = [
                 heph::ARTIFACT_LOCAL_PATH,
                 heph::FAILURE_LOG_ID,
+                heph::LISTED_HAS_COPY,
                 heph::PLUGIN_ASSETS,
                 heph::RUN_ATTACHED,
             ];
@@ -907,7 +908,11 @@ impl Provider for Targets {
                 if number == 1025 {
                     futures::executor::block_on(executor.note_dep(&addr))?;
                 }
-                Ok(ListResponse::addr_only(addr))
+                let mut listed = ListResponse::addr_only(addr);
+                if package.as_str().starts_with("no_copy_") {
+                    listed.facts = listed.facts.with_driver("d").with_has_copy(false);
+                }
+                Ok(listed)
             });
             Ok(Box::new(targets) as Box<_>)
         })
@@ -932,7 +937,8 @@ impl Provider for Targets {
     }
 }
 
-/// What a list has, by the name of the package: `first_<n>` has the numbers below `n`.
+/// What a list has, by the name of the package. `first_<n>` and `no_copy_<n>` have the numbers below
+/// `n`. `no_copy_<n>` also reports for each that it writes no copy.
 fn numbers(of: &str) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<usize>> + Send>> {
     let Some((how, end)) = of.rsplit_once('_') else {
         anyhow::bail!("no list `{of}`");
@@ -940,7 +946,7 @@ fn numbers(of: &str) -> anyhow::Result<Box<dyn Iterator<Item = anyhow::Result<us
     let end: usize = end.parse()?;
     let first = (0..end).map(Ok);
     Ok(match how {
-        "first" => Box::new(first),
+        "first" | "no_copy" => Box::new(first),
         "fails" => {
             let fails = || Err(Diagnostic::new(Stage::Run, "no such number").into());
             let after = (end..end + 9).map(Ok);

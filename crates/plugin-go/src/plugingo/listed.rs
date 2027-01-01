@@ -3,7 +3,9 @@
 //!
 //! `list` reports a target's labels, driver and `has_codegen` so a selector
 //! can decide without resolving the spec. For every Go target, resolving means
-//! running its package's `_golist` first. The engine trusts a listed No, and
+//! running its package's `_golist` first. For `format` and `lint` it reports
+//! only `has_copy`: whether they write anything depends on the package's files,
+//! but they never write a copy. The engine trusts a listed No, and
 //! `heph validate` holds every known field to the resolved spec and def. So a
 //! spec builder never spells a label or a driver inline: it takes it from
 //! here, and [`facts`] answers from the same constants.
@@ -104,46 +106,61 @@ pub(crate) fn facts(name: &str, bare: bool, cx: ListContext) -> ListedFacts {
     // The attach hint and whether the name is a family: only the test
     // runners are attached to files (`target_attached`), and only the
     // entrypoints are families.
-    type Target<'a> = (&'a [&'a str], Option<&'a str>, Option<bool>);
+    type Target<'a> = (&'a [&'a str], Option<&'a str>, Codegen);
     type Attached = (&'static [&'static str], bool);
     const NOT_ATTACHED: Attached = (&[], false);
-    let ((labels, driver, has_codegen), (hint, family)): (Target<'_>, Attached) = match name {
-        "_golist" => ((&[], Some(DRIVER_GOLIST), Some(false)), NOT_ATTACHED),
-        "build_lib" if cx.stdlib => ((BUILD, Some(DRIVER_BASH), Some(false)), NOT_ATTACHED),
-        "build_lib" => ((BUILD, Some(DRIVER_COMPILE), Some(false)), NOT_ATTACHED),
+    /// What a target writes back into the source tree.
+    enum Codegen {
+        No,
+        /// Files in place, and never a copy.
+        InPlace,
+        /// Files in place or nothing, and never a copy.
+        MaybeInPlace,
+    }
+    let ((labels, driver, codegen), (hint, family)): (Target<'_>, Attached) = match name {
+        "_golist" => ((&[], Some(DRIVER_GOLIST), Codegen::No), NOT_ATTACHED),
+        "build_lib" if cx.stdlib => ((BUILD, Some(DRIVER_BASH), Codegen::No), NOT_ATTACHED),
+        "build_lib" => ((BUILD, Some(DRIVER_COMPILE), Codegen::No), NOT_ATTACHED),
         "build" if bare => (
-            (&[], Some(hbuiltins::plugingroup::DRIVER_NAME), Some(false)),
+            (&[], Some(hbuiltins::plugingroup::DRIVER_NAME), Codegen::No),
             NOT_ATTACHED,
         ),
         "build" | "build_test" | "build_xtest" => {
-            ((&[], Some(DRIVER_LINK), Some(false)), NOT_ATTACHED)
+            ((&[], Some(DRIVER_LINK), Codegen::No), NOT_ATTACHED)
         }
         "test" | "xtest" => (
-            (TEST, cx.test_driver, Some(false)),
+            (TEST, cx.test_driver, Codegen::No),
             (TEST_FILES_HINT, false),
         ),
         // A race run carries no meta: the lenses run the ordinary binary.
-        "test_race" | "xtest_race" => ((TEST_RACE, cx.test_driver, Some(false)), NOT_ATTACHED),
+        "test_race" | "xtest_race" => ((TEST_RACE, cx.test_driver, Codegen::No), NOT_ATTACHED),
         // Always `bash`: it may run two binaries, whatever the `pre_run`.
-        crate::plugingo::test_gen::TEST_GEN => {
-            ((TEST_GEN, Some(DRIVER_BASH), Some(true)), NOT_ATTACHED)
-        }
+        crate::plugingo::test_gen::TEST_GEN => (
+            (TEST_GEN, Some(DRIVER_BASH), Codegen::InPlace),
+            NOT_ATTACHED,
+        ),
         // The entrypoint families, named in one place
         // (`target_attached::family`).
         name if crate::plugingo::target_attached::family(name).is_some() => (
-            (TEST_ENTRYPOINT, cx.test_driver, Some(false)),
+            (TEST_ENTRYPOINT, cx.test_driver, Codegen::No),
             (TEST_FILES_HINT, true),
         ),
         // `format` and `lint` write the package's Go files in place, and only
         // `_golist` knows which files those are: codegen stays unknown.
-        "lint" => ((LINT, Some(DRIVER_LINT_FIX), None), NOT_ATTACHED),
-        "lint-check" => (
-            (LINT_CHECK, Some(DRIVER_LINT_GATE), Some(false)),
+        "lint" => (
+            (LINT, Some(DRIVER_LINT_FIX), Codegen::MaybeInPlace),
             NOT_ATTACHED,
         ),
-        "format" => ((FORMAT, Some(DRIVER_FORMAT), None), NOT_ATTACHED),
+        "lint-check" => (
+            (LINT_CHECK, Some(DRIVER_LINT_GATE), Codegen::No),
+            NOT_ATTACHED,
+        ),
+        "format" => (
+            (FORMAT, Some(DRIVER_FORMAT), Codegen::MaybeInPlace),
+            NOT_ATTACHED,
+        ),
         "format-check" => (
-            (FORMAT_CHECK, Some(DRIVER_FORMAT_CHECK), Some(false)),
+            (FORMAT_CHECK, Some(DRIVER_FORMAT_CHECK), Codegen::No),
             NOT_ATTACHED,
         ),
         _ => return ListedFacts::default(),
@@ -155,10 +172,11 @@ pub(crate) fn facts(name: &str, bare: bool, cx: ListContext) -> ListedFacts {
     if let Some(driver) = driver {
         facts = facts.with_driver(driver);
     }
-    if let Some(has_codegen) = has_codegen {
-        facts = facts.with_has_codegen(has_codegen);
+    match codegen {
+        Codegen::No => facts.with_has_codegen(false),
+        Codegen::InPlace => facts.with_has_codegen(true).with_has_copy(false),
+        Codegen::MaybeInPlace => facts.with_has_copy(false),
     }
-    facts
 }
 
 #[cfg(test)]
@@ -237,6 +255,9 @@ mod tests {
             }
             if let Some(has_codegen) = has_codegen {
                 want = want.with_has_codegen(has_codegen);
+            }
+            if matches!(name, "lint" | "format" | "test_gen") {
+                want = want.with_has_copy(false);
             }
             assert_eq!(got, want, "{name} bare={bare} stdlib={stdlib}");
         }

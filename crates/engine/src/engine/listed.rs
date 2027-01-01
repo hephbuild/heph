@@ -22,7 +22,7 @@ use crate::engine::params::refused_arg;
 use crate::engine::provider::TargetSpec;
 use crate::engine::query::{Candidate, skip_unresolvable};
 use crate::engine::request_state::RequestState;
-use crate::engine::result::EngineProviderExecutor;
+use crate::engine::result::{EngineProviderExecutor, codegen_modes};
 use anyhow::Context as _;
 use futures::StreamExt;
 use hmodel::htaddr::Addr;
@@ -63,11 +63,8 @@ impl ListedFactsTrust {
 /// Whether any path in the def's outputs is codegen, which is what a listed
 /// `has_codegen` claims. `support_files` don't count.
 pub fn def_has_codegen(def: &TargetDef) -> bool {
-    use crate::engine::driver::targetdef::path::CodegenMode;
-    def.outputs
-        .iter()
-        .flat_map(|o| o.paths.iter())
-        .any(|p| !matches!(p.codegen_tree, CodegenMode::None))
+    let (copy, in_place) = codegen_modes(def);
+    copy || in_place
 }
 
 /// A listed fact.
@@ -76,6 +73,7 @@ pub enum ListedField {
     Labels,
     Driver,
     HasCodegen,
+    HasCopy,
     AttachHint,
     Family,
 }
@@ -86,6 +84,7 @@ impl fmt::Display for ListedField {
             Self::Labels => "labels",
             Self::Driver => "driver",
             Self::HasCodegen => "has_codegen",
+            Self::HasCopy => "has_copy",
             Self::AttachHint => "attach_hint",
             Self::Family => "family",
         })
@@ -94,8 +93,8 @@ impl fmt::Display for ListedField {
 
 /// Every known field of `facts` that differs from what the target resolved
 /// to, as `(field, listed, resolved)`. `meta` is the `get` response's
-/// `meta`. `def` is `None` when it was not resolved, and then `has_codegen` is
-/// not compared.
+/// `meta`. `def` is `None` when it was not resolved, and then `has_codegen` and
+/// `has_copy` are not compared.
 ///
 /// A listed `attach_hint` is a covering set, not an exact one. It is wrong only
 /// when it does not cover a file that the entries can match
@@ -123,14 +122,19 @@ pub fn listed_differences(
     {
         out.push((ListedField::Driver, listed.to_string(), spec.driver.clone()));
     }
-    if let (Some(listed), Some(def)) = (facts.has_codegen(), def) {
-        let resolved = def_has_codegen(def);
-        if listed != resolved {
-            out.push((
+    if let Some(def) = def {
+        let (has_copy, _) = codegen_modes(def);
+        for (field, listed, resolved) in [
+            (
                 ListedField::HasCodegen,
-                listed.to_string(),
-                resolved.to_string(),
-            ));
+                facts.has_codegen(),
+                def_has_codegen(def),
+            ),
+            (ListedField::HasCopy, facts.has_copy(), has_copy),
+        ] {
+            if let Some(listed) = listed.filter(|listed| *listed != resolved) {
+                out.push((field, listed.to_string(), resolved.to_string()));
+            }
         }
     }
     if let Some(listed) = facts.attach_hint() {
@@ -424,13 +428,14 @@ impl Engine {
                 continue;
             }
             // A family (a target with a required param) has no def:
-            // `get_def` refuses it. Its listed `has_codegen` is not checked, as
-            // for any def that does not resolve.
+            // `get_def` refuses it. Its listed `has_codegen` and `has_copy` are
+            // not checked, as for any def that does not resolve.
             let family = spec
                 .meta
                 .as_deref()
                 .is_some_and(hplugin::provider::TargetMeta::is_family);
-            let def = if facts.has_codegen().is_some() && !family {
+            let of_def = facts.has_codegen().or(facts.has_copy());
+            let def = if of_def.is_some() && !family {
                 match skip_unresolvable(addr, Arc::clone(&self).get_def(Arc::clone(rs), addr).await)
                 {
                     Ok(def) => def,
@@ -557,7 +562,7 @@ mod tests {
         def: &TargetDef,
     ) -> Vec<ListedFacts> {
         let mut out = Vec::new();
-        for known in 0u8..1 << 5 {
+        for known in 0u8..1 << 6 {
             let mut f = ListedFacts::default();
             if known & 1 != 0 {
                 f = f.with_labels(spec.labels.iter().cloned());
@@ -573,6 +578,9 @@ mod tests {
             }
             if known & 16 != 0 {
                 f = f.with_family(meta.is_some_and(TargetMeta::is_family));
+            }
+            if known & 32 != 0 {
+                f = f.with_has_copy(codegen_modes(def).0);
             }
             out.push(f);
         }
@@ -684,7 +692,8 @@ mod tests {
         let lie = ListedFacts::default()
             .with_labels(["b"])
             .with_driver("exec")
-            .with_has_codegen(false);
+            .with_has_codegen(false)
+            .with_has_copy(false);
         let family = metas().pop().flatten().expect("a family meta");
         let lie = lie.with_attach_hint(["b.go"]).with_family(false);
         let fields: Vec<ListedField> = listed_differences(&lie, &spec, Some(&family), Some(&def))
@@ -697,11 +706,12 @@ mod tests {
                 ListedField::Labels,
                 ListedField::Driver,
                 ListedField::HasCodegen,
+                ListedField::HasCopy,
                 ListedField::AttachHint,
                 ListedField::Family,
             ]
         );
-        // Without the def, `has_codegen` is not compared.
+        // Without the def, `has_codegen` and `has_copy` are not compared.
         assert_eq!(
             listed_differences(&lie, &spec, Some(&family), None).len(),
             4

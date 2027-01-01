@@ -1,5 +1,6 @@
 //! Listed facts are what a provider's `list` says about each target: labels,
-//! driver, `has_codegen`. They decide a query without `get` where they can.
+//! driver, `has_codegen`, `has_copy`. They decide a query without `get` where
+//! they can.
 //!
 //! A fact answers a matcher with Yes, No or unknown. A listed No is final on
 //! every path (selection and the query-target walk). A listed Yes is only a
@@ -19,7 +20,7 @@ use heph::engine::provider::{AttachDecl, MetaDecl, TargetMeta};
 use heph::engine::request_state::RequestState;
 use heph::engine::{Discovery, Gaps, OutputMatcher, ResultOptions, StatesOptions};
 use heph::htaddr::{Addr, parse_addr};
-use heph::htmatcher::{ListedFacts, Matcher};
+use heph::htmatcher::{CodegenKind, ListedFacts, Matcher};
 use heph::htpkg::PkgBuf;
 use heph::htvalue::Value;
 use heph::pluginexec;
@@ -577,6 +578,90 @@ async fn executor_query_trusted_equals_untrusted() -> anyhow::Result<()> {
     }
     assert_eq!(seen[0], seen[1]);
     assert_eq!(seen[0].0, vec!["//p:test", "//q:test", "//q:test"]);
+    Ok(())
+}
+
+/// A query target over `codegen(copy)` has the same deps whether `has_copy` is
+/// trusted or ignored, and its consumer has the same key. Only the `get` calls
+/// differ. The same holds when two providers list one name and disagree on
+/// `has_copy`: the fact is then unknown.
+///
+/// The consumer has a provider of its own, because a query in a target's deps
+/// leaves out the provider of that target.
+#[tokio::test]
+async fn executor_query_on_has_copy_trusted_equals_untrusted() -> anyhow::Result<()> {
+    let has_copy = |a: &Addr| {
+        let of = |has_copy| Some(ListedFacts::default().with_has_copy(has_copy));
+        match a.name.as_str() {
+            "gen" | "both" => of(true),
+            "plain" => of(false),
+            _ => None,
+        }
+    };
+    for (disagree, expected) in [
+        (false, strings(&["//p:both", "//p:gen"])),
+        // Two providers list `both`, so it is there twice. The provider that is
+        // wrong comes first: if the engine kept its No, the dep would be missing.
+        (true, strings(&["//p:both", "//p:both", "//p:gen"])),
+    ] {
+        let mut seen = Vec::new();
+        for t in [TRUST, IGNORE] {
+            let a = FaultProvider::new(
+                vec![
+                    codegen("//p:both"),
+                    Target {
+                        out: HashMap::from([(String::new(), strings(&["gen.txt"]))]),
+                        ..codegen("//p:gen")
+                    },
+                    bash("//p:plain", &[]),
+                ],
+                Faults {
+                    name: Some("a"),
+                    listed_facts: facts_fn(has_copy),
+                    ..Default::default()
+                },
+            )?;
+            // It lists `both` too, and declines it.
+            let vanished = disagree.then_some((parse_addr("//p:both")?, vec![]));
+            let b = FaultProvider::new(
+                vec![],
+                Faults {
+                    name: Some("b"),
+                    vanished: vanished.into_iter().collect(),
+                    listed_facts: facts_fn(|_| Some(ListedFacts::default().with_has_copy(false))),
+                    ..Default::default()
+                },
+            )?;
+            let c = FaultProvider::new(
+                vec![Target {
+                    deps: HashMap::from([(String::new(), vec![query_addr("codegen(copy)")])]),
+                    ..bash("//z:user", &[])
+                }],
+                Faults {
+                    name: Some("c"),
+                    ..Default::default()
+                },
+            )?;
+            let gets = a.gets();
+            let ws = builder(vec![b, a, c])?;
+            let found = deps(&ws, trust(&ws, t), "codegen(copy)").await?;
+            assert_eq!(found, expected, "{t:?}, disagree: {disagree}");
+            let plain = got(&gets).contains(&"//p:plain".to_owned());
+            assert_eq!(plain, t == IGNORE, "{t:?}: {:?}", got(&gets));
+
+            let user = parse_addr("//z:user")?;
+            let key = Arc::clone(&ws.engine)
+                .key_report(trust(&ws, t), &user)
+                .await?;
+            // Two keys without deps are equal too, so check that the deps are there.
+            let mut inputs: Vec<String> = key.inputs.iter().map(|i| i.addr.format()).collect();
+            inputs.sort();
+            inputs.dedup();
+            assert_eq!(inputs, vec!["//p:both", "//p:gen"], "{t:?}: {disagree}");
+            seen.push(key.hashin);
+        }
+        assert_eq!(seen[0], seen[1], "disagree: {disagree}");
+    }
     Ok(())
 }
 
@@ -1248,6 +1333,9 @@ async fn listed_fact_lie_is_trusted_by_the_run_and_reported_by_validate() -> any
             bash("//a:driver_no", &[]),
             codegen("//a:codegen_no"),
             bash("//a:codegen_yes", &[]),
+            codegen("//a:copy_no"),
+            bash("//a:copy_yes", &[]),
+            bash("//a:copy_contradicts", &[]),
         ],
         Faults {
             name: Some("liar"),
@@ -1260,6 +1348,11 @@ async fn listed_fact_lie_is_trusted_by_the_run_and_reported_by_validate() -> any
                     "driver_no" => base.with_driver("exec"),
                     "codegen_no" => base.with_has_codegen(false),
                     "codegen_yes" => base.with_has_codegen(true),
+                    // `has_copy` alone, which is checked like the others.
+                    "copy_no" => base.with_has_copy(false),
+                    "copy_yes" => base.with_has_copy(true),
+                    // `has_codegen` agrees with the def, and `has_copy` does not.
+                    "copy_contradicts" => base.with_has_codegen(false).with_has_copy(true),
                     _ => return None,
                 })
             }),
@@ -1280,6 +1373,11 @@ async fn listed_fact_lie_is_trusted_by_the_run_and_reported_by_validate() -> any
             .contains(&"//a:codegen_no".to_string()),
         "a listed has_codegen=false is trusted"
     );
+    assert_eq!(
+        select(&ws, rs(), &Matcher::Codegen(CodegenKind::Copy)).await?,
+        vec!["//a:copy_yes", "//a:copy_contradicts"],
+        "a listed has_copy is trusted"
+    );
 
     let found = mismatches(&ws).await?;
     for want in [
@@ -1289,13 +1387,16 @@ async fn listed_fact_lie_is_trusted_by_the_run_and_reported_by_validate() -> any
         "lists //a:driver_no with driver exec, but it resolves to driver bash",
         "lists //a:codegen_no with has_codegen false, but it resolves to has_codegen true",
         "lists //a:codegen_yes with has_codegen true, but it resolves to has_codegen false",
+        "lists //a:copy_no with has_copy false, but it resolves to has_copy true",
+        "lists //a:copy_yes with has_copy true, but it resolves to has_copy false",
+        "lists //a:copy_contradicts with has_copy true, but it resolves to has_copy false",
     ] {
         assert!(
             found.iter().any(|f| f.contains(want)),
             "{want} missing from {found:#?}"
         );
     }
-    assert_eq!(found.len(), 6, "{found:#?}");
+    assert_eq!(found.len(), 9, "{found:#?}");
     Ok(())
 }
 

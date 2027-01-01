@@ -1471,18 +1471,29 @@ fn push_unified_diff(out: &mut hcore::failure::FrozenDiff, path_label: &str, old
     }
 }
 
-/// Whether a target declares `copy` and `in_place` codegen outputs.
+/// Whether a target declares `copy` and `in_place` codegen outputs: see
+/// [`output_codegen_modes`].
 pub(crate) fn codegen_modes(target: &crate::engine::driver::targetdef::TargetDef) -> (bool, bool) {
+    output_codegen_modes(&target.outputs)
+}
+
+/// Whether any output path is `copy` codegen, and whether any is `in_place`.
+///
+/// The match has no wildcard, so that a new mode does not compile until it has
+/// an arm here. `Matcher::matches_listed` reads a listed `has_codegen` without
+/// a copy as `in_place`, which is wrong for a third mode.
+fn output_codegen_modes(outputs: &[crate::engine::driver::targetdef::Output]) -> (bool, bool) {
     use crate::engine::driver::targetdef::path::CodegenMode;
 
-    (
-        target
-            .outputs
-            .iter()
-            .flat_map(|o| o.paths.iter())
-            .any(|p| matches!(p.codegen_tree, CodegenMode::Copy)),
-        has_in_place_output(&target.outputs),
-    )
+    let (mut copy, mut in_place) = (false, false);
+    for path in outputs.iter().flat_map(|o| o.paths.iter()) {
+        match path.codegen_tree {
+            CodegenMode::None => {}
+            CodegenMode::Copy => copy = true,
+            CodegenMode::InPlace { .. } => in_place = true,
+        }
+    }
+    (copy, in_place)
 }
 
 /// Whether any output path is `in_place` codegen.
@@ -1491,23 +1502,14 @@ pub(crate) fn codegen_modes(target: &crate::engine::driver::targetdef::TargetDef
 /// the GC history, turns on the write-back guard and registers the fixpoint, and
 /// those three must agree.
 pub(crate) fn has_in_place_output(outputs: &[crate::engine::driver::targetdef::Output]) -> bool {
-    use crate::engine::driver::targetdef::path::CodegenMode;
-
-    outputs
-        .iter()
-        .flat_map(|o| o.paths.iter())
-        .any(|p| matches!(p.codegen_tree, CodegenMode::InPlace { .. }))
+    output_codegen_modes(outputs).1
 }
 
 /// Whether any output path is codegen, in either mode. The same as a non-empty
 /// [`codegen_groups`], without building the list.
 fn has_codegen_output(outputs: &[crate::engine::driver::targetdef::Output]) -> bool {
-    use crate::engine::driver::targetdef::path::CodegenMode;
-
-    outputs
-        .iter()
-        .flat_map(|o| o.paths.iter())
-        .any(|p| !matches!(p.codegen_tree, CodegenMode::None))
+    let (copy, in_place) = output_codegen_modes(outputs);
+    copy || in_place
 }
 
 /// Each codegen output group's declared mode (first non-`None` path wins).

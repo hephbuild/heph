@@ -270,9 +270,9 @@ pub async fn lists(link: &dyn Link) -> anyhow::Result<()> {
     let failing = json!([{"reply": ["//p:a", {"error": {"frames": ["outer", "inner"]}}, "//p:b"]}]);
     let paused = json!([{"reply": ["//p:a", {"pause": 300}, "//p:b", {"pause": 300}]}]);
     let facts = json!({"labels": ["l"], "driver": "d", "has_codegen": true,
-                       "attach_hint": ["*.x"], "family": true});
+                       "attach_hint": ["*.x"], "family": true, "has_copy": true});
     let none = json!({"labels": [], "driver": "", "has_codegen": false, "attach_hint": [],
-                      "family": false});
+                      "family": false, "has_copy": false});
     let script = json!({"provider": {
         "list": {
             "facts": [{"reply": [

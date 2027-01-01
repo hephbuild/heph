@@ -653,16 +653,28 @@ record!(TargetSpec {
 
 impl Plain for ListedFacts {
     fn to_plain(&self) -> Json {
-        json!({
+        let mut plain = json!({
             "labels": self.labels(),
             "driver": self.driver(),
             "has_codegen": self.has_codegen(),
             "attach_hint": self.attach_hint(),
             "family": self.family(),
-        })
+        });
+        // It is of number 3, and the recordings of the older numbers don't have it.
+        if let (Some(has_copy), Some(o)) = (self.has_copy(), plain.as_object_mut()) {
+            o.insert("has_copy".to_owned(), json!(has_copy));
+        }
+        plain
     }
     fn from_plain(j: &Json) -> anyhow::Result<Self> {
-        let known = ["labels", "driver", "has_codegen", "attach_hint", "family"];
+        let known = [
+            "labels",
+            "driver",
+            "has_codegen",
+            "attach_hint",
+            "family",
+            "has_copy",
+        ];
         let o = object(j, "ListedFacts", &known)?;
         let mut f = Self::default();
         if let Some(l) = field::<Option<Vec<String>>>(o, "labels")? {
@@ -679,6 +691,9 @@ impl Plain for ListedFacts {
         }
         if let Some(b) = field(o, "family")? {
             f = f.with_family(b);
+        }
+        if let Some(c) = field(o, "has_copy")? {
+            f = f.with_has_copy(c);
         }
         Ok(f)
     }

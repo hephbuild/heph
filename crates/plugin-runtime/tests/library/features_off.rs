@@ -10,11 +10,13 @@ use super::sources::{Answers, Heph, source_of};
 use super::*;
 use hexecrunner::client::{ClientEndpoint, ClientRoute};
 use hexecrunner::registry::RunnerCtx;
+use hmodel::htmatcher::{CodegenKind, MatchResult};
 use hplugin::credential::source::{Acquired, LoginRequest};
 use hplugin::driver::ParseRequest;
 use hplugin::provider::TargetSpec;
+use plugin_abi::agree::Switches;
 use plugin_abi::feature::{Class, Fallback, Feature, Side};
-use plugin_abi::protocol::features as f;
+use plugin_abi::protocol::{features as f, heph_hello};
 use serde_json::json;
 
 /// What an engine makes of a target.
@@ -190,6 +192,52 @@ async fn without_runner_host_route_the_build_is_the_same() {
     }
 }
 
+/// Without the feature, heph does not know `has_copy`, so a query for copies resolves the target. The
+/// other listed facts still arrive. `crates/e2e/tests/e2e/listed_facts.rs` tests that the answer and
+/// the keys stay the same.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_listed_has_copy_is_known_where_both_have_it() {
+    let heph = |max: Option<&str>, without: Option<&str>| {
+        let own = heph_hello("heph").expect("its hello");
+        let switches = Switches::parse(max.map(AsRef::as_ref), without.map(AsRef::as_ref), &own);
+        switches.expect("switches")
+    };
+    for (switches, plugin, has_copy) in [
+        (heph(None, None), "", Some(false)),
+        // An older plugin, an older heph, and both.
+        (heph(None, None), "older", None),
+        (heph(Some("2"), None), "", None),
+        (heph(Some("2"), None), "older", None),
+        // Of one number, and without the feature.
+        (heph(None, Some("listed.has_copy")), "", None),
+    ] {
+        let at = format!("{switches:?}, plugin: {plugin:?}");
+        let home = tempfile::tempdir().expect("heph's home");
+        let mut given = given("fixture", home.path());
+        given.switches = switches;
+        let loaded = saying(plugin, || load(&library(), &given, Handle::current()));
+        let provider = only(loaded.expect("the library").expect(&at));
+        let (hears, _heard) = channel();
+        let token = StdCancellationToken::new();
+        let listed = list(&provider, "no_copy_2", Arc::new(Hears(hears)), &token).await;
+        let listed: Vec<_> = listed
+            .expect(&at)
+            .collect::<anyhow::Result<_>>()
+            .expect(&at);
+        assert_eq!(listed.len(), 2, "{at}");
+        for ListResponse { addr, facts, .. } in listed {
+            assert_eq!(facts.driver(), Some("d"), "{at}");
+            assert_eq!(facts.has_copy(), has_copy, "{at}");
+            let copies = Matcher::Codegen(CodegenKind::Copy).matches_listed(&addr, &facts);
+            let expected = match has_copy {
+                Some(_) => MatchResult::MatchNo,
+                None => MatchResult::MatchShrug,
+            };
+            assert_eq!(copies, expected, "{at}");
+        }
+    }
+}
+
 /// The features whose use is refused where they are off. Each has the two parts of the sentence that the
 /// user reads: what lacks the feature, and what helps.
 pub(super) const REFUSED: [(&Feature, &str, &str); 7] = [
@@ -210,14 +258,15 @@ pub(super) const REFUSED: [(&Feature, &str, &str); 7] = [
 ];
 /// The features without which a build is the same. Each has its own test in this file, except
 /// `failure.log_id`, whose test is in `hooks.rs`.
-const SAME: [&Feature; 3] = [
+const SAME: [&Feature; 4] = [
     &f::ARTIFACT_LOCAL_PATH,
     &f::FAILURE_LOG_ID,
+    &f::LISTED_HAS_COPY,
     &f::RUNNER_HOST_ROUTE,
 ];
 /// The features of protocol number 2 or later that have a test in which heph speaks only up to the number
 /// before.
-const WITH_AN_OLDER_HEPH: [&Feature; 1] = [&f::FAILURE_LOG_ID];
+const WITH_AN_OLDER_HEPH: [&Feature; 2] = [&f::FAILURE_LOG_ID, &f::LISTED_HAS_COPY];
 
 /// Fails for a new feature until somebody writes down what a build does without it.
 #[test]
@@ -238,7 +287,7 @@ fn every_feature_has_a_row() {
          build is the same without it"
     );
     assert_eq!(rows, all, "each has one row");
-    assert_eq!(all.len(), 18);
+    assert_eq!(all.len(), 19);
     for feature in f::ALL {
         let Feature { name, since, .. } = feature;
         assert_eq!(

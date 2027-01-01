@@ -161,6 +161,7 @@ fn states(shape: &Shape) -> Vec<&'static str> {
             });
             all
         }
+        Shape::Late(of) => states(of),
         _ => vec!["full"],
     }
 }
@@ -174,7 +175,9 @@ fn holds(shape: &Shape, owner: &str, types: &mut BTreeSet<&'static str>, all: &m
     match shape {
         Shape::Nothing | Shape::Leaf | Shape::Solid | Shape::Bool => {}
         Shape::Value => all.extend(VALUES.iter().map(|v| format!("Value::{v}"))),
-        Shape::Opt(of) | Shape::List(of) | Shape::Map(of) => holds(of, owner, types, all),
+        Shape::Opt(of) | Shape::List(of) | Shape::Map(of) | Shape::Late(of) => {
+            holds(of, owner, types, all);
+        }
         Shape::Pair(of) => {
             holds(&of.0, owner, types, all);
             holds(&of.1, owner, types, all);
@@ -228,7 +231,7 @@ fn walk(j: &Json, shape: &Shape, owner: &str, seen: &mut Vec<String>) -> anyhow:
         Shape::Bool => ensure!(j.is_boolean(), "{owner}: not true or false: {j}"),
         Shape::Opt(_) if j.is_null() => {}
         Shape::Opt(of) if *j == json!({"some": null}) => walk(&Json::Null, of, owner, seen)?,
-        Shape::Opt(of) => walk(j, of, owner, seen)?,
+        Shape::Opt(of) | Shape::Late(of) => walk(j, of, owner, seen)?,
         // Of a long list, only the first and the last item are recorded.
         Shape::List(of) if j.get("count").is_some() => {
             for end in ["first", "last"] {
@@ -252,7 +255,11 @@ fn walk(j: &Json, shape: &Shape, owner: &str, seen: &mut Vec<String>) -> anyhow:
             let has = j
                 .as_object()
                 .with_context(|| format!("{owner}: no fields: {j}"))?;
-            ensure!(has.len() == fields.len(), "{owner}: not its fields: {j}");
+            let late = |(name, of): &&(&str, Shape)| {
+                matches!(of, Shape::Late(_)) && !has.contains_key(*name)
+            };
+            let all = fields.len() - fields.iter().filter(late).count();
+            ensure!(has.len() == all, "{owner}: not its fields: {j}");
             walk_fields(j, fields, owner, seen)?;
         }
         Shape::Sparse(fields) => {

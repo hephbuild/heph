@@ -42,6 +42,9 @@ pub enum Shape {
     Fields(Fields),
     /// Fields that are left out where they have no value.
     Sparse(Fields),
+    /// One of [`Shape::Fields`] that a later protocol number added. It is left out where it is not
+    /// known, so that the recordings of the older numbers stay as they are.
+    Late(Box<Shape>),
     /// An enum's arms. An arm without a body has `None`.
     Arms(Vec<(&'static str, Option<Shape>)>),
     /// A type. It has a name because some types contain themselves. The last
@@ -132,13 +135,14 @@ by_hand! {
             fields! { "content": Vec<u8>, "args": CallArgs },
         ))),
     ]);
-    ListedFacts: fields! {
-        "labels": Option<Vec<String>>,
-        "driver": Option<String>,
-        "has_codegen": Option<bool>,
-        "attach_hint": Option<Vec<String>>,
-        "family": Option<bool>,
-    };
+    ListedFacts: Shape::Fields(vec![
+        ("labels", Option::<Vec<String>>::shape()),
+        ("driver", Option::<String>::shape()),
+        ("has_codegen", Option::<bool>::shape()),
+        ("attach_hint", Option::<Vec<String>>::shape()),
+        ("family", Option::<bool>::shape()),
+        ("has_copy", Shape::Late(Box::new(bool::shape()))),
+    ]);
     Entrypoint: fields! { "accepts_args": bool, "workdir": Workdir, "offers_pty": bool };
     Content: Shape::Arms(vec![
         ("File", Some(ContentFile::shape())),

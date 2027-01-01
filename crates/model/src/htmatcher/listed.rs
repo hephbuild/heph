@@ -5,7 +5,7 @@ use std::sync::{Arc, LazyLock};
 /// every entry of every package would be expensive.
 pub const MAX_LISTED_DRIVER_LEN: usize = 256;
 
-/// What `get` (labels, driver) and the def's `parse` (`has_codegen`) give an
+/// What `get` (labels, driver) and the def's `parse` (`has_codegen`, `has_copy`) give an
 /// addr, **if it resolves**, under the `states` the `list` call received.
 ///
 /// Every field is `None` (unknown) or `Some` (exact). No field holds an
@@ -28,6 +28,7 @@ pub struct ListedFacts {
     labels: Option<Arc<[String]>>,
     driver: Option<Arc<str>>,
     has_codegen: Option<bool>,
+    has_copy: Option<bool>,
     attach_hint: Option<Arc<[String]>>,
     family: Option<bool>,
 }
@@ -38,6 +39,7 @@ impl ListedFacts {
         labels: None,
         driver: None,
         has_codegen: None,
+        has_copy: None,
         attach_hint: None,
         family: None,
     };
@@ -69,6 +71,16 @@ impl ListedFacts {
     /// none. `support_files` don't count.
     pub fn with_has_codegen(mut self, has_codegen: bool) -> Self {
         self.has_codegen = Some(has_codegen);
+        self
+    }
+
+    /// Whether any path in the def's outputs has the codegen mode `copy`. It
+    /// adds something where `has_codegen` is unknown or true. A target that may
+    /// rewrite tracked files but never writes a copy lists false. A target that
+    /// does both lists true. Leave it out beside `has_codegen == false`, which
+    /// already says that there is no copy. `support_files` don't count.
+    pub fn with_has_copy(mut self, has_copy: bool) -> Self {
+        self.has_copy = Some(has_copy);
         self
     }
 
@@ -111,6 +123,10 @@ impl ListedFacts {
         self.has_codegen
     }
 
+    pub fn has_copy(&self) -> Option<bool> {
+        self.has_copy
+    }
+
     /// Sorted and deduplicated, when known.
     pub fn attach_hint(&self) -> Option<&[String]> {
         self.attach_hint.as_deref()
@@ -125,6 +141,7 @@ impl ListedFacts {
         self.labels.is_none()
             && self.driver.is_none()
             && self.has_codegen.is_none()
+            && self.has_copy.is_none()
             && self.attach_hint.is_none()
             && self.family.is_none()
     }
@@ -142,6 +159,9 @@ impl ListedFacts {
         }
         if self.has_codegen != other.has_codegen {
             self.has_codegen = None;
+        }
+        if self.has_copy != other.has_copy {
+            self.has_copy = None;
         }
         if self.attach_hint != other.attach_hint {
             self.attach_hint = None;
@@ -184,11 +204,15 @@ mod tests {
         );
     }
 
-    /// `has_codegen` merges like the other fields.
+    /// `has_codegen` and `has_copy` merge like the other fields.
     #[test]
-    fn has_codegen_merge() {
+    fn has_codegen_and_has_copy_merge() {
         let f = |c: Option<bool>| match c {
             Some(c) => ListedFacts::default().with_has_codegen(c),
+            None => ListedFacts::default(),
+        };
+        let copy = |c: Option<bool>| match c {
+            Some(c) => ListedFacts::default().with_has_copy(c),
             None => ListedFacts::default(),
         };
         for (a, b, want) in [
@@ -201,7 +225,12 @@ mod tests {
             let mut m = f(a);
             m.agree(&f(b));
             assert_eq!(m.has_codegen(), want, "{a:?} + {b:?}");
+            let mut m = copy(a);
+            m.agree(&copy(b));
+            assert_eq!(m.has_copy(), want, "{a:?} + {b:?}");
+            assert_eq!(m.has_codegen(), None);
         }
+        assert!(!copy(Some(false)).is_unknown());
     }
 
     #[test]

@@ -151,6 +151,11 @@ message ListedFacts {
   StringSet attach_hint = 4;
   // Whether it has a param without a default. Absent: not known.
   bool family = 5;
+  // Whether an output of the def has codegen mode `copy`. `support_files` don't count. Absent: not
+  // known. heph reads `has_codegen` true with this false as: an output has the mode `in_place`, and
+  // selects the target for it without resolving it. A plugin whose target may have another mode
+  // leaves this out.
+  bool has_copy = 6 [(heph.feature) = "listed.has_copy"];
 }
 
 // A list of its own, where an empty one is not an absent one.

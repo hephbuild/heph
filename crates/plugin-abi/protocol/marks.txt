@@ -568,6 +568,7 @@ run_sees TemplatePart.text Template.text is keyed and holds it
 run_unseen ApplyTransitiveRequest.request_id names heph's own request, and stands in nothing a target gets
 run_unseen ArtifactInfo.path the same bytes are read through artifact.open
 run_unseen CredentialMount.addr for messages only
+run_unseen ListedFacts.has_copy without it heph resolves the target, and the query finds the same
 run_unseen ParseRequest.request_id names heph's own request, and stands in nothing a target gets
 run_unseen RunRequest.request_id names heph's own request, and stands in nothing a target gets
 run_unseen RunRequest.run where a run's output and events go
