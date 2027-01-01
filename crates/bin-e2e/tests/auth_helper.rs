@@ -85,7 +85,13 @@ printf 'target(\n' > "$out/broken/BUILD"
 if [ -n "$hold" ]; then
     printf '%s\n' "$PWD" "${DOCKER_CONFIG:-}" > "$out/sandbox"
     : > "$out/ready"
-    while [ ! -e "$out/go" ]; do sleep 0.1; done
+    # The limit ends the shell when the test process is killed.
+    i=0
+    while [ ! -e "$out/go" ]; do
+        [ $i -lt 3000 ] || exit 7
+        i=$((i+1))
+        sleep 0.1
+    done
 fi
 "#;
 

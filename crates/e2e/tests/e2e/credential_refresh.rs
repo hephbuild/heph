@@ -482,9 +482,7 @@ const W: Duration = Duration::from_millis(500);
 /// `//auth:c`, whose source appends a line to `ran`, then, when `gate` is
 /// given, waits for that file to exist, then prints the token `t`.
 fn write_counting(ws: &Workspace, ran: &std::path::Path, gate: Option<&std::path::Path>) {
-    let wait = gate.map_or_else(String::new, |g| {
-        format!("while [ ! -e {} ]; do sleep 0.02; done; ", g.display())
-    });
+    let wait = gate.map_or_else(String::new, |g| htestkit::wait_for_gate(g) + "; ");
     ws.write_build_file(
         "auth",
         &format!(

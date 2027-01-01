@@ -194,7 +194,7 @@ Neither test needs the source of a pinned plugin, so a plugin can be in any repo
 2. Take at least one plugin whose newest number is N, from any repository's releases. If the plugin is not pinned yet, `crates/bin-e2e/tests/common/pins.rs` needs its options, a workspace and its targets.
 3. Add a line for each file: heph for every platform, and for each plugin the manifest and the library for every platform. The hash is that of the file that you downloaded, and it must be the one that the manifest states.
 
-Never change or remove a line. A pinned release must stay: don't delete it, and don't re-run the CI run that made it, because that would replace its files.
+Never change or remove a line. A pinned release must stay: don't delete it. If you re-run a CI run, it does not replace the files of a complete release (`scripts/release-upload.sh`). A CI run from before that script existed does replace them, so don't re-run one that made a pinned release.
 
 If heph gives an old plugin's target another key on purpose, `old_plugins` fails for that target. Say so in the pull request, and leave the key of that target out of the comparison.
 

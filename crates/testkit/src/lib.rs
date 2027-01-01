@@ -541,6 +541,23 @@ fn tree_stats(dir: &Path) -> TreeStats {
     stats
 }
 
+/// A shell fragment that waits until `gate` exists, and exits with code 7 after
+/// at least two minutes. A gate loop without a limit runs forever when the test
+/// process is killed before it opens the gate.
+///
+/// It needs no escape inside a double-quoted BUILD string, runs under
+/// `set -eu -o pipefail`, and uses the shell variable `i`.
+pub fn wait_for_gate(gate: &Path) -> String {
+    wait_for_gate_polls(gate, 6000)
+}
+
+fn wait_for_gate_polls(gate: &Path, polls: u32) -> String {
+    format!(
+        "i=0; while [ ! -e '{}' ]; do [ $i -lt {polls} ] || exit 7; i=$((i+1)); sleep 0.02; done",
+        gate.display()
+    )
+}
+
 pub fn copy_dir_to_tempdir(src: &Path) -> anyhow::Result<TempDir> {
     let tmp = hcore::fsutil::tempdir().context("create tempdir")?;
     copy_dir_all(src, tmp.path())?;
@@ -560,4 +577,56 @@ fn copy_dir_all(src: &Path, dst: &Path) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Runs the fragment, then `printf after`, in the shells that targets and
+    /// credential commands use, and checks the exit code and the output.
+    fn assert_gate(gate: &Path, polls: u32, code: i32, stdout: &str) {
+        let script = format!("{}; printf after", wait_for_gate_polls(gate, polls));
+        for shell in [&["sh", "-eu"][..], &["bash", "-eu", "-o", "pipefail"][..]] {
+            let (program, flags) = shell.split_first().expect("a shell");
+            let out = std::process::Command::new(program)
+                .args(flags)
+                .args(["-c", &script])
+                .output()
+                .expect("run the shell");
+            assert_eq!(out.status.code(), Some(code), "{shell:?}: {out:?}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), stdout, "{shell:?}");
+            assert!(out.stderr.is_empty(), "{shell:?}: {out:?}");
+        }
+    }
+
+    #[test]
+    fn an_open_gate_lets_the_script_go_on_at_once() {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
+        let gate = dir.path().join("gate");
+        std::fs::write(&gate, "").expect("open the gate");
+        // No polls are allowed, so one wait would end with code 7.
+        assert_gate(&gate, 0, 0, "after");
+    }
+
+    #[test]
+    fn a_gate_that_never_opens_ends_the_script() {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
+        assert_gate(&dir.path().join("gate"), 3, 7, "");
+    }
+
+    #[test]
+    fn a_gate_that_opens_later_lets_the_script_go_on() {
+        let dir = hcore::fsutil::tempdir().expect("tempdir");
+        let gate = dir.path().join("gate");
+        let script = wait_for_gate(&gate);
+        let mut child = std::process::Command::new("sh")
+            .args(["-eu", "-c", &script])
+            .spawn()
+            .expect("run the shell");
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        assert!(child.try_wait().expect("poll the shell").is_none());
+        std::fs::write(&gate, "").expect("open the gate");
+        assert!(child.wait().expect("wait for the shell").success());
+    }
 }

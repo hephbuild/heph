@@ -15,20 +15,9 @@ const OFF: &str = "run.attached";
 const EFFECT: &str = "a target cannot be started in the caller's place, with its terminal, \
                       arguments and environment";
 
-/// What cargo built of the example, in `target/<profile>/examples/`. How far
-/// above this test that is depends on cargo's version.
+/// The library that cargo built from the example.
 fn library() -> PathBuf {
-    let name = format!(
-        "examples/{}attached_plugin{}",
-        std::env::consts::DLL_PREFIX,
-        std::env::consts::DLL_SUFFIX
-    );
-    std::env::current_exe()
-        .expect("this test's path")
-        .ancestors()
-        .map(|dir| dir.join(&name))
-        .find(|library| library.exists())
-        .expect("run `cargo build -p heph --examples` first")
+    hplugin_runtime::built::example("heph", "attached_plugin").expect("the library")
 }
 
 /// A workspace with the plugin `acme`, whose driver makes the entrypoint

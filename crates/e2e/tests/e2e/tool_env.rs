@@ -7,6 +7,39 @@ use crate::common;
 
 use common::Workspace;
 
+/// A target runs in its package's directory, and `$OUT` is relative to it. So an
+/// output outside the package needs a path that leads out of it.
+#[tokio::test]
+async fn out_leads_to_an_output_outside_the_package() -> anyhow::Result<()> {
+    for (package, out, expected, file) in [
+        ("a", "x", "x", "a/x"),
+        ("a", "../shared/x", "../shared/x", "shared/x"),
+        ("a", "../ab/x", "../ab/x", "ab/x"),
+        ("a/b", "../x", "../x", "a/x"),
+        ("a/b", "../../x", "../../x", "x"),
+        ("a/b", "../c/x", "../c/x", "a/c/x"),
+        ("", "shared/x", "shared/x", "shared/x"),
+    ] {
+        let ws = Workspace::new();
+        ws.write_build_file(
+            package,
+            &format!(
+                "target(name = \"t\", driver = \"bash\", out = \"{out}\", run = \"echo $OUT > $OUT\")"
+            ),
+        );
+        let result = ws.run(&format!("//{package}:t")).await?;
+        let case = format!("{out} of //{package}");
+        assert_eq!(
+            common::artifact_string(&result).trim(),
+            expected,
+            "{case}: $OUT"
+        );
+        let paths = common::artifact_paths(&result);
+        assert_eq!(paths, [std::path::PathBuf::from(file)], "{case}");
+    }
+    Ok(())
+}
+
 // $TOOL_<GROUP> resolves to the sandbox bin/ symlink path and points at the
 // tool's content.
 #[tokio::test]

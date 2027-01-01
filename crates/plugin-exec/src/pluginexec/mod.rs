@@ -21,6 +21,7 @@ use hplugin::driver::{
     ParseResponse, TargetAddr, outputartifact,
 };
 use hproc::proc_exec;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap};
 use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
@@ -1149,8 +1150,13 @@ impl Driver {
     /// The def hash of `def` under this driver: the one computation both
     /// `parse` and `apply_transitive` use, so what the driver folds in beyond
     /// the `TargetDef` itself cannot reach one path and miss the other.
-    /// `label` names the hash in debug traces.
-    fn def_hash(&self, def: &TargetDef, label: impl Fn() -> String) -> Vec<u8> {
+    /// `package` is the target's own, and `label` names the hash in debug traces.
+    fn def_hash(
+        &self,
+        package: &hmodel::htpkg::PkgBuf,
+        def: &TargetDef,
+        label: impl Fn() -> String,
+    ) -> Vec<u8> {
         let mut h = DebugHasher::new(Xxh3Default::new(), label);
         def.hash(&mut h);
         // The builtin utilities are on this target's PATH without being
@@ -1170,8 +1176,33 @@ impl Driver {
             "tmpl".hash(&mut h);
             htemplate::TEMPLATE_FORMAT_VERSION.hash(&mut h);
         }
+        // An older heph gave the command another `$OUT` for these outputs, so
+        // what it built must not be served here. Every other target keeps its key.
+        for way in ways_out_of(package.as_str(), &def.outputs) {
+            "way_to_output".hash(&mut h);
+            way.hash(&mut h);
+        }
         format!("{:x}", h.finish()).into_bytes()
     }
+}
+
+/// The texts `$OUT` has for the `outputs` that are outside `package` or are its
+/// directory itself, in the order of the def. Empty for the root package:
+/// nothing is outside of it, and an output that is its directory always fails.
+fn ways_out_of<'o>(
+    package: &'o str,
+    outputs: &'o BTreeMap<String, Vec<Path>>,
+) -> impl Iterator<Item = String> + 'o {
+    let groups = outputs.values().filter(move |_| !package.is_empty());
+    groups
+        .flatten()
+        .filter_map(move |path| match &path.content {
+            Content::Glob(_) => None,
+            Content::FilePath(p) | Content::DirPath(p) => match from_package(package, p) {
+                Cow::Borrowed(_inside) => None,
+                Cow::Owned(way) => Some(way),
+            },
+        })
 }
 
 /// One declared `out` entry as a workspace-root-relative output path; see
@@ -1196,6 +1227,39 @@ fn spec_path_to_target_path(
         codegen_tree: codegen.clone(),
         collect: true,
     })
+}
+
+/// The way from the directory of `package` to `path`, an output. Both are
+/// relative to the workspace and normalized. A `/` at the end of `path` stays.
+///
+/// `Borrowed` exactly when `path` is inside the package: [`ways_out_of`] and so
+/// the def hash depend on it.
+fn from_package<'p>(package: &str, path: &'p str) -> Cow<'p, str> {
+    let inside = if package.is_empty() {
+        Some(path)
+    } else {
+        path.strip_prefix(package)
+            .and_then(|rest| rest.strip_prefix('/'))
+    };
+    if let Some(inside) = inside.filter(|inside| !inside.is_empty()) {
+        return Cow::Borrowed(inside);
+    }
+    let parts = |path| str::split(path, '/').filter(|part| !part.is_empty());
+    let mut package = parts(package).peekable();
+    let mut to = parts(path).peekable();
+    while package.peek().is_some() && package.peek() == to.peek() {
+        package.next();
+        to.next();
+    }
+    let way: Vec<&str> = package.map(|_| "..").chain(to).collect();
+    let mut way = match way.as_slice() {
+        [] => ".".to_owned(),
+        way => way.join("/"),
+    };
+    if path.ends_with('/') {
+        way.push('/');
+    }
+    Cow::Owned(way)
 }
 
 /// What tells two declared paths apart, to sort them by.
@@ -1982,7 +2046,7 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
             }),
         };
 
-        let hash = self.def_hash(&def, || {
+        let hash = self.def_hash(&pkg, &def, || {
             format!("exec_def_{}", req.target_spec.addr.format())
         });
         let engine_entrypoint = def
@@ -2120,7 +2184,9 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
             }
         }
 
-        def.hash = self.def_hash(&xdef, || format!("exec_def_tr_{}", def.addr.format()));
+        def.hash = self.def_hash(&def.addr.package, &xdef, || {
+            format!("exec_def_tr_{}", def.addr.format())
+        });
 
         def.set_def(xdef);
 
@@ -2296,14 +2362,7 @@ impl Driver {
             env.insert(k.clone(), rreq.resolve(v)?.to_string());
         }
 
-        let pkg_prefix = {
-            let pkg = rreq.target.addr.package.as_str();
-            if pkg.is_empty() {
-                String::new()
-            } else {
-                format!("{}/", pkg)
-            }
-        };
+        let package = rreq.target.addr.package.as_str();
         for output in rreq.target.outputs() {
             let key = if output.group().is_empty() {
                 "OUT".to_string()
@@ -2318,8 +2377,7 @@ impl Driver {
                         if !entry.is_empty() {
                             entry.push(' ');
                         }
-                        let rel = p.strip_prefix(&pkg_prefix).unwrap_or(p);
-                        entry.push_str(rel);
+                        entry.push_str(&from_package(package, p));
 
                         let abs = req.sandbox_ws_dir.join(p);
                         let dir_to_create = match path.content {
@@ -4021,6 +4079,35 @@ mod tests {
     }
 
     #[test]
+    fn from_package_leads_from_the_package_to_the_output() {
+        for (package, path, way) in [
+            ("a", "a/x", "x"),
+            ("a", "a/d/x", "d/x"),
+            ("a", "a/d/", "d/"),
+            ("a", "a", "."),
+            ("a", "a/", "./"),
+            ("a", "shared/x", "../shared/x"),
+            ("a", "shared/", "../shared/"),
+            ("a", "ab/x", "../ab/x"),
+            ("ab", "a/x", "../a/x"),
+            ("a", "x", "../x"),
+            ("a/b", "a/b/x", "x"),
+            ("a/b", "a/x", "../x"),
+            ("a/b", "a/bc/x", "../bc/x"),
+            ("a/b", "a/", "../"),
+            ("a/b", "a", ".."),
+            ("a/b", "x", "../../x"),
+            ("a/b", "c/b/x", "../../c/b/x"),
+            ("a/b", "", "../.."),
+            ("", "x", "x"),
+            ("", "shared/d/", "shared/d/"),
+            ("", "", "."),
+        ] {
+            assert_eq!(from_package(package, path), way, "{path} from //{package}");
+        }
+    }
+
+    #[test]
     fn spec_path_to_target_path_normalizes_and_classifies() {
         use hmodel::htpkg::PkgBuf;
 
@@ -5662,7 +5749,8 @@ mod tests {
         }
 
         let def = parsed.def::<TargetDef>();
-        assert_eq!(driver.def_hash(def, String::new), parsed.hash);
+        let package = &parsed.addr.package;
+        assert_eq!(driver.def_hash(package, def, String::new), parsed.hash);
         for origin in [
             InputOrigin::Unspecified,
             InputOrigin::Deps,
@@ -5686,7 +5774,7 @@ mod tests {
                 input.origin = origin;
             }
             assert_eq!(
-                driver.def_hash(&moved, String::new),
+                driver.def_hash(package, &moved, String::new),
                 parsed.hash,
                 "{origin:?} moved the def hash"
             );
@@ -6535,6 +6623,82 @@ bash apply_transitive: 9f0935cc252e0c96
         )]))
         .await?;
         assert_ne!(g1.hash, g2.hash);
+        Ok(())
+    }
+
+    /// An older heph gave the command another `$OUT` for an output outside the
+    /// package. Under the same key, one heph is served what the other built. A
+    /// target without such an output keeps its key, or it is built again for
+    /// nothing.
+    #[tokio::test]
+    async fn only_an_output_outside_the_package_has_its_way_in_the_def_hash() -> anyhow::Result<()>
+    {
+        type Groups<'a> = &'a [(&'a str, &'a [&'a str])];
+        let cases: [(&str, Groups, &[&str]); 11] = [
+            ("a", &[("", &["x"])], &[]),
+            ("a", &[("", &["d/"])], &[]),
+            ("a", &[("", &["../shared/*"])], &[]),
+            ("", &[("", &["shared/x"])], &[]),
+            ("", &[("", &["./"])], &[]),
+            ("a", &[("", &["../shared/x"])], &["../shared/x"]),
+            ("a", &[("", &["../shared/"])], &["../shared/"]),
+            ("a", &[("", &["./"])], &["./"]),
+            ("a", &[("", &["x", "../y"])], &["../y"]),
+            (
+                "a",
+                &[("g", &["../z"]), ("", &["../y", "../b/x"])],
+                &["../y", "../b/x", "../z"],
+            ),
+            ("a/b", &[("", &["../../shared/x"])], &["../../shared/x"]),
+        ];
+        let hash_of = |def: &TargetDef, ways: &[&str]| {
+            let mut h = Xxh3Default::new();
+            def.hash(&mut h);
+            for way in ways {
+                "way_to_output".hash(&mut h);
+                way.hash(&mut h);
+            }
+            format!("{:x}", h.finish())
+        };
+        let mut sandbox = hplugin::driver::sandbox::Sandbox::default();
+        sandbox.env.insert(
+            "TR_VAR".to_string(),
+            hplugin::driver::sandbox::Env {
+                value: EnvValue::Literal("v".to_string()),
+                hash: true,
+                append: false,
+                append_prefix: String::new(),
+            },
+        );
+        let driver = Driver::new_exec();
+        for (package, out, ways) in cases {
+            let case = format!("{out:?} of //{package}");
+            let addr = parse_addr(&format!("//{package}:t"))?;
+            let config = HashMap::from([("out".to_string(), out_value(out))]);
+            let parsed = parse_with_driver_at(&driver, addr, config).await?;
+            let applied = driver
+                .apply_transitive(
+                    ApplyTransitiveRequest {
+                        request_id: "test".to_string(),
+                        target_def: parsed.clone(),
+                        sandbox: sandbox.clone(),
+                    },
+                    &StdCancellationToken::new(),
+                )
+                .await?
+                .target_def;
+            for (stage, target) in [("parse", &parsed), ("apply_transitive", &applied)] {
+                let def = target.def::<TargetDef>();
+                let hash = String::from_utf8_lossy(&target.hash);
+                assert_eq!(hash, hash_of(def, ways), "{stage}: {case}");
+                assert_eq!(
+                    hash == hash_of(def, &[]),
+                    ways.is_empty(),
+                    "{stage}: {case}"
+                );
+            }
+            assert_ne!(parsed.hash, applied.hash, "{case}: the transitive variable");
+        }
         Ok(())
     }
 

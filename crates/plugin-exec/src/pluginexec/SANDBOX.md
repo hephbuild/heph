@@ -33,6 +33,10 @@ For each declared output group:
 
 Outputs that are glob patterns are not in these variables, because their paths are unknown before execution.
 
+The paths are relative to the package's directory, where the command starts. In `//a`, `out = "../shared/x"` gives `../shared/x`.
+
+**Upgrading:** for an output outside the package, an older heph gave the path from the workspace's root. If a command corrects that with `$WORKSPACE_ROOT/$OUT`, `cd $WORKSPACE_ROOT` or `../$OUT`, use plain `$OUT` instead. If you keep the correction, a target with a file output fails, and one with a directory output can succeed and be empty. A path written out, such as `$WORKSPACE_ROOT/shared/x`, works with both versions.
+
 ### Auto-injected input/dependency variables
 
 For each dependency group, after the inputs are unpacked:

@@ -559,6 +559,9 @@ so a warm run writes nothing.
 `heph tool resolve-plugins --force` fetches again every asset that this workspace
 resolves, and nothing else.
 
+Both commands fail and remove nothing while `.hephconfig` has a plugin
+[from an older heph](#coming-from-an-older-heph).
+
 heph does not read `HEPH_VERIFY_PLUGINS`, because it verifies an asset when it
 stores it.
 
@@ -1621,7 +1624,7 @@ plugins have the name `heph-<plugin>-plugin.json`, and current ones have
   so. Run the same command again with `HEPH_PROFILES=ci`.
 - You build a plugin with a `path:` entry on this machine, so rebuild or repack it.
 - `heph tool gc` and `heph tool resolve-plugins` fail with the same message until
-  you replace every plugin, and remove nothing.
+  you replace every plugin, and remove nothing. `resolve-plugins --force` fails too.
 
 ## Migrating from the old manifest
 

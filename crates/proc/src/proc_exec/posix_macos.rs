@@ -22,6 +22,7 @@ use std::os::fd::{AsRawFd as _, OwnedFd};
 use std::os::unix::ffi::OsStrExt as _;
 use std::path::PathBuf;
 use std::process::{Child, ChildStderr, ChildStdin, ChildStdout};
+use std::sync::Once;
 
 /// `sys/syslimits.h`: `posix_spawn` takes no descriptor from this number on,
 /// even where the process may open that many.
@@ -85,11 +86,18 @@ pub(super) fn candidates(spec: &Spec) -> Option<Vec<PathBuf>> {
 /// Start `spec` as the first of its [`candidates`] that can be started. Uses a
 /// `fork` when the child needs a descriptor that `posix_spawn` refuses.
 pub(super) fn start(spec: Spec, candidates: &[PathBuf]) -> io::Result<Started> {
-    start_below(OPEN_MAX, spec, candidates)
+    static SAID: Once = Once::new();
+    start_below(OPEN_MAX, &SAID, spec, candidates)
 }
 
-/// [`start`], where `posix_spawn` is given only descriptors below `max`.
-fn start_below(max: c_int, mut spec: Spec, candidates: &[PathBuf]) -> io::Result<Started> {
+/// [`start`], where `posix_spawn` is given only descriptors below `max`, and
+/// `said` is whether the user knows that a `fork` was needed.
+fn start_below(
+    max: c_int,
+    said: &Once,
+    mut spec: Spec,
+    candidates: &[PathBuf],
+) -> io::Result<Started> {
     let stdin = open(&mut spec.stdin, 0)?;
     let stdout = open(&mut spec.stdout, 1)?;
     let stderr = open(&mut spec.stderr, 2)?;
@@ -99,6 +107,13 @@ fn start_below(max: c_int, mut spec: Spec, candidates: &[PathBuf]) -> io::Result
         .any(|stdio| matches!(stdio, StdioSpec::Fd(fd) if fd.as_raw_fd() >= max))
         || descriptors::inherited().iter().any(|&fd| fd >= max);
     let pid = if refused {
+        said.call_once(|| {
+            tracing::warn!(
+                limit = max,
+                "heph has too many files open for macOS's fast way to start a program: \
+                 the build stays correct, but can take up to about twice as long"
+            );
+        });
         super::build_command(spec)?.0.spawn()?.id() as libc::pid_t
     } else {
         posix_spawn(spec, candidates)?
@@ -276,6 +291,7 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
     use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
 
     fn spec(program: impl Into<PathBuf>, args: &[&str]) -> Spec {
         Spec {
@@ -314,7 +330,11 @@ mod tests {
     )]
     fn both_ways(case: &str, spec: impl Fn() -> Spec) -> Result<(String, c_int), Option<c_int>> {
         let paths = candidates(&spec()).expect("a case that takes no fork");
-        let ours = start_below(high(), spec(), &paths).map(|child| seen(child, "input"));
+        // Don't warn from here: `tracing` turns a warning off for the whole
+        // process when a thread without a subscriber is the first to reach it.
+        let said = Once::new();
+        said.call_once(|| {});
+        let ours = start_below(high(), &said, spec(), &paths).map(|child| seen(child, "input"));
         let ours = ours.map_err(|e| (e.kind(), e.raw_os_error()));
         let std = super::super::build_command(spec()).and_then(|(mut cmd, _)| cmd.spawn());
         let std = std.map(|child| seen(child.into(), "input"));
@@ -637,13 +657,43 @@ mod tests {
         }
         assert_eq!(forks("./true", false), 1, "left to std: the count counts");
         let null = std::fs::File::open("/dev/null").expect("open");
-        let given = Spec {
-            stdin: StdioSpec::Fd(numbered_high(&null, libc::F_DUPFD_CLOEXEC)),
-            ..spec("/usr/bin/true", &[])
+        let given = || StdioSpec::Fd(numbered_high(&null, libc::F_DUPFD_CLOEXEC));
+        let (log, said) = (Log::default(), Once::new());
+        let writer = log.clone();
+        let subscriber = tracing_subscriber::fmt().with_writer(move || writer.clone());
+        let _logged = hcore::blocking::set_default(&subscriber.finish().into());
+        let forks_with = |stdin| {
+            let before = FORKS.get();
+            let spec = Spec {
+                stdin,
+                ..spec("/usr/bin/true", &[])
+            };
+            start_below(high(), &said, spec, &["/usr/bin/true".into()]).expect("start");
+            FORKS.get() - before
         };
-        let before = FORKS.get();
-        start_below(high(), given, &["/usr/bin/true".into()]).expect("start");
-        assert_eq!(FORKS.get() - before, 1, "a descriptor posix_spawn refuses");
+        let warnings = || {
+            let log = log.0.lock().expect("log");
+            String::from_utf8_lossy(&log).matches("WARN").count()
+        };
+        assert_eq!((forks_with(StdioSpec::Null), warnings()), (0, 0));
+        for _ in 0..2 {
+            assert_eq!(forks_with(given()), 1, "a descriptor posix_spawn refuses");
+        }
+        assert_eq!(warnings(), 1, "the user learns once why the build is slow");
+    }
+
+    #[derive(Clone, Default)]
+    struct Log(Arc<Mutex<Vec<u8>>>);
+
+    impl io::Write for Log {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            let log = self.0.lock();
+            log.unwrap_or_else(std::sync::PoisonError::into_inner)
+                .write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     /// What a `posix_spawn` cannot do, or only in a way nobody documents.

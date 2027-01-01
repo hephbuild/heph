@@ -13,10 +13,12 @@
 //! flag, not on a wake.
 
 use crate::process_supervisor;
-use crate::process_watcher;
+use crate::process_watcher::{self, Watcher};
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, TryRecvError};
 use hcore::hasync::Cancellable;
+use std::fs::File;
 use std::io::{self, Write as _};
+use std::os::fd::OwnedFd;
 use std::process::{ChildStdin, ExitStatus, Output};
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -747,6 +749,19 @@ pub(super) fn spawn(spec: Spec) -> io::Result<Handle> {
 }
 
 fn spawn_with(spec: Spec, capacity: DrainCapacity) -> io::Result<Handle> {
+    let drain = spawn_drain_thread::<File>;
+    spawn_drained_by(spec, capacity, process_watcher::start, drain)
+}
+
+/// [`spawn_with`], where `watcher` starts the thread that collects programs, and
+/// `drain` the one that reads one stream.
+fn spawn_drained_by(
+    spec: Spec,
+    capacity: DrainCapacity,
+    watcher: impl FnOnce() -> io::Result<&'static Watcher>,
+    drain: impl Fn(File, StreamId, Sender<DrainMsg>) -> io::Result<DrainHandle>,
+) -> io::Result<Handle> {
+    let watcher = watcher()?;
     let own_group = spec.setsid;
     let mut child = match posix_macos::candidates(&spec) {
         Some(candidates) => {
@@ -761,49 +776,46 @@ fn spawn_with(spec: Spec, capacity: DrainCapacity) -> io::Result<Handle> {
         inner: Arc::new(Mutex::new(Some(s))),
     });
 
-    // One channel, one clone of the sender per drain thread. The original is
-    // dropped below so the receiver disconnects exactly when the *last*
-    // stream finishes. That disconnect is the merged reader's EOF.
-    let (tx, rx) = capacity.channel();
-    let mut drains = Vec::with_capacity(2);
-    let mut streams = Vec::with_capacity(2);
-    if let Some(s) = child.stdout.take() {
-        let drain = spawn_drain_thread(s, StreamId::Stdout, tx.clone());
-        streams.push(StreamTail::new(StreamId::Stdout, &drain));
-        drains.push(drain);
-    }
-    if let Some(s) = child.stderr.take() {
-        let drain = spawn_drain_thread(s, StreamId::Stderr, tx.clone());
-        streams.push(StreamTail::new(StreamId::Stderr, &drain));
-        drains.push(drain);
-    }
-    drop(tx);
-    let end = Arc::new(DrainEnd::default());
-    let output = (!drains.is_empty()).then_some(OutputReader {
-        rx,
-        end: Arc::clone(&end),
-        streams,
-    });
-
     let track_guard = process_supervisor::register_child(pid);
     // Register with the kqueue watcher *before* returning the Handle. This
     // guarantees that `waitpid` runs on this pid even if the caller drops the
     // Handle without a wait (e.g. an error path between spawn and wait in
     // pluginexec). Without it, Drop would SIGKILL the pid but nothing would reap
     // it, which leaves a permanent zombie under the main heph process.
-    let exit_rx = process_watcher::register(pid);
-
-    Ok(Handle {
+    let exit_rx = watcher.register(pid);
+    let end = Arc::new(DrainEnd::default());
+    let mut handle = Handle {
         pid,
         own_group,
         stdin: stdin_pump,
-        output,
-        drains,
-        end,
+        output: None,
+        drains: Vec::with_capacity(2),
+        end: Arc::clone(&end),
         reaped: false,
         exit_rx: Some(exit_rx),
         _track_guard: track_guard,
-    })
+    };
+
+    // One channel, one clone of the sender per drain thread. The original is
+    // dropped below so the receiver disconnects exactly when the *last*
+    // stream finishes. That disconnect is the merged reader's EOF.
+    let (tx, rx) = capacity.channel();
+    let mut streams = Vec::with_capacity(2);
+    let pipes = [
+        (StreamId::Stdout, child.stdout.take().map(OwnedFd::from)),
+        (StreamId::Stderr, child.stderr.take().map(OwnedFd::from)),
+    ];
+    for (id, pipe) in pipes {
+        let Some(pipe) = pipe else { continue };
+        // The child already runs. A failure here, for example at the limit of
+        // threads, drops `handle`, and that kills the child.
+        let drain = drain(pipe.into(), id, tx.clone())?;
+        streams.push(StreamTail::new(id, &drain));
+        handle.drains.push(drain);
+    }
+    drop(tx);
+    handle.output = (!streams.is_empty()).then_some(OutputReader { rx, end, streams });
+    Ok(handle)
 }
 
 pub(super) async fn output(
@@ -871,7 +883,7 @@ fn spawn_drain_thread<R: io::Read + Send + 'static>(
     mut src: R,
     id: StreamId,
     tx: Sender<DrainMsg>,
-) -> DrainHandle {
+) -> io::Result<DrainHandle> {
     let state = Arc::new(DrainState::default());
     let state_for_thread = Arc::clone(&state);
     let jh = std::thread::Builder::new()
@@ -914,8 +926,11 @@ fn spawn_drain_thread<R: io::Read + Send + 'static>(
             }
             state_for_thread.done.store(true, Ordering::Release);
         })
-        .expect("spawn heph-proc-drain thread");
-    DrainHandle { join: jh, state }
+        .map_err(|e| {
+            let what = format!("starting the thread that reads the process's {id}: {e}");
+            io::Error::new(e.kind(), what)
+        })?;
+    Ok(DrainHandle { join: jh, state })
 }
 
 #[cfg(test)]
@@ -924,6 +939,7 @@ mod tests {
     use super::*;
     use hcore::hasync::StdCancellationToken;
     use std::ffi::OsString;
+    use std::io::Read as _;
     use std::path::PathBuf;
 
     /// `script` in a session of its own, with its stdout piped.
@@ -939,6 +955,58 @@ mod tests {
             setsid: true,
             ctty: false,
         }
+    }
+
+    /// At the limit of threads the program runs before heph learns that nobody
+    /// will read its output. It must not be left running, and heph must not end.
+    #[test]
+    fn a_program_whose_output_nobody_can_read_is_ended() {
+        let pid = std::cell::Cell::new(0);
+        let drain = |mut pipe: File, id, tx| {
+            if id == StreamId::Stderr {
+                return Err(io::Error::from_raw_os_error(libc::EAGAIN));
+            }
+            let mut line = [0; 16];
+            let n = pipe.read(&mut line)?;
+            let line = String::from_utf8_lossy(line.get(..n).expect("read"));
+            pid.set(line.trim().parse().expect("a pid"));
+            spawn_drain_thread(pipe, id, tx)
+        };
+        let spec = Spec {
+            stderr: StdioSpec::Piped,
+            ..sh("echo $$; sleep 60")
+        };
+        let watcher = process_watcher::start;
+        let started = spawn_drained_by(spec, DrainCapacity::Unbounded, watcher, drain);
+        let error = started.err().expect("no thread for stderr");
+        assert_eq!(error.raw_os_error(), Some(libc::EAGAIN));
+
+        let started = Instant::now();
+        // SAFETY: signal 0 only asks whether the process is there.
+        while unsafe { libc::kill(pid.get(), 0) } == 0 {
+            assert!(started.elapsed() < Duration::from_secs(10), "it still runs");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Without the watcher nobody can collect the program, so none may run.
+    #[test]
+    fn no_program_is_started_when_the_watcher_cannot_start() {
+        let (mut output, stdout) = io::pipe().expect("pipe");
+        let spec = Spec {
+            stdout: StdioSpec::Fd(stdout.into()),
+            ..sh("echo it ran")
+        };
+        let refused = || Err(io::Error::from_raw_os_error(libc::EAGAIN));
+        let drain = spawn_drain_thread::<File>;
+        let started = spawn_drained_by(spec, DrainCapacity::Unbounded, refused, drain);
+        let error = started.err().expect("no watcher");
+        assert_eq!(error.raw_os_error(), Some(libc::EAGAIN));
+
+        // Ends when nobody holds the other side any more, a program included.
+        let mut said = String::new();
+        output.read_to_string(&mut said).expect("read");
+        assert_eq!(said, "");
     }
 
     /// Run `script`, which leaves a job behind that holds its stdout. Read its
@@ -1043,7 +1111,7 @@ mod tests {
             StreamId::Stderr => StreamId::Stdout,
         };
         let (tx, rx) = DrainCapacity::Bounded(STREAM_DRAIN_CHUNKS).channel();
-        let flood = spawn_drain_thread(Flood, flooded, tx.clone());
+        let flood = spawn_drain_thread(Flood, flooded, tx.clone()).expect("a thread");
         while !rx.is_full() {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
@@ -1051,7 +1119,7 @@ mod tests {
             left: LAST_WORDS,
             after,
         };
-        let rest = spawn_drain_thread(last_words, quiet, tx);
+        let rest = spawn_drain_thread(last_words, quiet, tx).expect("a thread");
         let end = Arc::new(DrainEnd::default());
         end.unwatched.store(true, Ordering::Release);
         let mut reader = OutputReader {

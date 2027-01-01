@@ -3000,9 +3000,10 @@ mod tests {
     }
 
     /// An engine over a `cache.db` written by hand before it opens. The database
-    /// has schema version 1, `auto_vacuum` as `mode` (older hephs created it with
-    /// `NONE`), and ~1.3 MiB of rows inserted then deleted, so its pages are free.
-    /// `free_space` overrides what the conversion's space check sees.
+    /// has the current schema version, so no open migrates it. It has
+    /// `auto_vacuum` as `mode` (older hephs created it with `NONE`), and ~1.3 MiB
+    /// of rows inserted then deleted, so its pages are free. `free_space`
+    /// overrides what the conversion's space check sees.
     fn engine_over_db(
         mode: &str,
         free_space: Option<u64>,
@@ -3027,8 +3028,8 @@ mod tests {
                  written_at INTEGER,
                  PRIMARY KEY (addr, hashin, name)
              );
-             CREATE INDEX idx_artifacts_addr_hashin ON artifacts (addr, hashin);
-             PRAGMA user_version = 2;"
+             PRAGMA user_version = {};",
+            crate::engine::local_cache_sqlite::SCHEMA_VERSION
         ))
         .expect("schema");
         let blob = vec![0x5a_u8; 32 * 1024];

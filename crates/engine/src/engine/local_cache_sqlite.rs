@@ -433,23 +433,39 @@ impl WriterGate {
 
 /// The cache schema's version, stored in the database's `PRAGMA user_version`.
 ///
-/// A database at this version (or newer) has the tables and indexes below and
-/// its persistent settings: WAL, and 8 KiB pages if it was created at this
-/// version. Opening it therefore runs no DDL. Without the version, every command
-/// would run the whole `CREATE … IF NOT EXISTS` batch at startup, on a read-write
-/// connection. [`migrate_schema`] brings up a database below this version: a new
-/// file, or one from a heph that wrote no version (`0`). It is idempotent, and a
-/// lock serializes it across processes.
+/// A database at this version (or newer) has the table below and its persistent
+/// settings: WAL, and 8 KiB pages if it was created at this version. Opening it
+/// therefore runs no DDL. Without the version, every command would run the whole
+/// `CREATE … IF NOT EXISTS` batch at startup, on a read-write connection.
+/// [`migrate_schema`] brings up a database below this version: a new file, or one
+/// from an older heph (`0` if that heph wrote no version). It is idempotent, and
+/// a lock serializes it across processes.
 ///
-/// Bump it, and extend [`migrate_schema`], with any schema change. A heph that
-/// wrote no version runs its own `IF NOT EXISTS` DDL on a newer database and
-/// never reads this value, so a bump does not lock older binaries out.
+/// Bump it, and extend [`migrate_schema`], with any schema change. A bump does
+/// not lock older binaries out. A heph that knows this value takes any newer
+/// version as current and runs no DDL. A heph that wrote no version never reads
+/// this value, and runs its own `IF NOT EXISTS` DDL on every open. It can create
+/// the index again in a version 3 database. The index then stays, which costs
+/// only space and insert time.
 ///
 /// - 1: `artifacts (addr, hashin, name, data)`.
 /// - 2: `artifacts.written_at`, nullable unix milliseconds: when this heph
 ///   wrote the entry, which is what `max_age_local` measures. An older heph's
 ///   inserts name their columns and leave it NULL. So does a remote fill.
-const SCHEMA_VERSION: i64 = 2;
+/// - 3: no index on `(addr, hashin)`. The primary key starts with the same
+///   columns, so its own index serves the same queries.
+pub(crate) const SCHEMA_VERSION: i64 = 3;
+
+/// The oldest schema version that this heph can use as it is: the first one with
+/// every column that the reads and writes name. A handle from
+/// [`LocalCacheSQLite::open_read_only`] cannot migrate. For a writing handle the
+/// migration can fail, for example while another process holds the write lock.
+/// Raise this value only when a read or a write needs a newer schema.
+const READABLE_VERSION: i64 = 2;
+
+const LIST_ADDRS_SQL: &str = "SELECT DISTINCT addr FROM artifacts";
+const LIST_HASHINS_SQL: &str = "SELECT DISTINCT hashin FROM artifacts WHERE addr=?1";
+const LIST_NAMES_SQL: &str = "SELECT name FROM artifacts WHERE addr=?1 AND hashin=?2";
 
 /// The writer thread and the channel that feeds it, spawned on the first write.
 struct Writer {
@@ -810,7 +826,7 @@ impl LocalCacheSQLite {
     /// A handle that only reads the database at `db_path`, for a process that
     /// is not building, such as an attached viewer that reads an approval notice
     /// back. It never creates, migrates or writes the database. A database that
-    /// is missing or below [`SCHEMA_VERSION`] is unavailable, and every write
+    /// is missing or below [`READABLE_VERSION`] is unavailable, and every write
     /// errors.
     ///
     /// Every blob is read whole, inline. Such a reader reads a few small blobs
@@ -842,8 +858,10 @@ impl LocalCacheSQLite {
     }
 
     /// Make sure the schema is at [`SCHEMA_VERSION`] before any connection
-    /// uses it. It runs once per process. Every later call returns the same
-    /// outcome at once, a failure included (see [`Self::schema`]).
+    /// uses it. For a read-only handle, or when the migration fails,
+    /// [`READABLE_VERSION`] is enough. It runs once per process. Every later call
+    /// returns the same outcome at once, a failure included (see
+    /// [`Self::schema`]).
     fn ensure_schema(&self) -> Result<()> {
         self.schema
             .get_or_init(|| self.check_schema().map_err(|e| format!("{e:#}")))
@@ -868,21 +886,35 @@ impl LocalCacheSQLite {
     /// pool's timeout, each process would stall for 30 s on a database it cannot
     /// open.
     fn check_schema(&self) -> Result<()> {
-        let current = self.db_path.exists()
-            && self
-                .read_pool
-                .get_timeout(SCHEMA_CHECK_TIMEOUT)
-                .ok()
-                .and_then(|conn| {
-                    conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
-                        .ok()
-                })
-                .is_some_and(|version| version >= SCHEMA_VERSION);
-        if !current && self.read_only {
-            anyhow::bail!("absent or not current, and this handle only reads");
+        let version = self
+            .db_path
+            .exists()
+            .then(|| self.read_pool.get_timeout(SCHEMA_CHECK_TIMEOUT).ok())
+            .flatten()
+            .and_then(|conn| {
+                conn.query_row("PRAGMA user_version", [], |row| row.get::<_, i64>(0))
+                    .ok()
+            });
+        let usable = version.is_some_and(|version| version >= READABLE_VERSION);
+        if !usable && self.read_only {
+            anyhow::bail!(
+                "absent, unreadable, or below schema version {READABLE_VERSION}, \
+                 and this handle only reads"
+            );
         }
-        if !current {
-            migrate_schema(&self.db_path)?;
+        if usable && !self.read_only && version < Some(SCHEMA_VERSION) {
+            // The build can go on without this, so it waits only shortly.
+            if let Err(err) = migrate_schema(&self.db_path, SCHEMA_CHECK_TIMEOUT) {
+                tracing::warn!(
+                    error = %format!("{err:#}"),
+                    db = %self.db_path.display(),
+                    "the cache database cannot be updated now; heph uses it as it is, and the \
+                     next command tries again",
+                );
+            }
+        }
+        if !usable {
+            migrate_schema(&self.db_path, hwalk::migrate_lock::MIGRATE_LOCK_TIMEOUT)?;
             // Leave one read connection idle in the pool, as the check above
             // does for a database that is already current. The db file can vanish
             // later: a cache dir removed mid-run, or a test's tempdir dropped
@@ -1119,7 +1151,7 @@ impl Drop for LocalCacheSQLite {
 ///
 /// Safe against other processes doing the same at the same moment. Migrators
 /// serialize on an exclusive `flock` of `<db>-migrate.lock` (waiting at most
-/// [`MIGRATE_LOCK_TIMEOUT`](hwalk::migrate_lock::MIGRATE_LOCK_TIMEOUT)) and re-read the
+/// `wait` for it, and as long again for sqlite's own lock) and re-read the
 /// version under it, so only the first one does any work. The `flock` is
 /// necessary: switching a database to WAL takes sqlite's exclusive lock
 /// *without* consulting the busy handler. If two processes created the same new
@@ -1128,18 +1160,17 @@ impl Drop for LocalCacheSQLite {
 /// The DDL and the version stamp commit in one `BEGIN IMMEDIATE` transaction.
 /// An older heph, which takes no `flock`, therefore finds all of the objects or
 /// none.
-fn migrate_schema(db_path: &std::path::Path) -> Result<()> {
+fn migrate_schema(db_path: &std::path::Path, wait: Duration) -> Result<()> {
     if let Some(parent) = db_path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("creating sqlite cache dir {parent:?}"))?;
     }
-    let _lock =
-        hwalk::migrate_lock::lock_migration(db_path, hwalk::migrate_lock::MIGRATE_LOCK_TIMEOUT)
-            .context("serializing the sqlite cache schema migration")?;
+    let _lock = hwalk::migrate_lock::lock_migration(db_path, wait)
+        .context("serializing the sqlite cache schema migration")?;
 
     let mut conn = Connection::open(db_path)
         .with_context(|| format!("opening sqlite cache at {db_path:?}"))?;
-    conn.busy_timeout(Duration::from_secs(10))
+    conn.busy_timeout(wait)
         .context("setting sqlite cache busy timeout")?;
     let version: i64 = conn
         .query_row("PRAGMA user_version", [], |row| row.get(0))
@@ -1195,7 +1226,7 @@ fn migrate_schema(db_path: &std::path::Path) -> Result<()> {
              written_at INTEGER,
              PRIMARY KEY (addr, hashin, name)
          );
-         CREATE INDEX IF NOT EXISTS idx_artifacts_addr_hashin ON artifacts (addr, hashin);",
+         DROP INDEX IF EXISTS idx_artifacts_addr_hashin;",
     )
     .context("initialising sqlite cache schema")?;
     if !has_column(&tx, "artifacts", "written_at")? {
@@ -1712,7 +1743,7 @@ impl LocalCache for LocalCacheSQLite {
         std::thread::Builder::new()
             .name("heph-gc-list-targets".to_string())
             .spawn(move || {
-                let mut stmt = match conn.prepare("SELECT DISTINCT addr FROM artifacts") {
+                let mut stmt = match conn.prepare(LIST_ADDRS_SQL) {
                     Ok(s) => s,
                     Err(e) => {
                         drop(tx.send(Err(anyhow::Error::from(e).context("prepare list_targets"))));
@@ -1741,7 +1772,7 @@ impl LocalCache for LocalCacheSQLite {
         let key = Self::key(addr);
         let conn = self.read_conn()?;
         let mut stmt = conn
-            .prepare_cached("SELECT DISTINCT hashin FROM artifacts WHERE addr=?1")
+            .prepare_cached(LIST_HASHINS_SQL)
             .context("preparing list_target_entries query")?;
         let rows = stmt
             .query_map([&key], |row| row.get::<_, String>(0))
@@ -1755,7 +1786,7 @@ impl LocalCache for LocalCacheSQLite {
         self.pending.wait_revision(&key, hashin);
         let conn = self.read_conn()?;
         let mut stmt = conn
-            .prepare_cached("SELECT name FROM artifacts WHERE addr=?1 AND hashin=?2")
+            .prepare_cached(LIST_NAMES_SQL)
             .context("preparing list_entry_names query")?;
         let rows = stmt
             .query_map([key.as_str(), hashin], |row| row.get::<_, String>(0))
@@ -2176,13 +2207,12 @@ mod tests {
         let cache = open(&path)?;
         assert!(!cache.exists(&make_addr("pkg", "t"), "h", "a")?);
         assert_eq!(user_version(&path)?, SCHEMA_VERSION);
-        assert!(has_index(&path)?);
+        assert!(!has_index(&path)?);
         Ok(())
     }
 
-    /// At the current version the DDL is skipped: an object it would recreate
-    /// stays absent. On a database that has no version, the DDL runs again and the
-    /// version is stamped.
+    /// At the current version the DDL is skipped: an index it would drop stays.
+    /// Below that version the DDL runs and the version is stamped.
     #[test]
     fn ddl_runs_only_when_the_schema_version_is_behind() -> Result<()> {
         let dir = tempdir()?;
@@ -2190,14 +2220,15 @@ mod tests {
         let addr = make_addr("pkg", "t");
         put(&open(&path)?, &addr, "a", b"x")?;
 
-        // Current version, index removed by hand: reopening must not notice.
-        Connection::open(&path)?.execute_batch("DROP INDEX idx_artifacts_addr_hashin;")?;
+        // Current version, index created by hand: a reopen must not notice.
+        Connection::open(&path)?
+            .execute_batch("CREATE INDEX idx_artifacts_addr_hashin ON artifacts (addr, hashin);")?;
         let cache = open(&path)?;
         assert!(cache.exists(&addr, "h", "a")?);
         put(&cache, &addr, "b", b"y")?;
         drop(cache);
         assert!(
-            !has_index(&path)?,
+            has_index(&path)?,
             "DDL must be skipped at the current version"
         );
 
@@ -2206,8 +2237,145 @@ mod tests {
         let cache = open(&path)?;
         assert!(cache.exists(&addr, "h", "b")?, "migration keeps the data");
         drop(cache);
-        assert!(has_index(&path)?, "DDL must run on an older database");
+        assert!(!has_index(&path)?, "DDL must run on an older database");
         assert_eq!(user_version(&path)?, SCHEMA_VERSION);
+        Ok(())
+    }
+
+    /// Takes the database at `path` back to schema version 2, as the heph that
+    /// wrote that version leaves it.
+    fn to_version_2(path: &std::path::Path) -> Result<()> {
+        Connection::open(path)?.execute_batch(
+            "CREATE INDEX idx_artifacts_addr_hashin ON artifacts (addr, hashin);
+             PRAGMA user_version = 2;",
+        )?;
+        Ok(())
+    }
+
+    /// Version 2 to 3 drops the index and keeps every row and its write time.
+    #[test]
+    fn a_version_2_database_loses_the_index_and_keeps_its_rows() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("cache.db");
+        let addr = make_addr("pkg", "t");
+        let cache = open(&path)?;
+        put(&cache, &addr, "a", b"bytes")?;
+        let written_at = cache.written_at(&addr, "h", "a")?;
+        assert!(written_at.is_some());
+        drop(cache);
+        to_version_2(&path)?;
+
+        let cache = open(&path)?;
+        let entry = cache.read_stamped(&addr, "h", "a")?.expect("the row");
+        assert_eq!(entry.bytes, b"bytes");
+        assert_eq!(entry.written_at, written_at);
+        assert!(!has_index(&path)?);
+        assert_eq!(user_version(&path)?, SCHEMA_VERSION);
+        Ok(())
+    }
+
+    /// A read-only handle cannot migrate, so it reads a version 2 database as
+    /// it is. A version 1 database has no `written_at` and is refused.
+    #[test]
+    fn a_read_only_handle_reads_a_version_2_database_and_leaves_it() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("cache.db");
+        let addr = make_addr("pkg", "t");
+        put(&open(&path)?, &addr, "a", b"bytes")?;
+        to_version_2(&path)?;
+
+        let ro = LocalCacheSQLite::open_read_only(path.clone())?;
+        let entry = ro.read_stamped(&addr, "h", "a")?.expect("the row");
+        assert_eq!(entry.bytes, b"bytes");
+        assert!(has_index(&path)?);
+        assert_eq!(user_version(&path)?, 2);
+
+        let old = dir.path().join("old.db");
+        none_db(&old, &addr)?;
+        let ro = LocalCacheSQLite::open_read_only(old.clone())?;
+        let err = ro.reader(&addr, "h", "keep").map(drop).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("below schema version 2"),
+            "{err:#}"
+        );
+        assert_eq!(user_version(&old)?, 1);
+        Ok(())
+    }
+
+    /// Another process can hold the write lock for long, as a `VACUUM` does. This
+    /// heph can use a version 2 database as it is, so it must not lose its cache
+    /// over a migration that has to wait. The next open migrates.
+    #[test]
+    fn a_version_2_database_that_cannot_be_migrated_now_is_used_as_it_is() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("cache.db");
+        let addr = make_addr("pkg", "t");
+        put(&open(&path)?, &addr, "a", b"bytes")?;
+        to_version_2(&path)?;
+
+        let other = Connection::open(&path)?;
+        other.execute_batch("BEGIN IMMEDIATE;")?;
+        let cache = open(&path)?;
+        let entry = cache.read_stamped(&addr, "h", "a")?.expect("the row");
+        assert_eq!(entry.bytes, b"bytes");
+        assert_eq!(user_version(&path)?, 2);
+        other.execute_batch("ROLLBACK;")?;
+
+        put(&cache, &addr, "b", b"more")?;
+        drop(cache);
+        assert_eq!(user_version(&path)?, 2, "one handle tries once");
+
+        let cache = open(&path)?;
+        let entry = cache.read_stamped(&addr, "h", "b")?.expect("the row");
+        assert_eq!(entry.bytes, b"more");
+        assert_eq!(user_version(&path)?, SCHEMA_VERSION);
+        assert!(!has_index(&path)?);
+        Ok(())
+    }
+
+    /// Below version 2 a column is missing, so a failed migration is an error.
+    /// A view in the table's place makes the migration fail.
+    #[test]
+    fn a_version_1_database_that_cannot_be_migrated_is_unavailable() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("cache.db");
+        Connection::open(&path)?
+            .execute_batch("CREATE VIEW artifacts AS SELECT 1 AS addr; PRAGMA user_version = 1;")?;
+        let err = open(&path)?
+            .exists(&make_addr("pkg", "t"), "h", "a")
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("is unavailable"), "{err:#}");
+        assert_eq!(user_version(&path)?, 1);
+        Ok(())
+    }
+
+    /// The listing queries search or scan the primary key's index, never the
+    /// table: a scan of the table reads every blob's pages.
+    #[test]
+    fn listing_queries_use_the_primary_key_index() -> Result<()> {
+        let dir = tempdir()?;
+        let path = dir.path().join("cache.db");
+        put(&open(&path)?, &make_addr("pkg", "t"), "a", b"x")?;
+        let conn = Connection::open(&path)?;
+        for (sql, step) in [
+            (LIST_ADDRS_SQL, "SCAN"),
+            (LIST_HASHINS_SQL, "SEARCH"),
+            (LIST_NAMES_SQL, "SEARCH"),
+        ] {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}"))?;
+            let params = vec![""; stmt.parameter_count()];
+            let plan = stmt
+                .query_map(rusqlite::params_from_iter(params), |r| {
+                    r.get::<_, String>(3)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(plan.len(), 1, "{sql}: {plan:?}");
+            assert!(
+                plan.iter().all(|p| p.starts_with(step)
+                    && p.contains("USING COVERING INDEX sqlite_autoindex_artifacts_1")),
+                "{sql}: {plan:?}"
+            );
+        }
         Ok(())
     }
 
@@ -4295,7 +4463,7 @@ mod tests {
                 let (path, barrier) = (path.clone(), Arc::clone(&barrier));
                 std::thread::spawn(move || -> Result<()> {
                     barrier.wait();
-                    migrate_schema(&path)
+                    migrate_schema(&path, hwalk::migrate_lock::MIGRATE_LOCK_TIMEOUT)
                 })
             })
             .collect();
@@ -4308,7 +4476,7 @@ mod tests {
         // A migrator that skips the lock (an older heph takes none) and finds
         // the version behind runs the guarded DDL again: it must not fail.
         Connection::open(&path)?.execute_batch("PRAGMA user_version = 1;")?;
-        migrate_schema(&path)?;
+        migrate_schema(&path, hwalk::migrate_lock::MIGRATE_LOCK_TIMEOUT)?;
         assert_eq!(user_version(&path)?, SCHEMA_VERSION);
 
         let cache = open(&path)?;

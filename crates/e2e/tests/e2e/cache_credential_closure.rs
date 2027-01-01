@@ -1492,10 +1492,10 @@ async fn a_lookup_a_running_fetch_needs_skips_without_waiting() -> anyhow::Resul
     ws.write_file(
         "tools/cli.sh",
         &format!(
-            "#!/bin/sh\necho x >> '{ran}'\nwhile [ ! -e '{gate}' ]; do sleep 0.02; done\n\
+            "#!/bin/sh\necho x >> '{ran}'\n{wait_gate}\n\
              printf '{{\"token\":\"{TOKEN}\"}}'\n",
             ran = counters.ran.display(),
-            gate = gate.0.display(),
+            wait_gate = htestkit::wait_for_gate(&gate.0),
         ),
     );
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
@@ -1991,13 +1991,13 @@ fn write_producer(ws: &TkWorkspace, ran: &Path, gate: &Path) {
         "cons",
         &format!(
             r#"target(name = "p", driver = "bash", cache = False, out = {{"credential": "cred.json"}},
-       run = ["echo x >> '{ran}'; while [ ! -e '{gate}' ]; do sleep 0.02; done; printf '{{\"token\":\"p\",\"expires_in\":600}}' > cred.json"])
+       run = ["echo x >> '{ran}'; {wait_gate}; printf '{{\"token\":\"p\",\"expires_in\":600}}' > cred.json"])
 target(name = "c", driver = "auth.credential", sources = [":p"], present = {{"env": {{"T": "${{token}}"}}}})
 [target(name = "u%d" % i, driver = "bash", cache = False, out = "u%d.txt" % i,
         credentials = [":c"], run = "echo $T > $OUT") for i in range(1, 3)]
 "#,
             ran = ran.display(),
-            gate = gate.display(),
+            wait_gate = htestkit::wait_for_gate(gate),
         ),
     );
 }
