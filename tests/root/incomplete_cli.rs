@@ -96,6 +96,7 @@ fn heph(ws: &Path, home: &Path, args: &[&str]) -> Output {
         .env("HEPH_CWD", ws)
         .env("HEPH_NO_SELF_UPDATE", "1")
         .env("HEPH_DISABLE_TELEMETRY", "1")
+        .env("HEPH_ADDED_CAS", "off")
         .stdin(Stdio::null())
         .output()
         .expect("run heph")

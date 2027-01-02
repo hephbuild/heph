@@ -36,6 +36,7 @@ pub mod agent;
 pub mod client;
 pub mod config;
 pub mod foreground;
+pub mod machine;
 pub mod registry;
 pub mod session;
 

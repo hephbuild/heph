@@ -270,6 +270,136 @@ async fn a_literal_value_in_a_presentation_is_accepted_and_is_a_convention_not_a
     Ok(())
 }
 
+/// heph points a CA variable at this machine's bundle only if no credential or
+/// target sets it. A variable from the config also keeps a value of the host that the
+/// target passes. The test is in this
+/// binary because `pass_env` reads the environment of the process. The other tests
+/// are in `e2e/added_cas*.rs`.
+#[tokio::test]
+async fn a_credential_and_a_declared_value_come_before_the_machines_cas() -> anyhow::Result<()> {
+    use heph::{pluginbuildfile, pluginexec};
+    use hexecrunner::machine::certs::parse;
+    use hexecrunner::machine::settings::{MachineConfig, Mode};
+    use hexecrunner::machine::store::{OsCas, OsStore};
+    use hexecrunner::machine::variables::CaVars;
+
+    struct Admin(OsCas);
+    impl OsStore for Admin {
+        fn read(&self) -> anyhow::Result<OsCas> {
+            Ok(self.0.clone())
+        }
+    }
+
+    let interceptor = tls_testkit::Interceptor::start()?;
+    let dir = tempfile::tempdir()?;
+    let file = |name: &str, text: &str| -> anyhow::Result<String> {
+        let path = dir.path().join(name);
+        std::fs::write(&path, text)?;
+        Ok(path.display().to_string())
+    };
+    let public_ca = tls_testkit::Interceptor::start()?;
+    let host = file("host.pem", public_ca.ca_pem())?;
+    let notes = file("notes", "no certificate")?;
+    let token = file("token.json", r#"{"t": "t"}"#)?;
+    let _guards = [
+        EnvVar::set("AWS_CA_BUNDLE", &host),
+        EnvVar::set("HEPH_E2E_TOOL_CERT_FILE", &host),
+        EnvVar::set("HEPH_E2E_NOTES", &notes),
+    ];
+    let certs = |pem: &str| parse(pem.as_bytes());
+    let machine = MachineConfig {
+        mode: Mode::Auto,
+        store: Arc::new(Admin(OsCas {
+            added: certs(interceptor.ca_pem())?.into_iter().collect(),
+            public: certs(public_ca.ca_pem())?.into_iter().collect(),
+            ..OsCas::default()
+        })),
+        env: std::env::vars_os().collect(),
+        ..MachineConfig::default()
+    };
+    let ws = htestkit::WorkspaceBuilder::new()?
+        .with_machine(machine)
+        .with_provider(|init| {
+            Box::new(pluginbuildfile::Provider::new(
+                init.root.to_path_buf(),
+                init.runtime.clone(),
+                Arc::clone(&init.functions),
+            ))
+        })
+        .with_managed_driver(Box::new(
+            pluginexec::Driver::new_bash()
+                .with_host_path()
+                .with_ca_variables(CaVars::new(["HEPH_E2E_TOOL_CERT_FILE".to_string()])),
+        ))
+        .build()?;
+    let credential = |name: &str, variable: &str| {
+        format!(
+            r#"target(name = "{name}", driver = "auth.credential",
+       sources = [heph.auth.file("{token}", fields = {{"t": "t"}})],
+       present = {{"env": {{"{variable}": "{host}", "TOKEN": "${{t}}"}}}})
+"#
+        )
+    };
+    let credentials = credential("tool", "HEPH_E2E_TOOL_CERT_FILE");
+    ws.write_build_file(
+        "auth",
+        &(credentials + &credential("main", "SSL_CERT_FILE")),
+    );
+    let show = |name: &str, extra: &str| {
+        let line = "${SSL_CERT_FILE:-}|${AWS_CA_BUNDLE:-}|${HEPH_E2E_TOOL_CERT_FILE:-}|${HEPH_E2E_NOTES:-}";
+        format!(
+            "target(name = \"{name}\", driver = \"bash\", out = \"{name}.txt\", cache = False, run = '''echo \"{line}\" > $OUT''', {extra})\n"
+        )
+    };
+    let client = env!("CARGO_BIN_EXE_tls-client");
+    let addr = interceptor.addr();
+    ws.write_build_file(
+        "p",
+        &[
+            show("all", r#"runtime_pass_env = ["*"]"#),
+            show("plain", ""),
+            show("cred_tool", r#"credentials = ["//auth:tool"]"#),
+            show("cred_main", r#"credentials = ["//auth:main"]"#),
+            show("declared", r#"env = {"HEPH_E2E_TOOL_CERT_FILE": "/mine.pem"}"#),
+            show("chosen", r#"runtime_env = {"SSL_CERT_FILE": "/mine.pem"}"#),
+            format!(
+                "target(name = \"client\", driver = \"bash\", out = \"client.txt\", cache = False, run = '''SSL_CERT_FILE=\"$HEPH_E2E_TOOL_CERT_FILE\" '{client}' {addr} example.com > $OUT''')\n"
+            ),
+        ]
+        .concat(),
+    );
+    let mut got = std::collections::BTreeMap::new();
+    for name in [
+        "all",
+        "plain",
+        "cred_tool",
+        "cred_main",
+        "declared",
+        "chosen",
+    ] {
+        let line = common::artifact_string(&*ws.run(&format!("//p:{name}")).await?);
+        let values = line.trim_end().split('|').map(|v| {
+            let is_bundle = v.contains("/machine/") && v.ends_with(".pem");
+            if is_bundle { "bundle" } else { v }.to_string()
+        });
+        got.insert(name, values.collect::<Vec<_>>());
+    }
+    let bundle = "bundle";
+    // The bundle can lack the CAs in a file that another variable of the host names.
+    assert_eq!(got["all"], [bundle, &host, &host, &notes]);
+    assert_eq!(got["plain"], [bundle, "", bundle, ""]);
+    assert_eq!(got["cred_tool"], [bundle, "", &host, ""]);
+    assert_eq!(got["declared"], [bundle, "", "/mine.pem", ""]);
+    // With its own `SSL_CERT_FILE`, the target has chosen its CAs.
+    assert_eq!(got["cred_main"], [&host, "", "", ""]);
+    assert_eq!(got["chosen"], ["/mine.pem", "", "", ""]);
+    assert_eq!(
+        common::artifact_string(&*ws.run("//p:client").await?),
+        "trusted: intercepted\n"
+    );
+    Ok(())
+}
+
 /// A reference to a target that is not a credential is a mistake in the BUILD
 /// file. Without this check it shows only later, as a target with no identity.
 /// The error names both targets.

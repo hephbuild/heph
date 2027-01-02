@@ -138,6 +138,29 @@ pub trait ExecRunner: Send + Sync {
         None
     }
 
+    /// Start what [`network`](Self::network) needs for its answer, as
+    /// [`prepare`](Self::prepare) would. heph calls this before `network`, for
+    /// each target.
+    ///
+    /// A failure here fails the target, because its command could not start
+    /// either. A failure of `network` fails no target.
+    async fn start(&self, _ctx: &RunnerCtx<'_>) -> anyhow::Result<()> {
+        Ok(())
+    }
+
+    /// Say whose network the targets of this runner are on, and which variables
+    /// that the runner gives them can name a CA file.
+    ///
+    /// heph asks at run time, once for each runner target, and only on a machine
+    /// that has CAs to add ([`crate::machine`]). The answer reaches no
+    /// `runner.json`, fingerprint or key. heph trusts it and does not check it.
+    ///
+    /// Under a runner that does not say, targets run without the CAs added to
+    /// this machine.
+    async fn network(&self, _ctx: &RunnerCtx<'_>) -> anyhow::Result<Network> {
+        Ok(Network::Unanswered)
+    }
+
     /// Release anything held open, such as a session or a container.
     ///
     /// Called once, when the engine ends, on a thread of its own beside every
@@ -162,6 +185,33 @@ pub trait ExecRunner: Send + Sync {
     /// that has nothing else to end starts no thread. Never true of a plugin's.
     fn shutdown_is_prompt(&self) -> bool {
         false
+    }
+}
+
+/// Whose network a runner's targets are on ([`ExecRunner::network`]).
+#[derive(Clone, PartialEq, Eq)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
+pub enum Network {
+    /// The targets are on the network of this machine.
+    ThisMachine {
+        /// The variables that the runner adds to a target's own. It may leave out
+        /// those that cannot name a CA file. The files are on this machine.
+        env: Vec<(OsString, OsString)>,
+    },
+    /// The runner does not say.
+    Unanswered,
+}
+
+/// Shows only the names of the variables, because a value can be a secret.
+impl std::fmt::Debug for Network {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ThisMachine { env } => f
+                .debug_struct("ThisMachine")
+                .field("env_names", &env.iter().map(|(k, _)| k).collect::<Vec<_>>())
+                .finish(),
+            Self::Unanswered => f.write_str("Unanswered"),
+        }
     }
 }
 
@@ -338,6 +388,43 @@ impl RunnerRegistry {
         runner.route_to_client(&ctx, endpoint).await
     }
 
+    /// Start the runner that `cfg` names ([`ExecRunner::start`]).
+    pub async fn start(
+        &self,
+        addr: &str,
+        cfg: &RunnerConfig,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<()> {
+        self.validate(addr, cfg)?;
+        let runner = self
+            .get(&cfg.runner)
+            .ok_or_else(|| anyhow::anyhow!("runner {addr}: '{}' vanished", cfg.runner))?;
+        let ctx = RunnerCtx {
+            visible_dirs: &self.visible_dirs,
+            ..RunnerCtx::new(addr, &cfg.fingerprint, &cfg.config, ctoken)
+        };
+        runner.start(&ctx).await
+    }
+
+    /// Ask the runner that `cfg` names whose network its targets are on
+    /// ([`ExecRunner::network`]).
+    pub async fn network(
+        &self,
+        addr: &str,
+        cfg: &RunnerConfig,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<Network> {
+        self.validate(addr, cfg)?;
+        let runner = self
+            .get(&cfg.runner)
+            .ok_or_else(|| anyhow::anyhow!("runner {addr}: '{}' vanished", cfg.runner))?;
+        let ctx = RunnerCtx {
+            visible_dirs: &self.visible_dirs,
+            ..RunnerCtx::new(addr, &cfg.fingerprint, &cfg.config, ctoken)
+        };
+        runner.network(&ctx).await
+    }
+
     /// Dispatch a rewrite to the named runner, for the engine's request
     /// `request_id`.
     pub async fn prepare(
@@ -395,6 +482,10 @@ impl ExecRunner for LocalRunner {
         Some(&OnThisHost)
     }
 
+    async fn network(&self, _ctx: &RunnerCtx<'_>) -> anyhow::Result<Network> {
+        Ok(Network::ThisMachine { env: Vec::new() })
+    }
+
     async fn prepare(
         &self,
         _ctx: &RunnerCtx<'_>,
@@ -431,13 +522,17 @@ impl ExecRunner for WrapRunner {
         Some(&OnThisHost)
     }
 
+    async fn network(&self, ctx: &RunnerCtx<'_>) -> anyhow::Result<Network> {
+        let env = wrap_env(&wrap_config(ctx)?).collect();
+        Ok(Network::ThisMachine { env })
+    }
+
     async fn prepare(
         &self,
         ctx: &RunnerCtx<'_>,
         mut rewrite: SpecRewrite,
     ) -> anyhow::Result<SpecRewrite> {
-        let cfg = WrapConfig::deserialize(ctx.config)
-            .map_err(|e| anyhow::anyhow!("runner {}: parse wrap config: {e}", ctx.addr))?;
+        let cfg = wrap_config(ctx)?;
 
         if !cfg.prefix.is_empty() {
             // The prefix's head becomes the program; the original program
@@ -471,29 +566,31 @@ impl ExecRunner for WrapRunner {
         let base = |key: &OsString, env: &[(OsString, OsString)]| {
             key == "PATH" || !env.iter().any(|(k, _)| k == key)
         };
-        for (k, v) in &cfg.env {
-            let k = OsString::from(k);
+        for (k, v) in wrap_env(&cfg) {
             if base(&k, &rewrite.env) {
-                set_env(&mut rewrite.env, k, OsString::from(v));
-            }
-        }
-
-        // Unhashed variables of the host, passed through only when the host has
-        // them. Never overwrites something the config set, nor the target's own.
-        for name in &cfg.runtime_pass_env {
-            if cfg.env.contains_key(name) {
-                continue;
-            }
-            let k = OsString::from(name);
-            if base(&k, &rewrite.env)
-                && let Some(v) = std::env::var_os(name)
-            {
                 set_env(&mut rewrite.env, k, v);
             }
         }
 
         Ok(rewrite)
     }
+}
+
+fn wrap_config(ctx: &RunnerCtx<'_>) -> anyhow::Result<WrapConfig> {
+    WrapConfig::deserialize(ctx.config)
+        .map_err(|e| anyhow::anyhow!("runner {}: parse wrap config: {e}", ctx.addr))
+}
+
+/// What a wrap runner adds to a target's environment: the variables that its
+/// config sets, then those that it passes from the host, which are in no key. It
+/// passes a variable only if the host has it and the config does not set it.
+fn wrap_env(cfg: &WrapConfig) -> impl Iterator<Item = (OsString, OsString)> {
+    let set = cfg.env.iter().map(|(k, v)| (k.into(), v.into()));
+    let names = cfg.runtime_pass_env.iter();
+    let passed = names
+        .filter(|name| !cfg.env.contains_key(*name))
+        .filter_map(|name| Some((name.into(), std::env::var_os(name)?)));
+    set.chain(passed)
 }
 
 /// Set or replace a variable in a cleared-env list, preserving position on

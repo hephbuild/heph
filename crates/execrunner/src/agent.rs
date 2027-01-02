@@ -642,6 +642,15 @@ fn finish(outcome: ExecOutcome) -> ! {
 /// ([`on_sigterm`]). Like the client it is dispatched before clap, so `main`
 /// parses its `--socket` flag by hand.
 pub fn agent_main(socket: PathBuf) -> ! {
+    // This comes before `serve` opens the socket, because heph reads the answer
+    // as soon as it can connect.
+    // SAFETY: no other thread exists. `main` starts none before it calls this,
+    // and the threads below start later.
+    if let Err(e) = unsafe { crate::machine::handoff::take_over(&socket) } {
+        // The agent serves all the same, and heph warns that there is no answer.
+        // heph shows this line only if the launch fails.
+        eprintln!("heph {AGENT_SUBCOMMAND}: take over the CA variables: {e:#}");
+    }
     // Only here, never in `serve`: `serve_for_test` runs that loop in the test's
     // process. A test harness's stdin is closed, so watching it there would read
     // EOF immediately and kill the test runner's own process group.
@@ -856,7 +865,7 @@ fn teardown(socket: &Path, in_flight: &InFlight) {
     if TORN_DOWN.swap(true, std::sync::atomic::Ordering::AcqRel) {
         return;
     }
-    _ = std::fs::remove_file(socket);
+    remove_files(socket);
     in_flight.kill_all();
     // SAFETY: reads this process's own process-group id.
     let pgrp = unsafe { libc::getpgrp() };
@@ -864,6 +873,13 @@ fn teardown(socket: &Path, in_flight: &InFlight) {
     // the leader of.
     unsafe { libc::killpg(pgrp, libc::SIGTERM) };
     std::process::exit(0);
+}
+
+/// Delete `socket` and the files beside it. A heph that was killed deletes none of
+/// them, and the files hold values of environment variables.
+fn remove_files(socket: &Path) {
+    _ = std::fs::remove_file(socket);
+    drop(crate::machine::handoff::Files::beside(socket));
 }
 
 fn raise_fd_limit() {
@@ -1105,6 +1121,18 @@ mod tests {
             cwd: PathBuf::from("/sandbox"),
             ctty: true,
         }
+    }
+
+    #[test]
+    fn a_teardown_leaves_no_file_of_the_session() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for name in ["s.sock", "s.env", "s.cas", "other.env"] {
+            std::fs::write(dir.path().join(name), "").expect("write");
+        }
+        remove_files(&dir.path().join("s.sock"));
+        let left = std::fs::read_dir(dir.path()).expect("list");
+        let left: Vec<_> = left.map(|e| e.expect("entry").file_name()).collect();
+        assert_eq!(left, ["other.env"]);
     }
 
     /// On Linux only `RECV_FLAGS` does this; nothing sets the flag afterwards.

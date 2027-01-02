@@ -221,6 +221,7 @@ impl ShellSession {
             cmd.arg(arg);
         }
         cmd.cwd(cwd);
+        common::clear_pty_network_env(&mut cmd);
         cmd.env("HOME", home);
         match prompt_command {
             Some(value) => cmd.env("PROMPT_COMMAND", value),

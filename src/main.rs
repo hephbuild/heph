@@ -115,6 +115,13 @@ fn main() -> ExitCode {
         });
     }
 
+    // If another heph started this one, put back the CA variables that it pointed
+    // at its bundle. The code below then sees the environment from outside that
+    // heph. This comes after the coreutils and the runner subcommands, because
+    // those run inside a target and need the bundle.
+    // SAFETY: no other thread exists. Code above that starts one never gets here.
+    let inherited = unsafe { hexecrunner::machine::inherit::restore() };
+
     // Dynamic shell completion. It does nothing unless the `COMPLETE` env var is
     // set (a tab press or `heph tool completions` registration). When it is set,
     // it prints the candidates or the registration script and exits the process.
@@ -182,7 +189,7 @@ fn main() -> ExitCode {
     let upgrade = if never_self_upgrades(&soft_match) {
         Ok(())
     } else {
-        heph::selfupdate::maybe_self_upgrade()
+        heph::selfupdate::maybe_self_upgrade(inherited.handover())
     };
     match upgrade {
         Ok(()) => {}
@@ -233,6 +240,7 @@ fn main() -> ExitCode {
         }
         cli.global = GlobalOptions::unset();
     }
+    cli.global.inherited = Arc::new(inherited);
     // `--fields help`: the command's field table on stdout, exit 0, before
     // anything starts. clap cannot print it from the value parser (its help
     // errors are rendered with an `error:` prefix).

@@ -9,6 +9,7 @@ members = [
     "crates/e2e",
     "crates/bin-e2e",
     "crates/testkit",
+    "crates/tls-testkit",
     "crates/plugingo-e2e",
     "crates/htspec-derive",
     "crates/core",

@@ -17,7 +17,7 @@ impl Engine {
         });
         ManagedDriverBridge::new(
             driver,
-            hplugin_exec::pluginexec::Driver::default_exec_shell_fallback(),
+            hplugin_exec::pluginexec::Driver::default_exec_shell_fallback(self.cfg.ca_vars.clone()),
             self.cfg.fuse.mode(),
             self.home.to_path_buf(),
             fuse,

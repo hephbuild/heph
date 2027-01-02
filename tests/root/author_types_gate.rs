@@ -79,6 +79,10 @@ const UNNAMED: &[(&str, &str)] = &[
         "it can't grow yet, so only heph's own plugins have a hook",
     ),
     (
+        "hexecrunner::registry::Network",
+        "the protocol has no op for it yet, so heph asks only its own runners",
+    ),
+    (
         "hplugin::provider::SourceIndex",
         "heph asks only its own providers for one",
     ),

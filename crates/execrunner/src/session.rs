@@ -46,7 +46,9 @@
 
 use crate::SpecRewrite;
 use crate::agent::{AGENT_SUBCOMMAND, CLIENT_SUBCOMMAND, SOCK_ENV};
-use crate::registry::{ExecRunner, HostRoute, OnThisHost, RunnerCtx};
+use crate::machine::handoff::{Files, Handoff};
+use crate::machine::settings::Machine;
+use crate::registry::{ExecRunner, HostRoute, Network, OnThisHost, RunnerCtx};
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -110,6 +112,10 @@ struct Session {
     /// teardown, but it can be skipped.
     _keepalive: Option<std::process::ChildStdin>,
     pgid: i32,
+    /// The variables of the agent's environment that can name a CA file.
+    /// `None` if the agent did not say. Then heph had nothing to add when the
+    /// session started, or the agent cannot see heph's bundle.
+    env: Option<Vec<(OsString, OsString)>>,
 }
 
 impl Drop for Session {
@@ -162,6 +168,8 @@ pub struct SessionRunner {
     slots: Mutex<HashMap<SessionKey, SessionSlot>>,
     /// Every agent this runner has started, for [`ExecRunner::shutdown`].
     live: Mutex<Vec<Live>>,
+    /// Gives the launch this machine's CAs.
+    machine: Option<Arc<Machine>>,
 }
 
 impl SessionRunner {
@@ -179,7 +187,16 @@ impl SessionRunner {
             socket_root,
             slots: Mutex::new(HashMap::new()),
             live: Mutex::new(Vec::new()),
+            machine: None,
         }
+    }
+
+    /// Give the launch commands the CAs of `machine`, so that an environment tool can
+    /// download behind an interceptor. The runner can then also say which CAs its
+    /// sessions have.
+    pub fn with_machine(mut self, machine: Arc<Machine>) -> Self {
+        self.machine = Some(machine);
+        self
     }
 
     fn slot(
@@ -232,6 +249,27 @@ impl SessionRunner {
         let (program, args) = build_launch_argv(cfg, &exe, &socket)
             .with_context(|| format!("runner {}", ctx.addr))?;
 
+        let files = Files::beside(&socket);
+        let handoff = tokio::select! {
+            biased;
+            () = ctx.ctoken.cancelled() => anyhow::bail!(
+                "runner {}: cancelled while starting the session agent",
+                ctx.addr
+            ),
+            handoff = self.handoff(cfg) => handoff,
+        };
+        let handoff = handoff.filter(|handoff| {
+            let handed = files.hand_over(handoff);
+            if let Err(e) = &handed {
+                tracing::warn!(
+                    runner = ctx.addr,
+                    error = %format!("{e:#}"),
+                    "the session runs without the CAs added to this machine"
+                );
+            }
+            handed.is_ok()
+        });
+
         // `std::process::Command`, not `proc_exec`, which would deadlock on
         // exit.
         //
@@ -244,7 +282,7 @@ impl SessionRunner {
         // has already run.
         //
         // `has_exited` is non-blocking and needs no thread at all.
-        let mut cmd = launch_command(cfg, &cwd, &program, &args, &socket);
+        let mut cmd = launch_command(cfg, handoff.as_ref(), &cwd, &program, &args, &socket);
         cmd
             // Piped, and never inherited. An inherited descriptor makes the
             // agent a co-owner of heph's own stdout and stderr, and the agent
@@ -315,19 +353,44 @@ impl SessionRunner {
             });
         }
 
-        if let Err(failed) = await_socket(&socket, pgid, &tail, ctx).await {
-            self.end_failed_launch(child, &socket);
-            return Err(failed);
-        }
+        let mut starting = Starting {
+            runner: self,
+            socket: &socket,
+            child: Some(child),
+        };
+        await_socket(&socket, pgid, &tail, ctx).await?;
 
         // `child` is dropped without a wait, which reaps nothing: the agent's
         // number stays its own, exited or not, for as long as heph runs. That
         // is what lets `shutdown` and `Session`'s drop signal it.
+        starting.child = None;
+        drop(starting);
+
+        // The agent writes its answer before it opens the socket. The session
+        // works without an answer.
+        let env = handoff.and_then(|_| {
+            let answer = files.answer().inspect_err(|e| {
+                tracing::warn!(
+                    runner = ctx.addr,
+                    error = %format!("{e:#}"),
+                    "the session agent did not say which CAs it has; its targets run without \
+                     those added to this machine"
+                );
+            });
+            answer.ok()
+        });
         Ok(Session {
             socket,
             _keepalive: keepalive,
             pgid,
+            env,
         })
+    }
+
+    /// The CAs of this machine for the launch, or `None` if there is nothing to
+    /// add.
+    async fn handoff(&self, cfg: &SessionConfig) -> Option<Handoff> {
+        self.machine.as_ref()?.launch(&cfg.launch_env).await
     }
 
     /// Reap a half-started environment rather than leaving it behind for the
@@ -350,6 +413,23 @@ impl SessionRunner {
             .retain(|l| l.pgid != pgid);
         _ = std::fs::remove_file(socket);
         _ = child.wait();
+    }
+}
+
+/// A launch whose agent has not answered yet. A drop ends the launch: it failed,
+/// or nobody waits for it any more.
+struct Starting<'a> {
+    runner: &'a SessionRunner,
+    socket: &'a Path,
+    /// `None` once the agent has answered.
+    child: Option<std::process::Child>,
+}
+
+impl Drop for Starting<'_> {
+    fn drop(&mut self) {
+        if let Some(child) = self.child.take() {
+            self.runner.end_failed_launch(child, self.socket);
+        }
     }
 }
 
@@ -446,12 +526,14 @@ fn launch_dir(workspace_root: &Path, cwd: Option<&str>) -> anyhow::Result<PathBu
 
 /// The launch `Command`'s argv, cwd and environment.
 ///
-/// `env_clear`, then the config's `launch_env`, then [`SOCK_ENV`] last, so a
-/// config cannot point the agent at another socket. `cwd` is [`launch_dir`]'s.
-/// Nothing of heph's own environment or working directory gets through: see the
-/// module docs for why that would be a cache leak.
+/// The environment is the config's `launch_env`, then the CA variables of
+/// `handoff`, which the agent puts back. [`SOCK_ENV`] comes last, so a config
+/// cannot point the agent at another socket. `cwd` is [`launch_dir`]'s. Nothing
+/// else of heph's own environment or working directory gets through: the module
+/// docs say why that would be a cache leak.
 fn launch_command(
     cfg: &SessionConfig,
+    handoff: Option<&Handoff>,
     cwd: &Path,
     program: &Path,
     args: &[OsString],
@@ -461,8 +543,11 @@ fn launch_command(
     cmd.args(args)
         .current_dir(cwd)
         .env_clear()
-        .envs(&cfg.launch_env)
-        .env(SOCK_ENV, socket);
+        .envs(&cfg.launch_env);
+    if let Some(Handoff { bundle, was }) = handoff {
+        cmd.envs(was.iter().map(|(name, _)| (name, bundle)));
+    }
+    cmd.env(SOCK_ENV, socket);
     cmd
 }
 
@@ -693,14 +778,26 @@ impl ExecRunner for SessionRunner {
         }
     }
 
+    async fn start(&self, ctx: &RunnerCtx<'_>) -> anyhow::Result<()> {
+        self.session(ctx, &session_config(ctx)?).await.map(drop)
+    }
+
+    /// The agent is a process on this machine. A target gets the agent's
+    /// environment, and its own variables replace those of the same name.
+    async fn network(&self, ctx: &RunnerCtx<'_>) -> anyhow::Result<Network> {
+        let session = self.session(ctx, &session_config(ctx)?).await?;
+        Ok(match &session.env {
+            Some(env) => Network::ThisMachine { env: env.clone() },
+            None => Network::Unanswered,
+        })
+    }
+
     async fn prepare(
         &self,
         ctx: &RunnerCtx<'_>,
         mut rewrite: SpecRewrite,
     ) -> anyhow::Result<SpecRewrite> {
-        let cfg = SessionConfig::deserialize(ctx.config)
-            .map_err(|e| anyhow::anyhow!("runner {}: parse session config: {e}", ctx.addr))?;
-        let session = self.session(ctx, &cfg).await?;
+        let session = self.session(ctx, &session_config(ctx)?).await?;
 
         let exe = std::env::current_exe()
             .map_err(|e| anyhow::anyhow!("runner {}: locate the heph binary: {e}", ctx.addr))?;
@@ -727,9 +824,46 @@ impl ExecRunner for SessionRunner {
     }
 }
 
+fn session_config(ctx: &RunnerCtx<'_>) -> anyhow::Result<SessionConfig> {
+    SessionConfig::deserialize(ctx.config)
+        .map_err(|e| anyhow::anyhow!("runner {}: parse session config: {e}", ctx.addr))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A cancelled run drops the launch that it waits for. Without this, the
+    /// launched process stays.
+    #[tokio::test]
+    async fn a_launch_that_nobody_waits_for_ends() {
+        let root = tempfile::tempdir_in("/tmp").expect("tempdir");
+        let up = root.path().join("up");
+        let script = r#"echo $$ > "$UP.new"; /bin/mv "$UP.new" "$UP"; exec /bin/sleep 30"#;
+        let cfg = SessionConfig {
+            launch: ["/bin/sh", "-c", script].map(String::from).to_vec(),
+            launch_env: BTreeMap::from([("UP".to_string(), up.display().to_string())]),
+            ..SessionConfig::default()
+        };
+        let runner =
+            SessionRunner::with_socket_root(root.path().to_path_buf(), root.path().to_path_buf());
+        let ctoken = hcore::hasync::StdCancellationToken::new();
+        let ctx = RunnerCtx::new("//r:r", "fp", &serde_json::Value::Null, &ctoken);
+        let started = async {
+            while !up.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        };
+        tokio::select! {
+            res = runner.launch(&ctx, &cfg) => panic!("it has no socket: {:?}", res.err()),
+            () = started => {}
+        }
+        let pid = std::fs::read_to_string(&up).expect("its pid");
+        let pid = pid.trim().parse().expect("a pid");
+        let gone = Err(rustix::io::Errno::CHILD);
+        assert_eq!(has_exited(pid), gone, "heph did not reap the launch");
+        assert!(runner.live.lock().expect("lock").is_empty());
+    }
 
     #[test]
     fn launch_argv_appends_the_agent_invocation() {
@@ -841,7 +975,7 @@ mod tests {
             ]),
         };
         let (env, sock) = (Path::new("/usr/bin/env"), Path::new("/s.sock"));
-        let out = launch_command(&cfg, dir.path(), env, &[], sock)
+        let out = launch_command(&cfg, None, dir.path(), env, &[], sock)
             .output()
             .expect("run env");
         assert!(out.status.success(), "{out:?}");
@@ -1021,7 +1155,7 @@ mod tests {
         };
         let cwd = launch_dir(Path::new("/ws"), cfg.cwd.as_deref()).expect("no cwd");
         let (pwd, sock) = (Path::new("/bin/pwd"), Path::new("/s.sock"));
-        let out = launch_command(&cfg, &cwd, pwd, &[], sock)
+        let out = launch_command(&cfg, None, &cwd, pwd, &[], sock)
             .output()
             .expect("run pwd");
         assert!(out.status.success(), "{out:?}");

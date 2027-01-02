@@ -232,6 +232,7 @@ let
     "e2e"
     "bin-e2e"
     "testkit"
+    "tls-testkit"
     "plugingo-e2e"
     "htspec-derive"
     "core"

@@ -332,6 +332,11 @@ pub const MEMBERS: &[Missing] = &[
     ("ManagedDriver", "run_shell", NO_SHELL),
     (
         "RunRequest",
+        "ca_bundle",
+        "the protocol has no field for it: a loaded driver gets `None`",
+    ),
+    (
+        "RunRequest",
         "source_map",
         "not a part of the fixture's journal: plugin-runtime `tests/library/runs.rs` has it",
     ),
@@ -355,6 +360,16 @@ pub const MEMBERS: &[Missing] = &[
          since heph does it there; `prepare_exec` records what comes of it",
     ),
     ("RunnerHost", "owns", ONLY_IN_PLUGIN),
+    (
+        "ExecRunner",
+        "start",
+        "the protocol has no op for it: a loaded runner starts when heph prepares a command",
+    ),
+    (
+        "ExecRunner",
+        "network",
+        "the protocol has no op for it: heph takes a loaded runner as one that does not say",
+    ),
 ];
 
 /// The scenario `runner_panics` records what heph gets for each of these. It runs

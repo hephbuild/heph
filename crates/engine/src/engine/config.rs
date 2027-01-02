@@ -18,6 +18,8 @@ use crate::engine::config_yaml::{
     ConfigYaml, FuseConfig, LockBackendConfig, MemCacheConfig, ScratchConfig,
 };
 use crate::engine::result_lock::LockBackend;
+use hexecrunner::machine::settings::MachineConfig;
+use hexecrunner::machine::variables::CaVars;
 
 /// Expand a configured scope, resolving `${git:branch}` against `root`.
 ///
@@ -163,6 +165,14 @@ pub struct Config {
     /// reads `HOME` when a state is first needed; a test points it at its own
     /// directory.
     pub user_home: Option<PathBuf>,
+    /// Where the engine finds the CAs added to this machine, which the commands
+    /// of targets get. They reach no cache key. Off by default: the front end
+    /// turns this on.
+    pub machine: MachineConfig,
+    /// The variables that name a file of CAs, for the commands that the engine
+    /// starts itself. In a runner's environment, their files are the CAs that it
+    /// trusts already. They reach no cache key.
+    pub ca_vars: CaVars,
 }
 
 /// Resolved scratch-lineage policy. The config's `${git:branch}` is already
@@ -219,6 +229,8 @@ impl Config {
             keep_failed_sandboxes: false,
             resources: BTreeMap::new(),
             user_home: None,
+            machine: Default::default(),
+            ca_vars: Default::default(),
         }
     }
 
@@ -341,6 +353,9 @@ impl ConfigYamlExt for ConfigYaml {
             keep_failed_sandboxes: defaults.keep_failed_sandboxes,
             // Not workspace policy: the user's own `HOME`.
             user_home: defaults.user_home,
+            // The front end sets both: an option of a plugin has the names.
+            machine: defaults.machine,
+            ca_vars: defaults.ca_vars,
             lock_backend: self
                 .lock
                 .and_then(|l| l.backend)

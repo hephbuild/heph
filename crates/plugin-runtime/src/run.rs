@@ -99,6 +99,8 @@ pub(crate) async fn run(
         answer
     }));
     let addr = &request.target.addr;
+    // The protocol has no field for `RunRequest::ca_bundle`, so a loaded driver gets
+    // `None`.
     let sent = run_to_pb(Run {
         request_id: Some(request.run_id.to_owned()),
         target: Cow::Borrowed(target),

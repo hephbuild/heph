@@ -17,6 +17,7 @@ hplugin = { package = "plugin", path = "../plugin" }
 hproc = { package = "proc", path = "../proc" }
 anyhow = "1.0.104"
 async-trait = "0.1"
+futures = "0.3.34"
 tracing = "0.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -24,9 +25,18 @@ rustix = { version = "1.1", features = ["net", "fs", "process"] }
 libc = "0.2"
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros", "time", "sync"] }
+base64 = "0.23"
+rustls-pki-types = "1.16"
+sha2 = "0.11"
+tempfile = "3"
+pem = { version = "4", default-features = false, features = ["std"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+security-framework = "3.7"
+security-framework-sys = "2.17"
 
 [dev-dependencies]
 hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
 hproc = { package = "proc", path = "../proc", features = ["test-support"] }
-tempfile = "3"
 tokio = { version = "1.54.1", features = ["rt", "rt-multi-thread", "macros"] }

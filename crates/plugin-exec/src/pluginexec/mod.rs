@@ -1,7 +1,10 @@
+mod ca_variables;
 mod entrypoint_mode;
 mod filterenv;
 mod not_found;
 mod spec;
+
+pub use ca_variables::ca_variables;
 
 use anyhow::Context;
 use async_trait::async_trait;
@@ -11,6 +14,7 @@ use hcore::hasync::Cancellable;
 use hdriver_support::driver_managed::{ManagedRunRequest, ManagedRunResponse};
 use hdriver_support::redact;
 use hexecrunner::RunnerRef;
+use hexecrunner::machine::variables::CaVars;
 use hplugin::driver::sandbox::EnvValue;
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path};
 use hplugin::driver::targetdef::{
@@ -56,6 +60,8 @@ pub struct Driver {
     /// `runner =`. A default that reached the child but not the cache key would
     /// keep serving the artifacts cached before it was set.
     default_runner: Option<String>,
+    /// The variables that name the run's CA bundle. They are in no hash.
+    ca_vars: CaVars,
     /// Whether this driver puts heph's builtin utilities on its targets' PATH,
     /// from the `coreutils:` option. The option defaults to on, so a recipe
     /// behaves the same on both hosts. A driver built directly, not from
@@ -909,6 +915,7 @@ impl Driver {
     pub fn new_exec() -> Self {
         Self {
             default_runner: None,
+            ca_vars: CaVars::default(),
             name: "exec".to_string(),
             wraps_in_shell: false,
             shell_path: std::sync::OnceLock::new(),
@@ -934,9 +941,11 @@ impl Driver {
     /// The default shell fallback managed drivers swap in when the inner driver
     /// doesn't support shell mode: an `exec` driver with `run = []` (an
     /// interactive bash session via `init.sh`). Built here because the fallback
-    /// is this plugin's own exec driver.
-    pub fn default_exec_shell_fallback()
-    -> std::sync::Arc<hdriver_support::driver_managed::ShellFallback> {
+    /// is this plugin's own exec driver. `ca_vars` is for
+    /// [`with_ca_variables`](Self::with_ca_variables).
+    pub fn default_exec_shell_fallback(
+        ca_vars: CaVars,
+    ) -> std::sync::Arc<hdriver_support::driver_managed::ShellFallback> {
         let mut config: std::collections::HashMap<String, hcore::htvalue::Value> =
             std::collections::HashMap::new();
         config.insert("run".to_string(), hcore::htvalue::Value::List(vec![]));
@@ -946,7 +955,11 @@ impl Driver {
             // mode of its own, and a person needs `ls` and the like on `PATH`
             // there. It builds nothing and reaches no cache key, so the host's
             // tools can do no harm.
-            driver: std::sync::Arc::new(Driver::new_exec().with_host_path()),
+            driver: std::sync::Arc::new(
+                Driver::new_exec()
+                    .with_host_path()
+                    .with_ca_variables(ca_vars),
+            ),
             spec_template: std::sync::Arc::new(hplugin::provider::TargetSpec {
                 addr: Default::default(),
                 driver: "exec".to_string(),
@@ -959,6 +972,7 @@ impl Driver {
     pub fn new_bash() -> Self {
         Self {
             default_runner: None,
+            ca_vars: CaVars::default(),
             name: "bash".to_string(),
             wraps_in_shell: true,
             shell_path: std::sync::OnceLock::new(),
@@ -983,11 +997,21 @@ impl Driver {
             search_path: decode_path(opts)?,
             default_runner: decode_runner(opts)?,
             coreutils_enabled: decode_coreutils(opts)?,
+            ca_vars: ca_variables(opts)?,
             ..Self::new_exec()
         })
     }
 
+    /// Point the variables `vars` at a run's CA bundle. For a driver that does not
+    /// read the `exec` driver's option itself.
+    #[must_use]
+    pub fn with_ca_variables(mut self, vars: CaVars) -> Self {
+        self.ca_vars = vars;
+        self
+    }
+
     pub fn from_options_bash(opts: &hplugin::config::Options) -> anyhow::Result<Self> {
+        ca_variables::refuse_on_bash(opts)?;
         Ok(Self {
             search_path: decode_path(opts)?,
             default_runner: decode_runner(opts)?,
@@ -1211,7 +1235,7 @@ fn decode_path(opts: &hplugin::config::Options) -> anyhow::Result<Vec<String>> {
     hplugin::config::deny_unknown(
         "exec/bash/sh driver",
         opts,
-        &["path", "runner", "coreutils"],
+        &["path", "runner", "coreutils", ca_variables::OPTION],
     )?;
     Ok(hplugin::config::decode_opt(opts, "exec/bash/sh driver", "path")?.unwrap_or_default())
 }
@@ -2576,20 +2600,31 @@ impl Driver {
             None
         };
 
-        env.extend(def.pass_env.iter().map(|(k, v)| (k.clone(), v.clone())));
+        // The variables whose value is the target's own, not the host's. The two
+        // values can be equal, so the value alone does not say whose it is.
+        let mut declared: std::collections::BTreeSet<String> = def.env.keys().cloned().collect();
+
+        for (k, v) in &def.pass_env {
+            declared.remove(k);
+            env.insert(k.clone(), v.clone());
+        }
 
         // `"*"` passes through every host env var at run time (not hashed); a
         // name listed beside it is passed as named, as for `pass_env`.
         if def.runtime_pass_env.iter().any(|n| n == "*") {
-            env.extend(host_env_for_wildcard());
+            env.extend(host_env_for_wildcard().inspect(|(k, _)| {
+                declared.remove(k);
+            }));
         }
         for name in def.runtime_pass_env.iter().filter(|n| *n != "*") {
             if let Ok(value) = std::env::var(name) {
+                declared.remove(name);
                 env.insert(name.clone(), value);
             }
         }
 
         for (k, v) in &def.runtime_env {
+            declared.insert(k.clone());
             env.insert(k.clone(), rreq.resolve(v)?.to_string());
         }
 
@@ -2663,6 +2698,7 @@ impl Driver {
                 );
             }
             env.insert(m.env.clone(), dir.to_string());
+            declared.insert(m.env.clone());
         }
 
         // Credentials. The host has already walked the chain, acquired the
@@ -2703,6 +2739,7 @@ impl Driver {
                     );
                 }
                 env.insert(k.clone(), v.clone());
+                declared.insert(k.clone());
                 credential_env_names.insert(k.clone());
             }
             credential_path_prefix
@@ -2814,7 +2851,6 @@ impl Driver {
         if shell {
             add_shell_env(&mut env_pairs, &rreq.sandbox_dir.join("init.sh"));
         }
-        let spawn_size = SpawnSize::of(&program, &args_os, &env_pairs);
 
         let cwd = match options.cwd {
             Some(cwd) => {
@@ -2831,6 +2867,14 @@ impl Driver {
             }
             None => req.sandbox_pkg_dir.clone(),
         };
+
+        // Here for every way to spawn, so that a build, a `--shell` and an
+        // entrypoint all get the CAs added to this machine.
+        if let Some(bundle) = &rreq.ca_bundle {
+            ca_variables::set(&mut env_pairs, &self.ca_vars, bundle, &declared);
+        }
+        let program_path = PathBuf::from(&program);
+        let spawn_size = SpawnSize::of(&program, &args_os, &env_pairs);
 
         // The runner was resolved at parse and is already a hashed input, so
         // the host's lookup here is a memoizer hit.
@@ -2904,7 +2948,7 @@ impl Driver {
             // the run look cancelled.
             let on_exit = fg.on_exit.take();
             let cmd = hexecrunner::foreground::ForegroundCommand::new(
-                PathBuf::from(program),
+                program_path,
                 args_os,
                 env_pairs,
                 cwd,
@@ -2987,7 +3031,7 @@ impl Driver {
             // becomes its controlling terminal. The supervisor's `killpg`
             // reaps the whole tree on hard-shutdown.
             proc_exec::Spec {
-                program: PathBuf::from(program),
+                program: program_path,
                 args: args_os,
                 env: env_pairs,
                 cwd: cwd.clone(),
@@ -3012,7 +3056,7 @@ impl Driver {
                 proc_exec::StdioSpec::Null
             };
             proc_exec::Spec {
-                program: PathBuf::from(program),
+                program: program_path,
                 args: args_os,
                 env: env_pairs,
                 cwd: cwd.clone(),
@@ -7547,7 +7591,7 @@ bash apply_transitive: 9f0935cc252e0c96
 
         let os = ManagedDriverOs::new(
             Box::new(Driver::new_bash()),
-            Driver::default_exec_shell_fallback(),
+            Driver::default_exec_shell_fallback(CaVars::default()),
         );
 
         let request_id = "test".to_string();

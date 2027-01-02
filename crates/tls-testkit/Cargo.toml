@@ -1,0 +1,15 @@
+[package]
+name = "tls-testkit"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lints]
+workspace = true
+
+# No workspace crate: `crates/bin-e2e` may use it too.
+[dependencies]
+anyhow = "1"
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rustls-native-certs = "0.8"

@@ -7,6 +7,16 @@ publish = false
 [lints]
 workspace = true
 
+# The targets of the CA tests run this program to connect to an interceptor.
+[[bin]]
+name = "tls-client"
+path = "src/tls_client.rs"
+test = false
+
+[dependencies]
+anyhow = "1"
+tls-testkit = { path = "../tls-testkit" }
+
 [dev-dependencies]
 heph = { path = "../.." }
 # `heph::engine::fault_provider`; unifies into the `engine` `heph` links.
