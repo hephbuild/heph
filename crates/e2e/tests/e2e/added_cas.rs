@@ -92,7 +92,7 @@ pub(super) fn builder_with(
 }
 
 /// A folder outside the workspace with the two CAs.
-fn cas() -> anyhow::Result<(tempfile::TempDir, PathBuf, PathBuf)> {
+pub(super) fn cas() -> anyhow::Result<(tempfile::TempDir, PathBuf, PathBuf)> {
     let dir = tempfile::tempdir()?;
     let (one, two) = (dir.path().join("1.pem"), dir.path().join("2.pem"));
     std::fs::write(&one, CA_1)?;
@@ -261,19 +261,22 @@ async fn a_wrap_runners_ca_joins_for_its_targets_only() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// A store that never answers. It notifies when heph reads it.
+#[derive(Default)]
+pub(super) struct Hangs(pub(super) tokio::sync::Notify);
+
+impl OsStore for Hangs {
+    fn read(&self) -> anyhow::Result<OsCas> {
+        self.0.notify_one();
+        loop {
+            std::thread::park();
+        }
+    }
+}
+
 /// heph waits 5 seconds for the store. A cancelled run must not wait that long.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_run_cancelled_while_heph_looks_stops_at_once() -> anyhow::Result<()> {
-    #[derive(Default)]
-    struct Hangs(tokio::sync::Notify);
-    impl OsStore for Hangs {
-        fn read(&self) -> anyhow::Result<OsCas> {
-            self.0.notify_one();
-            loop {
-                std::thread::park();
-            }
-        }
-    }
     let store = Arc::new(Hangs::default());
     let ws = builder(MachineConfig {
         mode: Mode::Auto,

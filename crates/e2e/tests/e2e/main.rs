@@ -27,6 +27,7 @@ pub(crate) use hplugin::htspec;
 
 mod added_cas;
 mod added_cas_client;
+mod added_cas_credential;
 mod added_cas_oci;
 mod added_cas_request;
 mod approval_gate;

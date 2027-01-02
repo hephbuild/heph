@@ -270,6 +270,161 @@ async fn a_literal_value_in_a_presentation_is_accepted_and_is_a_convention_not_a
     Ok(())
 }
 
+/// Held by every test of the CAs of the machine, because they read or set
+/// `SSL_CERT_FILE`.
+static CA_ENV: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// A machine whose admin added the CA of `added`, and that trusts the CA of `public`
+/// as a public one. heph has the environment of this process.
+fn machine_of(
+    added: &tls_testkit::Interceptor,
+    public: &tls_testkit::Interceptor,
+) -> anyhow::Result<hexecrunner::machine::settings::MachineConfig> {
+    use hexecrunner::machine::certs::parse;
+    use hexecrunner::machine::settings::{MachineConfig, Mode};
+    use hexecrunner::machine::store::{OsCas, OsStore};
+
+    struct Admin(OsCas);
+    impl OsStore for Admin {
+        fn read(&self) -> anyhow::Result<OsCas> {
+            Ok(self.0.clone())
+        }
+    }
+    let certs = |of: &tls_testkit::Interceptor| parse(of.ca_pem().as_bytes());
+    Ok(MachineConfig {
+        mode: Mode::Auto,
+        store: Arc::new(Admin(OsCas {
+            added: certs(added)?.into_iter().collect(),
+            public: certs(public)?.into_iter().collect(),
+            ..OsCas::default()
+        })),
+        env: std::env::vars_os().collect(),
+        ..MachineConfig::default()
+    })
+}
+
+/// A credential that passes `SSL_CERT_FILE` has chosen its CAs, so heph sets no CA
+/// variable. Any other CA variable that it passes keeps the value of the host. The
+/// login of an `exec` source has the user's whole environment: there `SSL_CERT_FILE`
+/// gets the bundle unless the credential passes it, and other variables stay.
+#[tokio::test]
+async fn a_ca_file_that_a_credential_passes_from_the_host_stays() -> anyhow::Result<()> {
+    use heph::engine::credential::{Chain, parse_for_fetch, source_login};
+    use heph::engine::sign_in_fixture::{Control, ScriptedTerminal, plugin};
+    use heph::htaddr::parse_addr;
+    use hexecrunner::machine::variables::CaVars;
+    use hplugin::credential::source::LoginRequest;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    const MAIN: &str = "SSL_CERT_FILE";
+    const TOOL: &str = "HEPH_E2E_LOGIN_CERT_FILE";
+    let _lock = CA_ENV.lock().await;
+    let (added, public) = (
+        tls_testkit::Interceptor::start()?,
+        tls_testkit::Interceptor::start()?,
+    );
+    let dir = tempfile::tempdir()?;
+    let host = dir.path().join("host.pem");
+    std::fs::write(&host, public.ca_pem())?;
+    let host = host.display().to_string();
+    // `see <name>` writes to `<name>` what it got.
+    let see = dir.path().join("see");
+    let script = r#"#!/bin/sh
+echo "${SSL_CERT_FILE:-none}|${HEPH_E2E_LOGIN_CERT_FILE:-none}" > "${0%/*}/$1"
+printf '{"token":"secret"}'
+"#;
+    std::fs::write(&see, script)?;
+    std::fs::set_permissions(&see, std::fs::Permissions::from_mode(0o755))?;
+    let see = see.display();
+
+    // The value of `SSL_CERT_FILE` on the host, what the credential passes, and what
+    // the commands `acquire` and `login` of both kinds of source get.
+    let (bundle, none) = ("bundle", "none");
+    let host = host.as_str();
+    for (main, passed, acquire, exec_login, account_login) in [
+        (host, "", [bundle; 2], [bundle, host], [bundle; 2]),
+        (host, TOOL, [bundle, host], [bundle, host], [bundle, host]),
+        (host, MAIN, [host, none], [host, host], [host, none]),
+        // An `exec` source does not pass an empty variable. A sign-in does.
+        ("", MAIN, [bundle; 2], [bundle, host], [none; 2]),
+    ] {
+        let _guards = [EnvVar::set(MAIN, main), EnvVar::set(TOOL, host)];
+        let control = Arc::new(Control::default());
+        let ws = htestkit::WorkspaceBuilder::new()?
+            .with_machine(machine_of(&added, &public)?)
+            .with_ca_vars(CaVars::new([TOOL.to_string()]))
+            .with_provider(|init| {
+                Box::new(heph::pluginbuildfile::Provider::new(
+                    init.root.to_path_buf(),
+                    init.runtime.clone(),
+                    Arc::clone(&init.functions),
+                ))
+            })
+            .with_plugin("fake", |_| Ok(plugin(control)))
+            .build()?;
+        let names = match passed {
+            "" => "[]".to_string(),
+            name => format!(r#"["{name}"]"#),
+        };
+        ws.write_build_file(
+            "p",
+            &format!(
+                r#"target(name = "exec", driver = "auth.credential", ttl = "10m",
+       sources = [heph.auth.exec(["{see}", "exec-acquire"], login = [["{see}", "exec-login"]],
+                                 fields = {{"token": "token"}}, pass_env = {names})],
+       present = {{"env": {{"TOKEN": "${{token}}"}}}})
+target(name = "account", driver = "auth.credential",
+       sources = [{{"kind": "fake.account", "config": {{
+           "session": "s1", "account": "111", "roles": ["dev"], "cli": "{see}",
+           "pass_env": {names}}}}}],
+       present = {{"env": {{"TOKEN": "${{token}}"}}}})
+"#
+            ),
+        );
+
+        let engine = &ws.engine;
+        for name in ["exec", "account"] {
+            let (rs, addr) = (engine.new_state(), parse_addr(&format!("//p:{name}"))?);
+            let spec = Arc::clone(engine).get_spec(Arc::clone(&rs), &addr).await?;
+            let def = parse_for_fetch(&spec)?;
+            if name == "account" {
+                let request = LoginRequest {
+                    reauth: false,
+                    rechoose: false,
+                };
+                let terminal = ScriptedTerminal::none();
+                let login = engine.run_source_login(&rs, &addr, &def, 0, request, &terminal);
+                login.await?;
+            } else {
+                let source = def.sources.first().context("a source")?;
+                let argv = source_login(source).first().context("a login")?;
+                let status = engine.run_login(&rs, &addr, source, argv).await?;
+                anyhow::ensure!(status.success(), "{status}");
+            }
+            let (rs, chain) = (engine.new_state(), Chain::root());
+            engine.acquire_credential(&rs, &addr, &chain).await?;
+        }
+
+        for (command, want) in [
+            ("exec-acquire", acquire),
+            ("exec-login", exec_login),
+            ("login", account_login),
+        ] {
+            let got = std::fs::read_to_string(dir.path().join(command))?;
+            let got = got.trim_end().split('|').map(|value| {
+                let is_bundle = value.contains("/machine/") && value.ends_with(".pem");
+                if is_bundle { bundle } else { value }
+            });
+            assert_eq!(
+                got.collect::<Vec<_>>(),
+                want,
+                "{command}, which passes {names}, with {MAIN}={main}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// heph points a CA variable at this machine's bundle only if no credential or
 /// target sets it. A variable from the config also keeps a value of the host that the
 /// target passes. The test is in this
@@ -278,18 +433,9 @@ async fn a_literal_value_in_a_presentation_is_accepted_and_is_a_convention_not_a
 #[tokio::test]
 async fn a_credential_and_a_declared_value_come_before_the_machines_cas() -> anyhow::Result<()> {
     use heph::{pluginbuildfile, pluginexec};
-    use hexecrunner::machine::certs::parse;
-    use hexecrunner::machine::settings::{MachineConfig, Mode};
-    use hexecrunner::machine::store::{OsCas, OsStore};
     use hexecrunner::machine::variables::CaVars;
 
-    struct Admin(OsCas);
-    impl OsStore for Admin {
-        fn read(&self) -> anyhow::Result<OsCas> {
-            Ok(self.0.clone())
-        }
-    }
-
+    let _lock = CA_ENV.lock().await;
     let interceptor = tls_testkit::Interceptor::start()?;
     let dir = tempfile::tempdir()?;
     let file = |name: &str, text: &str| -> anyhow::Result<String> {
@@ -306,19 +452,8 @@ async fn a_credential_and_a_declared_value_come_before_the_machines_cas() -> any
         EnvVar::set("HEPH_E2E_TOOL_CERT_FILE", &host),
         EnvVar::set("HEPH_E2E_NOTES", &notes),
     ];
-    let certs = |pem: &str| parse(pem.as_bytes());
-    let machine = MachineConfig {
-        mode: Mode::Auto,
-        store: Arc::new(Admin(OsCas {
-            added: certs(interceptor.ca_pem())?.into_iter().collect(),
-            public: certs(public_ca.ca_pem())?.into_iter().collect(),
-            ..OsCas::default()
-        })),
-        env: std::env::vars_os().collect(),
-        ..MachineConfig::default()
-    };
     let ws = htestkit::WorkspaceBuilder::new()?
-        .with_machine(machine)
+        .with_machine(machine_of(&interceptor, &public_ca)?)
         .with_provider(|init| {
             Box::new(pluginbuildfile::Provider::new(
                 init.root.to_path_buf(),

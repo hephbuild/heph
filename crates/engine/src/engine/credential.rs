@@ -3042,9 +3042,11 @@ impl Engine {
             set_tools_path(&mut env, sb)?;
         }
         // The source's commands get its `pass_env` in their own `env`. A login has
-        // those variables from the user's environment already.
+        // those variables from the user's environment already. An empty one is not
+        // passed, so it does not count here either.
         let mut declared = declared_names(sandbox.as_deref(), &own_env);
-        let names = env.iter().filter_map(|(k, _)| k.to_str());
+        let names = env.iter().filter(|(_, v)| !v.is_empty());
+        let names = names.filter_map(|(k, _)| k.to_str());
         declared.extend(names.filter(|k| source.passes_env(k)).map(str::to_string));
         let stdout = if stdout_to_stderr {
             use std::os::fd::AsFd as _;
