@@ -863,7 +863,7 @@ target or a credential can set the same variables.
 | `target` | the target's address; null without one |
 | `runner` | the address of the target's runner; null if it has none. For a runner target, its own address |
 | `state` | what the run is given, one of the values below |
-| `reason` | why the run is given nothing, for `runner_unanswered`, `plugin_cannot_receive` and `discovery_failed`; null for the others |
+| `reason` | why the run is given nothing, for `runner_unanswered`, `plugin_cannot_receive` and `discovery_failed`; null for the others. `other_machine` needs none: the state says why |
 | `added` | the CAs that are not among the system's public ones, `{name, sha256, from}`. `name` is null if heph cannot read it. `sha256` is of the certificate in DER form |
 | `looked_in` | the operating system's places where heph looked for added CAs |
 | `proxies` | the proxy variables of heph's own environment, `{variable, url}`. `url` has only the scheme, host and port, and is null if heph cannot read the value. heph does not pass these variables to targets |
@@ -875,7 +875,8 @@ target or a credential can set the same variables.
 | `given` | the run is given the bundle |
 | `nothing_to_add` | heph found no added CA, so the run is given no bundle |
 | `off` | `HEPH_ADDED_CAS` is `off`. heph did not look, so `added` and `looked_in` are empty |
-| `runner_unanswered` | the runner does not say which network it is on, or did not answer |
+| `runner_unanswered` | the runner does not say on which machine its commands run, or did not answer |
+| `other_machine` | the runner runs the commands on another machine, whose CAs heph cannot read yet |
 | `plugin_cannot_receive` | the plugin of the target's driver was built before heph could give a run its CAs, or its host cannot pass on the file. Update the plugin |
 | `discovery_failed` | heph could not find the CAs, or could not write the bundle |
 
@@ -890,6 +891,7 @@ does not use are null:
 | `system` | the operating system. `place` is one of `looked_in`, or `the system` if the place is not known |
 | `variable` | the file `path`, which `variable` names in heph's own environment |
 | `runner_variable` | the file `path`, which `variable` names in the environment of the runner |
+| `runner` | the environment of the runner. The runner gave heph the certificate itself and names no file |
 | `outer_runner` | the runner that heph itself runs in |
 
 `--check <host>` connects to a server as the target would

@@ -143,11 +143,39 @@ impl CaFile {
     }
 }
 
-/// The CAs that a runner's environment trusts already ([`Machine::of_runner`]).
+/// The CAs that a runner's environment trusts already: those in the files that it
+/// names ([`Machine::of_runner`]), and those that the runner answered with
+/// ([`RunnerCas::and_pem`]).
 #[derive(Debug, Clone, Default)]
 pub struct RunnerCas {
     pub cas: CertSet,
     files: Vec<CaFile>,
+    /// Those of [`RunnerCas::and_pem`].
+    answered: CertSet,
+}
+
+impl RunnerCas {
+    /// These, and the certificates in `pem`, which a runner answered with. Fails
+    /// for a text that holds no certificate or is larger than a CA file may be.
+    pub async fn and_pem(mut self, pem: Vec<u8>) -> anyhow::Result<Self> {
+        if pem.is_empty() {
+            return Ok(self);
+        }
+        anyhow::ensure!(
+            pem.len() as u64 <= certs::MAX_SOURCE_BYTES,
+            "the CA certificates are larger than {} MiB",
+            certs::MAX_SOURCE_BYTES / (1024 * 1024)
+        );
+        let parsed = on_a_thread("read a runner's CA certificates", move || {
+            Ok(certs::parse(&pem)?.into_iter().collect::<CertSet>())
+        });
+        let parsed = parsed
+            .await
+            .context("the CA certificates that the runner answered with")?;
+        self.cas = self.cas.union(&parsed);
+        self.answered = self.answered.union(&parsed);
+        Ok(self)
+    }
 }
 
 /// The CAs of this machine.
@@ -171,6 +199,8 @@ pub enum CaSource {
     File { variable: String, path: PathBuf },
     /// The file that a variable of the runner names.
     RunnerFile { variable: String, path: PathBuf },
+    /// The answer of the runner ([`RunnerCas::and_pem`]).
+    Runner,
     /// The runner that heph itself runs in.
     OuterRunner,
 }
@@ -272,7 +302,11 @@ impl Machine {
             let files: Vec<_> = files.collect();
             let all = files.iter();
             let cas = all.fold(CertSet::default(), |all, file| all.union(&file.cas));
-            Ok(RunnerCas { cas, files })
+            Ok(RunnerCas {
+                cas,
+                files,
+                answered: CertSet::default(),
+            })
         })
         .await
     }
@@ -311,6 +345,7 @@ impl Machine {
             };
             added.add(&new(&file.cas), &from);
         }
+        added.add(&new(&runner.answered), &CaSource::Runner);
         Ok(Found {
             added: added.0.into_values().collect(),
             looked_in: store.looked_in.iter().map(|p| p.name.clone()).collect(),
@@ -517,6 +552,27 @@ mod tests {
     use crate::machine::store::Place;
     use std::sync::atomic::{AtomicU32, Ordering};
 
+    #[tokio::test]
+    async fn certificates_that_a_runner_answers_with_are_among_its_cas() {
+        let key = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+        let text = format!("{key}{}{}", pem(&der(1)), pem(&der(2)));
+        let cas = RunnerCas::default().and_pem(text.into_bytes()).await;
+        let cas = cas.expect("two certificates").cas;
+        assert!(cas == [der(1), der(2)].into_iter().collect::<CertSet>());
+
+        let none = RunnerCas::default().and_pem(Vec::new()).await;
+        assert!(none.expect("no certificate").cas == CertSet::default());
+        let large = vec![b'\n'; certs::MAX_SOURCE_BYTES as usize + 1];
+        for (hostile, says) in [
+            (large, "larger than 8 MiB"),
+            (b"PATH=/x".to_vec(), "there is no certificate in it"),
+        ] {
+            let got = RunnerCas::default().and_pem(hostile).await;
+            let e = format!("{:#}", got.map(drop).expect_err("refused"));
+            assert!(e.contains(says), "{e}");
+        }
+    }
+
     const SSL: &str = "SSL_CERT_FILE";
     /// A variable that the config adds.
     const ADDED: &str = "ADDED_CERT_FILE";
@@ -634,8 +690,6 @@ mod tests {
         assert_eq!(read(&bundle), set(&[1, 5, 6, 7, 100]));
     }
 
-    /// A file that another variable of heph's environment names adds nothing to this
-    /// machine, also if the config lists the variable.
     /// Each added CA, by its number, with its sources.
     fn sources(found: Found) -> Vec<(CertificateDer<'static>, Vec<CaSource>)> {
         found.added.into_iter().map(|a| (a.cert, a.from)).collect()
@@ -654,6 +708,10 @@ mod tests {
             .machine
             .of_runner(vec![(SSL.into(), runner.clone().into())]);
         let of_runner = of_runner.await.expect("read the runner's files");
+        // The public CA 100 and the denied CA 9 are not added, also in an answer.
+        let answer = [3, 4, 9, 100].map(|n| pem(&der(n))).concat();
+        let of_runner = of_runner.and_pem(answer.into_bytes()).await;
+        let of_runner = of_runner.expect("read the runner's answer");
         let found = world.machine.found(&of_runner).await.expect("found");
         assert_eq!(found.looked_in, ["a folder"]);
 
@@ -670,7 +728,8 @@ mod tests {
         let mut want = vec![
             (der(1), vec![folder, file.clone()]),
             (der(2), vec![file]),
-            (der(3), vec![runners]),
+            (der(3), vec![runners, CaSource::Runner]),
+            (der(4), vec![CaSource::Runner]),
         ];
         let mut got = sources(found);
         got.sort_by(|a, b| a.0.cmp(&b.0));

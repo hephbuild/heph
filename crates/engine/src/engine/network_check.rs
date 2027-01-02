@@ -6,18 +6,17 @@ use crate::engine::driver::targetdef::path::Content;
 use crate::engine::driver::targetdef::{InputOrigin, TargetDef};
 use crate::engine::driver::{NetworkCheck, NetworkCheckRequest, TargetAddr, Timeout};
 use crate::engine::error::CancelledError;
+use crate::engine::execrunner_host::RunnerAnswer;
 use crate::engine::invoke_sandbox::{InvokeSandbox, invoke_parent};
 use crate::engine::request_state::RequestState;
 use crate::engine::run_timeout::{GRACE, enforce, is_timed_out};
 use anyhow::Context as _;
 use hcore::hasync::{Cancellable, StdCancellationToken};
-use hdriver_support::network_check::HelperOutput;
-use hdriver_support::run_log::{RunLog, Streams};
+use hdriver_support::network_check::run_helper;
 use hexecrunner::config::{RUNNER_JSON, RunnerConfig};
 use hexecrunner::machine::settings::RunnerCas;
 use hexecrunner::{PreparedRunner, RunnerRef};
 use hmodel::htaddr::Addr;
-use hproc::proc_exec::{self, StdioSpec};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -55,7 +54,7 @@ pub struct NetworkChecked {
     pub came: NetworkCheck,
 }
 
-/// The runner whose network a check is about.
+/// The runner that a check runs in.
 struct CheckedRunner {
     addr: Addr,
     cfg: RunnerConfig,
@@ -209,15 +208,17 @@ impl Engine {
     ) -> anyhow::Result<Result<CheckedRunner, String>> {
         // Asked also on a machine with nothing to add. A runner that does not answer
         // can be another machine, where the helper does not exist.
-        let (cfg, cas) = self.runner_answer(rs, addr).await?;
-        Ok(match cas {
-            Ok(Some(cas)) => Ok(CheckedRunner {
+        let (cfg, answer) = self.runner_answer(rs, addr).await?;
+        Ok(match answer {
+            RunnerAnswer::ThisMachine(cas) => Ok(CheckedRunner {
                 addr: addr.r#ref.clone(),
                 cfg,
                 cas,
             }),
-            Ok(None) => Err("the runner does not say which network it is on".to_string()),
-            Err(why) => Err(why.to_string()),
+            RunnerAnswer::OtherMachine => {
+                Err("the commands in the runner run on another machine".to_string())
+            }
+            RunnerAnswer::Unknown(why) => Err(why.to_string()),
         })
     }
 
@@ -231,7 +232,6 @@ impl Engine {
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<NetworkCheck> {
         let CheckedRunner { addr, cfg, cas } = runner;
-        let (program, args) = helper.split_first().context("the helper has no program")?;
         // No driver starts this command, so heph sets the variables itself. A target
         // runs without the added CAs too if heph has none for it.
         let env = match self.machine.bundle(&cas.cas).await {
@@ -244,40 +244,10 @@ impl Engine {
                 Vec::new()
             }
         };
-        let spec = proc_exec::Spec {
-            program: PathBuf::from(program),
-            args: args.iter().map(Into::into).collect(),
-            env,
-            cwd,
-            stdin: StdioSpec::Null,
-            stdout: StdioSpec::Piped,
-            stderr: StdioSpec::Piped,
-            setsid: true,
-            ctty: false,
-        };
         let prepared = PreparedRunner::new(addr, cfg, Arc::clone(&self.exec_runners));
-        let mut output = HelperOutput::default();
-        let ran = drive(&prepared, spec, &mut output, ctoken).await;
-        Ok(output.answer(ran, BTreeSet::new()))
+        let runner = RunnerRef::prepared(&prepared);
+        Ok(run_helper(runner, helper, cwd, env, BTreeSet::new(), ctoken).await)
     }
-}
-
-async fn drive(
-    runner: &PreparedRunner,
-    spec: proc_exec::Spec,
-    output: &mut HelperOutput,
-    ctoken: &(dyn Cancellable + Send + Sync),
-) -> anyhow::Result<()> {
-    let (handle, spawned_as) =
-        hexecrunner::spawn_io(RunnerRef::prepared(runner), spec, ctoken).await?;
-    let handle = handle.with_context(|| format!("start {}", spawned_as.program.display()))?;
-    let mut log = RunLog::captured(Some(&mut output.stdout), Some(&mut output.stderr));
-    let status = log
-        .drive(handle, Streams::BOTH, ctoken, |_, _| {})
-        .await?
-        .context("wait for the helper")?;
-    anyhow::ensure!(status.success(), "the helper failed: {status}");
-    Ok(())
 }
 
 /// The runner that a report on `target` is about: the target itself if it is one.

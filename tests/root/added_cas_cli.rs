@@ -466,7 +466,7 @@ fn a_check_with_a_target_connects_as_the_target_does_and_does_not_run_it() {
     let (check, end) = result("silent", 1);
     assert_eq!(check["connected_from"], "runner");
     assert_eq!(check["result"], "not_run");
-    let why = "the runner does not say which network it is on";
+    let why = "the agent of the session did not say which CA files its environment names";
     assert_eq!(check["reason"], why);
     assert!(end.ends_with(&format!(":\n  {why}\n")), "{end}");
 

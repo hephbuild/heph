@@ -3,6 +3,7 @@ edition = "2024";
 // Drivers: what turns a target's options into a def, and runs it.
 package heph.protocol;
 
+import "protocol/attached.proto";
 import "protocol/common.proto";
 import "protocol/def.proto";
 import "protocol/options.proto";
@@ -43,6 +44,19 @@ service Driver {
       id: 11
       kind: START
       feature: "driver"
+    };
+  }
+  // Connects to a server from where the target's command would run, for a user who checks the connection.
+  // A driver that starts a command for its targets starts `helper` in place of it: in the same runner and
+  // with the same environment. Nothing of the target is built, so there are no inputs, and the target's
+  // command does not run. heph stops a check by cancelling this call, as it does for `driver.run`.
+  //
+  // No cache key covers the reply, and it differs between machines.
+  rpc NetworkCheck(NetworkCheckRequest) returns (NetworkCheckReply) {
+    option (heph.op) = {
+      id: 70
+      kind: START
+      feature: "driver.network_check"
     };
   }
 }
@@ -88,4 +102,67 @@ message ApplyTransitiveReply {
   // not a hashed input: the environment variables that say `Env.hashed`. `addr` is the one of the request's
   // def, or heph refuses it.
   TargetDef target_def = 1;
+}
+
+message NetworkCheckRequest {
+  // As in `RunRequest`. Absent: the call serves none.
+  string request_id = 1;
+  // As `driver.parse` and `driver.apply_transitive` left it, with heph's own inputs added. Unlike the def
+  // of a run, it has all its fields.
+  TargetDef target = 2;
+  // heph's end of the check. Of its ops, only `run.prepare_exec` works here. heph refuses each other op
+  // that has a reply, and ignores events.
+  uint32 run = 3 [(heph.ref) = "run"];
+  // An empty directory in place of the target's sandbox. heph deletes it afterwards.
+  string sandbox_dir = 4;
+  // As in `RunRequest`.
+  string tree_root_path = 5;
+  // As in `RunOptions`, and only for a target with an `entrypoint`. Absent: the target's package in
+  // `sandbox_dir`.
+  bytes cwd = 6;
+  // As in `RunOptions`, and only for a target with an `entrypoint`. Absent: the driver's usual one.
+  EnvList base_env = 7;
+  // The server, as the user wrote it. Never empty.
+  string host = 8;
+  // The program and its arguments. The program connects to `host` and writes its report to its standard
+  // output. It is a file of the machine that heph runs on. Never empty.
+  repeated string helper = 9;
+  // After this time heph cancels the check. The plugin does not have to watch it. Never absent.
+  uint64 limit_ms = 10;
+  // The same file as `RunRequest.ca_bundle` of a run of this target: the absolute path of one PEM file with
+  // every CA certificate that the helper should trust. The path is valid where the target's commands run,
+  // for as long as the check lasts. heph sets no variable for it. The driver sets for the helper what it sets
+  // for its own programs.
+  //
+  // Absent: there is nothing to add, or heph does not know the machine's CAs. The check goes on.
+  string ca_bundle = 11;
+}
+
+message NetworkCheckReply {
+  message FromHeph {}
+  message Ran {
+    // All that the helper wrote to its standard output. heph refuses more than 4 MiB.
+    string stdout = 1;
+    // The names of the variables that the helper did not have and that the target's command has, because
+    // their values need a build. Without values. Each name is there once.
+    repeated string unset_env = 2;
+  }
+  message Refused {
+    // Why, for the user. Never empty.
+    string reason = 1;
+    // The end of the helper's standard error. Absent: it wrote none, or did not start.
+    string said = 2;
+  }
+
+  // heph does not check whether the answer is true. It takes an answer with a part that it does not know
+  // for a refusal. If `run.prepare_exec` failed, every answer is a refusal. It shows at most 4 KiB of `reason`
+  // and of `said`.
+  oneof came {
+    // The driver starts no command: it connects from heph's own process. heph then makes the connection.
+    FromHeph from_heph = 1;
+    // The helper ran where the target's command runs, and exited 0.
+    Ran ran = 2;
+    // The helper cannot run there, or it failed.
+    Refused refused = 3;
+  }
 }

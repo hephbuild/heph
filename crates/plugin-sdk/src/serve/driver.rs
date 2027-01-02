@@ -3,11 +3,14 @@
 use super::call::{self, Stop};
 use super::components::Components;
 use super::drops::Held;
+use super::runs::CanAsk;
 use super::runtime::Component;
 use anyhow::Context as _;
 use hdriver_support::driver_managed::ManagedDriver;
 use hplugin::driver::{ApplyTransitiveRequest, ConfigRequest, ParseRequest};
+use plugin_abi::ability::With;
 use plugin_abi::convert::def::{target_def_from_heph, target_def_to_pb};
+use plugin_abi::convert::network_check::{network_check_from_pb, network_check_reply_to_pb};
 use plugin_abi::convert::run::run_from_pb;
 use plugin_abi::convert::spec::{sandbox_from_pb, target_spec_from_pb_without_source};
 use plugin_abi::convert::value::driver_schema_to_pb;
@@ -60,7 +63,7 @@ struct Served {
 
 // Each method hands its work to the plugin's runtime before its first `await`.
 impl driver::Driver for Served {
-    type Abilities = ();
+    type Abilities = With<driver::ability::NetworkCheck>;
 
     async fn parse(&self, request: pb::ParseRequest, cx: Cx) -> anyhow::Result<pb::ParseReply> {
         let spec = request.target_spec.into_option();
@@ -122,5 +125,27 @@ impl driver::Driver for Served {
             super::run::run(&*driver, arms, run, ours, plugin, stop).await
         };
         call::spawn(&self.of, "run", key, cx, body).await
+    }
+}
+
+/// Every driver has it. The SDK cannot see whether an author wrote an answer.
+impl driver::NetworkCheck for Served {
+    async fn network_check(
+        &self,
+        request: pb::NetworkCheckRequest,
+        mut refs: Refs,
+        cx: Cx,
+    ) -> anyhow::Result<pb::NetworkCheckReply> {
+        let asked = network_check_from_pb(request)?;
+        let ours = Arc::new(run::Handle::new(refs.take(Some(asked.run))?));
+        let driver = self.driver.clone();
+        let key = asked.target.addr.clone();
+        let body = |stop: Stop| async move {
+            let mut id = String::new();
+            let _can_ask = CanAsk::of(&mut id, &asked.target, &ours);
+            let came = driver.check_network(asked.request(&id), &stop).await?;
+            network_check_reply_to_pb(came)
+        };
+        call::spawn(&self.of, "check_network", key, cx, body).await
     }
 }

@@ -9,22 +9,33 @@
 )]
 
 use super::added_cas::{Beside, CA_1, CA_2, builder, builder_with, failure_of, mark, target, wrap};
+use hcore::hasync::Cancellable;
 use hcore::process::Exit;
 use heph::engine::driver::{NetworkCheck, Timeout};
+use heph::engine::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
 use heph::engine::execrunner_host::NetworkOutcome;
 use heph::engine::network_check::{ConnectedFrom, NetworkAsk, NetworkChecked};
 use heph::engine::request_state::RequestState;
 use heph::engine::{Engine, InvokeOutcome, InvokeRequest};
+use heph::pluginexec;
+use hexecrunner::RunnerRef;
 use hexecrunner::machine::certs::parse;
 use hexecrunner::machine::settings::{CaSource, MachineConfig, Mode, Nothing};
 use hexecrunner::machine::store::{OsCas, OsStore};
 use hexecrunner::machine::variables::CaVars;
 use hexecrunner::registry::{ExecRunner, Network, RunnerCtx};
 use hmodel::htaddr::parse_addr;
+use hplugin::driver::{
+    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, DriverSchema,
+    NetworkCheckRequest, ParseRequest, ParseResponse,
+};
+use hplugin_abi::limits::NETWORK_CHECK_STDOUT_MAX_BYTES;
+use hplugin_sdk::network::run_helper;
+use hproc::proc_exec::{Spec, StdioSpec};
 use htestkit::{Workspace, artifact_string};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -305,7 +316,7 @@ impl ExecRunner for Asked {
         self.times.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         anyhow::ensure!(!self.fails, "no answer");
-        Ok(Network::ThisMachine { env: Vec::new() })
+        Ok(Network::this_machine(Vec::new()))
     }
 }
 
@@ -326,7 +337,7 @@ fn failing(name: &str, extra: &str) -> String {
     format!("target(name = \"{name}\", driver = \"bash\", run = \"exit 1\", {extra})\n")
 }
 
-/// A runner that does not say whose network its targets are on, like any runner
+/// A runner that does not say on which machine its commands run, like any runner
 /// that keeps the default `network`.
 pub(super) struct Silent;
 
@@ -343,6 +354,59 @@ impl ExecRunner for Silent {
     ) -> anyhow::Result<hexecrunner::SpecRewrite> {
         Ok(rewrite)
     }
+}
+
+/// A runner on this machine that answers with the certificate [`CA_2`].
+struct HasCa;
+
+#[async_trait::async_trait]
+impl ExecRunner for HasCa {
+    fn name(&self) -> &str {
+        "has_ca"
+    }
+
+    async fn prepare(
+        &self,
+        _ctx: &RunnerCtx<'_>,
+        rewrite: hexecrunner::SpecRewrite,
+    ) -> anyhow::Result<hexecrunner::SpecRewrite> {
+        Ok(rewrite)
+    }
+
+    async fn network(&self, _ctx: &RunnerCtx<'_>) -> anyhow::Result<Network> {
+        Ok(Network::this_machine(CA_2.into()))
+    }
+}
+
+/// `heph inspect network` lists a certificate that the bundle has because of the
+/// runner's answer, which names no file.
+#[tokio::test]
+async fn the_report_lists_the_cas_that_a_runner_answers_with() -> anyhow::Result<()> {
+    let interceptor = Interceptor::start()?;
+    // CA_2 is public in `machine`, so this machine has other public CAs.
+    let mut machine = machine(&[CA_1])?;
+    machine.store = Arc::new(Admin(OsCas {
+        added: parse(CA_1.as_bytes())?.into_iter().collect(),
+        public: parse(interceptor.ca_pem().as_bytes())?
+            .into_iter()
+            .collect(),
+        ..OsCas::default()
+    }));
+    let ws = builder(machine)?
+        .with_exec_runner(Arc::new(HasCa))
+        .build()?;
+    ws.write_build_file("p", &runner_target("has_ca"));
+    let rs = ws.engine.new_state();
+    let runner = parse_addr("//p:runner")?;
+    let report = ws.engine.network_report(Some((&rs, &runner))).await?;
+    let added = report.found.expect("found").added;
+    let ca = added.iter().find(|ca| ca.from == [CaSource::Runner]);
+    assert_eq!(
+        Some(&ca.expect("the runner's CA").cert),
+        parse(CA_2.as_bytes())?.first()
+    );
+    assert_eq!(added.len(), 2);
+    Ok(())
 }
 
 /// What the engine reports for `heph inspect network`, with and without a target.
@@ -405,10 +469,13 @@ async fn the_report_says_what_a_target_gets_and_builds_only_its_runner() -> anyh
     let rs = ws.engine.new_state();
     let addr = parse_addr("//p:unanswered")?;
     let report = ws.engine.network_report(Some((&rs, &addr))).await?;
-    assert!(matches!(
-        report.outcome,
-        NetworkOutcome::RunnerUnanswered(None)
-    ));
+    let NetworkOutcome::RunnerUnanswered(why) = report.outcome else {
+        panic!("{:?}", report.outcome);
+    };
+    assert_eq!(
+        &*why,
+        "the exec runner `silent` does not say on which machine its commands run"
+    );
 
     let off = MachineConfig {
         mode: Mode::Off,
@@ -563,6 +630,140 @@ async fn a_check_of_a_driver_without_commands_is_left_to_heph() -> anyhow::Resul
     Ok(())
 }
 
+/// The driver of a loaded plugin. It parses as bash, and each run starts `script` with
+/// the CAs of the run. The check of the target `large` answers with more than heph
+/// accepts.
+struct InPlugin {
+    bash: pluginexec::Driver,
+    script: String,
+}
+
+impl InPlugin {
+    fn env(ca_bundle: Option<PathBuf>) -> Vec<(OsString, OsString)> {
+        let ca = ca_bundle.map(|file| ("SSL_CERT_FILE".into(), file.into()));
+        let path = ("PATH".into(), "/usr/bin:/bin".into());
+        std::iter::once(path).chain(ca).collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl ManagedDriver for InPlugin {
+    fn config(&self, _: ConfigRequest) -> anyhow::Result<ConfigResponse> {
+        Ok(ConfigResponse {
+            name: "in_plugin".to_string(),
+        })
+    }
+
+    fn schema(&self) -> DriverSchema {
+        ManagedDriver::schema(&self.bash)
+    }
+
+    async fn parse(
+        &self,
+        req: ParseRequest,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<ParseResponse> {
+        let mut parsed = ManagedDriver::parse(&self.bash, req, ctoken).await?;
+        // The def of bash does not cross the plugin protocol.
+        parsed.target_def.raw_def = Arc::new(());
+        Ok(parsed)
+    }
+
+    async fn apply_transitive(
+        &self,
+        req: ApplyTransitiveRequest,
+        _: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<ApplyTransitiveResponse> {
+        Ok(ApplyTransitiveResponse {
+            target_def: req.target_def,
+        })
+    }
+
+    async fn run<'a, 'io>(
+        &self,
+        req: ManagedRunRequest<'a, 'io>,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<ManagedRunResponse> {
+        let spec = Spec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), self.script.clone().into()],
+            env: Self::env(req.request.ca_bundle),
+            cwd: req.sandbox_pkg_dir.clone(),
+            stdin: StdioSpec::Null,
+            stdout: StdioSpec::Piped,
+            stderr: StdioSpec::Piped,
+            setsid: false,
+            ctty: false,
+        };
+        let ran = hexecrunner::output(RunnerRef::local(), spec, ctoken).await?;
+        anyhow::ensure!(ran.status.success(), "{ran:?}");
+        std::fs::write(req.sandbox_pkg_dir.join("out.txt"), ran.stdout)?;
+        Ok(ManagedRunResponse::default())
+    }
+
+    async fn check_network(
+        &self,
+        req: NetworkCheckRequest<'_>,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<NetworkCheck> {
+        if req.target.addr.name == "large" {
+            let large = "x".repeat(NETWORK_CHECK_STDOUT_MAX_BYTES + 1);
+            return Ok(NetworkCheck::ran(large, BTreeSet::new()));
+        }
+        let env = Self::env(req.ca_bundle);
+        let runner = RunnerRef::local();
+        let unset = BTreeSet::new();
+        Ok(run_helper(runner, req.helper, req.sandbox_dir, env, unset, ctoken).await)
+    }
+}
+
+/// A plugin gets the CA file of a check and of a run in two different messages. If one
+/// of them has no file, the check says nothing about the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_and_a_run_in_a_loaded_plugin_trust_the_same_cas() -> anyhow::Result<()> {
+    let interceptor = Interceptor::start()?;
+    let script = connect(&interceptor) + r#"; echo "${SSL_CERT_FILE-none}""#;
+    for (added, verdict) in [(&[interceptor.ca_pem()][..], TRUSTED), (&[][..], UNTRUSTED)] {
+        let driver = InPlugin {
+            bash: pluginexec::Driver::new_bash().with_host_path(),
+            script: script.clone(),
+        };
+        let ws = builder(machine(added)?)?
+            .with_plugin("in_plugin", move |init| {
+                plugin_testkit::parts("in_plugin", &init.root, &init.home, move |_| {
+                    Ok(plugin_testkit::Plugin::new().driver(Arc::new(driver)))
+                })
+            })
+            .build()?;
+        let target = |name: &str| {
+            format!(
+                "target(name = \"{name}\", driver = \"in_plugin\", out = \"out.txt\", run = \"exit 1\")\n"
+            )
+        };
+        ws.write_build_file("p", &(target("t") + &target("large")));
+        let file = match ws.engine.network_report(None).await?.outcome {
+            NetworkOutcome::Bundle(bundle) => bundle.display().to_string(),
+            _ => "none".to_string(),
+        };
+        assert_eq!(file == "none", added.is_empty(), "{file}");
+
+        let checked = check(&ws, "//p:t", &script).await?;
+        assert_eq!(checked.from, ConnectedFrom::ThisMachine);
+        let (printed, _) = ran(checked);
+        assert_eq!(printed, format!("{verdict}{file}"));
+        let run = artifact_string(&*ws.run("//p:t").await?);
+        assert_eq!(run.trim_end(), printed, "the run has other CAs");
+
+        let NetworkCheck::Refused { reason, .. } = check(&ws, "//p:large", "exit 1").await?.came
+        else {
+            panic!("heph accepted an answer that is too large");
+        };
+        let limit = format!("at most {NETWORK_CHECK_STDOUT_MAX_BYTES} are allowed");
+        assert!(reason.contains(&limit), "{reason}");
+    }
+    Ok(())
+}
+
 /// The helper connects from the runner. It accepts the CAs of this machine and those
 /// of the runner, for a target in the runner and for the runner itself.
 #[tokio::test]
@@ -628,7 +829,9 @@ async fn a_check_does_not_start_in_a_runner_that_does_not_say_its_network() -> a
     let script = format!("echo > '{}'", started.display());
     let expected = NetworkChecked {
         from: ConnectedFrom::Runner(parse_addr("//p:runner")?),
-        came: NetworkCheck::refused("the runner does not say which network it is on"),
+        came: NetworkCheck::refused(
+            "the exec runner `silent` does not say on which machine its commands run",
+        ),
     };
     for addr in ["//p:t", "//p:runner"] {
         assert_eq!(check(&ws, addr, &script).await?, expected, "{addr}");

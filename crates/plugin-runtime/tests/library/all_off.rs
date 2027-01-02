@@ -357,7 +357,7 @@ async fn ends(test: impl Future<Output = ()>) {
 #[tokio::test(flavor = "multi_thread")]
 async fn without_all_that_plugins_provide_only_hephs_own_is_built() {
     let off = of(Side::Plugin);
-    assert_eq!(off.len(), 15);
+    assert_eq!(off.len(), 18);
     let refused = [
         ("//a:in_runner", without("runs_elsewhere", &f::RUNNER)),
         // Its presenter is missing too, but heph asks for the source first. The presenter is tested
@@ -393,7 +393,7 @@ async fn without_all_that_plugins_provide_only_hephs_own_is_built() {
 async fn without_any_ability_only_what_uses_one_is_refused() {
     let mut off = of(Side::Plugin);
     off.retain(|feature| feature.class != Class::Kind);
-    assert_eq!(off.len(), 6);
+    assert_eq!(off.len(), 9);
     // The presenter of `//a:shown` renders config keys, and only the merge ability uses those.
     let merge = &f::CREDENTIAL_PRESENTER_MERGE;
     let why = format!(
@@ -406,9 +406,10 @@ async fn without_any_ability_only_what_uses_one_is_refused() {
         "credential_presenter.helper",
         "credential_presenter.listener",
         "credential_source.sign_in",
+        "driver.network_check",
     ];
-    // The other two features are `runner.host_route` and `run.ca_bundle`. Nothing here is refused without
-    // them: `//a:in_runner` is built above.
+    // The other features are `runner.host_route`, `runner.network`, `runner.start` and `run.ca_bundle`.
+    // Nothing here is refused without them: `//a:in_runner` is built above.
     ends(what_needs_one_is_refused(&off, &names)).await;
 }
 

@@ -16,7 +16,7 @@
 //! (`docs/EXEC_RUNNERS.md`, "Containers").
 
 use crate::plugingo::deps::DepShape;
-use crate::plugingo::module_fetch::{FETCH_ACCESS_ENV, add_fetch_env};
+use crate::plugingo::module_fetch::{FETCH_ACCESS_ENV, add_fetch_env, check_network, give_cas};
 use crate::plugingo::tool_log::{ProcessGroup, ToolLog, echo_failure, run_captured};
 use anyhow::Context;
 use async_trait::async_trait;
@@ -27,7 +27,7 @@ use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as OutputPath}
 use hplugin::driver::targetdef::{CacheConfig, Output, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, Deferred,
-    ParseRequest, ParseResponse, TargetAddr,
+    NetworkCheck, NetworkCheckRequest, ParseRequest, ParseResponse, TargetAddr,
 };
 use hplugin::htspec::Spec;
 use std::collections::HashMap;
@@ -487,6 +487,19 @@ impl ManagedDriver for GoDownloadDriver {
         })
     }
 
+    async fn check_network(
+        &self,
+        req: NetworkCheckRequest<'_>,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<NetworkCheck> {
+        let def = req.target.def_de::<GoDownloadDef>();
+        // A check has no toolchain and no cache. The helper uses neither.
+        let none = req.sandbox_dir.clone();
+        let runner = def.runner.as_ref();
+        let env = download_env(runner.is_some(), &none, &none, |n| std::env::var(n).ok());
+        Ok(check_network(req, runner, env, ctoken).await)
+    }
+
     async fn run<'a, 'io>(
         &self,
         mut req: ManagedRunRequest<'a, 'io>,
@@ -518,9 +531,10 @@ impl GoDownloadDriver {
 
         let gomodcache = crate::plugingo::toolchain::scratch_dir(req, "GOMODCACHE")?;
 
-        let env = download_env(def.runner.is_some(), &goroot, &gomodcache, |n| {
+        let mut env = download_env(def.runner.is_some(), &goroot, &gomodcache, |n| {
             std::env::var(n).ok()
         });
+        give_cas(&mut env, req.request.ca_bundle.as_deref());
         let module_dir = fetch_module(
             ModuleFetch {
                 go_bin: &go_bin,
@@ -605,6 +619,23 @@ mod tests {
             )
             .await?
             .target_def)
+    }
+
+    /// `GOWORK` shows that the helper has the environment of a fetch.
+    #[tokio::test]
+    async fn a_network_check_runs_as_go_mod_download_does() {
+        let driver = GoDownloadDriver::new();
+        let def = parse_def(&driver, spec("gopkg.in/yaml.v2", "v2.4.0"));
+        let def = def.await.expect("parse");
+        let sandbox = tempfile::tempdir().expect("tempdir");
+        let helper = ["/bin/sh", "-c", "echo $SSL_CERT_FILE $GOWORK"].map(str::to_owned);
+        let mut req = NetworkCheckRequest::new(&def, sandbox.path().into(), "a.b", &helper);
+        req.ca_bundle = Some("/heph.pem".into());
+        let came = driver.check_network(req, &not_cancelled()).await;
+        let NetworkCheck::Ran { stdout, .. } = came.expect("an answer") else {
+            panic!("the helper did not run")
+        };
+        assert_eq!(stdout, "/heph.pem off");
     }
 
     // ---- parse ----
@@ -985,6 +1016,61 @@ printf '{"Path":"a.b/c","Version":"v1","Dir":"/cache/c@v1"}\n'"#,
         );
         let got = fetch(&go, &cwd).await.unwrap();
         assert_eq!(got, Path::new("/cache/c@v1"));
+    }
+
+    /// The real driver's `run` over a stand-in `go`, which fails unless it was
+    /// given the file.
+    #[tokio::test]
+    async fn a_download_gets_the_cas_of_its_run() {
+        use crate::plugingo::toolchain_probe::tests::{script, staged};
+        let mut def = parse_def(&GoDownloadDriver::new(), spec("a.b/c", "v1.0.0"))
+            .await
+            .expect("parse");
+        def.outputs.clear();
+        let home = hcore::fsutil::tempdir().expect("home");
+        let pkg = home.path().join("sandbox/ws/pkg");
+        let cache = home.path().join("modcache");
+        let module = cache.join("a.b/c@v1.0.0");
+        let tools = home.path().join("tools");
+        for dir in [&module, &pkg, &tools.join("go/pkg/tool")] {
+            std::fs::create_dir_all(dir).expect("mkdir");
+        }
+        std::fs::write(module.join("c.go"), "package c\n").expect("write");
+        let go = tools.join("go/bin/go");
+        script(
+            &go,
+            &format!(
+                r#"[ "$SSL_CERT_FILE" = /heph.pem ] || {{ echo "got $SSL_CERT_FILE" >&2; exit 3; }}
+printf '{{"Path":"a.b/c","Version":"v1.0.0","Dir":"{}"}}\n'"#,
+                module.display()
+            ),
+        );
+        let id = "t".to_string();
+        let sandbox = home.path().join("sandbox");
+        let mut run = hplugin::driver::RunRequest::new(&id, &def, sandbox.clone());
+        run.ca_bundle = Some("/heph.pem".into());
+        run.scratch = vec![hplugin::driver::ScratchMount {
+            addr: Addr::new(
+                PkgBuf::from("x"),
+                "modcache".to_string(),
+                Default::default(),
+            ),
+            path: "modcache".to_string(),
+            env: "GOMODCACHE".to_string(),
+            dir: cache,
+        }];
+        let req = ManagedRunRequest {
+            request: run,
+            sandbox_dir: sandbox.clone(),
+            sandbox_ws_dir: sandbox.join("ws"),
+            sandbox_pkg_dir: pkg.clone(),
+            inputs: staged(&tools, &[go], true),
+        };
+        GoDownloadDriver::new()
+            .run(req, &not_cancelled())
+            .await
+            .expect("go has the file");
+        assert!(pkg.join("c.go").exists());
     }
 
     #[tokio::test]

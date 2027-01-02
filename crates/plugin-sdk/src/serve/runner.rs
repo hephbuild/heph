@@ -38,7 +38,7 @@ struct Served {
 }
 
 impl runner::Runner for Served {
-    type Abilities = With<ability::HostRoute>;
+    type Abilities = With<ability::HostRoute, With<ability::Network, With<ability::Start>>>;
 
     async fn prepare(
         &self,
@@ -92,6 +92,42 @@ impl runner::HostRoute for Served {
             convert::host_route_reply_to_pb(runner.route_to_client(&ctx, &endpoint).await)
         };
         call::spawn(&self.of, "route_to_client", key, cx, body).await
+    }
+}
+
+/// Every runner has it: the answer of an author who gives none says so.
+impl runner::Network for Served {
+    async fn network(
+        &self,
+        request: pb::RunnerNetworkRequest,
+        cx: Cx,
+    ) -> anyhow::Result<pb::RunnerNetworkReply> {
+        let environment = convert::network_from_pb(request)?;
+        let (runner, addr) = (self.runner.clone(), environment.addr.format());
+        let key = addr.clone();
+        let body = |stop: Stop| async move {
+            let ctx = ctx(&addr, &environment, &stop);
+            convert::network_reply_to_pb(runner.network(&ctx).await?)
+        };
+        call::spawn(&self.of, "network", key, cx, body).await
+    }
+}
+
+/// Every runner has it. An author who has nothing to start does nothing.
+impl runner::Start for Served {
+    async fn start(
+        &self,
+        request: pb::RunnerStartRequest,
+        cx: Cx,
+    ) -> anyhow::Result<pb::RunnerStartReply> {
+        let environment = convert::start_from_pb(request)?;
+        let (runner, addr) = (self.runner.clone(), environment.addr.format());
+        let key = addr.clone();
+        let body = |stop: Stop| async move {
+            runner.start(&ctx(&addr, &environment, &stop)).await?;
+            Ok(pb::RunnerStartReply::default())
+        };
+        call::spawn(&self.of, "start", key, cx, body).await
     }
 }
 

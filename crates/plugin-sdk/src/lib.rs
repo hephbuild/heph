@@ -122,9 +122,9 @@ pub mod driver {
     pub use hplugin::driver::{
         Allotment, ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse,
         CredentialMount, Deferred, Disposition, DriverField, DriverSchema, Foreground, HostPath,
-        InputHash, MaxAgeLocal, ParseRequest, ParseResponse, PtyStdio, Resources, RunClock, RunDef,
-        RunDefInput, RunDefOutput, RunDefPath, RunInput, RunOptions, RunRequest, RunStdio,
-        ScratchMount, Signal, SourceMap, TargetAddr, Timeout,
+        InputHash, MaxAgeLocal, NetworkCheck, NetworkCheckRequest, ParseRequest, ParseResponse,
+        PtyStdio, Resources, RunClock, RunDef, RunDefInput, RunDefOutput, RunDefPath, RunInput,
+        RunOptions, RunRequest, RunStdio, ScratchMount, Signal, SourceMap, TargetAddr, Timeout,
     };
 
     /// The definition of a target, which its driver's `parse` returns.
@@ -214,11 +214,28 @@ pub mod value {
     pub use hcore::htvalue::signature::{FnSignature, Param, ParamType, StructField};
 }
 
+/// Checks of a connection, for a driver that starts a command.
+///
+/// Such a driver writes [`check_network`](ManagedDriver::check_network), and starts
+/// heph's helper there in place of the target's command. Use the functions that `run`
+/// uses, so that a check and a run cannot differ:
+///
+/// ```ignore
+/// async fn check_network(&self, req: NetworkCheckRequest<'_>, ctoken: &Token) -> Result<NetworkCheck> {
+///     let (env, unset) = self.env(req.target, req.ca_bundle.as_deref());
+///     let runner = self.runner(req.run_id, req.target);
+///     Ok(run_helper(runner, req.helper, req.sandbox_dir, env, unset, ctoken).await)
+/// }
+/// ```
+pub mod network {
+    pub use hdriver_support::network_check::run_helper;
+}
+
 /// What an exec runner is.
 pub mod exec_runner {
     pub use hexecrunner::SpecRewrite;
     pub use hexecrunner::client::{ClientEndpoint, ClientRoute};
-    pub use hexecrunner::registry::{ExecRunner, HostRoute, RunnerCtx};
+    pub use hexecrunner::registry::{ExecRunner, HostRoute, Network, RunnerCtx};
 }
 
 /// The third-party crates that the signatures of an author's traits name, in the versions that these

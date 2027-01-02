@@ -1,5 +1,7 @@
 use crate::plugingo::deps::DepShape;
-use crate::plugingo::module_fetch::{add_fetch_env, is_settled_package_error};
+use crate::plugingo::module_fetch::{
+    add_fetch_env, check_network, give_cas, is_settled_package_error,
+};
 use crate::plugingo::parse_util::{def_hash, pkg_outputs};
 use crate::plugingo::pkg_analysis::{
     GoPackage, encode_go_package, encode_package_addrs, resolve_package_addrs,
@@ -15,7 +17,7 @@ use hplugin::driver::targetdef::path::CodegenMode;
 use hplugin::driver::targetdef::{CacheConfig, TargetDef};
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, Deferred,
-    ParseRequest, ParseResponse, RunRequest, TargetAddr,
+    NetworkCheck, NetworkCheckRequest, ParseRequest, ParseResponse, RunRequest, TargetAddr,
 };
 use hplugin::htspec::Spec;
 use std::collections::HashMap;
@@ -419,6 +421,18 @@ impl ManagedDriver for GoGolistDriver {
         })
     }
 
+    async fn check_network(
+        &self,
+        req: NetworkCheckRequest<'_>,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<NetworkCheck> {
+        let def = req.target.def_de::<GoGolistDef>();
+        // A check has no toolchain and no cache. The helper uses neither.
+        let none = req.sandbox_dir.clone();
+        let env = golist_env(def, &none, &none, |n| std::env::var(n).ok());
+        Ok(check_network(req, def.runner.as_ref(), env, ctoken).await)
+    }
+
     async fn run<'a, 'io>(
         &self,
         mut req: ManagedRunRequest<'a, 'io>,
@@ -445,7 +459,8 @@ impl ManagedDriver for GoGolistDriver {
         // either: Go then reads `~/.cache/go-build`.
         let gocache = crate::plugingo::toolchain::scratch_dir(&req, "GOCACHE")?;
 
-        let env = golist_env(def, &goroot, &gocache, |n| std::env::var(n).ok());
+        let mut env = golist_env(def, &goroot, &gocache, |n| std::env::var(n).ok());
+        give_cas(&mut env, req.request.ca_bundle.as_deref());
 
         // A first-party directory with no `.go` file staged into it cannot be a
         // Go package. Every source that could make it one (checked-in *and*
@@ -1231,6 +1246,29 @@ mod tests {
             assert!(format!("{e:#}").contains("go: no such package"), "{e:#}");
         }
 
+        #[tokio::test]
+        async fn go_list_gets_the_cas_of_its_run() {
+            let (_, out, _) = run_go_list("echo \"$SSL_CERT_FILE\"\nexit 1").await;
+            assert_eq!(out, "/heph.pem\n");
+        }
+
+        /// `GOENV` shows that the helper has the environment of a `go list`.
+        #[tokio::test]
+        async fn a_network_check_runs_as_go_list_does() {
+            let ct = noop_ctoken();
+            let req = make_parse_request("mylib", "example.com/mylib", vec![]);
+            let def = driver().parse(req, &ct).await.expect("parse").target_def;
+            let sandbox = hcore::fsutil::tempdir().expect("sandbox");
+            let helper = ["/bin/sh", "-c", "echo $SSL_CERT_FILE $GOENV"].map(str::to_owned);
+            let mut req = NetworkCheckRequest::new(&def, sandbox.path().into(), "a.b", &helper);
+            req.ca_bundle = Some("/heph.pem".into());
+            let came = driver().check_network(req, &ct).await.expect("an answer");
+            let NetworkCheck::Ran { stdout, .. } = came else {
+                panic!("the helper did not run: {came:?}")
+            };
+            assert_eq!(stdout, "/heph.pem off");
+        }
+
         /// Runs the real golist driver under `log_capture` with a stand-in `go`
         /// running `body`, staged as a tree toolchain; returns the run's
         /// result and what reached the stdout and stderr writers.
@@ -1263,6 +1301,7 @@ mod tests {
                 dir: gocache,
             }];
             let (out, err) = (Shared::default(), Shared::default());
+            run.ca_bundle = Some("/heph.pem".into());
             run.log_capture = true;
             run.stdout = Some(out.writer());
             run.stderr = Some(err.writer());

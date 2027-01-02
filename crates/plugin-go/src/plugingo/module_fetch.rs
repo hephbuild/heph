@@ -3,8 +3,12 @@
 //! `go mod download` and a module-reading `go list` both fetch: through a proxy, or
 //! directly with `git` for `GOPRIVATE` and `GOPROXY=direct`. See `docs/GO_MODULES.md`.
 
-use std::collections::HashMap;
-use std::path::PathBuf;
+use hcore::hasync::Cancellable;
+use hdriver_support::network_check::run_helper;
+use hexecrunner::RunnerRef;
+use hplugin::driver::{NetworkCheck, NetworkCheckRequest, TargetAddr};
+use std::collections::{BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
 
 /// Host variables that say where module bytes come from and how to reach them.
 ///
@@ -100,6 +104,36 @@ pub(crate) fn add_fetch_env(
     env.insert("GOENV".to_string(), "off".to_string());
 }
 
+/// Give a `go` that can fetch modules the CAs of its run, if heph has a file of them.
+///
+/// The file has every CA that the machine trusts, so it replaces the host's
+/// `SSL_CERT_FILE`. `git` does not read that variable, and it may have a CA of its own
+/// in its config, so this changes nothing for `git`.
+pub(crate) fn give_cas(env: &mut HashMap<String, String>, ca_bundle: Option<&Path>) {
+    if let Some(file) = ca_bundle {
+        let file = file.to_string_lossy().into_owned();
+        env.insert("SSL_CERT_FILE".to_string(), file);
+    }
+}
+
+/// Starts heph's helper in place of such a `go`: in `runner`, and with the environment
+/// `env` of a run.
+pub(crate) async fn check_network(
+    req: NetworkCheckRequest<'_>,
+    runner: Option<&TargetAddr>,
+    mut env: HashMap<String, String>,
+    ctoken: &(dyn Cancellable + Send + Sync),
+) -> NetworkCheck {
+    give_cas(&mut env, req.ca_bundle.as_deref());
+    let env = env.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+    let runner = match runner {
+        Some(addr) => RunnerRef::target(req.run_id, addr),
+        None => RunnerRef::local(),
+    };
+    let unset = BTreeSet::new();
+    run_helper(runner, req.helper, req.sandbox_dir, env, unset, ctoken).await
+}
+
 /// Whether a `go list -e` package error is an answer about the module's contents,
 /// which the same inputs will always give, rather than a failure to reach it.
 ///
@@ -156,6 +190,19 @@ mod tests {
         for dropped in ["GOFLAGS", "GOEXPERIMENT", "# a comment"] {
             assert!(!env.contains_key(dropped), "{env:?}");
         }
+    }
+
+    #[test]
+    fn the_cas_of_the_run_replace_the_hosts_file() {
+        let mut env = fetch_env(&[
+            ("SSL_CERT_FILE", "/host.pem"),
+            ("GIT_SSL_CAINFO", "/git.pem"),
+        ]);
+        give_cas(&mut env, None);
+        assert_eq!(env["SSL_CERT_FILE"], "/host.pem");
+        give_cas(&mut env, Some(Path::new("/heph.pem")));
+        assert_eq!(env["SSL_CERT_FILE"], "/heph.pem");
+        assert_eq!(env["GIT_SSL_CAINFO"], "/git.pem", "git keeps its own");
     }
 
     #[test]

@@ -147,7 +147,7 @@ pub fn def(addr: &str, more: &Json) -> Json {
 }
 
 /// A def in which each optional part is present but empty.
-fn empty_def() -> Json {
+pub fn empty_def() -> Json {
     json!({
         "addr": "//p:empty", "raw_def": {}, "hash": "",
         "inputs": [{"ref": {"ref": "//p:dep", "output": "", "filters": []}, "mode": "Standard",
@@ -165,7 +165,7 @@ pub fn elsewhere() -> [(&'static str, Json); 2] {
 }
 
 /// A def with an input that has the name its target gave the dependency.
-fn named_dep() -> Json {
+pub fn named_dep() -> Json {
     let input = json!({"ref": {"ref": "//p:dep"}, "mode": "Standard", "origin": "Deps",
                        "origin_id": "i", "dep_name": "d"});
     def("//p:named", &json!({"inputs": [input]}))

@@ -977,8 +977,13 @@ impl ExecRunner for SessionRunner {
     async fn network(&self, ctx: &RunnerCtx<'_>) -> anyhow::Result<Network> {
         let session = self.session(ctx, &session_config(ctx)?).await?;
         Ok(match &session.env {
-            Some(env) => Network::ThisMachine { env: env.clone() },
-            None => Network::Unanswered,
+            Some(env) => Network::ThisMachine {
+                env: env.clone(),
+                cas: Vec::new(),
+            },
+            None => Network::unknown(
+                "the agent of the session did not say which CA files its environment names",
+            ),
         })
     }
 

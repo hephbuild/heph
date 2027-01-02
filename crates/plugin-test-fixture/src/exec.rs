@@ -12,7 +12,7 @@ use hdriver_support::driver_managed::{
     InputList, ManagedDriver, ManagedRunInput, ManagedRunRequest, ManagedRunResponse,
 };
 use hexecrunner::client::{ClientEndpoint, ClientRoute};
-use hexecrunner::registry::{ExecRunner, HostRoute, RunnerCtx};
+use hexecrunner::registry::{ExecRunner, HostRoute, Network, RunnerCtx};
 use hexecrunner::{PathPolicy, RunnerRef, SpecRewrite};
 use hplugin::driver::outputartifact::{
     Content, ContentFile, ContentPath, ContentRaw, OutputArtifact, Type,
@@ -20,8 +20,8 @@ use hplugin::driver::outputartifact::{
 use hplugin::driver::targetdef::TargetDef;
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse,
-    CredentialMount, DeferredValue, DriverSchema, HostPath, ParseRequest, ParseResponse, RunInput,
-    ScratchMount, inputartifact,
+    CredentialMount, DeferredValue, DriverSchema, HostPath, NetworkCheck, NetworkCheckRequest,
+    ParseRequest, ParseResponse, RunInput, ScratchMount, inputartifact,
 };
 use hplugin::driver::{RunDef, RunDefInput, RunDefOutput, RunDefPath};
 use hproc::proc_exec;
@@ -68,6 +68,26 @@ record!(SpecRewrite {
     env,
     cwd
 });
+/// The variables of [`Network::ThisMachine`] are left out, because they never
+/// cross.
+pub fn network_to_plain(network: &Network) -> Json {
+    match network {
+        Network::ThisMachine { cas, .. } => json!({"ThisMachine": cas.to_plain()}),
+        Network::OtherMachine => json!("OtherMachine"),
+        Network::Unknown { reason, .. } => json!({"Unknown": reason}),
+        _ => json!("an answer that the fixture does not know"),
+    }
+}
+
+fn network_from_plain(j: &Json) -> anyhow::Result<Network> {
+    Ok(match crate::plain::arm(j)? {
+        ("ThisMachine", cas) => Network::this_machine(Plain::from_plain(cas)?),
+        ("OtherMachine", _) => Network::OtherMachine,
+        ("Unknown", reason) => Network::unknown(String::from_plain(reason)?),
+        (other, _) => anyhow::bail!("no answer {other:?}"),
+    })
+}
+
 choice!(Type { Output, Log, SupportFile;; });
 record!(ContentRaw { data, path, x });
 record!(ContentFile {
@@ -253,6 +273,38 @@ fn request(req: &ManagedRunRequest<'_, '_>) -> anyhow::Result<Json> {
         all["ca_bundle"] = ca_bundle.to_plain();
     }
     Ok(all)
+}
+
+choice!(NetworkCheck { FromHeph;; Ran { stdout, unset_env }, Refused { reason, said } });
+
+/// A check's request. The id of the run is left out, because it is a new one in
+/// each library.
+fn check(request: &NetworkCheckRequest<'_>) -> Json {
+    let NetworkCheckRequest {
+        request_id,
+        run_id: _,
+        target,
+        sandbox_dir,
+        ca_bundle,
+        tree_root_path,
+        cwd,
+        base_env,
+        host,
+        helper,
+        limit,
+    } = request;
+    json!({
+        "has_request_id": !request_id.is_empty(),
+        "target": target.to_plain(),
+        "sandbox_dir": sandbox_dir.to_plain(),
+        "ca_bundle": ca_bundle.to_plain(),
+        "tree_root_path": tree_root_path.to_plain(),
+        "cwd": cwd.to_plain(),
+        "base_env": base_env.to_plain(),
+        "host": host,
+        "helper": helper,
+        "limit": limit.to_plain(),
+    })
 }
 
 /// What a run can do while it runs.
@@ -535,6 +587,18 @@ impl ManagedDriver for Drives {
         })
     }
 
+    async fn check_network(
+        &self,
+        request: NetworkCheckRequest<'_>,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<NetworkCheck> {
+        let at = self.at("network_check");
+        self.0.note(&at, "req", check(&request));
+        let steps = keyed(self.says("check_network"), &request.target.addr.format());
+        let reply = self.0.play(&at, steps, &mut NoPort, Some(ctoken)).await?;
+        NetworkCheck::from_plain(&reply)
+    }
+
     fn streams_log(&self) -> bool {
         self.says("streams_log").as_bool().unwrap_or(true)
     }
@@ -596,6 +660,20 @@ impl ExecRunner for Runs {
             return Ok(rewrite);
         }
         Plain::from_plain(&reply)
+    }
+
+    async fn start(&self, ctx: &RunnerCtx<'_>) -> anyhow::Result<()> {
+        let at = self.note("start", ctx, Json::Null);
+        let steps = keyed(self.says("start"), ctx.addr);
+        let played = self.0.play(&at, steps, &mut NoPort, Some(ctx.ctoken)).await;
+        played.map(|_| ())
+    }
+
+    async fn network(&self, ctx: &RunnerCtx<'_>) -> anyhow::Result<Network> {
+        let at = self.note("network", ctx, Json::Null);
+        let steps = keyed(self.says("network"), ctx.addr);
+        let played = self.0.play(&at, steps, &mut NoPort, Some(ctx.ctoken)).await;
+        network_from_plain(&played?)
     }
 
     fn supplies_environment(&self) -> bool {

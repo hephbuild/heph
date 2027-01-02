@@ -129,13 +129,9 @@ async fn with_an_older_plugin_the_build_is_the_same() {
     assert_eq!(texts, ["user: from dep"; 2]);
 }
 
-/// heph asks the runner for a route only for a target that gets a credential over a connection to heph.
-/// Without the feature there is no route, and every other target runs in the same way.
-#[tokio::test(flavor = "multi_thread")]
-async fn without_runner_host_route_the_build_is_the_same() {
-    const OFF: &str = "-runner.host_route";
-    let runner = json!({"version": 1, "fingerprint": "f", "runner": "elsewhere",
-                        "config": {"do": "wraps", "route": "direct"}});
+/// Fails if a target that runs in the runner described by `runner` depends on whether the plugin says `off`,
+/// in the syntax of `fixture/says.rs`.
+async fn runs_the_same_in_a_runner(runner: &serde_json::Value, off: &str) {
     let engine = |root: &Path, ran: &Path, on: bool| {
         let file = ran.to_str().expect("a path");
         let json = runner.to_string();
@@ -146,7 +142,7 @@ async fn without_runner_host_route_the_build_is_the_same() {
         ];
         let plugins = ["makes", "runs_elsewhere"];
         let engine = || engine_with(root, targets, &plugins, Vec::new());
-        saying(if on { "" } else { OFF }, engine).expect("a library")
+        saying(if on { "" } else { off }, engine).expect("a library")
     };
     let texts = same_key_either_way("//a:user", engine, "runner.json user", |_| &[]).await;
     // `ASKED` is left out: it holds the id of the run, which differs each time.
@@ -156,6 +152,25 @@ async fn without_runner_host_route_the_build_is_the_same() {
     });
     assert_eq!(on, off);
     assert!(on.contains(&"MARK=f".to_owned()), "{on:?}");
+}
+
+/// What a runner says of its machine is in no key. `networks.rs` tests what heph makes of a plugin without
+/// the feature.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_runner_network_the_build_is_the_same() {
+    let runner = json!({"version": 1, "fingerprint": "f", "runner": "elsewhere",
+                        "config": {"do": "wraps", "network": "this"}});
+    runs_the_same_in_a_runner(&runner, "-runner.network").await;
+}
+
+/// heph asks the runner for a route only for a target that gets a credential over a connection to heph.
+/// Without the feature there is no route, and every other target runs in the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_runner_host_route_the_build_is_the_same() {
+    const OFF: &str = "-runner.host_route";
+    let runner = json!({"version": 1, "fingerprint": "f", "runner": "elsewhere",
+                        "config": {"do": "wraps", "route": "direct"}});
+    runs_the_same_in_a_runner(&runner, OFF).await;
 
     let (config, token) = (&runner["config"], StdCancellationToken::new());
     for (edits, wanted) in [
@@ -192,13 +207,14 @@ async fn without_runner_host_route_the_build_is_the_same() {
 
 /// The features whose use is refused where they are off. Each has the two parts of the sentence that the
 /// user reads: what lacks the feature, and what helps.
-pub(super) const REFUSED: [(&Feature, &str, &str); 7] = [
+pub(super) const REFUSED: [(&Feature, &str, &str); 8] = [
     // A plugin leaves out what heph lacks, so this plugin reports that heph does not have the feature.
     (&f::PROVIDER, "this heph does not have", "upgrade heph"),
     (&f::CREDENTIAL_PRESENTER_MERGE, OLD_PLUGIN, NEWER_PLUGIN),
     (&f::CREDENTIAL_PRESENTER_HELPER, OLD_PLUGIN, NEWER_PLUGIN),
     (&f::CREDENTIAL_PRESENTER_LISTENER, OLD_PLUGIN, NEWER_PLUGIN),
     (&f::CREDENTIAL_SOURCE_SIGN_IN, OLD_PLUGIN, NEWER_PLUGIN),
+    (&f::DRIVER_NETWORK_CHECK, OLD_PLUGIN, NEWER_PLUGIN),
     // This sentence comes from the plugin. The feature is of protocol number 1, so every heph has it. The
     // plugin therefore blames the connection between the two, and then no upgrade helps.
     (
@@ -209,21 +225,28 @@ pub(super) const REFUSED: [(&Feature, &str, &str); 7] = [
     (&f::RUN_ATTACHED, HELD_BACK, "unset it"),
 ];
 /// The features without which a build is the same. Each has its own test in this file, except
-/// `failure.log_id`, whose test is in `hooks.rs`, and `run.ca_bundle`, whose test is in `runs.rs`.
-/// `runner_json.recorded_env` changes no message, so `features.rs` only tests that a plugin can ask for it.
-const SAME: [&Feature; 5] = [
+/// `failure.log_id`, whose test is in `hooks.rs`, `run.ca_bundle`, whose test is in `runs.rs`, and
+/// `runner.start`, whose test is in `networks.rs`. `runner_json.recorded_env` changes no message, so
+/// `features.rs` only tests that a plugin can ask for it.
+const SAME: [&Feature; 7] = [
     &f::ARTIFACT_LOCAL_PATH,
     &f::FAILURE_LOG_ID,
     &f::RUNNER_HOST_ROUTE,
     &f::RUN_CA_BUNDLE,
     &f::RUNNER_JSON_RECORDED_ENV,
+    &f::RUNNER_NETWORK,
+    &f::RUNNER_START,
 ];
 /// The features of protocol number 2 or later that have a test in which heph speaks only up to the number
-/// before.
-const WITH_AN_OLDER_HEPH: [&Feature; 3] = [
+/// before. The tests of `runner.network` and `runner.start` are in `networks.rs`, and that of
+/// `driver.network_check` is in `driver_checks.rs`.
+const WITH_AN_OLDER_HEPH: [&Feature; 6] = [
+    &f::DRIVER_NETWORK_CHECK,
     &f::FAILURE_LOG_ID,
     &f::RUN_CA_BUNDLE,
     &f::RUNNER_JSON_RECORDED_ENV,
+    &f::RUNNER_NETWORK,
+    &f::RUNNER_START,
 ];
 
 /// Fails for a new feature until somebody writes down what a build does without it.
@@ -245,7 +268,7 @@ fn every_feature_has_a_row() {
          build is the same without it"
     );
     assert_eq!(rows, all, "each has one row");
-    assert_eq!(all.len(), 20);
+    assert_eq!(all.len(), 23);
     for feature in f::ALL {
         let Feature { name, since, .. } = feature;
         assert_eq!(
@@ -317,6 +340,12 @@ pub(super) async fn uses(
                 ("login", login.map(drop)),
                 ("status", status.map(drop)),
             ]
+        }
+        "driver.network_check" => {
+            let loaded = lacking(off, |without| loaded_without("drives", without));
+            let loaded = loaded.expect("a plugin");
+            let (_, driver) = loaded.drivers.first().expect("one driver");
+            vec![("a check", super::driver_checks::checked_by(&**driver).await)]
         }
         "plugin.assets" => {
             let loaded = lacking(off, |without| loaded_without("reads_an_asset", without));

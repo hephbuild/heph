@@ -14,7 +14,7 @@ use hplugin::driver::targetdef::{
 };
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, DriverField,
-    DriverSchema, ParseRequest, ParseResponse, TargetAddr,
+    DriverSchema, NetworkCheck, NetworkCheckRequest, ParseRequest, ParseResponse, TargetAddr,
 };
 use hplugin::error::{CancelledError, CycleError, Exit, ProcessFailed};
 use hplugin::provider::TargetSpec;
@@ -259,6 +259,17 @@ impl ManagedDriver for Reads {
         let own = serde_json::to_value(def.raw_def)?;
         begin(&def.addr.name, file(&own), token).await?;
         run::run(request, file(&own), token).await
+    }
+
+    async fn check_network(
+        &self,
+        request: NetworkCheckRequest<'_>,
+        token: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<NetworkCheck> {
+        let def = request.target;
+        let own = serde_json::to_value(&def.raw_def)?;
+        begin(&def.addr.name, file(&own), token).await?;
+        Ok(run::check(request, token).await)
     }
 
     fn streams_log(&self) -> bool {

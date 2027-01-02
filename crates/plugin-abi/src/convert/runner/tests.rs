@@ -406,6 +406,91 @@ fn a_route_that_breaks_a_rule_is_refused() {
 }
 
 #[test]
+fn which_environment_to_start_crosses() {
+    let asked = || start_to_pb(environment()).expect("crosses");
+    assert_eq!(start_from_pb(sent(&asked())).expect("read"), environment());
+
+    let unnamed = Environment {
+        fingerprint: String::new(),
+        ..environment()
+    };
+    let empty = "RunnerStartRequest.fingerprint is empty";
+    refused(start_to_pb(unnamed), empty);
+    refused(
+        start_from_pb(pb::RunnerStartRequest::default()),
+        "RunnerStartRequest.addr is missing",
+    );
+    let mut asks = asked();
+    asks.fingerprint = Some(String::new());
+    refused(start_from_pb(asks), empty);
+    let mut asks = asked();
+    asks.config = Default::default();
+    refused(start_from_pb(asks), "RunnerStartRequest.config is missing");
+}
+
+#[test]
+fn on_which_machine_a_runner_is_comes_back() {
+    let asked = network_to_pb(environment()).expect("crosses");
+    assert_eq!(network_from_pb(sent(&asked)).expect("read"), environment());
+    for answer in [
+        Network::this_machine(Vec::new()),
+        Network::this_machine(b"\xffcas".to_vec()),
+        Network::OtherMachine,
+        Network::unknown("the daemon does not answer"),
+    ] {
+        let m = network_reply_to_pb(answer.clone()).expect("crosses");
+        assert_eq!(network_reply_from_pb(sent(&m)).expect("read"), answer);
+    }
+}
+
+/// A newer plugin could mean another machine with a part that this heph does not
+/// know. Its targets must not get this machine's CAs then.
+#[test]
+fn an_answer_that_heph_does_not_know_is_never_this_machine() {
+    let unknown = Network::unknown("its answer is one that this heph does not know");
+    // Nothing; an arm with the number 4; `this_machine`, with a field 2 in it; and `this_machine`
+    // beside a field 5.
+    for bytes in [
+        &[][..],
+        &[0x22, 0x00],
+        &[0x0a, 0x02, 0x10, 0x01],
+        &[0x0a, 0x00, 0x28, 0x01],
+    ] {
+        let reply = <pb::RunnerNetworkReply as buffa::Message>::decode_from_slice(bytes);
+        let got = network_reply_from_pb(reply.expect("a message")).expect("read");
+        assert_eq!(got, unknown, "{bytes:?}");
+    }
+    let silent = network_reply_to_pb(Network::unknown("")).expect("crosses");
+    assert_eq!(
+        network_reply_from_pb(sent(&silent)).expect("read"),
+        Network::unknown("it gives no reason")
+    );
+}
+
+#[test]
+fn an_answer_with_too_many_cas_or_with_variables_is_refused() {
+    let says = "ThisMachine.cas has 8388609 bytes, and at most 8388608 are allowed";
+    let large = vec![0; RUNNER_CAS_MAX_BYTES + 1];
+    refused(
+        network_reply_to_pb(Network::this_machine(large.clone())),
+        says,
+    );
+    let mut hostile = network_reply_to_pb(Network::this_machine(Vec::new())).expect("crosses");
+    if let Some(pb::runner_network_reply::Network::ThisMachine(this)) = &mut hostile.network {
+        this.cas = Some(large);
+    }
+    refused(network_reply_from_pb(hostile), says);
+    let variables = Network::ThisMachine {
+        env: vec![(os(b"SSL_CERT_FILE"), os(b"/ca.pem"))],
+        cas: Vec::new(),
+    };
+    refused(
+        network_reply_to_pb(variables),
+        "a plugin's runner answers with CA certificates, and not with variables",
+    );
+}
+
+#[test]
 fn a_run_asks_for_its_runner_by_the_input_that_stands_for_it() {
     let want = PrepareExec {
         runner_origin_id: "runner".to_owned(),

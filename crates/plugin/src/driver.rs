@@ -5164,6 +5164,7 @@ impl<T> std::fmt::Debug for Deferred<T> {
 /// What [`Driver::check_network`] is asked. This is plain data, so that it can go
 /// to a driver in another library.
 #[derive(Clone)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub struct NetworkCheckRequest<'a> {
     /// As [`RunRequest::request_id`].
     pub request_id: &'a str,
@@ -5189,6 +5190,31 @@ pub struct NetworkCheckRequest<'a> {
     pub limit: std::time::Duration,
 }
 
+impl<'a> NetworkCheckRequest<'a> {
+    /// A check of no request and no run, in the root `/`, with the limit 0. Set
+    /// the other fields afterwards.
+    pub fn new(
+        target: &'a targetdef::TargetDef,
+        sandbox_dir: PathBuf,
+        host: &'a str,
+        helper: &'a [String],
+    ) -> Self {
+        Self {
+            request_id: "",
+            run_id: "",
+            target,
+            sandbox_dir,
+            ca_bundle: None,
+            tree_root_path: PathBuf::from("/"),
+            cwd: None,
+            base_env: None,
+            host,
+            helper,
+            limit: std::time::Duration::ZERO,
+        }
+    }
+}
+
 /// Without `base_env`, which can hold secrets.
 impl std::fmt::Debug for NetworkCheckRequest<'_> {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -5205,11 +5231,13 @@ impl std::fmt::Debug for NetworkCheckRequest<'_> {
 
 /// The answer of [`Driver::check_network`].
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
 pub enum NetworkCheck {
     /// The driver starts no command: it connects from heph's own process. heph
     /// then makes the connection, with the CAs and the proxy of its own clients.
     FromHeph,
     /// The helper ran and exited 0.
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     Ran {
         stdout: String,
         /// The variables that the helper did not have, sorted, because their
@@ -5217,6 +5245,7 @@ pub enum NetworkCheck {
         unset_env: Vec<String>,
     },
     /// The helper cannot run where the target's command runs.
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     Refused {
         reason: String,
         /// The end of the helper's standard error. Apart from `reason`, because
@@ -5226,11 +5255,25 @@ pub enum NetworkCheck {
 }
 
 impl NetworkCheck {
+    /// [`Ran`](Self::Ran), with the names in `unset_env` sorted.
+    pub fn ran(stdout: impl Into<String>, unset_env: std::collections::BTreeSet<String>) -> Self {
+        Self::Ran {
+            stdout: stdout.into(),
+            unset_env: unset_env.into_iter().collect(),
+        }
+    }
+
     /// A refusal before anything started.
     pub fn refused(reason: impl Into<String>) -> Self {
+        Self::refused_saying(reason, "")
+    }
+
+    /// A refusal because the helper failed. `said` is the end of its standard
+    /// error.
+    pub fn refused_saying(reason: impl Into<String>, said: impl Into<String>) -> Self {
         Self::Refused {
             reason: reason.into(),
-            said: String::new(),
+            said: said.into(),
         }
     }
 }
@@ -5299,8 +5342,9 @@ pub trait Driver: Send + Sync {
     /// output.
     ///
     /// The default is for a driver that connects from heph's own process. A driver
-    /// that starts commands and cannot start the helper must refuse instead:
-    /// otherwise the report is about another network than the target's.
+    /// that starts commands and does not start the helper must refuse instead
+    /// ([`NetworkCheck::refused`]): otherwise the report is about another network
+    /// than the target's. heph cannot see that a driver left this out.
     async fn check_network(
         &self,
         _req: NetworkCheckRequest<'_>,

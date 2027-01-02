@@ -21,7 +21,7 @@ use hplugin::credential::{
 use hplugin::driver::outputartifact::OutputArtifact;
 use hplugin::driver::targetdef::{self, TargetDef, path};
 use hplugin::driver::{
-    CredentialMount, DeferredValue, DriverSchema, ScratchMount, TargetAddr, sandbox,
+    CredentialMount, DeferredValue, DriverSchema, NetworkCheck, ScratchMount, TargetAddr, sandbox,
 };
 use hplugin::function::{DeclaredState, DeclaredTarget};
 use hplugin::provider::{ListedFacts, MetaDecl, State, StateSchema, TargetSpec};
@@ -308,6 +308,14 @@ pub fn places() -> BTreeMap<&'static str, Shape> {
         "supports_shell": bool, "streams_log": bool, "arms_run_clock": bool,
         "forwards_transitive": bool },
     );
+    add(
+        "driver.network_check",
+        fields! { "has_request_id": bool, "target": TargetDef, "sandbox_dir": PathBuf,
+        "ca_bundle": Option<PathBuf>, "tree_root_path": PathBuf, "cwd": Option<PathBuf>,
+        "base_env": Option<Vec<(OsString, OsString)>>, "host": String, "helper": Vec<String>,
+        "limit": u64 },
+    );
+    add("heph driver.network_check", NetworkCheck::shape());
     add("driver.run", run());
     add(
         "heph driver.run",
@@ -349,6 +357,17 @@ pub fn places() -> BTreeMap<&'static str, Shape> {
 
     add("runner.prepare", asked_runner(SpecRewrite::shape()));
     add("heph runner.prepare", SpecRewrite::shape());
+    add("runner.start", asked_runner(nothing()));
+    add("heph runner.start", nothing());
+    add("runner.network", asked_runner(nothing()));
+    let network = || {
+        arms(vec![
+            ("ThisMachine", Some(Shape::Leaf)),
+            ("OtherMachine", None),
+            ("Unknown", Some(Shape::Leaf)),
+        ])
+    };
+    add("heph runner.network", named("Network", network));
     let endpoint = || {
         let helper = fields! { "path": PathBuf, "command": PathBuf };
         arms(vec![
@@ -545,12 +564,16 @@ pub const ANSWERS: &[(&str, &str, Option<&str>)] = &[
     ("drivers_full", "*", Some("driver.parse")),
     ("transitive", "*", Some("driver.apply_transitive")),
     ("transitive_full", "*", Some("driver.apply_transitive")),
+    ("network_checks", "*", Some("driver.network_check")),
     ("runners", "says*", Some("runner.declaration")),
     ("runners", "//p:direct", Some("runner.route_to_client")),
     ("runners", "//p:none", Some("runner.route_to_client")),
     ("runners", "//p:empty", Some("runner.route_to_client")),
     ("runners", "*", Some("runner.prepare")),
     ("runner_panics", "*", None),
+    ("runner_network", "start //*", Some("runner.start")),
+    ("runner_network", "network //*", Some("runner.network")),
+    ("runner_network", "*", None),
     (
         "presenters*",
         "credential_decl",
@@ -635,6 +658,7 @@ pub const MEMBERS: &[Members] = &[
             ("parse", "driver.parse"),
             ("apply_transitive", "driver.apply_transitive"),
             ("run", "driver.run"),
+            ("check_network", "driver.network_check"),
             ("supports_shell", "heph driver.declaration"),
             ("streams_log", "heph driver.declaration"),
             ("arms_run_clock", "heph driver.declaration"),
@@ -684,6 +708,23 @@ pub const MEMBERS: &[Members] = &[
     (
         "plugin/src/driver.rs",
         "struct",
+        "NetworkCheckRequest",
+        &[
+            ("request_id", "driver.network_check"),
+            ("target", "driver.network_check"),
+            ("sandbox_dir", "driver.network_check"),
+            ("ca_bundle", "driver.network_check"),
+            ("tree_root_path", "driver.network_check"),
+            ("cwd", "driver.network_check"),
+            ("base_env", "driver.network_check"),
+            ("host", "driver.network_check"),
+            ("helper", "driver.network_check"),
+            ("limit", "driver.network_check"),
+        ],
+    ),
+    (
+        "plugin/src/driver.rs",
+        "struct",
         "RunOptions",
         &[
             ("cwd", "driver.run"),
@@ -718,6 +759,8 @@ pub const MEMBERS: &[Members] = &[
             ("pins_presented_files", "heph runner.declaration"),
             // heph asks a runner for a route only where this is `Some`.
             ("host_route", "runner.route_to_client"),
+            ("start", "runner.start"),
+            ("network", "runner.network"),
             ("shutdown", "runner.shutdown"),
         ],
     ),
@@ -896,11 +939,14 @@ pub const FAILS: &[(&str, &[&str])] = &[
     ("provider.list_packages", NONE),
     ("driver.parse", NONE),
     ("driver.apply_transitive", NONE),
+    ("driver.network_check", NONE),
     (
         "driver.run",
         &["fixes_not_written WriteFailed", "fixes_not_written Unknown"],
     ),
     ("runner.prepare", NONE),
+    ("runner.start", NONE),
+    ("runner.network", NONE),
     ("presenter.present", NONE),
     ("presenter.requires", NONE),
     ("presenter.check", NONE),

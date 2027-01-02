@@ -4,7 +4,7 @@ use anyhow::Context as _;
 use hcore::hasync::Cancellable;
 use hexecrunner::SpecRewrite;
 use hexecrunner::client::{ClientEndpoint, ClientRoute};
-use hexecrunner::registry::{ExecRunner, HostRoute, RunnerCtx};
+use hexecrunner::registry::{ExecRunner, HostRoute, Network, RunnerCtx};
 use hplugin::error::CancelledError;
 use hproc::process_supervisor::tracker;
 use std::collections::HashMap;
@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-/// `config.do` says how it prepares, `config.route` how it answers about a route, and `config.says` is
-/// the file that it writes to.
+/// `config.do` says how it prepares, `config.route` how it answers about a route, `config.network` how it
+/// answers about its machine, and `config.says` is the file that it writes to.
 #[derive(Default)]
 pub(crate) struct Elsewhere {
     kept: Mutex<HashMap<Environment, Kept>>,
@@ -166,6 +166,44 @@ impl ExecRunner for Elsewhere {
 
     fn host_route(&self) -> Option<&dyn HostRoute> {
         Some(self)
+    }
+
+    async fn start(&self, ctx: &RunnerCtx<'_>) -> anyhow::Result<()> {
+        let says = ctx.config["says"].as_str().unwrap_or_default();
+        match ctx.config["start"].as_str() {
+            Some("waits") => {
+                say(says, "waits")?;
+                ctx.ctoken.cancelled().await;
+                say(says, "stopped")?;
+                Err(CancelledError.into())
+            }
+            Some(why) => anyhow::bail!("{why}"),
+            None => Ok(()),
+        }
+    }
+
+    async fn network(&self, ctx: &RunnerCtx<'_>) -> anyhow::Result<Network> {
+        let says = ctx.config["says"].as_str().unwrap_or_default();
+        Ok(match ctx.config["network"].as_str().unwrap_or_default() {
+            "this" => {
+                let cas = ctx.config["cas"].as_str().unwrap_or_default();
+                Network::this_machine(cas.into())
+            }
+            "other" => Network::OtherMachine,
+            "waits" => {
+                say(says, "waits")?;
+                ctx.ctoken.cancelled().await;
+                say(says, "stopped")?;
+                return Err(CancelledError.into());
+            }
+            "ignores" => {
+                let _last = SaysAtTheEnd(says.to_owned());
+                say(says, "waits")?;
+                std::future::pending().await
+            }
+            "panics" => panic!("a panic in network"),
+            reason => Network::unknown(reason),
+        })
     }
 
     fn shutdown(&self) {

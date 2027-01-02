@@ -55,6 +55,33 @@ service Runner {
       feature: "runner"
     };
   }
+
+  // On which machine the commands of a target run, and which CA certificates their environment has. heph
+  // asks while a target runs, and only on a machine that has CA certificates added to it, or for a user
+  // who checks a connection. It asks once for each environment and keeps the answer. It does not wait
+  // longer than 5 seconds. If the call fails, the targets run without these certificates, and heph asks
+  // at most once more.
+  //
+  // No cache key covers the reply, and it differs between machines. So nothing of it goes into a
+  // `runner.json`.
+  rpc Network(RunnerNetworkRequest) returns (RunnerNetworkReply) {
+    option (heph.op) = {
+      id: 68
+      kind: START
+      feature: "runner.network"
+    };
+  }
+
+  // Starts what `runner.network` needs for its answer, as `runner.prepare` would. heph calls it before
+  // `runner.network`, for each target, so an environment that is there already is no error. It has no
+  // time limit. If it fails, the target fails, because its command could not start either.
+  rpc Start(RunnerStartRequest) returns (RunnerStartReply) {
+    option (heph.op) = {
+      id: 69
+      kind: START
+      feature: "runner.start"
+    };
+  }
 }
 
 // What a plugin says about a runner when it is loaded. No cache key covers it.
@@ -168,6 +195,53 @@ message HostRouteReply {
     Unreachable unreachable = 2;
   }
 }
+
+message RunnerNetworkRequest {
+  // As in `RunnerPrepareRequest`: which environment it is about. It may not be started yet.
+  Addr addr = 1;
+  string fingerprint = 2;
+  Value config = 3;
+  repeated string visible_dirs = 4;
+}
+
+message RunnerNetworkReply {
+  message ThisMachine {
+    // The CA certificates that the environment has of its own and that this machine may not have, such
+    // as those of a container's image. heph adds them to those of this machine, for the targets of this
+    // environment only. PEM blocks: heph takes the certificates and leaves out every other block.
+    // At most 8 MiB. Empty or absent: none.
+    bytes cas = 1;
+  }
+  // It has no CA certificates of that machine yet: heph could not use them. A field for them can follow.
+  message OtherMachine {}
+  message Unknown {
+    // Why, for the user, as a part of a sentence: "the daemon does not answer". Never empty.
+    string reason = 1;
+  }
+
+  // heph does not check whether the answer is true. An answer with a part that it does not know fails the
+  // call. heph then warns, and the targets get no CA certificate. It asks once more when the next target
+  // needs the answer.
+  oneof network {
+    // The commands run on the machine that heph runs on, and get the CA certificates added to it. That is
+    // right also for a container or a virtual machine whose connections go out through this machine.
+    ThisMachine this_machine = 1;
+    // The commands run on another machine. They get no CA certificate of this one.
+    OtherMachine other_machine = 2;
+    // The runner cannot say. The commands get no CA certificate, and heph shows the reason.
+    Unknown unknown = 3;
+  }
+}
+
+message RunnerStartRequest {
+  // As in `RunnerPrepareRequest`: which environment to start.
+  Addr addr = 1;
+  string fingerprint = 2;
+  Value config = 3;
+  repeated string visible_dirs = 4;
+}
+
+message RunnerStartReply {}
 
 message ShutdownRequest {}
 

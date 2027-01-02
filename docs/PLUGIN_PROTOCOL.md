@@ -105,6 +105,8 @@ Then connect both ends:
 
 **A plugin built last year** is never called. heph uses the stated reply.
 
+`runner.network` of number 5 and `runner.start` of number 6 are examples. With the first, heph asks an exec runner on which machine its commands run. The stated reply is `unknown`, so the targets of an older runner do not get the CA certificates added to this machine, as before. With the second, heph starts the runner's environment before it asks. The stated reply is empty, and heph goes on without a start.
+
 **In the other direction,** heph answers the op (`service Heph`, `Run`, `Executor`). Declare a feature with `side: HEPH` and no `scope`. Add a constant for it to `plugin_sdk::heph`. With that constant, an author asks `cx.heph` for the feature, or lists it in `PluginDef::needs`.
 
 ### … a kind of component
