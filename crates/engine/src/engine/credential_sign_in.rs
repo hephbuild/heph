@@ -14,7 +14,7 @@
 use super::{
     AcquireFailed, Acquired, AuthRequiredError, Chain, CommandRun, CredentialDef, EngineSourceCtx,
     FlightEngine, GenerationKey, Origin, Resolution, Skip, SourceDecl, WalkRunners,
-    acquire_base_env, has_tools, set_tools_path, source_login, unless_cancelled,
+    acquire_base_env, declared_names, has_tools, set_tools_path, source_login, unless_cancelled,
 };
 use crate::engine::Engine;
 use crate::engine::credential_flight::NestedAnswers;
@@ -23,6 +23,7 @@ use crate::engine::credential_state::{
     self, ChoiceContext, Generations, Hold, LoginTerminal, SignInState, StateLocks, TerminalMutex,
 };
 use crate::engine::error::CancelledError;
+use crate::engine::execrunner_host::CredentialCas;
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
 use hcore::hasync::{Cancellable as _, StdCancellationToken};
@@ -33,7 +34,7 @@ use hplugin::credential::source::{
     CredentialSource, EnvLookup, HostRefusal, LoginContext, LoginRequest, MaterialKindDecl,
     SessionStatus, SignInDecl, SignInReport, SourceContext,
 };
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1029,11 +1030,12 @@ impl Engine {
         rs: &Arc<RequestState>,
         program: &str,
         spec: hproc::proc_exec::Spec,
+        declared: &BTreeSet<String>,
         runner_addr: Option<&Addr>,
         cancel: Arc<StdCancellationToken>,
     ) -> anyhow::Result<std::process::ExitStatus> {
         let wait = self
-            .start_login(rs, program, spec, runner_addr, cancel)
+            .start_login(rs, program, spec, declared, runner_addr, cancel)
             .await?;
         finish_login(wait, program).await
     }
@@ -1044,11 +1046,15 @@ impl Engine {
     ///
     /// The runner is resolved on `rs` and prepared here, because a sign-in
     /// belongs to no target's run.
+    ///
+    /// The command gets the CAs added to this machine. The variables in `declared`
+    /// keep their values.
     async fn start_login(
         self: &Arc<Self>,
         rs: &Arc<RequestState>,
         program: &str,
-        spec: hproc::proc_exec::Spec,
+        mut spec: hproc::proc_exec::Spec,
+        declared: &BTreeSet<String>,
         runner_addr: Option<&Addr>,
         cancel: Arc<StdCancellationToken>,
     ) -> anyhow::Result<LoginWait> {
@@ -1060,6 +1066,10 @@ impl Engine {
             ),
             None => None,
         };
+        CredentialCas::of(self)
+            .add_to(&mut spec.env, declared, prepared.as_ref(), rs.ctoken())
+            .await
+            .with_context(|| format!("run {program}"))?;
         let runner_ref = match &prepared {
             Some(p) => hexecrunner::RunnerRef::prepared(p),
             None => hexecrunner::RunnerRef::local(),
@@ -1386,6 +1396,9 @@ impl LoginContext for EngineLoginCtx<'_> {
             &own_env,
             host_var,
         );
+        let mut declared = declared_names(self.sandbox, &own_env);
+        let passed = sign_in.decl.pass_env.iter();
+        declared.extend(passed.filter(|k| host_var(k).is_some()).cloned());
         if let Some(sb) = self.sandbox {
             set_tools_path(&mut env, sb)?;
         }
@@ -1454,6 +1467,7 @@ impl LoginContext for EngineLoginCtx<'_> {
                 rs,
                 program,
                 spec,
+                &declared,
                 runner_addr.as_ref(),
                 Arc::new(stop.clone()),
             )

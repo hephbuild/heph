@@ -46,6 +46,7 @@ use crate::engine::credential_presenter::{
 use crate::engine::credential_sandbox::command_program;
 use crate::engine::credential_store::unix_secs;
 use crate::engine::driver::targetdef::Input;
+use crate::engine::execrunner_host::CredentialCas;
 use crate::engine::live_credential::{LiveCredential, LiveRun};
 use crate::engine::request_state::RequestState;
 use anyhow::Context as _;
@@ -3040,6 +3041,11 @@ impl Engine {
         if let Some(sb) = &sandbox {
             set_tools_path(&mut env, sb)?;
         }
+        // The source's commands get its `pass_env` in their own `env`. A login has
+        // those variables from the user's environment already.
+        let mut declared = declared_names(sandbox.as_deref(), &own_env);
+        let names = env.iter().filter_map(|(k, _)| k.to_str());
+        declared.extend(names.filter(|k| source.passes_env(k)).map(str::to_string));
         let stdout = if stdout_to_stderr {
             use std::os::fd::AsFd as _;
             hproc::proc_exec::StdioSpec::Fd(
@@ -3067,6 +3073,7 @@ impl Engine {
             rs,
             program,
             spec,
+            &declared,
             runner_addr.as_ref(),
             Arc::new(hcore::hasync::StdCancellationToken::new()),
         )
@@ -4720,6 +4727,7 @@ impl Engine {
         // own `env` overrides both. So the command gets what the author wrote,
         // even for `HOME`.
         let mut env = layer_env(acquire_base_env(), sandbox.as_deref(), &own_env);
+        let mut declared = declared_names(sandbox.as_deref(), &own_env);
         // The presented files go under the store's root, so the root is made
         // private and kept out of backups before anything is written.
         fe.store()
@@ -4800,6 +4808,7 @@ impl Engine {
                         mount.addr
                     );
                 }
+                declared.insert(k.clone());
                 env.push((std::ffi::OsString::from(k), std::ffi::OsString::from(v)));
             }
         }
@@ -4830,7 +4839,7 @@ impl Engine {
         let cwd = sandbox
             .as_ref()
             .map_or_else(|| fe.root.clone(), |sb| sb.cwd().to_path_buf());
-        let spec = hproc::proc_exec::Spec {
+        let mut spec = hproc::proc_exec::Spec {
             program: program_path,
             args: args.iter().map(std::ffi::OsString::from).collect(),
             env,
@@ -4866,7 +4875,14 @@ impl Engine {
                 }
             }
         )));
-        let out = hexecrunner::output(runner_ref, spec, &deadline).await;
+        let out = async {
+            // Under the clock, because this can start the runner's session.
+            fe.cas
+                .add_to(&mut spec.env, &declared, prepared.as_deref(), &deadline)
+                .await?;
+            hexecrunner::output(runner_ref, spec, &deadline).await
+        }
+        .await;
         presented.close().await;
         // `is_err` means that the wait was stopped. A command that exited just
         // as the clock ran out is reported with its own exit.
@@ -7548,6 +7564,18 @@ fn layer_env(
         .collect()
 }
 
+/// The variables of [`layer_env`] that the tools' `transitive` env or `own_env`
+/// sets. heph's CA variables do not replace their values.
+fn declared_names(
+    sandbox: Option<&crate::engine::credential_sandbox::KeptSandbox>,
+    own_env: &[(String, String)],
+) -> BTreeSet<String> {
+    let transitive = sandbox.map_or(&[][..], |sb| sb.env()).iter();
+    let transitive = transitive.filter_map(|(k, _)| k.to_str());
+    let own = own_env.iter().map(|(k, _)| k.as_str());
+    transitive.chain(own).map(str::to_string).collect()
+}
+
 /// Put the kept sandbox's tools first on `env`'s `PATH`. The rest of `PATH`
 /// keeps its raw bytes.
 fn set_tools_path(
@@ -8421,6 +8449,7 @@ struct FlightEngine {
     /// The engine's wall clock. The age of material is measured on it, not on
     /// the system's clock, so a test can advance it to make material lapse.
     wall_clock: Arc<crate::engine::wall_clock::WallClock>,
+    cas: CredentialCas,
 }
 
 impl FlightEngine {
@@ -8434,6 +8463,7 @@ impl FlightEngine {
             kinds: engine.presenters.kinds().into(),
             presenters: Arc::clone(&engine.presenters),
             wall_clock: Arc::clone(&engine.wall_clock),
+            cas: CredentialCas::of(engine),
         }
     }
 

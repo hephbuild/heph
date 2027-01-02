@@ -21,11 +21,13 @@ use hcore::hasync::Cancellable;
 use hexecrunner::config::{RUNNER_JSON, RunnerConfig};
 use hexecrunner::machine::attempts::Attempts;
 use hexecrunner::machine::settings::{Found, Machine, Nothing, RunnerCas};
+use hexecrunner::machine::variables::CaVars;
 use hexecrunner::registry::{Network, RunnerRegistry};
-use hexecrunner::{PrepareOutcome, RunnerHost, SpecRewrite};
+use hexecrunner::{PrepareOutcome, PreparedRunner, RunnerHost, SpecRewrite};
 use hmodel::htaddr::Addr;
 use hplugin::eresult::EResult;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::Duration;
@@ -195,20 +197,20 @@ impl EngineRunnerHost {
     /// runner does not start, or the run is cancelled.
     async fn runner_cas(
         &self,
-        engine: &Engine,
+        machine: &Machine,
         run_id: &str,
         addr: &TargetAddr,
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<RunnerAnswer> {
         let (cfg, _) = self.resolve(run_id, addr).await?;
-        self.cas_of(engine, &addr.r#ref, &cfg, ctoken).await
+        self.cas_of(machine, &addr.r#ref, &cfg, ctoken).await
     }
 
     /// The CAs of the runner at `addr`, whose config is `cfg`. Fails only if the
     /// runner does not start.
     async fn cas_of(
         &self,
-        engine: &Engine,
+        machine: &Machine,
         addr: &Addr,
         cfg: &RunnerConfig,
         ctoken: &(dyn Cancellable + Send + Sync),
@@ -243,7 +245,7 @@ impl EngineRunnerHost {
                 })??;
                 match network {
                     Network::ThisMachine { env, cas } => {
-                        let of_runner = engine.machine.of_runner(env).await?;
+                        let of_runner = machine.of_runner(env).await?;
                         let of_runner = of_runner.and_pem(cas).await?;
                         Ok(RunnerAnswer::ThisMachine(Arc::new(of_runner)))
                     }
@@ -466,21 +468,91 @@ impl NetworkOutcome {
     }
 }
 
-impl Engine {
-    /// What a run gets on a machine with added CAs, in a runner with the answer
-    /// `answer`.
-    async fn bundle_with(&self, answer: RunnerAnswer) -> NetworkOutcome {
-        match answer {
-            // `machine` has already warned about a failure.
-            RunnerAnswer::ThisMachine(runner) => match self.machine.bundle(&runner.cas).await {
-                Ok(path) => NetworkOutcome::Bundle(path),
-                Err(why) => NetworkOutcome::Nothing(why),
-            },
-            RunnerAnswer::OtherMachine => NetworkOutcome::OtherMachine,
-            RunnerAnswer::Unknown(why) => NetworkOutcome::RunnerUnanswered(why),
+/// What a command gets on a machine with added CAs, in a runner with the answer
+/// `answer`.
+async fn bundle_with(machine: &Machine, answer: RunnerAnswer) -> NetworkOutcome {
+    match answer {
+        // `machine` has already warned about a failure.
+        RunnerAnswer::ThisMachine(runner) => match machine.bundle(&runner.cas).await {
+            Ok(path) => NetworkOutcome::Bundle(path),
+            Err(why) => NetworkOutcome::Nothing(why),
+        },
+        RunnerAnswer::OtherMachine => NetworkOutcome::OtherMachine,
+        RunnerAnswer::Unknown(why) => NetworkOutcome::RunnerUnanswered(why),
+    }
+}
+
+/// What a command gets whose runner has the answer `answer`. On a machine with
+/// nothing to add, this does not wait for `answer`, so heph asks no runner there.
+async fn find_bundle(
+    machine: &Machine,
+    answer: impl Future<Output = anyhow::Result<RunnerAnswer>>,
+) -> anyhow::Result<NetworkOutcome> {
+    match machine.check().await {
+        Ok(()) => Ok(bundle_with(machine, answer.await?).await),
+        Err(why) => Ok(NetworkOutcome::Nothing(why)),
+    }
+}
+
+fn no_runner_host() -> RunnerAnswer {
+    RunnerAnswer::Unknown("no host for exec runners is installed".into())
+}
+
+/// Gives the CAs added to this machine to the commands that heph starts for a
+/// credential. It does not hold the engine, so it is for a command that can outlive
+/// it.
+#[derive(Clone)]
+pub(crate) struct CredentialCas {
+    machine: Arc<Machine>,
+    vars: CaVars,
+    runner_host: Option<Arc<EngineRunnerHost>>,
+}
+
+impl CredentialCas {
+    pub(crate) fn of(engine: &Engine) -> Self {
+        Self {
+            machine: Arc::clone(&engine.machine),
+            vars: engine.ca_vars().clone(),
+            runner_host: engine.runner_host.get().cloned(),
         }
     }
 
+    /// Point the CA variables of `env` at the bundle for a command that starts in
+    /// `runner`, or on this machine without one. The credential sets the variables
+    /// `declared`, so they keep their values.
+    ///
+    /// Fails only after a cancel, or if the runner does not start. A failure to find
+    /// the CAs is a warning and leaves `env` as it is.
+    pub(crate) async fn add_to(
+        &self,
+        env: &mut Vec<(OsString, OsString)>,
+        declared: &BTreeSet<String>,
+        runner: Option<&PreparedRunner>,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<()> {
+        let answer = async {
+            match (runner, &self.runner_host) {
+                (None, _) => Ok(RunnerAnswer::ThisMachine(Arc::default())),
+                (Some(runner), Some(host)) => {
+                    let (addr, cfg) = (runner.addr(), runner.config());
+                    host.cas_of(&self.machine, addr, cfg, ctoken).await
+                }
+                (Some(_), None) => Ok(no_runner_host()),
+            }
+        };
+        let found = tokio::select! {
+            biased;
+            () = ctoken.cancelled() => return Err(CancelledError.into()),
+            found = find_bundle(&self.machine, answer) => found?,
+        };
+        if let Some(bundle) = found.bundle() {
+            self.vars.point_at(&bundle, env, declared);
+        }
+        Ok(())
+    }
+}
+
+impl Engine {
     /// The started runner at `addr`: its config, and its CAs.
     pub(crate) async fn runner_answer(
         self: &Arc<Self>,
@@ -490,7 +562,8 @@ impl Engine {
         let host = self.runner_host.get();
         let host = host.context("no host for exec runners is installed")?;
         let cfg = resolve_config(self, Arc::clone(rs), addr, &self.exec_runners, None).await?;
-        let cas = host.cas_of(self, &addr.r#ref, &cfg, rs.ctoken()).await?;
+        let cas = host.cas_of(&self.machine, &addr.r#ref, &cfg, rs.ctoken());
+        let cas = cas.await?;
         Ok((cfg, cas))
     }
 
@@ -532,7 +605,7 @@ impl Engine {
             RunnerAnswer::OtherMachine | RunnerAnswer::Unknown(_) => Arc::default(),
         };
         let outcome = match checked {
-            Ok(()) => self.bundle_with(answer).await,
+            Ok(()) => bundle_with(&self.machine, answer).await,
             Err(why) => NetworkOutcome::Nothing(why),
         };
         let outcome = match driver {
@@ -757,30 +830,23 @@ impl Engine {
         target: &TargetDef,
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<NetworkOutcome> {
-        let find = async {
-            // This comes first, so that heph asks no runner on a machine with
-            // nothing to add.
-            if let Err(why) = self.machine.check().await {
-                return Ok(NetworkOutcome::Nothing(why));
-            }
+        let answer = async {
             let mut inputs = target.inputs.iter();
             let runner = inputs.find(|i| i.origin == InputOrigin::Runner);
-            let answer = match (runner, self.runner_host.get()) {
-                (None, _) => RunnerAnswer::ThisMachine(Arc::default()),
+            match (runner, self.runner_host.get()) {
+                (None, _) => Ok(RunnerAnswer::ThisMachine(Arc::default())),
                 (Some(runner), Some(host)) => {
-                    host.runner_cas(self, run_id, &runner.r#ref, ctoken).await?
+                    let (machine, addr) = (&self.machine, &runner.r#ref);
+                    host.runner_cas(machine, run_id, addr, ctoken).await
                 }
                 // The spawn fails for this reason too.
-                (Some(_), None) => {
-                    RunnerAnswer::Unknown("no host for exec runners is installed".into())
-                }
-            };
-            Ok(self.bundle_with(answer).await)
+                (Some(_), None) => Ok(no_runner_host()),
+            }
         };
         tokio::select! {
             biased;
             () = ctoken.cancelled() => anyhow::bail!("cancelled"),
-            found = find => found,
+            found = find_bundle(&self.machine, answer) => found,
         }
     }
 
@@ -1081,13 +1147,14 @@ mod tests {
         // A cancelled run does not use up an attempt.
         let stopped = StdCancellationToken::new();
         stopped.cancel();
-        let e = host.cas_of(&engine, &addr, &cfg, &stopped).await;
+        let e = host.cas_of(&engine.machine, &addr, &cfg, &stopped).await;
         let e = e.map(drop).expect_err("cancelled");
         assert!(hplugin::error::is_cancelled(&e));
 
         let (ctoken, mut why) = (StdCancellationToken::new(), Vec::new());
         for _ in 0..3 {
-            why.push(match host.cas_of(&engine, &addr, &cfg, &ctoken).await? {
+            let answer = host.cas_of(&engine.machine, &addr, &cfg, &ctoken);
+            why.push(match answer.await? {
                 RunnerAnswer::ThisMachine(_) => None,
                 RunnerAnswer::OtherMachine => Some("another machine".to_string()),
                 RunnerAnswer::Unknown(why) => Some(why.to_string()),
@@ -1129,7 +1196,7 @@ mod tests {
         let all = async {
             for addr in ["//t:a", "//t:b", "//t:c"] {
                 let addr = hmodel::htaddr::parse_addr(addr)?;
-                let got = host.cas_of(&engine, &addr, &cfg, &token).await?;
+                let got = host.cas_of(&engine.machine, &addr, &cfg, &token).await?;
                 assert!(
                     matches!(&got, RunnerAnswer::Unknown(why) if &**why == "the plugin is old")
                 );
