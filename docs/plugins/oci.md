@@ -303,6 +303,44 @@ directory would break the build and not authenticate it. For a private base imag
 use `oci.pull(layout = True, credentials = [...])` and `bases`. That is also the
 hermetic way to use one.
 
+## The CAs added to this machine
+
+The docker CLI of `oci.docker_build`, of its platform probe and of `oci.runner` gets
+[the CAs added to this machine](../EXEC_RUNNERS.md#the-cas-added-to-this-machine). heph
+sets `SSL_CERT_FILE` in the environment of the CLI. The CAs are never in a build
+argument, a label or a cache key.
+
+They reach only the CLI. A docker daemon or a BuildKit container pulls images with its
+own CAs, and a `RUN` step has those of its image. heph does not give CAs to either. If a
+build fails with a certificate error such as `x509: certificate signed by unknown
+authority`, add the CA where the failed step runs. `heph inspect network --check <host>`
+shows which CA signed the server's certificate.
+
+| What failed | Where the CA goes |
+|---|---|
+| a `RUN` step | the image. Stage the CA through `context`, and install it in a step before the download, for example with `update-ca-certificates` |
+| the pull of a base image | the docker daemon, or the BuildKit container of your builder (`[registry."<host>"]` with `ca` in its `buildkitd.toml`). Or use `oci.pull(layout = True)` and `bases`: heph then pulls the image itself |
+
+On macOS, a docker CLI that reads only the system's CA store ignores `SSL_CERT_FILE`, and
+already has the CAs added to that store.
+
+`secrets` of `oci.docker_build` cannot read `SSL_CERT_FILE`. The value is a path of this
+machine, and a build could write it into the image. When the target runs, heph refuses
+`id=x,env=SSL_CERT_FILE`. It also refuses `id=SSL_CERT_FILE` without `env`, because buildx
+then reads the variable of that name. To give a build a CA file, stage it through
+`context`.
+<!-- tested: crates/plugin-oci/src/pluginoci/docker_build.rs::run_rejects_a_secret_from_the_ca_variable -->
+
+The helper of a declared credential gets the same CAs when `oci.pull`, `oci.push`,
+`oci.tag` or `oci.exists` runs it. If the credential itself sets `SSL_CERT_FILE`, that
+value stays. With `ambient_credentials = True`, a helper that the host's Docker config
+names does not get the CAs. It has only the environment that heph was started with. If it
+needs another CA, set the variable that it reads before you start heph.
+<!-- tested: crates/plugin-oci/src/pluginoci/auth.rs::the_helper_of_every_registry_driver_gets_the_added_cas -->
+
+Targets that run in a container of `oci.runner` get these CAs together with those of the
+container: [Runners](../EXEC_RUNNERS.md#runners) has the conditions.
+
 ## Recipes
 
 Every recipe has two parts: a credential (`driver = "auth.credential"`) presented
