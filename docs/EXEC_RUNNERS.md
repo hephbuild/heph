@@ -518,8 +518,8 @@ same facts: see [JSON_OUTPUT.md](JSON_OUTPUT.md#heph-inspect-network).
 
 Without a target, the command loads no plugin. It thus works also when a plugin
 cannot be downloaded from this network. With a target, it also reports on the runner
-of that target: the CAs that the runner's environment names, or that the runner does
-not say which network it is on. The command builds the runner if it needs to, but
+of that target: the CAs that the runner's environment has, that the runner is on
+another machine, or that it does not say on which machine it is. The command builds the runner if it needs to, but
 never the target. You can also name a runner target itself.
 
 heph does not know whether a target failed because of a certificate, so the failure of a
@@ -608,7 +608,7 @@ TLS libraries do not agree on two kinds of certificates:
 
 heph cannot check in the way that the target connects if:
 
-- the runner does not say which network it is on, for example a container;
+- the runner is on another machine, or does not say on which machine it is;
 - the runner cannot start heph, or the check does not end there within a minute;
 - the driver of the target refuses the check;
 - the value of `SSL_CERT_FILE` or of a proxy variable needs a build or a sign-in;
@@ -657,8 +657,8 @@ Then find the result in the report:
   [The CAs added to this machine](#the-cas-added-to-this-machine). If the tool reads no
   variable, see [What is not covered](#what-is-not-covered).
 - **The target gets no CA file.** The first part of the report says why. For example,
-  `HEPH_ADDED_CAS` is `off`, the runner does not say which network it is on, or heph
-  found no added CA.
+  `HEPH_ADDED_CAS` is `off`, the runner is on another machine or does not say on
+  which machine it is, or heph found no added CA.
 - **The target does not accept the certificate.** Compare the name after "signed by"
   with the names of the added CAs in the report. If it is not there, this machine lacks
   the CA of the network: ask your admin for it.
@@ -694,8 +694,8 @@ out of `runtime_pass_env`.
 - Tools that read only a variable that is not in `caVariables`.
 - Proxies. heph gives targets no proxy variable: pass `HTTPS_PROXY` yourself.
 - Targets of other drivers than `exec` and `bash`.
-- Targets in a container, and under any other runner that does not say whose
-  network it is on.
+- Targets under a runner that is on another machine, or that does not say on which
+  machine it is.
 - heph's own downloads, which do not read the bundle.
 
 For a tool in this list, declare what it needs on the target.
@@ -706,8 +706,17 @@ Targets get the bundle without a runner and under `wrap` and `session`. If the
 runner's own environment names CA files, the bundle for its targets has those CAs
 too. The targets of other runners do not get them.
 
-A runner says whose network it is on with `ExecRunner::network`. Under a runner
-that does not say, targets do not get the bundle.
+A runner says with `ExecRunner::network` on which machine its commands run:
+
+- **This machine.** Its targets get the bundle. The runner can also give the CAs that
+  its environment has of its own, such as those of a container's image. They are then in
+  the bundle for its targets, and `heph inspect network <addr>` lists them.
+- **Another machine.** Its targets get no bundle, because the file is not there, and
+  heph cannot read the CAs of that machine yet.
+- **It does not say.** Its targets get no bundle, and heph warns with the reason.
+
+The runner of a loaded plugin can say it too:
+[PLUGINS.md](PLUGINS.md#the-machine-of-your-exec-runner).
 
 **The launch command of a session gets the bundle too**, so that an environment
 tool can download. The bundle replaces a CA file that `launch_env` names, and has

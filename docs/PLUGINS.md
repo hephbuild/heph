@@ -962,6 +962,49 @@ A plugin gets the file if it is built with a `plugin_sdk` that has this field. F
 older plugin, `heph inspect network <addr>` says `plugin_cannot_receive`. What is in the
 file: [EXEC_RUNNERS.md](EXEC_RUNNERS.md#the-cas-added-to-this-machine).
 
+#### The machine of your exec runner
+
+The commands of a target in your exec runner get these CAs only if the runner says
+that they run on this machine. Implement `ExecRunner::network`, and return one of
+these:
+
+- `Network::this_machine(cas)`: the machine that heph runs on. This is also right for a
+  container whose connections go out through it. `cas` has the CA certificates that the
+  environment has of its own, as PEM, at most 8 MiB. It can be empty. heph adds them for
+  the targets of this environment only.
+- `Network::OtherMachine`: another machine. Its targets get no CAs from heph.
+- `Network::unknown(reason)`: you cannot tell. This is also the answer of a runner
+  without the method. Its targets get no CAs from heph, and heph warns with your reason.
+
+```rust
+async fn start(&self, ctx: &RunnerCtx<'_>) -> anyhow::Result<()> {
+    self.container(ctx).await.map(drop)
+}
+
+async fn network(&self, ctx: &RunnerCtx<'_>) -> anyhow::Result<Network> {
+    let container = self.container(ctx).await?;
+    Ok(Network::this_machine(container.read_ca_file().await?))
+}
+```
+
+Say `this_machine` only if the commands can read the files below heph's home at the same
+path (`RunnerCtx::visible_dirs`). The CAs are in a file there.
+
+heph asks while a target runs, and only on a machine that has CAs to add.
+`heph inspect network <target> --check` asks on every machine. heph asks once for each
+runner target and keeps the answer. It waits 5 seconds. After an error or a late
+answer, it asks at most once more. Too many bytes, or a text without a certificate,
+count as an error. After an error, heph warns, and the targets run without the CAs.
+`ctx.ctoken` says when to stop.
+
+If the answer needs the started environment, start it in `ExecRunner::start`. heph
+calls that before it needs the answer, for each target and without a time limit. So do
+nothing if the environment is there already. If the start fails, the target fails.
+
+heph trusts the answer and does not check it. It is in no cache key, so do not write
+any of it into `runner.json`. An older heph never calls `network` or `start`, so
+`prepare` must still start the environment itself.
+
 #### Hooks
 
 You can't write a hook yet. `Hook::on_event` takes a `BuildEvent`, and
@@ -970,7 +1013,7 @@ it. A later SDK can add the name without breaking a plugin.
 
 A plugin's hook gets the events that have a form in
 `proto/protocol/event.proto`, and no others. Three kinds that a builtin hook sees
-have no form in protocol numbers 1 to 3. This is what a plugin's hook sees in
+have no form in protocol numbers 1 to 6. This is what a plugin's hook sees in
 their place:
 
 | Not sent | What the hook sees |
