@@ -235,8 +235,12 @@ impl Case {
 /// host.
 pub(super) fn pinned(driver: &str, config: &mut Json) {
     match driver {
-        // Without it, the values of `HOME`, `PATH` and `NIX_PATH`, among others.
-        "devenv.runner" => config["pass_env"] = json!(["HEPH_RECORDED_UNSET"]),
+        // Without `launch_pass_env`, the values of `HOME`, `PATH` and `NIX_PATH`,
+        // among others, and the devenv that this `PATH` finds.
+        "devenv.runner" => {
+            config["pass_env"] = json!(["HEPH_RECORDED_UNSET"]);
+            config["launch_pass_env"] = json!(["HEPH_RECORDED_UNSET"]);
+        }
         // Without it, Linux on this machine's architecture.
         "oci.load" => config["platform"] = json!("linux/amd64"),
         _ => {}
@@ -766,7 +770,9 @@ async fn runner_json(seam: Seam) -> anyhow::Result<[(&'static str, String); 3]> 
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))?;
         Ok(path.to_string_lossy().into_owned())
     };
-    let devenv = tool("devenv", r"printf 'CHANNEL=stable\0PATH=/tools/bin\0'")?;
+    // The marks are what the driver's own command prints around the environment.
+    let printed = r"printf '\0heph-env\0CHANNEL=stable\0PATH=/tools/bin\0\0heph-env-end\0'";
+    let devenv = tool("devenv", printed)?;
     let image = "0123456789abcdef".repeat(4);
     let docker = tool("docker", &format!("echo sha256:{image}"))?;
 
@@ -775,7 +781,7 @@ async fn runner_json(seam: Seam) -> anyhow::Result<[(&'static str, String); 3]> 
     let more: MorePlugins = vec![
         (
             "stand_in_devenv",
-            hplugin_devenv::plugindevenv::managed_drivers(&options, &home, false)?,
+            hplugin_devenv::plugindevenv::managed_drivers(&options, &home, true)?,
         ),
         (
             "stand_in_oci",

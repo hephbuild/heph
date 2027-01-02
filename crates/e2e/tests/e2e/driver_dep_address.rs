@@ -623,7 +623,16 @@ const NOT_DEPS: &[(&[&str], &[&str])] = &[
             "walk",
         ],
     ),
-    (&["devenv.runner"], &["mode", "profile", "root"]),
+    (
+        &["devenv.runner"],
+        &[
+            "launch_pass_env",
+            "mode",
+            "profile",
+            "root",
+            "runtime_pass_env",
+        ],
+    ),
     (&["fs"], &["e", "f", "p"]),
     (&["gh.asset_url"], &["api", "asset"]),
     (
@@ -961,7 +970,7 @@ impl Bench {
             ("gh", hplugin_gh::managed_drivers()),
             (
                 "devenv",
-                hplugin_devenv::plugindevenv::managed_drivers(&options, &home, false)?,
+                hplugin_devenv::plugindevenv::managed_drivers(&options, &home, true)?,
             ),
         ];
         for (name, drivers) in plugins.into_iter().chain(more) {

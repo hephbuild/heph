@@ -120,8 +120,7 @@ const FORMAT_VERSION: u32 = 5;
 /// `runner.json`, and so in the key of every target that uses the runner. A new
 /// text therefore needs a new [`FORMAT_VERSION`]. heph refuses more than 256 bytes.
 ///
-/// It must not name the runner: a renamed runner would then move those keys. heph
-/// writes the address before the text when it shows the hint.
+/// It must not name the runner: a renamed runner would then move those keys.
 const FAILURE_HINT: &str = "for a missing variable, name it in the runner's runtime_pass_env (in \
                             no cache key) or pass_env (its value is in the cache key of each \
                             target), or set it in env of devenv.nix. For a missing tool, add it \

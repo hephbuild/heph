@@ -1,16 +1,69 @@
 {
   "config": {
     "cwd": "p",
+    "drop_env": [
+      "DEVENV_CMDLINE",
+      "DEVENV_DOTFILE",
+      "DEVENV_ROOT",
+      "DEVENV_RUNTIME",
+      "DEVENV_STATE",
+      "DEVENV_TASK_FILE",
+      "NIX_BUILD_CORES",
+      "OLDPWD",
+      "PWD",
+      "SHELLOPTS",
+      "SHLVL",
+      "TEMP",
+      "TMP",
+      "TMPDIR",
+      "_",
+      "out",
+      "outputs",
+      "shellHook"
+    ],
+    "drop_folders": [
+      "project",
+      "home",
+      "temp",
+      "$DEVENV_DOTFILE",
+      "$DEVENV_ROOT",
+      "$DEVENV_RUNTIME",
+      "$DEVENV_STATE"
+    ],
     "launch": [
       "<bin>/devenv",
       "--profile",
       "ci",
       "shell",
+      "--clean",
+      "NIX_SSL_CERT_FILE,SSL_CERT_FILE,SSL_CERT_DIR,CURL_CA_BUNDLE,HEPH_RECORDED_UNSET",
       "--"
     ],
-    "launch_env": {}
+    "launch_env": {},
+    "launch_pass_env": [
+      "HOME",
+      "HTTPS_PROXY",
+      "HTTP_PROXY",
+      "NIX_PATH",
+      "NO_PROXY",
+      "PATH",
+      "USER",
+      "XDG_CACHE_HOME",
+      "XDG_CONFIG_HOME",
+      "http_proxy",
+      "https_proxy",
+      "no_proxy"
+    ],
+    "recorded_env": {
+      "vars": {
+        "CHANNEL": "b939af05b0df76143bc28093a5a8cadea9ca21d94136e52c2229ec9479280578",
+        "PATH": "456d5e9074725edd71d48c09d53d7483d60ab932565a71c15d8ef442b23620fe"
+      },
+      "version": 1
+    }
   },
-  "fingerprint": "devenv:0da8be7981f03826",
+  "failure_hint": "for a missing variable, name it in the runner's runtime_pass_env (in no cache key) or pass_env (its value is in the cache key of each target), or set it in env of devenv.nix. For a missing tool, add it to packages in devenv.nix.",
+  "fingerprint": "devenv:8e40b05c4916c4fa77b1b20785e7a96e",
   "runner": "session",
   "version": 1
 }

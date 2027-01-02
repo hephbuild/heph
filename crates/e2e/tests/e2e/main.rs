@@ -70,6 +70,7 @@ mod decl_site_hashin;
 mod deferred_places;
 mod deps;
 mod devenv_runner;
+mod devenv_stand_in;
 mod discovery;
 mod driver_dep_address;
 mod endpoints;
