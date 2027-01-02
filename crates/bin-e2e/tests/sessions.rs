@@ -431,7 +431,7 @@ fn session_approvals_after_exit() {
 target(
     name = "apply",
     driver = "bash",
-    deps = {"plan": ["PLAN"]},
+    deps = {"plan": "//@heph/fs:file@f=gate/PLAN"},
     approval = {"required": True, "notice": ["plan"]},
     run = "true",
     cache = False,
@@ -441,6 +441,11 @@ target(
     .expect("write BUILD");
     let refused = ws.run(&dist, &["run", "//gate:apply"]).expect("run");
     assert_eq!(refused.status.code(), Some(1), "{}", describe(&refused));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("requires approval"),
+        "the run fails for lack of an approval: {}",
+        describe(&refused)
+    );
     let approved = ws
         .run(&dist, &["run", "--auto-approve", "//gate:apply"])
         .expect("run");
