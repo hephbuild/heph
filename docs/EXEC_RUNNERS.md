@@ -974,6 +974,10 @@ makes:
   the number of CPUs;
 - `SHELLOPTS`, the options of the shell, and `shellHook`, its setup script.
 
+heph does not remove a variable that names heph's own home folder, if `homeDir` puts
+that folder outside the four above. Do not name that folder in `devenv.nix`, or the
+key differs per machine.
+
 The runner target warns about the variables and `PATH` entries that it removes
 because of a folder. Two options keep such a variable:
 
@@ -1089,8 +1093,10 @@ What follows from this:
   `devenv.nix` itself sets is recorded as before.
 - **The launch of a session** gets its CAs from heph, as for every session runner.
   `launch_env` has none of the four variables.
-- **A name that you put in `pass_env` yourself** is an input like any other. Both runs
-  have its value, and its value is part of the key and of `runner.json`.
+- **One of the four names in `pass_env`** works as if it were in `runtime_pass_env`.
+  Targets get the value of the host, which is in no key and not in `runner.json`. The
+  recorded run does not have it. A target with `cache.key_on = "inputs"` then refuses
+  the runner.
 - **A name that you put in `launch_pass_env`** changes nothing. devenv gets the CAs
   without it.
 

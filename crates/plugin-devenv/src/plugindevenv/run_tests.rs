@@ -234,8 +234,39 @@ async fn devenv_lets_only_the_ca_variables_and_pass_env_into_the_shell() {
     assert_eq!(tools.args(), args);
     let env = recorded(&passed);
     assert_eq!(env["SET"], "of-the-host");
-    assert_eq!(env["SSL_CERT_FILE"], "/etc/own.pem", "the user declared it");
     assert!(!env.contains_key("UNSET"));
+}
+
+/// The targets need the variable, but its value is different on each machine.
+#[tokio::test]
+async fn a_ca_variable_in_pass_env_reaches_targets_and_no_key() {
+    let tools = Tools::new();
+    let users = [
+        User::new(&tools, "al", None, &[]),
+        User::new(&tools, "bo", None, &[("SSL_CERT_FILE", "/etc/own.pem")]),
+        User::new(&tools, "cy", Some("one.pem"), &[]),
+    ];
+    for mode in MODES {
+        let config = [
+            ("mode", text(mode)),
+            ("pass_env", list(&["SSL_CERT_FILE"])),
+            // The default has HOME and PATH, whose values are in the runner's own key.
+            ("launch_pass_env", list(&["NIX_PATH"])),
+        ];
+        let mut seen = BTreeSet::new();
+        for user in &users {
+            let def = try_parse(&user.driver, "//pkg:env", config.iter().cloned()).await;
+            let nix = "put COPY \"${SSL_CERT_FILE-}\"";
+            let file = user.try_run(&config, nix).await.expect("run");
+            seen.insert((def.expect("parse").hash, file));
+        }
+        let [(_, file)] = &Vec::from_iter(seen)[..] else {
+            panic!("{mode}: the machines have different keys or files")
+        };
+        let json: serde_json::Value = serde_json::from_str(file).expect("json");
+        let at_run = &json["config"]["runtime_pass_env"];
+        assert_eq!(at_run, &serde_json::json!(["SSL_CERT_FILE"]), "{file}");
+    }
 }
 
 /// The command needs the CA, but its value is different on each machine.

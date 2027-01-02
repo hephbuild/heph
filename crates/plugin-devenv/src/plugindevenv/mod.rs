@@ -131,8 +131,9 @@ const OUT_FILE: &str = "runner.json";
 
 /// The variables that tell devenv, nix and curl which CAs to trust.
 ///
-/// Their values differ between machines. Unless `pass_env` names one, only the
-/// run that fills the store gets it (see [`Driver::capture_env`]).
+/// Their values differ between machines, so they are in no key. Only the run that
+/// fills the store gets them (see [`Driver::capture_env`]). Under an older heph, a
+/// variable that `pass_env` names is hashed and recorded.
 ///
 /// The names are in the `launch` of a session's `runner.json`, so a change to this
 /// list moves keys.
@@ -375,7 +376,8 @@ pub(crate) struct TargetSpec {
     /// Host variables that the shell and the targets get. Their values are in the
     /// cache key of each target that uses the runner. Empty by default.
     ///
-    /// This also holds for a variable that names CAs, such as `SSL_CERT_FILE`.
+    /// A variable that names CAs, such as `SSL_CERT_FILE`, is different: its value is
+    /// in no key, as if it were in `runtime_pass_env`.
     pub pass_env: Vec<String>,
     /// Host variables that the targets get, but not the shell. Their values are in
     /// no cache key, also when `devenv.nix` sets one. In `session` the value from
@@ -395,8 +397,9 @@ pub struct DevenvDef {
     /// Snapshotted at parse and hashed, which keeps the capture a pure function
     /// of declared inputs.
     pub pass_env: BTreeMap<String, String>,
-    /// All names of `pass_env`, also those that the host does not set. The
-    /// arguments of devenv have them all, so that they are the same everywhere.
+    /// The names of `pass_env`, also those that the host does not set, but without
+    /// those of [`CA_VARS`]. The arguments of devenv have them all, so that they
+    /// are the same everywhere.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub shell_names: BTreeSet<String>,
     /// The host's value of each name in `launch_pass_env`, if it has one. The
@@ -812,6 +815,7 @@ impl Driver {
             let set = names.into_iter().filter_map(|n| host(&n).map(|v| (n, v)));
             set.collect::<BTreeMap<_, _>>()
         };
+        let is_ca = |name: &String| CA_VARS.contains(&name.as_str());
         let mut def = DevenvDef {
             mode: spec.mode,
             root: spec.root.clone(),
@@ -851,7 +855,10 @@ impl Driver {
                 );
             }
         }
-        def.shell_names = spec.pass_env.iter().cloned().collect();
+        // No key may have a CA, so targets get these from the host when they run.
+        let (cas, shell): (BTreeSet<String>, BTreeSet<String>) =
+            spec.pass_env.iter().cloned().partition(is_ca);
+        def.shell_names = shell;
         for name in &def.shell_names {
             // Left out, it would be missing in targets with no sign of it. The value
             // can be a secret, so the error does not show it.
@@ -866,10 +873,9 @@ impl Driver {
         let launch = or_default(&spec.launch_pass_env).into_iter();
         // The def is in the runner's own key, which may have no CA. The run reads
         // these variables again.
-        let is_ca = |name: &String| CA_VARS.contains(&name.as_str());
         let launch = launch.map(|name| (host(&name).filter(|_| !is_ca(&name)), name));
         def.launch_pass_env = launch.map(|(value, name)| (name, value)).collect();
-        def.runtime_pass_env = spec.runtime_pass_env.iter().cloned().collect();
+        def.runtime_pass_env = spec.runtime_pass_env.iter().cloned().chain(cas).collect();
         Ok(def)
     }
 
@@ -882,7 +888,6 @@ impl Driver {
         args.push("shell".to_string());
         if self.has_recorded_env {
             let more = def.shell_names.iter().map(String::as_str);
-            let more = more.filter(|name| !CA_VARS.contains(name));
             let names: Vec<&str> = CA_VARS.iter().copied().chain(more).collect();
             args.extend(["--clean".to_string(), names.join(",")]);
         }

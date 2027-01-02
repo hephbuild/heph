@@ -13,7 +13,6 @@ in_both_formats!(
     the_first_run_downloads_what_the_recorded_run_uses,
     a_failed_first_run_fails_the_target_as_a_single_run_does,
     a_failed_recorded_run_says_that_it_has_no_cas_on_purpose,
-    a_ca_variable_in_pass_env_is_passed_and_hashed,
     the_nix_that_roots_gets_the_cas_and_returns_the_same,
     a_cancel_ends_either_run,
 );
@@ -168,9 +167,11 @@ async fn a_failed_recorded_run_says_that_it_has_no_cas_on_purpose(format: Format
     assert!(message.contains("shell` failed in"), "{message}");
 }
 
-/// A CA variable that the user names is an input like any other: it is hashed
-/// and recorded, and both runs have it.
-async fn a_ca_variable_in_pass_env_is_passed_and_hashed(format: Format) {
+/// The keys under an older heph do not change: a CA variable that the user names is
+/// hashed and recorded, and both runs have it.
+#[tokio::test(flavor = "multi_thread")]
+async fn under_an_older_heph_a_ca_variable_in_pass_env_is_hashed() {
+    let format = Format::Older;
     let dir = tempfile::tempdir().expect("tempdir");
     let config = [mode("wrap"), pass_env(&["PATH", "SSL_CERT_FILE"])];
     let host = [("SSL_CERT_FILE", "/host/ssl.pem")];
