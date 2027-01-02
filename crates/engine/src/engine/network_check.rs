@@ -56,7 +56,7 @@ pub struct NetworkChecked {
     pub came: NetworkCheck,
 }
 
-/// The runner whose network a check is about.
+/// The runner that a check runs in.
 struct CheckedRunner {
     addr: Addr,
     cfg: RunnerConfig,

@@ -345,6 +345,59 @@ impl ExecRunner for Silent {
     }
 }
 
+/// A runner on this machine that answers with the certificate [`CA_2`].
+struct HasCa;
+
+#[async_trait::async_trait]
+impl ExecRunner for HasCa {
+    fn name(&self) -> &str {
+        "has_ca"
+    }
+
+    async fn prepare(
+        &self,
+        _ctx: &RunnerCtx<'_>,
+        rewrite: hexecrunner::SpecRewrite,
+    ) -> anyhow::Result<hexecrunner::SpecRewrite> {
+        Ok(rewrite)
+    }
+
+    async fn network(&self, _ctx: &RunnerCtx<'_>) -> anyhow::Result<Network> {
+        Ok(Network::this_machine(CA_2.into()))
+    }
+}
+
+/// `heph inspect network` lists a certificate that the bundle has because of the
+/// runner's answer, which names no file.
+#[tokio::test]
+async fn the_report_lists_the_cas_that_a_runner_answers_with() -> anyhow::Result<()> {
+    let interceptor = Interceptor::start()?;
+    // CA_2 is public in `machine`, so this machine has other public CAs.
+    let mut machine = machine(&[CA_1])?;
+    machine.store = Arc::new(Admin(OsCas {
+        added: parse(CA_1.as_bytes())?.into_iter().collect(),
+        public: parse(interceptor.ca_pem().as_bytes())?
+            .into_iter()
+            .collect(),
+        ..OsCas::default()
+    }));
+    let ws = builder(machine)?
+        .with_exec_runner(Arc::new(HasCa))
+        .build()?;
+    ws.write_build_file("p", &runner_target("has_ca"));
+    let rs = ws.engine.new_state();
+    let runner = parse_addr("//p:runner")?;
+    let report = ws.engine.network_report(Some((&rs, &runner))).await?;
+    let added = report.found.expect("found").added;
+    let ca = added.iter().find(|ca| ca.from == [CaSource::Runner]);
+    assert_eq!(
+        Some(&ca.expect("the runner's CA").cert),
+        parse(CA_2.as_bytes())?.first()
+    );
+    assert_eq!(added.len(), 2);
+    Ok(())
+}
+
 /// What the engine reports for `heph inspect network`, with and without a target.
 #[tokio::test]
 async fn the_report_says_what_a_target_gets_and_builds_only_its_runner() -> anyhow::Result<()> {

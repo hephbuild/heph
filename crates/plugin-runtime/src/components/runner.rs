@@ -135,7 +135,7 @@ impl RemoteRunner {
         Ok(())
     }
 
-    /// Whose network the targets are on. A runner that does not say is named with its plugin.
+    /// On which machine the commands run. A runner that does not say is named with its plugin.
     async fn whose_network(&self, ctx: &RunnerCtx<'_>) -> anyhow::Result<Network> {
         let environment = convert::Environment::of(ctx)?;
         let addr = environment.addr.clone();

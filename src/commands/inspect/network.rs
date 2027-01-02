@@ -196,6 +196,8 @@ pub enum CaSourceKind {
     Variable,
     /// A variable of the target's runner.
     RunnerVariable,
+    /// The target's runner, which gave the certificate itself and names no file.
+    Runner,
     /// The runner that heph itself runs in.
     OuterRunner,
 }
@@ -584,6 +586,7 @@ fn source_view(from: &CaSource) -> CaSourceView {
         CaSource::RunnerFile { variable, path } => {
             (CaSourceKind::RunnerVariable, None, Some((variable, path)))
         }
+        CaSource::Runner => (CaSourceKind::Runner, None, None),
         CaSource::OuterRunner => (CaSourceKind::OuterRunner, None, None),
     };
     CaSourceView {
@@ -931,6 +934,7 @@ fn write_sources(out: &mut String, from: &[CaSourceView]) -> std::fmt::Result {
                 out,
                 "    from {path}, which {variable} names in the environment of the runner"
             )?,
+            CaSourceKind::Runner => writeln!(out, "    from the environment of the runner")?,
             CaSourceKind::OuterRunner => {
                 writeln!(out, "    from the runner that heph itself runs in")?;
             }
@@ -1008,6 +1012,19 @@ mod tests {
             got,
             [("HTTPS_PROXY", None), ("https_proxy", Some("http://a:1"))]
         );
+    }
+
+    #[test]
+    fn a_ca_that_the_runner_answers_with_has_the_runner_as_its_source() {
+        let from = source_view(&CaSource::Runner);
+        let json = serde_json::to_value(&from).expect("json");
+        let want = serde_json::json!({
+            "kind": "runner", "place": null, "variable": null, "path": null
+        });
+        assert_eq!(json, want);
+        let mut text = String::new();
+        write_sources(&mut text, &[from]).expect("text");
+        assert_eq!(text, "    from the environment of the runner\n");
     }
 
     fn report(outcome: NetworkOutcome) -> NetworkReport {

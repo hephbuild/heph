@@ -19,7 +19,7 @@ use std::thread::JoinHandle;
 use std::time::Duration;
 
 /// `config.do` says how it prepares, `config.route` how it answers about a route, `config.network` how it
-/// answers about its network, and `config.says` is the file that it writes to.
+/// answers about its machine, and `config.says` is the file that it writes to.
 #[derive(Default)]
 pub(crate) struct Elsewhere {
     kept: Mutex<HashMap<Environment, Kept>>,

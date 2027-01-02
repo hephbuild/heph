@@ -150,6 +150,8 @@ impl CaFile {
 pub struct RunnerCas {
     pub cas: CertSet,
     files: Vec<CaFile>,
+    /// Those of [`RunnerCas::and_pem`].
+    answered: CertSet,
 }
 
 impl RunnerCas {
@@ -171,6 +173,7 @@ impl RunnerCas {
             .await
             .context("the CA certificates that the runner answered with")?;
         self.cas = self.cas.union(&parsed);
+        self.answered = self.answered.union(&parsed);
         Ok(self)
     }
 }
@@ -196,6 +199,8 @@ pub enum CaSource {
     File { variable: String, path: PathBuf },
     /// The file that a variable of the runner names.
     RunnerFile { variable: String, path: PathBuf },
+    /// The answer of the runner ([`RunnerCas::and_pem`]).
+    Runner,
     /// The runner that heph itself runs in.
     OuterRunner,
 }
@@ -297,7 +302,11 @@ impl Machine {
             let files: Vec<_> = files.collect();
             let all = files.iter();
             let cas = all.fold(CertSet::default(), |all, file| all.union(&file.cas));
-            Ok(RunnerCas { cas, files })
+            Ok(RunnerCas {
+                cas,
+                files,
+                answered: CertSet::default(),
+            })
         })
         .await
     }
@@ -336,6 +345,7 @@ impl Machine {
             };
             added.add(&new(&file.cas), &from);
         }
+        added.add(&new(&runner.answered), &CaSource::Runner);
         Ok(Found {
             added: added.0.into_values().collect(),
             looked_in: store.looked_in.iter().map(|p| p.name.clone()).collect(),
@@ -680,8 +690,6 @@ mod tests {
         assert_eq!(read(&bundle), set(&[1, 5, 6, 7, 100]));
     }
 
-    /// A file that another variable of heph's environment names adds nothing to this
-    /// machine, also if the config lists the variable.
     /// Each added CA, by its number, with its sources.
     fn sources(found: Found) -> Vec<(CertificateDer<'static>, Vec<CaSource>)> {
         found.added.into_iter().map(|a| (a.cert, a.from)).collect()
@@ -700,6 +708,10 @@ mod tests {
             .machine
             .of_runner(vec![(SSL.into(), runner.clone().into())]);
         let of_runner = of_runner.await.expect("read the runner's files");
+        // The public CA 100 and the denied CA 9 are not added, also in an answer.
+        let answer = [3, 4, 9, 100].map(|n| pem(&der(n))).concat();
+        let of_runner = of_runner.and_pem(answer.into_bytes()).await;
+        let of_runner = of_runner.expect("read the runner's answer");
         let found = world.machine.found(&of_runner).await.expect("found");
         assert_eq!(found.looked_in, ["a folder"]);
 
@@ -716,7 +728,8 @@ mod tests {
         let mut want = vec![
             (der(1), vec![folder, file.clone()]),
             (der(2), vec![file]),
-            (der(3), vec![runners]),
+            (der(3), vec![runners, CaSource::Runner]),
+            (der(4), vec![CaSource::Runner]),
         ];
         let mut got = sources(found);
         got.sort_by(|a, b| a.0.cmp(&b.0));
