@@ -1,6 +1,8 @@
 //! heph asks an exec runner out of a library on which machine its commands run, after it has started the
-//! runner's environment. That runner is `fixture/runner.rs`.
+//! runner's environment. That runner is `fixture/runner.rs`. Here are also the answers of a runner and of a
+//! driver that do not use the plugin SDK.
 
+use super::driver_checks::answer;
 use super::engine::{built_in, made, target};
 use super::features::saying;
 use super::*;
@@ -8,9 +10,12 @@ use hexecrunner::machine::certs;
 use hexecrunner::machine::settings::{MachineConfig, Mode};
 use hexecrunner::machine::store::{OsCas, OsStore};
 use hexecrunner::registry::{Network, RunnerCtx};
+use hplugin::driver::NetworkCheck;
 use plugin_abi::ability::With;
 use plugin_abi::agree::{PluginId, Switches};
-use plugin_abi::limits::RUNNER_CAS_MAX_BYTES;
+use plugin_abi::limits::{
+    NETWORK_CHECK_SHOWN_BYTES, NETWORK_CHECK_STDOUT_MAX_BYTES, RUNNER_CAS_MAX_BYTES,
+};
 use plugin_abi::link::{self, Link, PortFns};
 use plugin_abi::protocol::{PluginProtocol, heph_hello, ops, pb, plugin_hello};
 use plugin_abi::session::{self, Cx, Limits, Refs};
@@ -283,7 +288,97 @@ impl ops::runner::Network for Hostile {
     }
 }
 
-/// The plugin that provides the runner [`Hostile`].
+/// A driver whose answers to a check of a connection the plugin SDK would not send. The name of the target
+/// chooses the answer.
+struct HostileDriver;
+
+impl ops::driver::Driver for HostileDriver {
+    type Abilities = With<ops::driver::ability::NetworkCheck>;
+
+    async fn parse(&self, _: pb::ParseRequest, _: Cx) -> anyhow::Result<pb::ParseReply> {
+        anyhow::bail!("it parses nothing")
+    }
+
+    async fn apply_transitive(
+        &self,
+        _: pb::ApplyTransitiveRequest,
+        _: Cx,
+    ) -> anyhow::Result<pb::ApplyTransitiveReply> {
+        anyhow::bail!("it applies nothing")
+    }
+
+    async fn run(&self, _: pb::RunRequest, _: Refs, _: Cx) -> anyhow::Result<pb::RunReply> {
+        anyhow::bail!("it runs nothing")
+    }
+}
+
+impl ops::driver::NetworkCheck for HostileDriver {
+    async fn network_check(
+        &self,
+        request: pb::NetworkCheckRequest,
+        mut refs: Refs,
+        _: Cx,
+    ) -> anyhow::Result<pb::NetworkCheckReply> {
+        use pb::network_check_reply::{Came, Ran, Refused};
+        let reply = |came: Came| {
+            Ok(pb::NetworkCheckReply {
+                came: Some(came),
+                ..Default::default()
+            })
+        };
+        let ran = |bytes| {
+            let ran = Ran {
+                stdout: Some("x".repeat(bytes)),
+                ..Default::default()
+            };
+            reply(ran.into())
+        };
+        let refused = |reason: String, said: Option<String>| {
+            let refused = Refused {
+                reason: Some(reason),
+                said,
+                ..Default::default()
+            };
+            reply(refused.into())
+        };
+        let asked = plugin_abi::convert::network_check::network_check_from_pb(request)?;
+        let bytes: &[u8] = match &*asked.target.addr.name {
+            "the_most" => return ran(NETWORK_CHECK_STDOUT_MAX_BYTES),
+            "too_much" => return ran(NETWORK_CHECK_STDOUT_MAX_BYTES + 1),
+            "long" => {
+                let long = "é".repeat(NETWORK_CHECK_SHOWN_BYTES);
+                return refused(format!("x{long}"), Some(format!("{long}x")));
+            }
+            "uses_streams" => {
+                let run = ops::run::Handle::new(refs.take(Some(asked.run))?);
+                // In a task, because the first poll of this future is inside heph's call, where a plugin
+                // may not call heph.
+                let heard = tokio::spawn(async move {
+                    let input = pb::NextInputRequest::default();
+                    [
+                        run.stdout(b"out").await.map(drop),
+                        run.stderr(b"err").await.map(drop),
+                        run.next_input(input).await.map(drop),
+                    ]
+                });
+                let heard = heard.await?.map(|heard| match heard {
+                    Ok(()) => "taken".to_owned(),
+                    Err(why) => format!("{why:#}"),
+                });
+                return refused(heard.join("\n"), None);
+            }
+            "nothing" => &[],
+            // A variant with the number 4.
+            "new_variant" => &[0x22, 0x00],
+            // `from_heph` with a field 1 in it.
+            "new_part" => &[0x0a, 0x02, 0x08, 0x01],
+            other => anyhow::bail!("no answer for {other:?}"),
+        };
+        Ok(buffa::Message::decode_from_slice(bytes)?)
+    }
+}
+
+/// The plugin that provides the runner [`Hostile`] and the driver [`HostileDriver`].
 struct ByHand;
 
 impl ops::plugin::Plugin for ByHand {
@@ -304,9 +399,23 @@ impl ops::plugin::Plugin for ByHand {
             implements: served.implements.into_iter().map(str::to_owned).collect(),
             ..Default::default()
         };
+        let served = ops::driver::Entry::new("hostile", HostileDriver).serve(&cx.terms().features);
+        let abilities = &ops::driver::ABILITIES;
+        let own = line.serve_component(abilities, &served.implements, served.route)?;
+        let decl = pb::DriverDecl {
+            schema: pb::Schema::default().into(),
+            ..Default::default()
+        };
+        let driver = pb::Component {
+            name: Some(served.name),
+            object: Some(refs.push(own)),
+            kind: Some(decl.into()),
+            implements: served.implements.into_iter().map(str::to_owned).collect(),
+            ..Default::default()
+        };
         let reply = pb::CreateReply {
             agreed: Some(line.agreed().into()),
-            components: vec![component],
+            components: vec![component, driver],
             ..Default::default()
         };
         Ok((reply, refs))
@@ -337,7 +446,7 @@ impl link::Plugin for ByHand {
     }
 }
 
-/// The runner [`Hostile`], in a plugin that is linked into this test.
+/// [`ByHand`], linked into this test.
 fn hostile() -> Loaded {
     let home = tempfile::tempdir().expect("a home");
     let loaded = linked::<ByHand>(&given("by_hand", home.path()), Handle::current());
@@ -384,5 +493,76 @@ async fn an_answer_about_the_machine_that_heph_does_not_know_is_an_error() {
         for part in ["ask the exec runner `hostile` of the plugin ", what] {
             assert!(why.contains(part), "{how}: {why}");
         }
+    }
+}
+
+/// What heph makes of the answer of [`HostileDriver`] to a check for the target `name`.
+async fn checked(name: &str) -> anyhow::Result<NetworkCheck> {
+    let mut loaded = hostile();
+    let (_, driver) = loaded.drivers.pop().expect("one driver");
+    answer(&*driver, name, "exit 1", None).await
+}
+
+/// Without the limit, a plugin decides how much memory heph uses for the output of a helper.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_with_too_much_output_is_refused() {
+    let came = checked("the_most").await.expect("an answer");
+    let most = "x".repeat(NETWORK_CHECK_STDOUT_MAX_BYTES);
+    // Not `assert_eq`, which would print 4 MiB.
+    assert!(
+        came == NetworkCheck::ran(most, Default::default()),
+        "another answer"
+    );
+
+    let why = checked("too_much").await;
+    let why = format!("{:#}", why.map(drop).expect_err("one byte too many"));
+    for part in [
+        "driver `hostile` answered `network_check` with what heph does not take",
+        "Ran.stdout has 4194305 bytes, and at most 4194304 are allowed",
+    ] {
+        assert!(why.contains(part), "{why}");
+    }
+}
+
+/// Without the limit, a plugin can flood the terminal. Both limits are in the middle of an `é`, where a cut
+/// by bytes panics.
+#[tokio::test(flavor = "multi_thread")]
+async fn heph_cuts_a_long_reason_between_two_characters() {
+    let came = checked("long").await.expect("an answer");
+    let kept = "é".repeat(NETWORK_CHECK_SHOWN_BYTES / 2 - 1);
+    let cut = NetworkCheck::refused_saying(format!("x{kept}…"), format!("{kept}x"));
+    assert_eq!(came, cut);
+}
+
+/// Such an answer could say that the helper did not run where the target's command runs. The engine makes a
+/// refusal of the error.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_answer_to_a_check_that_heph_does_not_know_is_an_error() {
+    for (name, what) in [
+        ("nothing", "NetworkCheckReply.came is not set to anything"),
+        (
+            "new_variant",
+            "NetworkCheckReply has a field 4, which is unknown",
+        ),
+        ("new_part", "FromHeph has a field 1, which is unknown"),
+    ] {
+        let why = checked(name).await.expect_err(name);
+        let why = format!("{why:#}");
+        assert!(why.contains(what), "{name}: {why}");
+    }
+}
+
+/// A check has no log and no terminal, so heph would lose what it took.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_cannot_use_the_streams_of_a_run() {
+    let came = checked("uses_streams").await.expect("an answer");
+    let NetworkCheck::Refused { reason, .. } = came else {
+        panic!("{came:?}");
+    };
+    let heard: Vec<_> = reason.split("\\n").collect();
+    assert_eq!(heard.len(), 3, "{reason}");
+    for heard in heard {
+        let says = "a network check has no output and no input in heph";
+        assert!(heard.contains(says), "{reason}");
     }
 }

@@ -4,9 +4,11 @@
 use super::features::saying;
 use super::runs::until;
 use super::*;
+use hcore::hasync::Cancellable;
 use hdriver_support::driver_managed::ManagedDriver;
-use hplugin::driver::targetdef::TargetDef;
-use hplugin::driver::{NetworkCheck, NetworkCheckRequest};
+use hexecrunner::{PrepareOutcome, RunnerHost, SpecRewrite, install_host};
+use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, TargetDef};
+use hplugin::driver::{NetworkCheck, NetworkCheckRequest, TargetAddr};
 use plugin_abi::agree::Switches;
 use plugin_abi::protocol::heph_hello;
 use serde_json::json;
@@ -21,19 +23,36 @@ async fn check(
     ca_bundle: Option<PathBuf>,
     token: &StdCancellationToken,
 ) -> anyhow::Result<NetworkCheck> {
-    let target = TargetDef {
+    let target = target(name, file);
+    check_of(driver, &target, "", helper, ca_bundle, token).await
+}
+
+fn target(name: &str, file: &Path) -> TargetDef {
+    TargetDef {
         addr: parse_addr(&format!("//a:{name}")).expect("an address"),
         raw_def: Arc::new(json!({"file": file})),
         ..Default::default()
-    };
+    }
+}
+
+/// [`check`] for the run `run_id` of `target`.
+async fn check_of(
+    driver: &dyn ManagedDriver,
+    target: &TargetDef,
+    run_id: &str,
+    helper: &str,
+    ca_bundle: Option<PathBuf>,
+    token: &StdCancellationToken,
+) -> anyhow::Result<NetworkCheck> {
     let sandbox = tempfile::tempdir().expect("a sandbox");
     let helper = ["/bin/sh", "-c", helper].map(str::to_owned);
     let mut request = NetworkCheckRequest::new(
-        &target,
+        target,
         sandbox.path().to_owned(),
         "example.com:443",
         &helper,
     );
+    request.run_id = run_id;
     request.ca_bundle = ca_bundle;
     request.limit = LONG;
     let checked = tokio::time::timeout(LONG, driver.check_network(request, token)).await;
@@ -41,7 +60,7 @@ async fn check(
 }
 
 /// [`check`] for a target whose driver writes to no file, and that nobody cancels.
-async fn answer(
+pub(super) async fn answer(
     driver: &dyn ManagedDriver,
     name: &str,
     helper: &str,
@@ -108,6 +127,87 @@ async fn a_panic_in_a_check_is_an_error() {
     let why = format!("{:#}", why.expect_err("a panic"));
     for part in ["check_network(//a:panics)", "a panic in a driver"] {
         assert!(why.contains(part), "{why}");
+    }
+}
+
+const CHECK: &str = "the check in a runner";
+
+/// Prepares commands for [`CHECK`] in place of the engine. The runner `//tools:broken` does not start.
+struct Runner;
+
+#[async_trait::async_trait]
+impl RunnerHost for Runner {
+    fn owns(&self, run_id: &str) -> bool {
+        run_id == CHECK
+    }
+
+    fn alive(&self) -> bool {
+        true
+    }
+
+    async fn prepare(
+        &self,
+        run_id: &str,
+        runner: &TargetAddr,
+        mut rewrite: SpecRewrite,
+        _: bool,
+        _: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<PrepareOutcome> {
+        let runner = runner.to_string();
+        anyhow::ensure!(runner != "//tools:broken", "the environment is broken");
+        let prepared = format!("{runner} for {run_id}");
+        rewrite.env.push(("PREPARED".into(), prepared.into()));
+        Ok(PrepareOutcome {
+            rewrite,
+            supplies_environment: true,
+        })
+    }
+}
+
+/// Checks a connection for the target `name`, whose commands run in `runner`.
+async fn answer_in(runner: &str, name: &str) -> NetworkCheck {
+    install_host(Arc::new(Runner));
+    let mut target = target(name, Path::new("unused"));
+    target.inputs.push(Input {
+        r#ref: parse_addr(runner).expect("an address").into(),
+        mode: InputMode::Standard,
+        origin_id: "runner".to_owned(),
+        annotations: Default::default(),
+        hashed: true,
+        runtime: false,
+        origin: InputOrigin::Runner,
+        dep_name: String::new(),
+    });
+    let token = StdCancellationToken::new();
+    let helper = "echo \"$PREPARED\"";
+    let came = check_of(&**driver(), &target, CHECK, helper, None, &token).await;
+    came.expect("an answer")
+}
+
+/// Outside the runner, the helper could reach a server that the target's command cannot reach.
+#[tokio::test(flavor = "multi_thread")]
+async fn the_helper_runs_in_the_runner_of_the_target() {
+    let wanted = format!("//tools:env for {CHECK}");
+    let ran = NetworkCheck::ran(wanted, ["TOKEN".to_owned()].into());
+    assert_eq!(answer_in("//tools:env", "t").await, ran);
+}
+
+/// Without this, a driver that ignores the failure makes heph report a connection from the wrong place.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_driver_cannot_hide_that_the_runner_failed() {
+    let hides = "hides_its_runner";
+    let came = answer_in("//tools:env", hides).await;
+    assert_eq!(came, NetworkCheck::FromHeph, "the runner works");
+
+    let came = answer_in("//tools:broken", hides).await;
+    let NetworkCheck::Refused { reason, .. } = came else {
+        panic!("{came:?}");
+    };
+    for part in [
+        "the check could not run in the target's runner: ",
+        "the environment is broken",
+    ] {
+        assert!(reason.contains(part), "{reason}");
     }
 }
 
