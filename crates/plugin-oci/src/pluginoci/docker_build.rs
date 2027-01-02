@@ -89,8 +89,8 @@ use hexecrunner::machine::table::MAIN_CA_VAR;
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as OutPath};
 use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, Output, TargetDef};
 use hplugin::driver::{
-    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
-    ParseResponse, TargetAddr,
+    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, NetworkCheck,
+    NetworkCheckRequest, ParseRequest, ParseResponse, TargetAddr,
 };
 use hplugin::htspec::{Spec, TargetSpecCache};
 use hproc::proc_exec;
@@ -1083,6 +1083,19 @@ impl ManagedDriver for Driver {
         Ok(ApplyTransitiveResponse {
             target_def: req.target_def,
         })
+    }
+
+    /// The daemon or BuildKit pulls the images, and the `RUN` steps have the CAs of
+    /// their image. heph knows neither.
+    async fn check_network(
+        &self,
+        _req: NetworkCheckRequest<'_>,
+        _ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<NetworkCheck> {
+        Ok(NetworkCheck::refused(
+            "docker makes the connections of this build, with CAs that heph does not know. Run \
+             the check without the target to see which CA signed the certificate",
+        ))
     }
 
     async fn run<'a, 'io>(
@@ -2732,6 +2745,19 @@ exit 0
         for spec in ["id=SSL_CERT_FILE,env=TOKEN", "id=x,env=MY_SSL_CERT_FILE"] {
             ensure_no_ca_variable(&[spec.to_string()]).expect(spec);
         }
+    }
+
+    /// The default answer would report how heph itself connects.
+    #[tokio::test]
+    async fn a_docker_build_refuses_a_network_check() {
+        let sbx = Sandbox::new("app");
+        let resp = parse_in(&sbx, "//app:img", cfg(&[ctx()])).await;
+        let req = NetworkCheckRequest::new(&resp.target_def, "/sandbox".into(), "a.b", &[]);
+        let driver = Driver::with_binary(sbx.fake("docker", FAKE_DOCKER_OK));
+        let ctoken = StdCancellationToken::new();
+        let came = driver.check_network(req, &ctoken).await;
+        let came = came.expect("an answer");
+        assert!(matches!(came, NetworkCheck::Refused { .. }), "{came:?}");
     }
 
     /// docker would split `A=B=C` again and take a different pair than written.
