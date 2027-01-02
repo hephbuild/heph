@@ -48,6 +48,8 @@ const HEPH_SAYS: &str = "heph always has one, and refuses to ask without it";
 const NO_HOME: &str = "a plugin is not told heph's home: `CreateConfig` has a directory of the \
     plugin's own";
 const NO_ID_IN_A_ROUTE: &str = "a question about a route is of no request";
+const OF_NO_REQUEST: &str = "heph asks about the environment of a runner once, for every request and \
+    command: `convert/runner.rs` leaves the request and the terminal out";
 const IDS: &str = "heph names a request, or has none to name";
 const WHOLE_OUTPUT: &str = "a runner input stands for the runner's whole output, so heph refuses \
     the rest of an address before it asks: `prepare_exec` records that at the plugin";
@@ -209,6 +211,12 @@ const FIELDS: &[Missing] = &[
         WHOLE_OUTPUT,
     ),
     ("runner.prepare", ".request_id empty", IDS),
+    ("runner.start", ".request_id empty", OF_NO_REQUEST),
+    ("runner.start", ".request_id full", OF_NO_REQUEST),
+    ("runner.start", ".tty true", OF_NO_REQUEST),
+    ("runner.network", ".request_id empty", OF_NO_REQUEST),
+    ("runner.network", ".request_id full", OF_NO_REQUEST),
+    ("runner.network", ".tty true", OF_NO_REQUEST),
     (
         "runner.route_to_client",
         ".request_id empty",
@@ -366,23 +374,15 @@ pub const MEMBERS: &[Missing] = &[
          since heph does it there; `prepare_exec` records what comes of it",
     ),
     ("RunnerHost", "owns", ONLY_IN_PLUGIN),
-    (
-        "ExecRunner",
-        "start",
-        "the protocol has no op for it: a loaded runner starts when heph prepares a command",
-    ),
-    (
-        "ExecRunner",
-        "network",
-        "the protocol has no op for it: heph takes a loaded runner as one that does not say",
-    ),
 ];
 
 /// The scenario `runner_panics` records what heph gets for each of these. It runs
 /// them in a separate process.
-const IN_A_CHILD: &str = "`runner_panics` records it, without a journal";
+const IN_A_CHILD: &str = "`runner_panics` or `runner_network` records it, without a journal";
 
 pub const FAILURES: &[Missing] = &[
+    ("runner.start", "panic", IN_A_CHILD),
+    ("runner.network", "panic", IN_A_CHILD),
     ("runner.prepare", "panic", IN_A_CHILD),
     ("runner.route_to_client", "panic", IN_A_CHILD),
     ("runner.shutdown", "panic", IN_A_CHILD),

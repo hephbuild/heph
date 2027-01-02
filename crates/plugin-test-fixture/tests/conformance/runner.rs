@@ -3,7 +3,7 @@
 //! [`crate::ending`] covers a question to a plugin's runner that ends early.
 
 use crate::driver::{def, of, with};
-use crate::harness::{PATIENCE, Record, Scenario, alone, apart, tell};
+use crate::harness::{Here, PATIENCE, Record, Scenario, alone, apart, tell};
 use crate::link::{Link, Loaded};
 use crate::run::run_as;
 use anyhow::Context as _;
@@ -12,8 +12,10 @@ use hexecrunner::client::{ClientEndpoint, ClientRoute};
 use hexecrunner::registry::{ExecRunner, RunnerCtx};
 use hexecrunner::{PrepareOutcome, RunnerHost, SpecRewrite};
 use hplugin::driver::TargetAddr;
+use plugin_test_fixture::exec::network_to_plain;
 use plugin_test_fixture::plain::Plain;
 use plugin_test_fixture::provider::keyed;
+use plugin_test_fixture::script::WAITING;
 use serde_json::{Value as Json, json};
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
@@ -426,6 +428,88 @@ pub async fn prepare_exec_path(link: &dyn Link) -> anyhow::Result<()> {
         run_as(&s, d, def, ("r", &live), |_, _| Ok(())).await?;
     }
     s.check(loaded).await
+}
+
+/// heph asks a plugin's runner to start its environment, and then on which
+/// machine its commands run. The calls are in the order of the engine. A panic
+/// may end heph: see [`Scenario::apart`].
+pub async fn runner_network(link: &dyn Link) -> anyhow::Result<()> {
+    let s = Scenario::new("runner_network")?;
+    let stops = json!({"error": {"frames": ["stopped"], "typed": {"cancelled": null}}});
+    let steps = json!({
+        "//p:panics": [{"panic": "the script says so"}],
+        "//p:waits": [{"await_cancel": null}, stops],
+    });
+    let steps = with(&failures(), &steps);
+    let answers = json!({
+        "//p:cas": [{"reply": {"ThisMachine": "-----BEGIN é"}}],
+        "//p:no_cas": [{"reply": {"ThisMachine": ""}}],
+        "//p:other": [{"reply": "OtherMachine"}],
+        "//p:unknown": [{"reply": {"Unknown": "the daemon does not answer é"}}],
+        "//p:no_reason": [{"reply": {"Unknown": ""}}],
+    });
+    let script = json!({"runners": {"r": {"start": steps, "network": with(&steps, &answers)}}});
+    let loaded = s.load(link, &script, json!({}))?;
+    let (r, live) = (runner(&loaded, "r")?, StdCancellationToken::new());
+    if let Some(call) = apart() {
+        let ctx = ctx("//p:panics", &Json::Null, &live);
+        return tell(match &*call {
+            "start" => r.start(&ctx).await.map(|()| Json::Null),
+            _ => r.network(&ctx).await.map(|n| network_to_plain(&n)),
+        });
+    }
+
+    let config = json!({"n": 1, "map": {"k": [true, "é"]}});
+    let (failures, answers) = (failures(), answers.as_object().cloned());
+    let failing = failures.as_object().context("the failures")?;
+    let answers = answers.context("the answers")?;
+    for addr in answers.keys().chain(failing.keys()) {
+        let ctx = ctx(addr, &config, &live);
+        let started = r.start(&ctx).await.map(|()| Json::Null);
+        s.got(&format!("start {addr}"), started);
+        let network = r.network(&ctx).await;
+        s.got(
+            &format!("network {addr}"),
+            network.map(|n| network_to_plain(&n)),
+        );
+    }
+    // Only the address says something.
+    let bare = RunnerCtx::new("//p:other", "", &Json::Null, &live);
+    let started = r.start(&bare).await.map(|()| Json::Null);
+    s.got("start with nothing", started);
+    let network = r.network(&bare).await;
+    s.got("network of nothing", network.map(|n| network_to_plain(&n)));
+
+    let addr = "//p:waits";
+    let (token, from) = (StdCancellationToken::new(), s.here()?);
+    // A plugin that heph never asks to start has nothing to cancel.
+    if link.number() >= STARTS {
+        let waits = ctx(addr, &config, &token);
+        let (started, told) = tokio::join!(r.start(&waits), cancels(&s, &token, from));
+        told?;
+        s.got(&format!("start {addr}"), started.map(|()| Json::Null));
+    }
+    let (token, from) = (StdCancellationToken::new(), s.here()?);
+    let waits = ctx(addr, &config, &token);
+    let (network, told) = tokio::join!(r.network(&waits), cancels(&s, &token, from));
+    told?;
+    let network = network.map(|n| network_to_plain(&n));
+    s.got(&format!("network {addr}"), network);
+
+    for call in ["start", "network"] {
+        s.apart(link, call).await?;
+    }
+    s.check(loaded).await
+}
+
+/// The protocol number that `runner.start` came with.
+const STARTS: u32 = 6;
+
+/// Cancels `token` once the plugin waits for that.
+async fn cancels(s: &Scenario, token: &StdCancellationToken, from: Here) -> anyhow::Result<()> {
+    s.says(WAITING, from).await?;
+    token.cancel();
+    Ok(())
 }
 
 /// A plugin's runner panics in each of its calls, and heph's own runner panics

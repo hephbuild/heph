@@ -53,7 +53,7 @@ use presenter::{presenters, presenters_full};
 use provider::{callbacks, lists, provider, provider_full, slice};
 use run::{run_failures, run_failures_full, run_given, run_given_full};
 use run::{run_output, run_output_full, without_ids};
-use runner::{prepare_exec, prepare_exec_path, runner_panics, runners};
+use runner::{prepare_exec, prepare_exec_path, runner_network, runner_panics, runners};
 use schemas::schemas;
 use secrets::credential_secrets;
 use source::{source_asks, source_sign_in, sources, sources_full, sources_let_go};
@@ -124,6 +124,7 @@ macro_rules! scenarios { ($to:ident! $($first:tt)*) => { $to! { $($first)*
     hooks,
     runners,
     runner_panics,
+    runner_network,
     prepare_exec,
     presenters,
     presenters_full,

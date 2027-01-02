@@ -349,6 +349,17 @@ pub fn places() -> BTreeMap<&'static str, Shape> {
 
     add("runner.prepare", asked_runner(SpecRewrite::shape()));
     add("heph runner.prepare", SpecRewrite::shape());
+    add("runner.start", asked_runner(nothing()));
+    add("heph runner.start", nothing());
+    add("runner.network", asked_runner(nothing()));
+    let network = || {
+        arms(vec![
+            ("ThisMachine", Some(Shape::Leaf)),
+            ("OtherMachine", None),
+            ("Unknown", Some(Shape::Leaf)),
+        ])
+    };
+    add("heph runner.network", named("Network", network));
     let endpoint = || {
         let helper = fields! { "path": PathBuf, "command": PathBuf };
         arms(vec![
@@ -551,6 +562,9 @@ pub const ANSWERS: &[(&str, &str, Option<&str>)] = &[
     ("runners", "//p:empty", Some("runner.route_to_client")),
     ("runners", "*", Some("runner.prepare")),
     ("runner_panics", "*", None),
+    ("runner_network", "start //*", Some("runner.start")),
+    ("runner_network", "network //*", Some("runner.network")),
+    ("runner_network", "*", None),
     (
         "presenters*",
         "credential_decl",
@@ -718,6 +732,8 @@ pub const MEMBERS: &[Members] = &[
             ("pins_presented_files", "heph runner.declaration"),
             // heph asks a runner for a route only where this is `Some`.
             ("host_route", "runner.route_to_client"),
+            ("start", "runner.start"),
+            ("network", "runner.network"),
             ("shutdown", "runner.shutdown"),
         ],
     ),
@@ -901,6 +917,8 @@ pub const FAILS: &[(&str, &[&str])] = &[
         &["fixes_not_written WriteFailed", "fixes_not_written Unknown"],
     ),
     ("runner.prepare", NONE),
+    ("runner.start", NONE),
+    ("runner.network", NONE),
     ("presenter.present", NONE),
     ("presenter.requires", NONE),
     ("presenter.check", NONE),
