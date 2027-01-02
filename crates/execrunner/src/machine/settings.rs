@@ -129,7 +129,7 @@ pub struct Machine {
     vars: CaVars,
     dir: PathBuf,
     /// `None` when there is nothing to add.
-    cas: Attempts<Option<Machine>>,
+    cas: Attempts<Option<MachineCas>>,
     /// By the CAs of the runner.
     bundles: Mutex<HashMap<Sha, Arc<Attempts<PathBuf>>>>,
     runner_json: RunnerJsonCheck,
@@ -231,7 +231,7 @@ impl Machine {
         self.cas().await.map(drop)
     }
 
-    async fn cas(&self) -> Result<Machine, Nothing> {
+    async fn cas(&self) -> Result<MachineCas, Nothing> {
         if self.cfg.mode == Mode::Off {
             return Err(Nothing::Off);
         }
@@ -323,7 +323,7 @@ fn is_the_systems(root: &Path, path: &Path) -> bool {
 
 /// The CAs of this machine, or `None` when they are only the public ones.
 /// `root` is `/` outside tests.
-fn find(cfg: &MachineConfig, root: &Path) -> anyhow::Result<Option<Machine>> {
+fn find(cfg: &MachineConfig, root: &Path) -> anyhow::Result<Option<MachineCas>> {
     let OsCas {
         added,
         public,
@@ -351,7 +351,7 @@ fn find(cfg: &MachineConfig, root: &Path) -> anyhow::Result<Option<Machine>> {
          trust no public server"
     );
     let all = public.union(&added).union(&of_the_file).without(&denied);
-    Ok(Some(Machine { all, denied }))
+    Ok(Some(MachineCas { all, denied }))
 }
 
 #[cfg(test)]
