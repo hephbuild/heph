@@ -727,9 +727,9 @@ For a tool in this list, declare what it needs on the target.
 
 #### Runners
 
-Targets get the bundle without a runner and under `wrap` and `session`. If the
-runner's own environment names CA files, the bundle for its targets has those CAs
-too. The targets of other runners do not get them.
+Targets get the bundle without a runner, under `wrap` and `session`, and in the
+containers of `oci` (see below). If the runner's own environment names CA files, the
+bundle for its targets has those CAs too. The targets of other runners do not get them.
 
 A runner says with `ExecRunner::network` on which machine its commands run:
 
@@ -742,6 +742,46 @@ A runner says with `ExecRunner::network` on which machine its commands run:
 
 The runner of a loaded plugin can say it too:
 [PLUGINS.md](PLUGINS.md#the-machine-of-your-exec-runner).
+
+**A container of `oci`** gets the bundle if it runs for this machine. Both of these
+must be true:
+
+- The docker client reaches its daemon over a unix socket. `DOCKER_HOST` names the
+  socket, or the docker context does.
+- The container can read a file that heph just wrote in its home. heph then deletes
+  the file.
+
+A container in a VM on this machine, as with Docker Desktop, OrbStack or Colima,
+passes both if it shares heph's home with the VM. With a daemon on another machine,
+targets run without the bundle, and heph starts no container there to ask.
+
+One case passes both although the daemon is on another machine: its socket is
+forwarded to this machine, and heph's home is on a network folder that both machines
+mount at the same path. The targets there then get the bundle of this machine. To
+prevent this, give `DOCKER_HOST` the `ssh://` address of the daemon, or keep heph's
+home on a local disk.
+
+The bundle then also has the CAs of the container, because it can have some that
+this machine does not. heph copies these files with `docker cp`:
+
+- the image's own bundle, from the paths that the Linux distributions use, such as
+  `/etc/ssl/certs/ca-certificates.crt`;
+- the file that `SSL_CERT_FILE` names in the container's own environment. That is the
+  `ENV` of the image and the `-e` of `run_args`. heph replaces the variable, but the
+  CAs stay in the bundle.
+
+If this variable names no file, a relative path, or a file that is no list of CAs,
+heph warns once with the path, and still replaces the variable. heph reads no other
+variable of the container. If your image names a CA file in a variable that is also in
+`caVariables`, the bundle can lack the CAs in that file.
+
+The user of the container must be able to read heph's home. If it cannot, its targets
+run without the bundle, and heph warns with the reason:
+
+- The container does not see the file that heph wrote: the daemon is on another
+  machine, or its VM does not share heph's home.
+- The user cannot search heph's home or a folder above it, or cannot read the files
+  in it. Open them to other users, or run the container as your own user.
 
 **The launch command of a session gets the bundle too**, so that an environment
 tool can download. The bundle replaces a CA file that `launch_env` names, and has
@@ -1279,6 +1319,9 @@ nothing would report it. heph tells the runner both directories when a target ru
 in the key of every consumer and would differ between two checkouts. A
 `runner.json` that an older heph wrote lists them as `mounts`, and heph still reads
 it.
+
+Targets in a container get the CAs that are added to this machine, if the docker
+daemon is on this machine too: see [Runners](#runners).
 
 ## Go
 
