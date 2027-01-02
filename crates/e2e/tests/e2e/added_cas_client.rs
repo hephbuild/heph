@@ -9,22 +9,33 @@
 )]
 
 use super::added_cas::{Beside, CA_1, CA_2, builder, builder_with, failure_of, mark, target, wrap};
+use hcore::hasync::Cancellable;
 use hcore::process::Exit;
 use heph::engine::driver::{NetworkCheck, Timeout};
+use heph::engine::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
 use heph::engine::execrunner_host::NetworkOutcome;
 use heph::engine::network_check::{ConnectedFrom, NetworkAsk, NetworkChecked};
 use heph::engine::request_state::RequestState;
 use heph::engine::{Engine, InvokeOutcome, InvokeRequest};
+use heph::pluginexec;
+use hexecrunner::RunnerRef;
 use hexecrunner::machine::certs::parse;
 use hexecrunner::machine::settings::{CaSource, MachineConfig, Mode, Nothing};
 use hexecrunner::machine::store::{OsCas, OsStore};
 use hexecrunner::machine::variables::CaVars;
 use hexecrunner::registry::{ExecRunner, Network, RunnerCtx};
 use hmodel::htaddr::parse_addr;
+use hplugin::driver::{
+    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, DriverSchema,
+    NetworkCheckRequest, ParseRequest, ParseResponse,
+};
+use hplugin_abi::limits::NETWORK_CHECK_STDOUT_MAX_BYTES;
+use hplugin_sdk::network::run_helper;
+use hproc::proc_exec::{Spec, StdioSpec};
 use htestkit::{Workspace, artifact_string};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
@@ -616,6 +627,140 @@ async fn a_check_of_a_driver_without_commands_is_left_to_heph() -> anyhow::Resul
     };
     assert_eq!(check(&ws, "//p:g", &script).await?, expected);
     assert!(!started.exists(), "the helper started");
+    Ok(())
+}
+
+/// The driver of a loaded plugin. It parses as bash, and each run starts `script` with
+/// the CAs of the run. The check of the target `large` answers with more than heph
+/// accepts.
+struct InPlugin {
+    bash: pluginexec::Driver,
+    script: String,
+}
+
+impl InPlugin {
+    fn env(ca_bundle: Option<PathBuf>) -> Vec<(OsString, OsString)> {
+        let ca = ca_bundle.map(|file| ("SSL_CERT_FILE".into(), file.into()));
+        let path = ("PATH".into(), "/usr/bin:/bin".into());
+        std::iter::once(path).chain(ca).collect()
+    }
+}
+
+#[async_trait::async_trait]
+impl ManagedDriver for InPlugin {
+    fn config(&self, _: ConfigRequest) -> anyhow::Result<ConfigResponse> {
+        Ok(ConfigResponse {
+            name: "in_plugin".to_string(),
+        })
+    }
+
+    fn schema(&self) -> DriverSchema {
+        ManagedDriver::schema(&self.bash)
+    }
+
+    async fn parse(
+        &self,
+        req: ParseRequest,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<ParseResponse> {
+        let mut parsed = ManagedDriver::parse(&self.bash, req, ctoken).await?;
+        // The def of bash does not cross the plugin protocol.
+        parsed.target_def.raw_def = Arc::new(());
+        Ok(parsed)
+    }
+
+    async fn apply_transitive(
+        &self,
+        req: ApplyTransitiveRequest,
+        _: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<ApplyTransitiveResponse> {
+        Ok(ApplyTransitiveResponse {
+            target_def: req.target_def,
+        })
+    }
+
+    async fn run<'a, 'io>(
+        &self,
+        req: ManagedRunRequest<'a, 'io>,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<ManagedRunResponse> {
+        let spec = Spec {
+            program: "/bin/sh".into(),
+            args: vec!["-c".into(), self.script.clone().into()],
+            env: Self::env(req.request.ca_bundle),
+            cwd: req.sandbox_pkg_dir.clone(),
+            stdin: StdioSpec::Null,
+            stdout: StdioSpec::Piped,
+            stderr: StdioSpec::Piped,
+            setsid: false,
+            ctty: false,
+        };
+        let ran = hexecrunner::output(RunnerRef::local(), spec, ctoken).await?;
+        anyhow::ensure!(ran.status.success(), "{ran:?}");
+        std::fs::write(req.sandbox_pkg_dir.join("out.txt"), ran.stdout)?;
+        Ok(ManagedRunResponse::default())
+    }
+
+    async fn check_network(
+        &self,
+        req: NetworkCheckRequest<'_>,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<NetworkCheck> {
+        if req.target.addr.name == "large" {
+            let large = "x".repeat(NETWORK_CHECK_STDOUT_MAX_BYTES + 1);
+            return Ok(NetworkCheck::ran(large, BTreeSet::new()));
+        }
+        let env = Self::env(req.ca_bundle);
+        let runner = RunnerRef::local();
+        let unset = BTreeSet::new();
+        Ok(run_helper(runner, req.helper, req.sandbox_dir, env, unset, ctoken).await)
+    }
+}
+
+/// A plugin gets the CA file of a check and of a run in two different messages. If one
+/// of them has no file, the check says nothing about the run.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_check_and_a_run_in_a_loaded_plugin_trust_the_same_cas() -> anyhow::Result<()> {
+    let interceptor = Interceptor::start()?;
+    let script = connect(&interceptor) + r#"; echo "${SSL_CERT_FILE-none}""#;
+    for (added, verdict) in [(&[interceptor.ca_pem()][..], TRUSTED), (&[][..], UNTRUSTED)] {
+        let driver = InPlugin {
+            bash: pluginexec::Driver::new_bash().with_host_path(),
+            script: script.clone(),
+        };
+        let ws = builder(machine(added)?)?
+            .with_plugin("in_plugin", move |init| {
+                plugin_testkit::parts("in_plugin", &init.root, &init.home, move |_| {
+                    Ok(plugin_testkit::Plugin::new().driver(Arc::new(driver)))
+                })
+            })
+            .build()?;
+        let target = |name: &str| {
+            format!(
+                "target(name = \"{name}\", driver = \"in_plugin\", out = \"out.txt\", run = \"exit 1\")\n"
+            )
+        };
+        ws.write_build_file("p", &(target("t") + &target("large")));
+        let file = match ws.engine.network_report(None).await?.outcome {
+            NetworkOutcome::Bundle(bundle) => bundle.display().to_string(),
+            _ => "none".to_string(),
+        };
+        assert_eq!(file == "none", added.is_empty(), "{file}");
+
+        let checked = check(&ws, "//p:t", &script).await?;
+        assert_eq!(checked.from, ConnectedFrom::ThisMachine);
+        let (printed, _) = ran(checked);
+        assert_eq!(printed, format!("{verdict}{file}"));
+        let run = artifact_string(&*ws.run("//p:t").await?);
+        assert_eq!(run.trim_end(), printed, "the run has other CAs");
+
+        let NetworkCheck::Refused { reason, .. } = check(&ws, "//p:large", "exit 1").await?.came
+        else {
+            panic!("heph accepted an answer that is too large");
+        };
+        let limit = format!("at most {NETWORK_CHECK_STDOUT_MAX_BYTES} are allowed");
+        assert!(reason.contains(&limit), "{reason}");
+    }
     Ok(())
 }
 
