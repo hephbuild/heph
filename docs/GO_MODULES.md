@@ -30,6 +30,11 @@ go env -w GOPRIVATE=github.com/acme/*
   or a credential helper. `go` turns off git's terminal prompts, so with a missing
   credential the fetch fails and does not hang.
 
+If an admin added a CA to your machine, such as for a network that intercepts TLS,
+`go` gets heph's CA file in `SSL_CERT_FILE`. `git` does not read that variable. Set
+`GIT_SSL_CAINFO` in your shell, or `http.sslCAInfo` in your git config: both reach the
+fetch. See [Certificate errors](EXEC_RUNNERS.md#certificate-errors).
+
 If a fetch fails, the target fails and names the package. Run `go list <package>` in
 the same shell to reproduce it. heph does not cache a failure, so a fixed credential
 takes effect on the next run.

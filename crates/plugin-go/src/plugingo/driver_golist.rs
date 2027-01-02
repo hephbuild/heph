@@ -1,5 +1,5 @@
 use crate::plugingo::deps::DepShape;
-use crate::plugingo::module_fetch::{add_fetch_env, is_settled_package_error};
+use crate::plugingo::module_fetch::{add_fetch_env, give_cas, is_settled_package_error};
 use crate::plugingo::parse_util::{def_hash, pkg_outputs};
 use crate::plugingo::pkg_analysis::{
     GoPackage, encode_go_package, encode_package_addrs, resolve_package_addrs,
@@ -445,7 +445,8 @@ impl ManagedDriver for GoGolistDriver {
         // either: Go then reads `~/.cache/go-build`.
         let gocache = crate::plugingo::toolchain::scratch_dir(&req, "GOCACHE")?;
 
-        let env = golist_env(def, &goroot, &gocache, |n| std::env::var(n).ok());
+        let mut env = golist_env(def, &goroot, &gocache, |n| std::env::var(n).ok());
+        give_cas(&mut env, req.request.ca_bundle.as_deref());
 
         // A first-party directory with no `.go` file staged into it cannot be a
         // Go package. Every source that could make it one (checked-in *and*
@@ -1231,6 +1232,12 @@ mod tests {
             assert!(format!("{e:#}").contains("go: no such package"), "{e:#}");
         }
 
+        #[tokio::test]
+        async fn go_list_gets_the_cas_of_its_run() {
+            let (_, out, _) = run_go_list("echo \"$SSL_CERT_FILE\"\nexit 1").await;
+            assert_eq!(out, "/heph.pem\n");
+        }
+
         /// Runs the real golist driver under `log_capture` with a stand-in `go`
         /// running `body`, staged as a tree toolchain; returns the run's
         /// result and what reached the stdout and stderr writers.
@@ -1263,6 +1270,7 @@ mod tests {
                 dir: gocache,
             }];
             let (out, err) = (Shared::default(), Shared::default());
+            run.ca_bundle = Some("/heph.pem".into());
             run.log_capture = true;
             run.stdout = Some(out.writer());
             run.stderr = Some(err.writer());
