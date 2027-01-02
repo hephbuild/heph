@@ -32,6 +32,11 @@ pub const NOTICES_CAP: u64 = 64 * 1024 * 1024;
 /// for the line it ends a cut text with.
 const SAVED_READ_CAP: u64 = NOTICE_READ_CAP as u64 * 3 + 64 * 1024;
 
+/// How the name of a notice's temporary file starts. The recorder writes
+/// temporary files of its own in the same directory, so the name says whose a
+/// file is.
+pub(crate) const STAGED_PREFIX: &str = ".notice-";
+
 /// The file of a session's directory that holds notice `index` of request
 /// `seq`.
 pub fn notice_file(seq: u64, index: usize) -> String {
@@ -107,7 +112,9 @@ impl NoticeWriter {
             len,
         };
         let write = || -> io::Result<tempfile::NamedTempFile> {
-            let mut file = tempfile::NamedTempFile::new_in(dir)?;
+            let mut file = tempfile::Builder::new()
+                .prefix(STAGED_PREFIX)
+                .tempfile_in(dir)?;
             file.as_file_mut().write_all(text.as_bytes())?;
             Ok(file)
         };

@@ -224,7 +224,7 @@ impl Drop for Saving {
 mod tests {
     use super::*;
     use crate::tui::approval::{ApprovalNoticeView, DecidedBy};
-    use crate::tui::session::approvals::read_saved_notice;
+    use crate::tui::session::approvals::{STAGED_PREFIX, read_saved_notice};
     use crate::tui::session::cleanup::Retention;
     use crate::tui::session::recorder::Faults;
     use crate::tui::session::{Session, SessionRoot, SessionSlot, SessionStart};
@@ -280,12 +280,13 @@ mod tests {
         }
     }
 
-    /// Files of the session that hold a notice, whole or in part.
+    /// Files of the session that hold a notice, whole or in part. The recorder's
+    /// own temporary files, which come and go beside them, do not count.
     fn notice_files(dir: &Path) -> Vec<String> {
         std::fs::read_dir(dir)
             .expect("session dir")
             .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
-            .filter(|n| n.starts_with("notice-") || n.starts_with(".tmp"))
+            .filter(|n| n.starts_with("notice-") || n.starts_with(STAGED_PREFIX))
             .collect()
     }
 
@@ -385,6 +386,7 @@ mod tests {
         let root = tempfile::tempdir().expect("tempdir");
         let (slot, center, dir) = recording(root.path(), None);
         let staged = center.stage_notice(1, 0, "late").expect("staged");
+        assert_eq!(notice_files(&dir).len(), 1, "a staged text counts");
         slot.finish(Some(0));
         assert_eq!(staged.keep(), Err(NoticeNotSaved::WriteFailed));
         assert_eq!(notice_files(&dir), [""; 0]);
