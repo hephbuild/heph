@@ -123,6 +123,35 @@ nix also looks up an unpinned branch only when the target runs. A machine that
 has the target cached stays on the commit it found then, until you run the
 target with `--force`.
 
+## The CAs added to this machine
+
+The nix commands that heph starts trust
+[the CAs added to this machine](../EXEC_RUNNERS.md#the-cas-added-to-this-machine). heph
+points `NIX_SSL_CERT_FILE` and `SSL_CERT_FILE` at its bundle. Your own
+`NIX_SSL_CERT_FILE` then does not count, because the installers of nix set it in every
+shell. To add the CAs of a file of your own, name it in `SSL_CERT_FILE` when you start
+heph. On a machine with nothing to add, nix gets both variables as you set them.
+
+No key and no output depends on any of this. The one exception needs
+`allow-unsafe-native-code-during-evaluation = true` in your `nix.conf`: an unpinned
+target can then run commands with `builtins.exec`, and those see the variables.
+<!-- tested: crates/e2e/tests/nix_network.rs::nix_gets_the_added_cas_and_no_key_or_output_has_them -->
+
+**The nix daemon does not get the bundle.** In a multi-user install, which is the usual
+one, the commands of heph download only flakes, such as `nixpkgs`. The daemon downloads
+the packages and the sources of builds, with its own CAs. If that fails with a certificate error,
+give the daemon a file that has the public CAs and yours:
+
+1. Set `ssl-cert-file = /path/to/cas.pem` in `/etc/nix/nix.conf`. The daemon must be
+   able to read the file.
+2. Restart the daemon: `sudo systemctl restart nix-daemon` on Linux,
+   `sudo launchctl kickstart -k system/org.nixos.nix-daemon` on macOS. Some installers
+   give the service another name.
+
+`heph inspect network <addr> --check <host>` refuses a `nix` target, because heph does
+not know the settings of the daemon. Without `<addr>`, it shows which CA signed the
+certificate of the server.
+
 ## Limits
 
 - **A pinned target trusts the commit.** Two machines can still get different

@@ -64,6 +64,11 @@ const PURE_EVAL_FLAGS: &[&str] = &[
 
 const NIX_TOOL_ADDR: &str = "//@heph/bin:nix";
 
+/// The variables that name the CA bundle of a run. nix reads the first one. It fetches a
+/// `git+https` ref with `git`, whose credential helpers can connect too, and those read
+/// only the second one.
+const CA_BUNDLE_VARS: [&str; 2] = ["NIX_SSL_CERT_FILE", "SSL_CERT_FILE"];
+
 pub struct Driver {
     home_dir: PathBuf,
 }
@@ -253,8 +258,21 @@ fn host_nix_system() -> anyhow::Result<String> {
 ///   non-default CA bundle (corporate MITM proxy, nixos system cert path, …)
 /// - route through corporate proxies (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`
 ///   + lowercase variants; curl honors both)
-fn passthrough_nix_env() -> Vec<(OsString, OsString)> {
+///
+/// The variables of [`CA_BUNDLE_VARS`] name `ca_bundle`, the run's, if there is one.
+/// It replaces the host's value, because the installers of nix set
+/// `NIX_SSL_CERT_FILE` in every shell to a list of public CAs.
+///
+/// The values differ between machines, so they must not reach a key or an output.
+/// `nix build --expr` evaluates purely, so `builtins.getEnv` cannot read them. The
+/// builder of a derivation gets them only if the hash of its output is fixed. An
+/// unlocked target can still read them with `builtins.exec`, which exists only if the
+/// user's `nix.conf` allows unsafe native code.
+fn nix_env(ca_bundle: Option<&Path>) -> Vec<(OsString, OsString)> {
     let mut out = Vec::new();
+    if let Some(file) = ca_bundle {
+        out.extend(CA_BUNDLE_VARS.map(|name| (name.into(), file.into())));
+    }
     for name in &[
         "HOME",
         "USER",
@@ -272,6 +290,9 @@ fn passthrough_nix_env() -> Vec<(OsString, OsString)> {
         "http_proxy",
         "no_proxy",
     ] {
+        if ca_bundle.is_some() && CA_BUNDLE_VARS.contains(name) {
+            continue;
+        }
         if let Ok(v) = std::env::var(name) {
             out.push((OsString::from(name), OsString::from(v)));
         }
@@ -324,6 +345,7 @@ async fn lock_flake_url(
     nix_bin: &str,
     url: &str,
     eval_flags: &[&str],
+    env: Vec<(OsString, OsString)>,
     log: Option<&mut RunLog<'_>>,
     ctoken: &(dyn Cancellable + Send + Sync),
 ) -> anyhow::Result<String> {
@@ -334,7 +356,7 @@ async fn lock_flake_url(
     let spec = proc_exec::Spec {
         program: PathBuf::from(nix_bin),
         args,
-        env: passthrough_nix_env(),
+        env,
         cwd: std::env::current_dir().context("current_dir for nix flake metadata")?,
         stdin: proc_exec::StdioSpec::Null,
         stdout: proc_exec::StdioSpec::Piped,
@@ -562,15 +584,16 @@ impl ManagedDriver for Driver {
         })
     }
 
-    /// Nix downloads in a process of its own, and maybe in a daemon, so a
-    /// connection from heph says nothing about it.
+    /// Where nix has a daemon, that downloads the packages, with CAs that heph does not
+    /// know. A check with the run's CAs could pass there, and the target still fail.
     async fn check_network(
         &self,
         _req: NetworkCheckRequest<'_>,
         _ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<NetworkCheck> {
         Ok(NetworkCheck::refused(
-            "nix makes the connections of this target, with settings that heph does not know",
+            "nix makes the connections of this target, and its daemon can have settings that \
+             heph does not know",
         ))
     }
 
@@ -627,10 +650,17 @@ impl ManagedDriver for Driver {
         // <url>` resolves to an immutable URL (containing rev / narHash) which
         // `getFlake` accepts in pure mode.
         let eval_flags = def.eval_flags();
-        let locked_flake_url =
-            lock_flake_url(&nix_bin, &def.nixpkgs, &eval_flags, log.as_mut(), ctoken)
-                .await
-                .with_context(|| format!("lock flake url {}", def.nixpkgs))?;
+        let env = nix_env(req.request.ca_bundle.as_deref());
+        let locked_flake_url = lock_flake_url(
+            &nix_bin,
+            &def.nixpkgs,
+            &eval_flags,
+            env.clone(),
+            log.as_mut(),
+            ctoken,
+        )
+        .await
+        .with_context(|| format!("lock flake url {}", def.nixpkgs))?;
         if let (Some(reason), Some(log)) = (def.unlocked(), log.as_mut()) {
             let note = unlocked_note(&reason, &locked_flake_url);
             log.write(StreamId::Stderr, note.as_bytes()).await;
@@ -644,7 +674,7 @@ impl ManagedDriver for Driver {
         let spec = proc_exec::Spec {
             program: PathBuf::from(&nix_bin),
             args,
-            env: passthrough_nix_env(),
+            env,
             cwd: req.sandbox_pkg_dir.clone(),
             stdin: proc_exec::StdioSpec::Null,
             stdout: proc_exec::StdioSpec::Piped,

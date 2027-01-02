@@ -6,8 +6,9 @@
 //! `cargo test -p e2e --test e2e clean::`.
 //!
 //! Not every file belongs here. `credential.rs`, `oci_credential.rs`,
-//! `deferred.rs`, `entrypoint.rs`, `run_terminal.rs` and `nix_locked.rs` stay
-//! separate binaries under `tests/` because they call `std::env::set_var`.
+//! `deferred.rs`, `entrypoint.rs`, `run_terminal.rs`, `nix_locked.rs` and
+//! `nix_network.rs` stay separate binaries under `tests/` because they call
+//! `std::env::set_var`.
 //! libtest runs a binary's tests as threads of one process, so every other test
 //! here would see a variable that one test sets. `failure_memory.rs` stays
 //! separate because it re-executes its own binary, one process per reading of
