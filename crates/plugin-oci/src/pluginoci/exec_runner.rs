@@ -41,6 +41,7 @@
 //! at another path would leave targets with paths that do not exist, so the
 //! config has no way to ask for one in `mounts`.
 
+use super::container_network::{CaFiles, Calls, Found, NETWORK_LIMIT, Seen, Skipped};
 use super::docker_cli::{DeadlineExceeded, docker_output, docker_output_within, human};
 use anyhow::Context as _;
 use futures::future::Either;
@@ -48,13 +49,15 @@ use hcore::hasync::Cancellable;
 use hcore::paths::lexical;
 use hexecrunner::SpecRewrite;
 use hexecrunner::client::{ClientEndpoint, ClientRoute};
-use hexecrunner::registry::{ExecRunner, HostRoute, RunnerCtx};
+use hexecrunner::machine::table::MAIN_CA_VAR;
+use hexecrunner::registry::{ExecRunner, HostRoute, Network, RunnerCtx};
 use hplugin::error::CancelledError;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{Duration, Instant};
 
 /// The name a `runner.json` selects this by.
 pub const RUNNER_NAME: &str = "oci";
@@ -139,10 +142,18 @@ fn resolve_docker(bin: &str) -> anyhow::Result<std::path::PathBuf> {
 /// a target can only enter a container that has its own.
 type Key = (String, String, Vec<PathBuf>);
 
+/// What a container's own CA certificates are kept for: the `docker` binary, the ID
+/// of the image, the `run_args` and the `mounts`. The last two can put other files
+/// over those of the image.
+type CasKey = (String, String, Vec<String>, Vec<String>);
+
 /// A container held open for one [`Key`].
+#[derive(Clone)]
 struct Live {
     id: String,
     docker: String,
+    /// The ID of the image, or `None` if it could not be read.
+    image: Option<String>,
     /// The image's own `PATH`, read once from the container's config.
     ///
     /// A target's `PATH` reaches the container as an explicit `-e PATH=…`,
@@ -168,6 +179,16 @@ pub struct OciRunner {
     /// How long `docker info` has to answer: [`DOCKER_INFO_DEADLINE`], and
     /// shorter in tests.
     info_deadline: std::time::Duration,
+    /// A directory in heph's home, for the file that a container has to read
+    /// ([`ExecRunner::network`]).
+    dir_in_home: PathBuf,
+    /// The `DOCKER_HOST` of this process, which the docker client gets too.
+    docker_host: Option<OsString>,
+    /// How long the docker calls for one [`ExecRunner::network`] may take:
+    /// [`NETWORK_LIMIT`], and another time in tests.
+    network_limit: Duration,
+    /// The CA bundles that were found, as PEM.
+    cas: Mutex<HashMap<CasKey, Vec<u8>>>,
 }
 
 /// What a daemon says of itself in `docker info`, for whether a container
@@ -314,38 +335,86 @@ async fn route_for(
     }
 }
 
-impl Default for OciRunner {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
 impl OciRunner {
+    /// `dir_in_home` is a directory that exists, heph's home or one in it. The
+    /// runner writes small files there and deletes them.
     #[must_use]
-    pub fn new() -> Self {
+    pub fn new(dir_in_home: impl Into<PathBuf>) -> Self {
         Self {
             live: Mutex::new(HashMap::new()),
             starting: tokio::sync::Mutex::new(()),
             daemons: Mutex::new(HashMap::new()),
             info_deadline: DOCKER_INFO_DEADLINE,
+            dir_in_home: dir_in_home.into(),
+            docker_host: std::env::var_os("DOCKER_HOST"),
+            network_limit: NETWORK_LIMIT,
+            cas: Mutex::new(HashMap::new()),
         }
     }
 
-    /// A runner whose `docker info` has `deadline` to answer.
-    #[cfg(test)]
-    fn with_info_deadline(deadline: std::time::Duration) -> Self {
-        Self {
-            info_deadline: deadline,
-            ..Self::new()
-        }
-    }
-
-    fn live(&self, key: &Key) -> anyhow::Result<Option<(String, Option<OsString>)>> {
+    fn live(&self, key: &Key) -> anyhow::Result<Option<Live>> {
         let live = self
             .live
             .lock()
             .map_err(|_poisoned| anyhow::anyhow!("oci runner container table poisoned"))?;
-        Ok(live.get(key).map(|c| (c.id.clone(), c.path.clone())))
+        Ok(live.get(key).cloned())
+    }
+
+    /// The docker calls of one question, whose time starts now.
+    fn calls<'a>(&self, ctx: &RunnerCtx<'a>, cfg: &'a OciConfig) -> Calls<'a> {
+        Calls {
+            docker: &cfg.docker,
+            ctoken: ctx.ctoken,
+            deadline: Instant::now() + self.network_limit,
+        }
+    }
+
+    /// The CAs of `container`, which has the CA files `files`, as PEM. They are empty
+    /// if none of these is a list of certificates. If the container's own
+    /// [`MAIN_CA_VAR`] names no such list, heph warns, because it replaces the value.
+    ///
+    /// The result is kept for the other containers with the same files.
+    async fn cas_of(
+        &self,
+        calls: &Calls<'_>,
+        container: &Live,
+        cfg: &OciConfig,
+        files: &CaFiles,
+    ) -> anyhow::Result<Vec<u8>> {
+        let key: Option<CasKey> = container.image.clone().map(|image| {
+            let (args, mounts) = (cfg.run_args.clone(), cfg.mounts.clone());
+            (cfg.docker.clone(), image, args, mounts)
+        });
+        if let Some(key) = &key
+            && let Ok(known) = self.cas.lock()
+            && let Some(pem) = known.get(key)
+        {
+            return Ok(pem.clone());
+        }
+        let (pem, skipped) = calls.cas_of(&container.id, files).await?;
+        if let Some(Skipped { path, why }) = skipped {
+            tracing::warn!(
+                image = cfg.image,
+                variable = MAIN_CA_VAR,
+                path = %path.to_string_lossy(),
+                reason = %format!("{why:#}"),
+                "skipped a CA file that a variable of the container names; its targets get a \
+                 file without these CAs in that variable"
+            );
+        }
+        if pem.is_empty() {
+            tracing::debug!(
+                container = container.id,
+                "found no CA bundle in the container; its targets get the CAs of this machine \
+                 and the public ones"
+            );
+        }
+        if let Some(key) = key
+            && let Ok(mut known) = self.cas.lock()
+        {
+            known.insert(key, pem.clone());
+        }
+        Ok(pem)
     }
 
     /// What the daemon `docker` reaches says of itself (`docker info`),
@@ -404,16 +473,8 @@ impl OciRunner {
     /// [`docker_output`]). A cancel that lands after `docker run` started the
     /// container removes it again, so a stopped start leaves nothing running
     /// that `shutdown` does not know about.
-    async fn container(
-        &self,
-        ctx: &RunnerCtx<'_>,
-        cfg: &OciConfig,
-    ) -> anyhow::Result<(String, Option<OsString>)> {
-        let key = (
-            ctx.addr.to_string(),
-            ctx.fingerprint.to_string(),
-            ctx.visible_dirs.to_vec(),
-        );
+    async fn container(&self, ctx: &RunnerCtx<'_>, cfg: &OciConfig) -> anyhow::Result<Live> {
+        let key = key_of(ctx);
         if let Some(hit) = self.live(&key)? {
             return Ok(hit);
         }
@@ -482,22 +543,21 @@ impl OciRunner {
             docker: &cfg.docker,
             id: Some(&id),
         };
-        let path = image_path(&cfg.docker, &id, ctx.ctoken)
+        let (image, path) = image_of(&cfg.docker, &id, ctx.ctoken)
             .await
             .with_context(|| format!("oci runner {}: inspect container {id}", ctx.addr))?;
+        let live = Live {
+            id: id.clone(),
+            docker: cfg.docker.clone(),
+            image,
+            path,
+        };
         self.live
             .lock()
             .map_err(|_poisoned| anyhow::anyhow!("oci runner container table poisoned"))?
-            .insert(
-                key,
-                Live {
-                    id: id.clone(),
-                    docker: cfg.docker.clone(),
-                    path: path.clone(),
-                },
-            );
+            .insert(key, live.clone());
         started.recorded();
-        Ok((id, path))
+        Ok(live)
     }
 }
 
@@ -639,25 +699,26 @@ fn join_path_values(carried: &OsStr, image: Option<&OsStr>) -> OsString {
     out
 }
 
-/// The image's `PATH`, read from the running container's config.
+/// The ID of the image and the image's `PATH`, read from the running container's
+/// config.
 ///
-/// It is read from the container, not from the image, because `docker run`
+/// The `PATH` is read from the container, not from the image, because `docker run`
 /// arguments (`--env`) can override the image's value. This is best-effort: if
 /// the value cannot be read, the target's `PATH` lacks the image's own
 /// directories, which is better than a failed build.
 ///
 /// The only `Err` is a cancellation.
-async fn image_path(
+async fn image_of(
     docker: &str,
     id: &str,
     ctoken: &(dyn Cancellable + Send + Sync),
-) -> anyhow::Result<Option<OsString>> {
+) -> anyhow::Result<(Option<String>, Option<OsString>)> {
     let inspected = docker_output(
         docker,
         [
             "inspect",
             "--format",
-            "{{range .Config.Env}}{{println .}}{{end}}",
+            "{{println .Image}}{{range .Config.Env}}{{println .}}{{end}}",
             id,
         ],
         ctoken,
@@ -672,14 +733,30 @@ async fn image_path(
                 "could not inspect the container for its PATH; the image's own \
                  directories will not be on the target's PATH"
             );
-            return Ok(None);
+            return Ok((None, None));
         }
     };
-    Ok(String::from_utf8_lossy(&out.stdout)
+    let out = String::from_utf8_lossy(&out.stdout);
+    let (image, env) = out.split_once('\n').unwrap_or((&out, ""));
+    let path = env
         .lines()
         .find_map(|l| l.strip_prefix("PATH="))
         .filter(|v| !v.is_empty())
-        .map(OsString::from))
+        .map(OsString::from);
+    Ok((Some(image.to_string()).filter(|i| !i.is_empty()), path))
+}
+
+fn key_of(ctx: &RunnerCtx<'_>) -> Key {
+    (
+        ctx.addr.to_string(),
+        ctx.fingerprint.to_string(),
+        ctx.visible_dirs.to_vec(),
+    )
+}
+
+fn config_of(ctx: &RunnerCtx<'_>) -> anyhow::Result<OciConfig> {
+    OciConfig::deserialize(ctx.config)
+        .map_err(|e| anyhow::anyhow!("oci runner {}: parse config: {e}", ctx.addr))
 }
 
 #[async_trait::async_trait]
@@ -705,22 +782,75 @@ impl ExecRunner for OciRunner {
         Some(self)
     }
 
+    /// Start the container, which [`prepare`](Self::prepare) then enters.
+    ///
+    /// With a daemon on another machine, this starts nothing: [`network`](Self::network)
+    /// answers without a container, and `prepare` starts it for a target.
+    async fn start(&self, ctx: &RunnerCtx<'_>) -> anyhow::Result<()> {
+        let cfg = config_of(ctx)?;
+        if self.live(&key_of(ctx))?.is_some() {
+            return Ok(());
+        }
+        let endpoint = self.calls(ctx, &cfg);
+        let endpoint = endpoint.endpoint(self.docker_host.as_deref()).await;
+        // After a failure, the container starts as for any target, and `network`
+        // reports the failure.
+        if matches!(endpoint, Ok(Found::OtherMachine)) {
+            return Ok(());
+        }
+        self.container(ctx, &cfg).await.map(drop)
+    }
+
+    /// The container runs for this machine if the daemon is on a unix socket
+    /// and the container reads a file that this process just wrote (see
+    /// [`container_network`](super::container_network)). The answer then has the
+    /// CAs of the container: its system bundle and the file that its own
+    /// [`MAIN_CA_VAR`] names.
+    ///
+    /// With a daemon elsewhere, this starts no container.
+    async fn network(&self, ctx: &RunnerCtx<'_>) -> anyhow::Result<Network> {
+        let cfg = config_of(ctx)?;
+        let mut calls = self.calls(ctx, &cfg);
+        match calls.endpoint(self.docker_host.as_deref()).await? {
+            Found::ThisMachine => {}
+            Found::OtherMachine => return Ok(Network::OtherMachine),
+            Found::Unknown(why) => return Ok(Network::unknown(why)),
+        }
+
+        let before = Instant::now();
+        let container = self.container(ctx, &cfg).await?;
+        // heph has usually started it already (`start`). If not, its start must not
+        // use up the time of the questions.
+        calls.deadline += before.elapsed();
+
+        // The container has its mounts at the same paths, but no other file.
+        let dir = self.dir_in_home.as_path();
+        if !mounted(ctx.visible_dirs, &cfg.mounts).any(|mount| dir.starts_with(mount)) {
+            return Ok(Network::unknown("the container does not have heph's home"));
+        }
+        let files = match calls.look_inside(&container.id, dir).await? {
+            Seen::ThisMachine(files) => files,
+            Seen::Unknown(why) => return Ok(Network::unknown(why)),
+        };
+        let cas = self.cas_of(&calls, &container, &cfg, &files).await?;
+        Ok(Network::this_machine(cas))
+    }
+
     async fn prepare(
         &self,
         ctx: &RunnerCtx<'_>,
         rewrite: SpecRewrite,
     ) -> anyhow::Result<SpecRewrite> {
-        let cfg = OciConfig::deserialize(ctx.config)
-            .map_err(|e| anyhow::anyhow!("oci runner {}: parse config: {e}", ctx.addr))?;
-        let (id, image_path) = self.container(ctx, &cfg).await?;
+        let cfg = config_of(ctx)?;
+        let container = self.container(ctx, &cfg).await?;
 
         // `docker exec`, not a new `docker run`: it takes the cwd and the
         // environment of each target, and to enter a container that is already
         // up is cheap.
-        let args = exec_args(&id, image_path.as_deref(), ctx.tty, rewrite);
+        let args = exec_args(&container.id, container.path.as_deref(), ctx.tty, rewrite);
         tracing::debug!(
             runner = ctx.addr,
-            container = %id,
+            container = %container.id,
             tty = ctx.tty,
             "entering the container with `docker exec`"
         );
@@ -783,6 +913,7 @@ impl HostRoute for OciRunner {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hexecrunner::machine::certs;
     use std::sync::Arc;
 
     fn ctx_config(json: serde_json::Value) -> OciConfig {
@@ -1099,7 +1230,20 @@ mod tests {
         a_hung_docker_call_dies_with_its_dropped_future
         a_silent_daemon_is_no_route_once_the_deadline_passes
         a_cancel_stops_the_daemon_question
+        only_a_unix_socket_leads_to_this_machine
+        a_container_that_does_not_read_the_file_gives_the_reason
+        a_docker_call_that_fails_is_no_answer
+        the_file_for_the_container_is_deleted_however_the_question_ends
+        an_answer_has_the_bundle_of_its_own_image
+        what_is_no_bundle_is_skipped
+        the_file_that_the_containers_own_variable_names_is_added
+        a_bundle_is_read_once_for_the_same_files
+        the_start_starts_nothing_on_another_machine
+        the_start_is_shared_and_reports_its_failure
     }
+
+    /// heph's home in the tests whose runner writes nothing there.
+    const HOME: &str = "/ws/.heph";
 
     /// A fake `docker` client: a script that logs each call's arguments to
     /// `calls` and answers by subcommand. `hang` is the shell pattern of the
@@ -1107,6 +1251,12 @@ mod tests {
     /// `DOCKER_HOST=ssh://` to a dead host. Such a call records its pid and then
     /// `exec`s the sleep, so the pid that it records is the process a kill must
     /// reach. Containers are `cid1`, `cid2`… in the order of their starts.
+    ///
+    /// Its daemon is on a unix socket, and a container runs its commands on this
+    /// machine, without the CA variable of this machine. A file `on-<subcommand>` beside the client replaces an answer. The
+    /// images have only the files of [`FakeDocker::put`], and each of them is a
+    /// link. A command in a container gets the path of such a file on this
+    /// machine, in place of an argument below `/etc`.
     struct FakeDocker {
         dir: tempfile::TempDir,
     }
@@ -1122,19 +1272,78 @@ mod tests {
                 format!(
                     "#!/bin/sh\n\
                      echo \"$*\" >> '{calls}'\n\
+                     [ -e '{dir}/on-'\"$1\" ] && . '{dir}/on-'\"$1\"\n\
                      case \"$1\" in\n\
                      {hang}) echo $$ > '{pid}.tmp'; mv '{pid}.tmp' '{pid}'; exec sleep 60 ;;\n\
-                     run) echo cid$(grep -c '^run ' '{calls}') ;;\n\
-                     inspect) echo HOME=/root; echo PATH=/image/bin ;;\n\
+                     run) id=cid$(grep -c '^run ' '{calls}'); echo $id\n\
+                       for a; do case \"$a\" in *@sha256:*) echo \"$a\" > '{dir}/'$id\n\
+                         cat '{dir}/env-'\"$a\" >> '{dir}/env-'$id 2>/dev/null ;; esac; done\n\
+                       for a; do case \"$last\" in -e) echo \"export '$a'\" >> '{dir}/env-'$id ;; esac\n\
+                         last=$a; done; exit 0 ;;\n\
+                     inspect) for id; do :; done\n\
+                       cat '{dir}/'$id; echo HOME=/root; echo PATH=/image/bin ;;\n\
+                     context) echo unix:///run/docker.sock ;;\n\
+                     exec) read image < '{dir}/'$2\n\
+                       unset {MAIN_CA_VAR}\n\
+                       [ ! -e '{dir}/env-'$2 ] || . '{dir}/env-'$2\n\
+                       shift 2\n\
+                       for a; do shift\n\
+                         case \"$a\" in /etc/*) a='{dir}/files/'$image$a ;; esac\n\
+                         set -- \"$@\" \"$a\"\n\
+                       done\n\
+                       exec \"$@\" ;;\n\
+                     cp) [ \"$2\" = -L ] || exit 1\n\
+                       exec cat \"${{3#*:}}\" ;;\n\
                      esac\n",
                     calls = calls.display(),
                     pid = pid.display(),
+                    dir = dir.path().display(),
                 ),
             )
             .expect("write the fake docker");
             std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
                 .expect("make the fake docker executable");
             Self { dir }
+        }
+
+        /// From now on, `subcommand` runs the shell script `script` first.
+        fn on(&self, subcommand: &str, script: &str) {
+            let path = self.dir.path().join(format!("on-{subcommand}"));
+            std::fs::write(path, script).expect("write a fake answer");
+        }
+
+        /// The `ENV` of the image `image` has the variable `name`.
+        fn env(&self, image: &str, name: &str, value: &str) {
+            use std::io::Write as _;
+            let path = self.dir.path().join(format!("env-{image}"));
+            let file = std::fs::File::options()
+                .create(true)
+                .append(true)
+                .open(path);
+            writeln!(file.expect("open"), "export '{name}={value}'").expect("write");
+        }
+
+        /// The image `image` has the file `content` at the absolute `path`. Returns
+        /// where a command in the container finds it, if `path` is not below `/etc`.
+        fn put(&self, image: &str, path: &str, content: impl AsRef<[u8]>) -> String {
+            let content = content.as_ref();
+            let file = self.dir.path().join(format!("files/{image}{path}"));
+            std::fs::create_dir_all(file.parent().expect("a folder")).expect("mkdir");
+            let mut header = tar::Header::new_gnu();
+            header.set_size(content.len() as u64);
+            header.set_mode(0o644);
+            let mut tar = tar::Builder::new(Vec::new());
+            tar.append_data(&mut header, "bundle", content)
+                .expect("append");
+            std::fs::write(&file, tar.into_inner().expect("tar")).expect("write");
+            file.to_str().expect("UTF-8").to_string()
+        }
+
+        /// How many calls of `subcommand` there were.
+        fn count(&self, subcommand: &str) -> usize {
+            let start = format!("{subcommand} ");
+            let calls = self.calls();
+            calls.iter().filter(|c| c.starts_with(&start)).count()
         }
 
         fn calls(&self) -> Vec<String> {
@@ -1224,7 +1433,7 @@ mod tests {
         tokio::spawn(async move {
             let ctx = RunnerCtx {
                 addr: "//tools:oci",
-                fingerprint: "f",
+                fingerprint: &config.to_string(),
                 config: &config,
                 visible_dirs: &dirs,
                 request_id: None,
@@ -1257,7 +1466,7 @@ mod tests {
     /// its own, and the container is gone once heph is done with the runner.
     async fn a_container_is_started_once_and_entered_with_the_images_path(way: Way) {
         let docker = FakeDocker::new("__never__");
-        let (runner, _plugin) = way(OciRunner::new().into());
+        let (runner, _plugin) = way(OciRunner::new(HOME).into());
         let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
         for _ in 0..2 {
             let rewrite = spawn_prepare(&runner, docker.config(), &ctoken)
@@ -1300,7 +1509,7 @@ mod tests {
     /// container that each one entered.
     async fn entered(way: Way, mounts: &[&str], seeing: &[&[&str]]) -> (Vec<String>, Vec<String>) {
         let docker = FakeDocker::new("__never__");
-        let (runner, _plugin) = way(OciRunner::new().into());
+        let (runner, _plugin) = way(OciRunner::new(HOME).into());
         let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
         let mut config = docker.config();
         config["mounts"] = serde_json::json!(mounts);
@@ -1365,7 +1574,7 @@ mod tests {
     /// promptly, and the client that it started is killed and reaped.
     async fn a_hung_docker_call_stops_on_cancellation(way: Way) {
         let docker = FakeDocker::new("run");
-        let (runner, _plugin) = way(OciRunner::new().into());
+        let (runner, _plugin) = way(OciRunner::new(HOME).into());
         let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
         let run = spawn_prepare(&runner, docker.config(), &ctoken);
         let (pid, err) = cancel_the_hung_call(&docker, run, &ctoken).await;
@@ -1378,7 +1587,7 @@ mod tests {
     /// `shutdown` would never reach it and it would run forever.
     async fn a_start_cancelled_once_the_container_is_up_removes_it(way: Way) {
         let docker = FakeDocker::new("inspect");
-        let (runner, _plugin) = way(OciRunner::new().into());
+        let (runner, _plugin) = way(OciRunner::new(HOME).into());
         let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
         let run = spawn_prepare(&runner, docker.config(), &ctoken);
         let (pid, err) = cancel_the_hung_call(&docker, run, &ctoken).await;
@@ -1396,7 +1605,7 @@ mod tests {
     /// When the future of a hung `docker run` is dropped, its client is killed.
     async fn a_hung_docker_call_dies_with_its_dropped_future(way: Way) {
         let docker = FakeDocker::new("run");
-        let (runner, _plugin) = way(OciRunner::new().into());
+        let (runner, _plugin) = way(OciRunner::new(HOME).into());
         // Never cancelled: only the drop reaches the call.
         let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
         let run = spawn_prepare(&runner, docker.config(), &ctoken);
@@ -1452,7 +1661,10 @@ mod tests {
         for deadline_ms in [300, 600, 1_200, 2_400, 4_800, 9_600] {
             let deadline = std::time::Duration::from_millis(deadline_ms);
             let docker = FakeDocker::new("info");
-            let runner = std::sync::Arc::new(OciRunner::with_info_deadline(deadline));
+            let runner = std::sync::Arc::new(OciRunner {
+                info_deadline: deadline,
+                ..OciRunner::new(HOME)
+            });
             let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
             let (reached, _plugin) = way(runner.clone());
             let asked = spawn_route(&reached, &docker, &ctoken);
@@ -1483,7 +1695,7 @@ mod tests {
     /// deadline, and kills the client.
     async fn a_cancel_stops_the_daemon_question(way: Way) {
         let docker = FakeDocker::new("info");
-        let (runner, _plugin) = way(OciRunner::new().into());
+        let (runner, _plugin) = way(OciRunner::new(HOME).into());
         let ctoken = std::sync::Arc::new(hcore::hasync::StdCancellationToken::new());
         let asked = spawn_route(&runner, &docker, &ctoken);
 
@@ -1501,5 +1713,430 @@ mod tests {
             other => panic!("a cancelled question is no route: {other:?}"),
         }
         gone(&pid).await;
+    }
+
+    /// Two different bytes with the shape of a certificate, as PEM.
+    const CA_1: &str = "-----BEGIN CERTIFICATE-----\nMAMwAQE=\n-----END CERTIFICATE-----\n";
+    const CA_2: &str = "-----BEGIN CERTIFICATE-----\nMAMwAQI=\n-----END CERTIFICATE-----\n";
+    const DEBIAN: &str = "/etc/ssl/certs/ca-certificates.crt";
+    const FEDORA: &str = "/etc/pki/tls/certs/ca-bundle.crt";
+
+    /// A runner that is asked for its network, and its heph's home.
+    struct Asked {
+        home: tempfile::TempDir,
+        runner: Arc<dyn ExecRunner>,
+        _plugin: Option<plugin_testkit::Loaded>,
+    }
+
+    impl Asked {
+        /// heph's environment has the `DOCKER_HOST` `docker_host`.
+        fn new(way: Way, docker_host: Option<&str>) -> Self {
+            // No test waits for it, and a busy machine does not reach it.
+            Self::within(way, docker_host, Duration::from_secs(60))
+        }
+
+        /// [`new`](Self::new), with `limit` for the docker calls of one answer.
+        fn within(way: Way, docker_host: Option<&str>, limit: Duration) -> Self {
+            let home = tempfile::tempdir().expect("tempdir");
+            let (runner, _plugin) = way(Arc::new(OciRunner {
+                docker_host: docker_host.map(OsString::from),
+                network_limit: limit,
+                ..OciRunner::new(home.path())
+            }));
+            Self {
+                home,
+                runner,
+                _plugin,
+            }
+        }
+
+        /// The files that the runner left in heph's home.
+        fn left(&self) -> usize {
+            std::fs::read_dir(self.home.path()).expect("read").count()
+        }
+
+        /// Ask on a task of its own. Start the container first if `start`.
+        fn spawn(
+            &self,
+            config: serde_json::Value,
+            start: bool,
+            ctoken: &Arc<hcore::hasync::StdCancellationToken>,
+        ) -> tokio::task::JoinHandle<anyhow::Result<Network>> {
+            let (runner, ctoken) = (Arc::clone(&self.runner), Arc::clone(ctoken));
+            let dirs = vec![self.home.path().to_path_buf()];
+            tokio::spawn(async move {
+                let ctx = RunnerCtx {
+                    addr: "//tools:oci",
+                    fingerprint: &config.to_string(),
+                    config: &config,
+                    visible_dirs: &dirs,
+                    request_id: None,
+                    ctoken: ctoken.as_ref(),
+                    tty: false,
+                };
+                if start {
+                    runner.start(&ctx).await?;
+                }
+                runner.network(&ctx).await
+            })
+        }
+
+        async fn network(&self, config: serde_json::Value) -> Network {
+            let ctoken = Arc::new(hcore::hasync::StdCancellationToken::new());
+            let asked = self.spawn(config, false, &ctoken).await;
+            asked.expect("network panicked").expect("network")
+        }
+    }
+
+    /// The reason of a runner that cannot say.
+    fn unknown(network: Network) -> String {
+        match network {
+            Network::Unknown { reason } => reason,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// The CAs of this machine go to no daemon that a network leads to. Such a
+    /// daemon gets no question and starts no container.
+    async fn only_a_unix_socket_leads_to_this_machine(way: Way) {
+        let here = Network::this_machine(Vec::new());
+        let docker = FakeDocker::new("__never__");
+        let asked = Asked::new(way, None).network(docker.config()).await;
+        assert_eq!(asked, here);
+        // An empty `DOCKER_HOST` is none to the docker client.
+        let asked = Asked::new(way, Some("")).network(docker.config()).await;
+        assert_eq!(asked, here);
+        assert_eq!(docker.count("context"), 2);
+        let host = Some("unix:///other.sock");
+        let asked = Asked::new(way, host).network(docker.config()).await;
+        assert_eq!(asked, here);
+        assert_eq!(docker.count("context"), 2, "`DOCKER_HOST` wins");
+
+        let docker = FakeDocker::new("__never__");
+        for far in ["tcp://127.0.0.1:2375", "ssh://far"] {
+            let asked = Asked::new(way, Some(far)).network(docker.config()).await;
+            assert_eq!(asked, Network::OtherMachine, "{far}");
+        }
+        assert_eq!(docker.calls(), [""; 0]);
+        docker.on("context", "echo ssh://far; exit");
+        let asked = Asked::new(way, None).network(docker.config()).await;
+        assert_eq!(asked, Network::OtherMachine);
+
+        docker.on("context", "exit");
+        let asked = Asked::new(way, None).network(docker.config()).await;
+        let reason = unknown(asked);
+        assert!(reason.contains("names no endpoint"), "{reason}");
+        assert_eq!(docker.count("run"), 0);
+    }
+
+    /// A container does not see the file if its daemon is on another machine, or in a
+    /// VM that does not share heph's home. heph cannot tell which, so the user gets
+    /// the fact and the folder.
+    async fn a_container_that_does_not_read_the_file_gives_the_reason(way: Way) {
+        use std::os::unix::fs::PermissionsExt as _;
+        let docker = FakeDocker::new("__never__");
+        let asked = Asked::new(way, None);
+        let locked = docker.dir.path().join("locked");
+        std::fs::create_dir(&locked).expect("mkdir");
+        let set_mode = |mode| {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(&locked, mode).expect("chmod");
+        };
+        set_mode(0o000);
+        let unseen = "does not see the file that heph wrote in";
+        // The runner's own script runs after an answer that does not exit.
+        for (answer, says) in [
+            ("rm \"$7\"".to_string(), unseen),
+            ("echo another; exit".to_string(), unseen),
+            ("exit 45".to_string(), "cannot read the files in"),
+            (
+                format!(
+                    "set -- \"$1\" \"$2\" \"$3\" \"$4\" \"$5\" \"$6\" '{}/home/file'",
+                    locked.display()
+                ),
+                "cannot search",
+            ),
+        ] {
+            docker.on("exec", &answer);
+            let reason = unknown(asked.network(docker.config()).await);
+            assert!(reason.contains(says), "{answer}: {reason}");
+            let home = asked.home.path().to_str().expect("UTF-8");
+            assert!(reason.contains(home), "{answer}: {reason}");
+            assert_eq!(asked.left(), 0, "{answer}");
+        }
+        set_mode(0o755);
+        assert_eq!(docker.count("cp"), 0);
+    }
+
+    /// heph keeps an answer and asks again after an error. So a docker call that
+    /// fails once must not decide which CAs all targets of the runner get.
+    async fn a_docker_call_that_fails_is_no_answer(way: Way) {
+        let docker = FakeDocker::new("__never__");
+        docker.put("x@sha256:abc", DEBIAN, CA_1);
+        for (call, answer, says) in [
+            ("context", "exec sleep 60", "did not answer"),
+            ("exec", "exec sleep 60", "did not answer"),
+            ("cp", "exec sleep 60", "did not answer"),
+            ("context", "echo no daemon >&2; exit 1", "no daemon"),
+            ("exec", "echo no daemon >&2; exit 1", "no daemon"),
+            ("cp", "echo no daemon >&2; exit 1", "no daemon"),
+        ] {
+            let limit = Duration::from_secs(if answer.contains("sleep") { 2 } else { 60 });
+            let asked = Asked::within(way, None, limit);
+            let ctoken = Arc::new(hcore::hasync::StdCancellationToken::new());
+            docker.on(call, answer);
+            let failed = asked.spawn(docker.config(), true, &ctoken).await;
+            let e = failed.expect("network panicked").expect_err(call);
+            let e = format!("{e:#}");
+            assert!(
+                e.contains(&format!("docker {call}")) && e.contains(says),
+                "{call}: {e}"
+            );
+            assert_eq!(asked.left(), 0, "{call}");
+
+            docker.on(call, "");
+            let again = asked.network(docker.config()).await;
+            assert_eq!(again, Network::this_machine(CA_1.into()), "{call}");
+        }
+    }
+
+    /// Without this, each stopped build leaves a file in heph's home.
+    async fn the_file_for_the_container_is_deleted_however_the_question_ends(way: Way) {
+        for cancel in [true, false] {
+            let docker = FakeDocker::new("exec");
+            let asked = Asked::new(way, None);
+            let ctoken = Arc::new(hcore::hasync::StdCancellationToken::new());
+            let question = asked.spawn(docker.config(), true, &ctoken);
+            let pid = docker.pid().await;
+            assert_eq!(asked.left(), 1, "the container has a file to read");
+            if cancel {
+                ctoken.cancel();
+                let answer = question.await.expect("network panicked");
+                let e = answer.expect_err("cancelled");
+                assert!(hplugin::error::is_cancelled(&e), "{e:#}");
+            } else {
+                question.abort();
+                drop(question.await);
+            }
+            gone(&pid).await;
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while asked.left() > 0 {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            })
+            .await
+            .expect("the file is still there");
+        }
+    }
+
+    /// The targets of one image must not trust the CAs of another one.
+    async fn an_answer_has_the_bundle_of_its_own_image(way: Way) {
+        let docker = FakeDocker::new("__never__");
+        docker.put("debian@sha256:1", DEBIAN, CA_1);
+        docker.put("fedora@sha256:2", FEDORA, CA_2);
+        let asked = Asked::new(way, None);
+        for (image, cas) in [
+            ("debian@sha256:1", CA_1),
+            ("fedora@sha256:2", CA_2),
+            ("scratch@sha256:3", ""),
+        ] {
+            let mut config = docker.config();
+            config["image"] = image.into();
+            let network = asked.network(config).await;
+            assert_eq!(network, Network::this_machine(cas.into()), "{image}");
+        }
+    }
+
+    /// heph refuses a whole answer whose CAs it cannot read.
+    async fn what_is_no_bundle_is_skipped(way: Way) {
+        let docker = FakeDocker::new("__never__");
+        docker.put("x@sha256:abc", DEBIAN, "# no certificate\n");
+        docker.put("other@sha256:1", DEBIAN, "# no certificate\n");
+        docker.put("other@sha256:1", FEDORA, CA_2);
+        let asked = Asked::new(way, None);
+        let network = asked.network(docker.config()).await;
+        assert_eq!(network, Network::this_machine(Vec::new()));
+        let mut config = docker.config();
+        config["image"] = "other@sha256:1".into();
+        let network = asked.network(config).await;
+        assert_eq!(network, Network::this_machine(CA_2.into()));
+        assert_eq!(docker.count("cp"), 3, "only files that exist are copied");
+    }
+
+    /// The certificates in an answer.
+    fn cas_in(network: Network) -> Vec<Vec<u8>> {
+        let Network::ThisMachine { cas, .. } = network else {
+            panic!("{network:?}");
+        };
+        let certs = certs::parse(&cas).expect("PEM");
+        let mut certs: Vec<_> = certs.iter().map(|cert| cert.to_vec()).collect();
+        certs.sort();
+        certs
+    }
+
+    /// heph replaces the variable that names this file. So without the file, a
+    /// target in a container would no longer trust the CAs that its image added.
+    async fn the_file_that_the_containers_own_variable_names_is_added(way: Way) {
+        let docker = FakeDocker::new("__never__");
+        let image = "x@sha256:abc";
+        docker.put(image, DEBIAN, CA_1);
+        let corp = docker.put(image, "/opt/corp.pem", CA_2);
+        let der = [0x30, 0x03, 0x30, 0x01, 0x03];
+        let other = docker.put(image, "/opt/other cas.der", der);
+        docker.env(image, MAIN_CA_VAR, &corp);
+        let [first, second, third] = [1, 2, 3].map(|n| vec![0x30, 0x03, 0x30, 0x01, n]);
+        let asked = Asked::new(way, None);
+        let cas = cas_in(asked.network(docker.config()).await);
+        assert_eq!(cas, [first.clone(), second.clone()]);
+        assert_eq!(docker.count("cp"), 2, "{:?}", docker.calls());
+
+        let mut config = docker.config();
+        config["run_args"] = serde_json::json!(["-e", format!("{MAIN_CA_VAR}={other}")]);
+        let cas = cas_in(asked.network(config).await);
+        assert_eq!(cas, [first.clone(), third], "`run_args` win over the image");
+
+        docker.on(
+            "cp",
+            "case \"$3\" in *corp.pem) echo no daemon >&2; exit 1 ;; esac",
+        );
+        // `docker cp` does not see a file on a `tmpfs`, but the container does. The
+        // container reads the file itself, and not the archive that `docker cp` writes.
+        std::fs::write(&corp, CA_2).expect("write");
+        let asked = Asked::new(way, None);
+        let cas = cas_in(asked.network(docker.config()).await);
+        assert_eq!(cas, [first, second]);
+
+        docker.on("exec", "[ \"$3\" != cat ] || exit 1");
+        let asked = Asked::new(way, None);
+        let ctoken = Arc::new(hcore::hasync::StdCancellationToken::new());
+        let failed = asked.spawn(docker.config(), false, &ctoken).await;
+        let e = failed.expect("network panicked").expect_err("no copy");
+        assert!(format!("{e:#}").contains("no daemon"), "{e:#}");
+    }
+
+    /// What `done` gives, and its warnings on this thread, one per line.
+    async fn with_warnings<T>(done: impl Future<Output = T>) -> (T, String) {
+        use std::io::{Read as _, Seek as _};
+        let mut log = tempfile::tempfile().expect("a file");
+        let writer = log.try_clone().expect("the same file");
+        // With a second subscriber, tracing does not ask only the first one that
+        // saw a callsite.
+        let _second = hcore::blocking::set_default(&tracing_subscriber::registry().into());
+        let guard = hcore::blocking::set_default(
+            &tracing_subscriber::fmt()
+                .with_writer(Mutex::new(writer))
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .finish()
+                .into(),
+        );
+        let done = done.await;
+        drop(guard);
+        let mut text = String::new();
+        log.rewind().expect("the file's start");
+        log.read_to_string(&mut text).expect("its text");
+        (done, text)
+    }
+
+    /// heph replaces such a value too, so the user has to know which CAs are
+    /// missing. The CAs of the image must still reach the targets.
+    #[tokio::test]
+    async fn a_variable_that_names_no_ca_list_gives_one_warning() {
+        let image = "x@sha256:abc";
+        for (path, why) in [
+            ("/opt/text.pem", Some("no certificate")),
+            ("/no/such=file.pem", Some("finds no file")),
+            ("certs/relative.pem", Some("relative")),
+            ("", None),
+        ] {
+            let docker = FakeDocker::new("__never__");
+            docker.put(image, DEBIAN, CA_1);
+            let path = match path {
+                "/opt/text.pem" => docker.put(image, path, "no certificate\n"),
+                _ => path.to_string(),
+            };
+            docker.env(image, MAIN_CA_VAR, &path);
+            let asked = Asked::new(|runner| (runner, None), None);
+            let twice = async {
+                asked.network(docker.config()).await;
+                asked.network(docker.config()).await
+            };
+            let (network, warnings) = with_warnings(twice).await;
+            assert_eq!(network, Network::this_machine(CA_1.into()), "{path}");
+            let expected = usize::from(why.is_some());
+            assert_eq!(warnings.lines().count(), expected, "{path}: {warnings}");
+            if let Some(why) = why {
+                for says in [MAIN_CA_VAR, &path, why] {
+                    assert!(warnings.contains(says), "{says}: {warnings}");
+                }
+            }
+        }
+    }
+
+    /// A container with other `run_args` can have another file over the bundle of
+    /// the image, so it does not get what was read for the first one.
+    async fn a_bundle_is_read_once_for_the_same_files(way: Way) {
+        let docker = FakeDocker::new("__never__");
+        docker.put("x@sha256:abc", DEBIAN, CA_1);
+        let asked = Asked::new(way, None);
+        for _ in 0..2 {
+            let network = asked.network(docker.config()).await;
+            assert_eq!(network, Network::this_machine(CA_1.into()));
+        }
+        assert_eq!(docker.count("cp"), 1);
+
+        docker.put("x@sha256:abc", DEBIAN, CA_2);
+        let mut config = docker.config();
+        config["run_args"] = serde_json::json!(["-v", "/corp.pem:/etc/ssl/certs/ca.crt"]);
+        let network = asked.network(config).await;
+        assert_eq!(network, Network::this_machine(CA_2.into()));
+    }
+
+    /// `heph inspect network` starts the runner only to ask for its network. For a
+    /// daemon on another machine, the endpoint is the whole answer, so a container
+    /// there would cost a pull for nothing.
+    async fn the_start_starts_nothing_on_another_machine(way: Way) {
+        let docker = FakeDocker::new("__never__");
+        let asked = Asked::new(way, Some("ssh://far"));
+        let ctoken = Arc::new(hcore::hasync::StdCancellationToken::new());
+        let network = asked.spawn(docker.config(), true, &ctoken).await;
+        let network = network.expect("network panicked").expect("network");
+        assert_eq!(network, Network::OtherMachine);
+        assert_eq!(docker.calls(), [""; 0]);
+
+        // A target needs its container there too.
+        let home = asked.home.path().to_str().expect("UTF-8");
+        let entered = spawn_prepare_seeing(&[home], &asked.runner, docker.config(), &ctoken);
+        entered.await.expect("prepare panicked").expect("prepare");
+        assert_eq!(docker.count("run"), 1);
+    }
+
+    /// heph calls `start` for each target, outside the time limit of `network`. The
+    /// target then enters the same container. A failure says why, as from
+    /// `prepare`.
+    async fn the_start_is_shared_and_reports_its_failure(way: Way) {
+        let docker = FakeDocker::new("__never__");
+        let asked = Asked::new(way, None);
+        let ctoken = Arc::new(hcore::hasync::StdCancellationToken::new());
+        let all = (0..3).map(|_| asked.spawn(docker.config(), true, &ctoken));
+        for network in futures::future::join_all(all).await {
+            network.expect("network panicked").expect("network");
+        }
+        let home = asked.home.path().to_str().expect("UTF-8");
+        let entered = spawn_prepare_seeing(&[home], &asked.runner, docker.config(), &ctoken);
+        entered.await.expect("prepare panicked").expect("prepare");
+        assert_eq!(docker.count("run"), 1, "{:?}", docker.calls());
+
+        let docker = FakeDocker::new("__never__");
+        docker.on("run", "echo no space >&2; exit 125");
+        let started = asked.spawn(docker.config(), true, &ctoken).await;
+        let entered = spawn_prepare_seeing(&[home], &asked.runner, docker.config(), &ctoken);
+        let started = started.expect("start panicked").map(drop);
+        let entered = entered.await.expect("prepare panicked").map(drop);
+        for failed in [started, entered] {
+            let e = format!("{:#}", failed.expect_err("no container"));
+            let says = "run` failed for image x@sha256:abc: no space";
+            assert!(e.contains(says), "{e}");
+        }
     }
 }

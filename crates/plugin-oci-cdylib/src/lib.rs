@@ -6,8 +6,10 @@
 //! of the builder. A `docker_build` without explicit `platforms` depends on it,
 //! so that the platform reaches the cache key as an input hash.
 //!
-//! The plugin reads one thing from what heph gives it: the plugin's name (its
-//! manifest's), under which the platform target names its driver.
+//! The plugin reads two things from what heph gives it: the plugin's name (its
+//! manifest's), under which the platform target names its driver, and the
+//! plugin's own directory. The runner writes small files there, to see whether a
+//! container has the files of this machine.
 //! `docker_build` and the platform target take the `docker` binary from `PATH`.
 //! `oci.push` and `oci.pull` need no host binary.
 
@@ -24,7 +26,7 @@ fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
         // `runner.json` that names it. No builtin runner fits a container: a
         // target's cwd differs per exec, and the launch argv of a `session` is
         // fixed when the runner target is built.
-        .runner(Arc::new(OciRunner::new()));
+        .runner(Arc::new(OciRunner::new(&cx.state_dir)));
     for driver in pluginoci::managed_drivers() {
         plugin = plugin.driver(driver.into());
     }

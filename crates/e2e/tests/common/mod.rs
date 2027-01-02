@@ -521,7 +521,7 @@ impl Workspace {
                         hplugin_oci::pluginoci::runner::Driver::new(),
                     ));
                     parts.runners.push(Arc::new(
-                        hplugin_oci::pluginoci::exec_runner::OciRunner::new(),
+                        hplugin_oci::pluginoci::exec_runner::OciRunner::new(&*init.home),
                     ));
                 }
                 Ok(parts)

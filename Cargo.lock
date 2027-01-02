@@ -5796,6 +5796,7 @@ dependencies = [
  "fetch",
  "flate2",
  "futures",
+ "getrandom 0.4.3",
  "hex",
  "memmap2",
  "miniz_oxide",
@@ -5814,6 +5815,7 @@ dependencies = [
  "tls-testkit",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "xxhash-rust",
 ]
 

@@ -49,6 +49,9 @@ sha2 = "0.11"
 # sha2 0.11 (digest 0.11) returns an `Array` that does not implement `LowerHex`,
 # so `hex::encode` writes the lowercase digest.
 hex = "0.4"
+# The content of the file that shows whether a container has this machine's files
+# (`container_network.rs`).
+getrandom = "0.4"
 # Shell-quotes the address in the unpinned-tag warning's `heph run` command.
 shlex = "2"
 # The Docker daemon API, for `oci_load`'s `/images/load`.
@@ -66,6 +69,8 @@ hplugin = { package = "plugin", path = "../plugin", features = ["test-support"] 
 plugin-testkit = { path = "../plugin-testkit" }
 # Bounds the cancellation tests: a regression must fail them, not hang them.
 tokio = { version = "1.54.1", features = ["time"] }
+# Reads the warnings of the runner.
+tracing-subscriber = "0.3"
 # Decodes what `gzip.rs` writes, with a decoder that is not the encoder.
 flate2 = "1.1.11"
 # Has the driver that parses the `blobs` scratch spec, for the test that the spec
