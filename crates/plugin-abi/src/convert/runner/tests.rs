@@ -406,7 +406,30 @@ fn a_route_that_breaks_a_rule_is_refused() {
 }
 
 #[test]
-fn whose_network_a_runner_is_on_comes_back() {
+fn which_environment_to_start_crosses() {
+    let asked = || start_to_pb(environment()).expect("crosses");
+    assert_eq!(start_from_pb(sent(&asked())).expect("read"), environment());
+
+    let unnamed = Environment {
+        fingerprint: String::new(),
+        ..environment()
+    };
+    let empty = "RunnerStartRequest.fingerprint is empty";
+    refused(start_to_pb(unnamed), empty);
+    refused(
+        start_from_pb(pb::RunnerStartRequest::default()),
+        "RunnerStartRequest.addr is missing",
+    );
+    let mut asks = asked();
+    asks.fingerprint = Some(String::new());
+    refused(start_from_pb(asks), empty);
+    let mut asks = asked();
+    asks.config = Default::default();
+    refused(start_from_pb(asks), "RunnerStartRequest.config is missing");
+}
+
+#[test]
+fn on_which_machine_a_runner_is_comes_back() {
     let asked = network_to_pb(environment()).expect("crosses");
     assert_eq!(network_from_pb(sent(&asked)).expect("read"), environment());
     for answer in [
