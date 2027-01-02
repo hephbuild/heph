@@ -34,7 +34,7 @@ impl Protocol for PluginProtocol {
 fn crosses(feature: &Feature, Shares { files, process }: Shares) -> bool {
     match feature.name {
         // Each hands over a path of heph's.
-        "artifact.local_path" | "plugin.assets" | "run.ca_bundle" => files,
+        "artifact.local_path" | "driver.network_check" | "plugin.assets" | "run.ca_bundle" => files,
         // The process that the plugin starts gets the descriptors of heph's own.
         "run.attached" => process,
         // A `link` feature without a line here is off everywhere, and the test below fails.
@@ -84,13 +84,14 @@ mod tests {
         };
         let all = [
             "artifact.local_path",
+            "driver.network_check",
             "plugin.assets",
             "run.attached",
             "run.ca_bundle",
         ];
         assert_eq!(on(true, true), all);
-        assert_eq!(on(true, false), [all[0], all[1], all[3]]);
-        assert_eq!(on(false, true), [all[2]]);
+        assert_eq!(on(true, false), [all[0], all[1], all[2], all[4]]);
+        assert_eq!(on(false, true), [all[3]]);
         assert_eq!(on(false, false), [""; 0]);
         let known = features::ALL.iter().filter(|f| f.class == Class::Link);
         assert_eq!(known.count(), all.len());
