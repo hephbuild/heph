@@ -2,5 +2,5 @@
 2 7181eec57d10ac1c a failure says which run wrote its log
 3 523d6f2062aa155c a run is given the CA certificates of its machine
 4 9ad3c0060b4353fa heph checks the environment that a runner.json records
-5 b7a0e5902a93fbd2 a runner says on which machine its commands run
-6 6d3c341fb82061ba a runner starts its environment before heph asks on which machine its commands run
+5 da4d1c78484e28a7 a runner says on which machine its commands run
+6 0521bfb8f890fc84 a runner starts its environment before heph asks on which machine its commands run

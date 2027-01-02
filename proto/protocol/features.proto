@@ -223,4 +223,3 @@ option (heph.declare) = {
   effect: "the start of the runner's environment counts against the time that the runner has to say on which machine its commands run"
 };
 option (heph.unused_op) = 43;
-option (heph.unused_op) = 68;

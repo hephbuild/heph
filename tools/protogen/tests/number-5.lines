@@ -13,4 +13,4 @@ message RunnerNetworkReply.OtherMachine
 message RunnerNetworkReply.ThisMachine
 message RunnerNetworkReply.Unknown
 message RunnerNetworkRequest
-op 69 name=runner.network to=plugin kind=start req=RunnerNetworkRequest reply=RunnerNetworkReply gate=feature:runner.network
+op 68 name=runner.network to=plugin kind=start req=RunnerNetworkRequest reply=RunnerNetworkReply gate=feature:runner.network

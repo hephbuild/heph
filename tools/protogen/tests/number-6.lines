@@ -5,4 +5,4 @@ field RunnerStartRequest.3 name=config type=message:Value label=optional gate=ba
 field RunnerStartRequest.4 name=visible_dirs type=string label=repeated gate=base
 message RunnerStartReply
 message RunnerStartRequest
-op 70 name=runner.start to=plugin kind=start req=RunnerStartRequest reply=RunnerStartReply gate=feature:runner.start
+op 69 name=runner.start to=plugin kind=start req=RunnerStartRequest reply=RunnerStartReply gate=feature:runner.start
