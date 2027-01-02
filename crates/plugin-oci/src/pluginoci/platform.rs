@@ -387,6 +387,7 @@ impl ManagedDriver for Driver {
         let stdout = super::docker_build::run_tool(
             argv,
             &cwd,
+            req.request.ca_bundle.as_deref(),
             "docker buildx inspect",
             hdriver_support::run_log::Streams::STDERR,
             &mut io,

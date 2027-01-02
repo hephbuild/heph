@@ -52,7 +52,7 @@
 //!
 //! The environment is *not* on this list. Every subprocess runs with a cleared
 //! environment and an explicit list of variables that pass through (see
-//! [`passthrough_oci_env`]), so a stray `BUILDX_BUILDER` or `SOURCE_DATE_EPOCH`
+//! [`tool_env`]), so a stray `BUILDX_BUILDER` or `SOURCE_DATE_EPOCH`
 //! cannot change the build without changing the key.
 //!
 //! # The builder
@@ -85,6 +85,7 @@ use hcore::hasync::Cancellable;
 use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
 use hdriver_support::run_log::Streams;
 use hexecrunner::RunnerRef;
+use hexecrunner::machine::table::MAIN_CA_VAR;
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as OutPath};
 use hplugin::driver::targetdef::{Input, InputMode, InputOrigin, Output, TargetDef};
 use hplugin::driver::{
@@ -284,6 +285,9 @@ struct DockerBuildSpec {
     /// working directory, so the file would be read from outside the sandbox and
     /// would not be a declared input. Use `env=`, or stage the file through
     /// `context`.
+    ///
+    /// A secret that reads `SSL_CERT_FILE` is rejected when the target runs. heph sets
+    /// that variable for docker, and the build could copy the value into the image.
     secrets: Vec<String>,
     /// SSH forwarding, as raw `--ssh` specs, e.g. `["default"]`, consumed via
     /// `RUN --mount=type=ssh`. Hashed as a string, with the same limit as
@@ -679,15 +683,22 @@ pub(crate) fn parse_builder_platform(inspect_out: &str) -> anyhow::Result<String
     anyhow::bail!("no `Platforms:` line in `docker buildx inspect` output: {inspect_out:?}")
 }
 
+/// The `key=value` fields of a `secret`/`ssh` spec. buildx reads a spec as CSV, so a
+/// field can be in quotes, and its keys can have any case.
+fn spec_fields(spec: &str) -> impl Iterator<Item = (&str, &str)> {
+    spec.split([',', '\n', '\r'])
+        .filter_map(|field| field.trim().trim_matches('"').split_once('='))
+        .map(|(key, value)| (key.trim(), value))
+}
+
 /// Reject a `secret`/`ssh` spec whose source is a host file path. The docker CLI
 /// resolves `src=` against its own cwd, so the file is read from outside the
 /// sandbox and never enters the input hash. A build that depends on it is not
 /// reproducible on another machine.
 fn ensure_no_src_source(kind: &str, specs: &[String]) -> anyhow::Result<()> {
     for spec in specs {
-        let has_src = spec.split(',').any(|part| {
-            part.trim_start().starts_with("src=") || part.trim_start().starts_with("source=")
-        });
+        let has_src = spec_fields(spec)
+            .any(|(key, _)| key.eq_ignore_ascii_case("src") || key.eq_ignore_ascii_case("source"));
         if has_src {
             anyhow::bail!(
                 "`{kind}` spec {spec:?} uses a `src=` host path, which is read from outside the \
@@ -695,6 +706,32 @@ fn ensure_no_src_source(kind: &str, specs: &[String]) -> anyhow::Result<()> {
                  `context` and reference it from the Dockerfile."
             );
         }
+    }
+    Ok(())
+}
+
+/// Refuse a `--secret` spec that gives the build the value of [`MAIN_CA_VAR`], on
+/// every machine, with or without added CAs. heph sets it for the docker CLI, and
+/// buildx gives the build what the variable holds: a path of this machine, which is
+/// not in the key.
+///
+/// A secret without a source takes the variable that has the name of its ID, if it is
+/// set. With `type=env`, buildx also takes the variable that `src` names, but
+/// [`ensure_no_src_source`] refuses every `src`. See <https://github.com/docker/buildx/blob/master/util/buildflags/secrets.go>
+/// and <https://github.com/moby/buildkit/blob/master/session/secrets/secretsprovider/store.go>.
+fn ensure_no_ca_variable(secrets: &[String]) -> anyhow::Result<()> {
+    for spec in secrets {
+        let has = |name: &str, test: fn(&str) -> bool| {
+            spec_fields(spec).any(|(key, value)| key.eq_ignore_ascii_case(name) && test(value))
+        };
+        let is_ca: fn(&str) -> bool = |value| value == MAIN_CA_VAR;
+        let by_id = has("id", is_ca) && !has("env", |value| !value.is_empty());
+        anyhow::ensure!(
+            !has("env", is_ca) && !by_id,
+            "`secrets` spec {spec:?} reads the variable `{MAIN_CA_VAR}`, which heph sets for \
+             docker to a CA file of this machine. That path is not in the cache key. To give a \
+             build a CA file, stage it through `context`."
+        );
     }
     Ok(())
 }
@@ -1054,6 +1091,7 @@ impl ManagedDriver for Driver {
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ManagedRunResponse> {
         let def = req.request.target.def_de::<DockerBuildDef>().clone();
+        ensure_no_ca_variable(&def.secrets)?;
         let pkg_dir = req.sandbox_pkg_dir.clone();
         // The build context root is the sandbox *workspace* dir, not the package
         // dir. A `context` dep from another package materializes at its own
@@ -1128,6 +1166,7 @@ impl ManagedDriver for Driver {
         run_tool(
             argv,
             &context_dir,
+            req.request.ca_bundle.as_deref(),
             "docker buildx build",
             Streams::BOTH,
             &mut io,
@@ -1235,15 +1274,23 @@ fn build_error_hint(e: anyhow::Error, def: &DockerBuildDef, addr: &str) -> anyho
 ///   builder produces, not its address. That platform is in the key, from
 ///   `platforms` or from the probe target, which hashes both variables.
 /// - TLS and proxy variables: needed on hosts behind a TLS-intercepting proxy or
-///   with a non-default CA bundle. `plugin-nix` passes them too.
+///   with a non-default CA bundle. `plugin-nix` passes them too. They reach only the
+///   docker CLI: a daemon or a BuildKit container pulls with its own CAs.
+///
+/// `ca_bundle` replaces the host's [`MAIN_CA_VAR`]. heph's file also has the CAs of
+/// the host's file.
 ///
 /// NOT passed: `BUILDX_BUILDER`, `BUILDKIT_HOST`, `DOCKER_DEFAULT_PLATFORM`,
 /// `SOURCE_DATE_EPOCH`, `DOCKER_BUILDKIT`. Each changes the output but not the
 /// def hash. A user who needs one of these needs a spec field, not an ambient
 /// variable. `builder`, which is hashed, replaces `BUILDX_BUILDER`, and
 /// `platforms` replaces `DOCKER_DEFAULT_PLATFORM`.
-fn passthrough_oci_env() -> Vec<(OsString, OsString)> {
+fn tool_env(ca_bundle: Option<&Path>) -> Vec<(OsString, OsString)> {
     let mut out = Vec::new();
+    let host_ca = || std::env::var_os(MAIN_CA_VAR);
+    if let Some(file) = ca_bundle.map(OsString::from).or_else(host_ca) {
+        out.push((MAIN_CA_VAR.into(), file));
+    }
     for name in &[
         "PATH",
         "HOME",
@@ -1252,7 +1299,6 @@ fn passthrough_oci_env() -> Vec<(OsString, OsString)> {
         "XDG_RUNTIME_DIR",
         "DOCKER_HOST",
         "DOCKER_CONTEXT",
-        "SSL_CERT_FILE",
         "SSL_CERT_DIR",
         "CURL_CA_BUNDLE",
         "HTTPS_PROXY",
@@ -1318,9 +1364,13 @@ impl TailBuf {
 ///
 /// Returns the captured stdout. For every command here that is a short answer or
 /// status line: BuildKit writes its megabytes of progress to stderr.
+///
+/// `ca_bundle` is that of the run. It changes only the environment of the tool, never
+/// `argv`: a build argument or a label would be in the image.
 pub(crate) async fn run_tool(
     argv: Vec<String>,
     cwd: &Path,
+    ca_bundle: Option<&Path>,
     what: &'static str,
     streams: Streams,
     io: &mut ToolIo<'_>,
@@ -1334,7 +1384,7 @@ pub(crate) async fn run_tool(
     let spec = proc_exec::Spec {
         program: PathBuf::from(bin),
         args: args.iter().map(OsString::from).collect(),
-        env: passthrough_oci_env(),
+        env: tool_env(ca_bundle),
         cwd: cwd.to_path_buf(),
         stdin: proc_exec::StdioSpec::Null,
         stdout: proc_exec::StdioSpec::Piped,
@@ -2634,19 +2684,54 @@ exit 0
     #[tokio::test]
     async fn parse_rejects_a_secret_with_a_src_source() {
         let sbx = Sandbox::new("app");
-        let err = parse_err(
-            &sbx,
-            "//app:img",
-            cfg(&[
-                ctx(),
-                (
-                    "secrets",
-                    Value::List(vec![Value::String("id=npmrc,src=.npmrc".to_string())]),
-                ),
-            ]),
-        )
-        .await;
-        assert!(err.contains("src="), "got: {err}");
+        for spec in [
+            "id=npmrc,src=.npmrc",
+            "id=npmrc,source=.npmrc",
+            "id=npmrc,\"src=.npmrc\"",
+            // buildx reads the variable here.
+            "id=x,type=env,SRC=SSL_CERT_FILE",
+        ] {
+            let secrets = Value::List(vec![Value::String(spec.to_string())]);
+            let err = parse_err(&sbx, "//app:img", cfg(&[ctx(), ("secrets", secrets)])).await;
+            assert!(err.contains("`src=` host path"), "{spec}: {err}");
+        }
+    }
+
+    /// heph sets this variable for the docker CLI, to the path of a file on this
+    /// machine. As a secret, a `RUN` step could write that path into the image, which
+    /// other machines get from the cache.
+    #[tokio::test]
+    async fn run_rejects_a_secret_from_the_ca_variable() {
+        let sbx = Sandbox::new("app");
+        let secrets = |spec: &str| {
+            let secrets = Value::List(vec![Value::String(spec.to_string())]);
+            cfg(&[ctx(), ("secrets", secrets)])
+        };
+        for spec in [
+            "id=x,env=SSL_CERT_FILE",
+            "id=x,type=env,ENV=SSL_CERT_FILE",
+            "id=x,\"env=SSL_CERT_FILE\"",
+            "id=x,env=SSL_CERT_FILE\n",
+            // buildx takes the last of two.
+            "id=x,env=TOKEN,env=SSL_CERT_FILE",
+            // Without a source, buildx reads the variable that has the name of the ID.
+            "id=SSL_CERT_FILE",
+            "ID=SSL_CERT_FILE,env=",
+        ] {
+            let resp = parse_in(&sbx, "//app:img", secrets(spec)).await;
+            let rid = "req".to_string();
+            let req = run_request(&rid, "hashin", &resp.target_def, &sbx, &[]);
+            let err = Driver::with_binary(sbx.fake("docker", FAKE_DOCKER_OK))
+                .run(req, &StdCancellationToken::new())
+                .await
+                .err()
+                .expect("run must fail");
+            assert!(format!("{err:#}").contains("heph sets"), "{spec}: {err:#}");
+        }
+        assert!(sbx.calls().is_empty(), "docker ran: {:?}", sbx.calls());
+        for spec in ["id=SSL_CERT_FILE,env=TOKEN", "id=x,env=MY_SSL_CERT_FILE"] {
+            ensure_no_ca_variable(&[spec.to_string()]).expect(spec);
+        }
     }
 
     /// docker would split `A=B=C` again and take a different pair than written.
@@ -3101,6 +3186,7 @@ exit 0
         let answer = run_tool(
             vec![bin.clone(), "ok".into()],
             &sbx.ws,
+            None,
             "docker image inspect",
             Streams::STDERR,
             &mut io,
@@ -3113,6 +3199,7 @@ exit 0
         let failed = run_tool(
             vec![bin.clone(), "fail".into()],
             &sbx.ws,
+            None,
             "docker image inspect",
             Streams::STDERR,
             &mut io,
@@ -3136,6 +3223,7 @@ exit 0
         run_tool(
             vec![bin, "ok".into()],
             &sbx.ws,
+            None,
             "docker image inspect",
             Streams::STDERR,
             &mut own,
@@ -3163,6 +3251,7 @@ exit 0
         let failed = run_tool(
             vec![bin.clone()],
             &sbx.ws,
+            None,
             "docker image inspect",
             Streams::STDERR,
             &mut io,
@@ -3180,6 +3269,7 @@ exit 0
         let failed = run_tool(
             vec![bin],
             &sbx.ws,
+            None,
             "docker image inspect",
             Streams::STDERR,
             &mut own,
