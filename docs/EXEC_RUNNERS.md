@@ -556,8 +556,9 @@ With a target, the driver of the target decides how the check connects:
   connects with the trust and the proxy of its own clients, and the report is about
   "heph". On Linux, these clients read `SSL_CERT_FILE` and `SSL_CERT_DIR` in heph's own
   environment. On macOS they read neither.
-- **Nix, credentials and the drivers of loaded plugins** refuse the check, and the
-  report has the reason.
+- **The driver of a loaded plugin** answers for itself. If the plugin was built before
+  protocol number 7, heph cannot ask it. The check is then refused.
+- **Nix and credentials** refuse the check, and the report has the reason.
 
 For a runner target, the check connects as a target in that runner would, if the target
 sets no variables of its own.

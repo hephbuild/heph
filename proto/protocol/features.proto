@@ -222,4 +222,15 @@ option (heph.declare) = {
   }
   effect: "the start of the runner's environment counts against the time that the runner has to say on which machine its commands run"
 };
+option (heph.declare) = {
+  name: "driver.network_check"
+  since: 7
+  side: PLUGIN
+  scope: COMPONENT
+  link: true
+  absent: {
+    refuse: {}
+  }
+  effect: "heph cannot check a connection from where the targets of a driver run"
+};
 option (heph.unused_op) = 43;

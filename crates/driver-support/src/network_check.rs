@@ -2,8 +2,15 @@
 //! [`Driver::check_network`](hplugin::driver::Driver::check_network) by starting
 //! heph's helper.
 
+use crate::run_log::{RunLog, Streams};
+use anyhow::Context as _;
+use hcore::hasync::Cancellable;
+use hexecrunner::RunnerRef;
 use hplugin::driver::NetworkCheck;
+use hproc::proc_exec::{self, StdioSpec};
 use std::collections::BTreeSet;
+use std::ffi::OsString;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -87,16 +94,65 @@ impl HelperOutput {
     /// The answer of a driver, from how the helper's run ended.
     pub fn answer<T>(self, ran: anyhow::Result<T>, unset_env: BTreeSet<String>) -> NetworkCheck {
         match ran {
-            Ok(_) => NetworkCheck::Ran {
-                stdout: self.stdout.text(),
-                unset_env: unset_env.into_iter().collect(),
-            },
-            Err(e) => NetworkCheck::Refused {
-                reason: format!("the check did not run where the target runs: {e:#}"),
-                said: self.stderr.text(),
-            },
+            Ok(_) => NetworkCheck::ran(self.stdout.text(), unset_env),
+            Err(e) => NetworkCheck::refused_saying(
+                format!("the check did not run where the target runs: {e:#}"),
+                self.stderr.text(),
+            ),
         }
     }
+}
+
+/// Starts `helper` ([`NetworkCheckRequest::helper`]) in place of a target's
+/// command, and waits for it. A failure is the answer `Refused`.
+///
+/// `runner`, `cwd` and `env` are those that the command gets in a run. Make them
+/// with the same code as for a run: otherwise the check is about a connection that
+/// no run makes. `unset_env` names the variables that only a run has.
+///
+/// [`NetworkCheckRequest::helper`]: hplugin::driver::NetworkCheckRequest::helper
+pub async fn run_helper(
+    runner: RunnerRef<'_>,
+    helper: &[String],
+    cwd: PathBuf,
+    env: Vec<(OsString, OsString)>,
+    unset_env: BTreeSet<String>,
+    ctoken: &(dyn Cancellable + Send + Sync),
+) -> NetworkCheck {
+    let mut output = HelperOutput::default();
+    let ran = drive(runner, helper, cwd, env, &mut output, ctoken).await;
+    output.answer(ran, unset_env)
+}
+
+async fn drive(
+    runner: RunnerRef<'_>,
+    helper: &[String],
+    cwd: PathBuf,
+    env: Vec<(OsString, OsString)>,
+    output: &mut HelperOutput,
+    ctoken: &(dyn Cancellable + Send + Sync),
+) -> anyhow::Result<()> {
+    let (program, args) = helper.split_first().context("the helper has no program")?;
+    let spec = proc_exec::Spec {
+        program: PathBuf::from(program),
+        args: args.iter().map(Into::into).collect(),
+        env,
+        cwd,
+        stdin: StdioSpec::Null,
+        stdout: StdioSpec::Piped,
+        stderr: StdioSpec::Piped,
+        setsid: true,
+        ctty: false,
+    };
+    let (handle, spawned_as) = hexecrunner::spawn_io(runner, spec, ctoken).await?;
+    let handle = handle.with_context(|| format!("start {}", spawned_as.program.display()))?;
+    let mut log = RunLog::captured(Some(&mut output.stdout), Some(&mut output.stderr));
+    let status = log
+        .drive(handle, Streams::BOTH, ctoken, |_, _| {})
+        .await?
+        .context("wait for the helper")?;
+    anyhow::ensure!(status.success(), "the helper failed: {status}");
+    Ok(())
 }
 
 #[cfg(test)]

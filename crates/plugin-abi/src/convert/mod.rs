@@ -88,6 +88,7 @@ pub mod diag;
 pub mod event;
 pub mod function;
 pub mod input;
+pub mod network_check;
 pub mod run;
 pub mod runner;
 pub mod spec;

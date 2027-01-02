@@ -79,14 +79,6 @@ const UNNAMED: &[(&str, &str)] = &[
         "it can't grow yet, so only heph's own plugins have a hook",
     ),
     (
-        "hplugin::driver::NetworkCheck",
-        "the protocol has no op for it yet, so heph asks only its own drivers for a check",
-    ),
-    (
-        "hplugin::driver::NetworkCheckRequest",
-        "the protocol has no op for it yet, so heph asks only its own drivers for a check",
-    ),
-    (
         "hplugin::provider::SourceIndex",
         "heph asks only its own providers for one",
     ),

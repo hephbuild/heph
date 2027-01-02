@@ -217,6 +217,16 @@ limits! {
     RUNNER_CAS_MAX_BYTES = 8 * MIB, Bytes, Heph, Refused, Up,
         [("runner.proto", "At most 8 MiB")];
 
+    // Network checks.
+
+    /// Of what heph's helper wrote to its standard output.
+    NETWORK_CHECK_STDOUT_MAX_BYTES = 4 * MIB, Bytes, Heph, Refused, Up,
+        [("driver.proto", "heph refuses more than 4 MiB")];
+    /// How much is shown of the reason of a refused check, and of the helper's
+    /// standard error.
+    NETWORK_CHECK_SHOWN_BYTES = 4 * KIB, Bytes, Heph, Cut, Either,
+        [("driver.proto", "It shows at most 4 KiB of `reason`")];
+
     // Hosts.
 
     /// Of the text in which a host says what it takes in `requires`.

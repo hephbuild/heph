@@ -962,6 +962,41 @@ A plugin gets the file if it is built with a `plugin_sdk` that has this field. F
 older plugin, `heph inspect network <addr>` says `plugin_cannot_receive`. What is in the
 file: [EXEC_RUNNERS.md](EXEC_RUNNERS.md#the-cas-added-to-this-machine).
 
+#### Checking a connection of your driver
+
+With `heph inspect network <addr> --check <host>`, a user checks a connection from where
+a target runs. heph then calls `ManagedDriver::check_network`. What you do depends on
+where your driver connects:
+
+- **Your driver starts a command.** heph gives you a helper program in `req.helper`.
+  Start it in place of the target's command, in the same runner and with the same
+  environment. Use the functions that `run` uses, so that a check and a run cannot
+  differ.
+- **Your driver connects from heph's own process.** Write nothing. The default answer is
+  `NetworkCheck::FromHeph`, and heph makes the connection itself.
+- **Your driver starts a command, and cannot start the helper.** Return
+  `NetworkCheck::refused` with the reason. heph cannot see that your driver starts a
+  command, so the default answer would give a wrong report.
+
+```rust
+async fn check_network(
+    &self,
+    req: NetworkCheckRequest<'_>,
+    ctoken: &(dyn Cancellable + Send + Sync),
+) -> anyhow::Result<NetworkCheck> {
+    let (env, unset) = self.env(req.target, req.ca_bundle.as_deref())?;
+    let runner = self.runner(req.run_id, req.target);
+    Ok(run_helper(runner, req.helper, req.sandbox_dir, env, unset, ctoken).await)
+}
+```
+
+`plugin_sdk::network::run_helper` starts the helper and makes the answer. `unset` has the
+names of the variables that only a run can set, because their values need a build.
+`req.ca_bundle` is the file that a run gets in `ca_bundle`. `req.base_env` can hold
+secrets, so do not log it.
+
+If your plugin was built before protocol number 7, heph refuses the check and says so.
+
 #### The machine of your exec runner
 
 The commands of a target in your exec runner get these CAs only if the runner says
@@ -1013,7 +1048,7 @@ it. A later SDK can add the name without breaking a plugin.
 
 A plugin's hook gets the events that have a form in
 `proto/protocol/event.proto`, and no others. Three kinds that a builtin hook sees
-have no form in protocol numbers 1 to 6. This is what a plugin's hook sees in
+have no form in protocol numbers 1 to 7. This is what a plugin's hook sees in
 their place:
 
 | Not sent | What the hook sees |

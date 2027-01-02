@@ -12,13 +12,11 @@ use crate::engine::request_state::RequestState;
 use crate::engine::run_timeout::{GRACE, enforce, is_timed_out};
 use anyhow::Context as _;
 use hcore::hasync::{Cancellable, StdCancellationToken};
-use hdriver_support::network_check::HelperOutput;
-use hdriver_support::run_log::{RunLog, Streams};
+use hdriver_support::network_check::run_helper;
 use hexecrunner::config::{RUNNER_JSON, RunnerConfig};
 use hexecrunner::machine::settings::RunnerCas;
 use hexecrunner::{PreparedRunner, RunnerRef};
 use hmodel::htaddr::Addr;
-use hproc::proc_exec::{self, StdioSpec};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -234,7 +232,6 @@ impl Engine {
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<NetworkCheck> {
         let CheckedRunner { addr, cfg, cas } = runner;
-        let (program, args) = helper.split_first().context("the helper has no program")?;
         // No driver starts this command, so heph sets the variables itself. A target
         // runs without the added CAs too if heph has none for it.
         let env = match self.machine.bundle(&cas.cas).await {
@@ -247,40 +244,10 @@ impl Engine {
                 Vec::new()
             }
         };
-        let spec = proc_exec::Spec {
-            program: PathBuf::from(program),
-            args: args.iter().map(Into::into).collect(),
-            env,
-            cwd,
-            stdin: StdioSpec::Null,
-            stdout: StdioSpec::Piped,
-            stderr: StdioSpec::Piped,
-            setsid: true,
-            ctty: false,
-        };
         let prepared = PreparedRunner::new(addr, cfg, Arc::clone(&self.exec_runners));
-        let mut output = HelperOutput::default();
-        let ran = drive(&prepared, spec, &mut output, ctoken).await;
-        Ok(output.answer(ran, BTreeSet::new()))
+        let runner = RunnerRef::prepared(&prepared);
+        Ok(run_helper(runner, helper, cwd, env, BTreeSet::new(), ctoken).await)
     }
-}
-
-async fn drive(
-    runner: &PreparedRunner,
-    spec: proc_exec::Spec,
-    output: &mut HelperOutput,
-    ctoken: &(dyn Cancellable + Send + Sync),
-) -> anyhow::Result<()> {
-    let (handle, spawned_as) =
-        hexecrunner::spawn_io(RunnerRef::prepared(runner), spec, ctoken).await?;
-    let handle = handle.with_context(|| format!("start {}", spawned_as.program.display()))?;
-    let mut log = RunLog::captured(Some(&mut output.stdout), Some(&mut output.stderr));
-    let status = log
-        .drive(handle, Streams::BOTH, ctoken, |_, _| {})
-        .await?
-        .context("wait for the helper")?;
-    anyhow::ensure!(status.success(), "the helper failed: {status}");
-    Ok(())
 }
 
 /// The runner that a report on `target` is about: the target itself if it is one.

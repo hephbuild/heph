@@ -1,0 +1,25 @@
+feature driver.network_check side=plugin scope=component fallback=refuse link=1
+field NetworkCheckReply.1 name=from_heph type=message:NetworkCheckReply.FromHeph label=oneof:came gate=base
+field NetworkCheckReply.2 name=ran type=message:NetworkCheckReply.Ran label=oneof:came gate=base
+field NetworkCheckReply.3 name=refused type=message:NetworkCheckReply.Refused label=oneof:came gate=base
+field NetworkCheckReply.Ran.1 name=stdout type=string label=optional gate=base
+field NetworkCheckReply.Ran.2 name=unset_env type=string label=repeated gate=base
+field NetworkCheckReply.Refused.1 name=reason type=string label=optional gate=base
+field NetworkCheckReply.Refused.2 name=said type=string label=optional gate=base
+field NetworkCheckRequest.1 name=request_id type=string label=optional gate=base
+field NetworkCheckRequest.10 name=limit_ms type=uint64 label=optional gate=base
+field NetworkCheckRequest.11 name=ca_bundle type=string label=optional gate=base
+field NetworkCheckRequest.2 name=target type=message:TargetDef label=optional gate=base
+field NetworkCheckRequest.3 name=run type=ref:run label=optional gate=base
+field NetworkCheckRequest.4 name=sandbox_dir type=string label=optional gate=base
+field NetworkCheckRequest.5 name=tree_root_path type=string label=optional gate=base
+field NetworkCheckRequest.6 name=cwd type=bytes label=optional gate=base
+field NetworkCheckRequest.7 name=base_env type=message:EnvList label=optional gate=base
+field NetworkCheckRequest.8 name=host type=string label=optional gate=base
+field NetworkCheckRequest.9 name=helper type=string label=repeated gate=base
+message NetworkCheckReply
+message NetworkCheckReply.FromHeph
+message NetworkCheckReply.Ran
+message NetworkCheckReply.Refused
+message NetworkCheckRequest
+op 70 name=driver.network_check to=plugin kind=start req=NetworkCheckRequest reply=NetworkCheckReply gate=feature:driver.network_check

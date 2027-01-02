@@ -2,6 +2,7 @@
 
 use crate::call::Caller;
 use crate::load::Created;
+use crate::run::network_check::network_check;
 use anyhow::{Context as _, bail};
 use async_trait::async_trait;
 use hcore::hasync::Cancellable;
@@ -113,17 +114,14 @@ impl ManagedDriver for RemoteDriver {
         self.forwards_transitive
     }
 
-    /// The protocol has no op for this, and heph does not know whether the driver
-    /// starts commands. So no other answer would be true of every driver.
+    /// Refuses for a plugin without the op. heph does not know whether the driver starts commands, so no
+    /// other answer would be true of every driver.
     async fn check_network(
         &self,
-        _: NetworkCheckRequest<'_>,
-        _: &(dyn Cancellable + Send + Sync),
+        request: NetworkCheckRequest<'_>,
+        token: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<NetworkCheck> {
-        Ok(NetworkCheck::refused(format!(
-            "the driver {:?} is from a loaded plugin, and heph cannot ask it for a network check",
-            self.name
-        )))
+        network_check(&self.handle, &self.caller, &self.name, request, token).await
     }
 
     /// The plugin gets no `source`, because a def must not depend on where its target was declared.

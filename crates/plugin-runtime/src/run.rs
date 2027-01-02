@@ -2,6 +2,7 @@
 
 mod artifacts;
 mod linked;
+pub(crate) mod network_check;
 
 use self::artifacts::{taken, taken_of_failure};
 use self::linked::Linked;
@@ -282,12 +283,24 @@ impl Runners {
     fn of(request: &RunRequest<'_, '_>, driver: &str, caller: &Caller) -> Self {
         let runners = request.target.inputs().filter(|input| input.is_runner);
         let declared = runners.map(|input| (input.origin_id.to_owned(), input.r#ref.clone()));
+        let (run_id, target) = (request.run_id, &request.target.addr);
+        Self::declared(declared.collect(), run_id, target, driver, caller)
+    }
+
+    /// `declared` is [`Self::declared`].
+    fn declared(
+        declared: Vec<(String, TargetAddr)>,
+        run_id: &str,
+        target: &Addr,
+        driver: &str,
+        caller: &Caller,
+    ) -> Self {
         Self {
             on: caller.runtime.clone(),
-            run_id: request.run_id.to_owned(),
-            target: request.target.addr.clone(),
+            run_id: run_id.to_owned(),
+            target: target.clone(),
             driver: driver.to_owned(),
-            declared: declared.collect(),
+            declared,
             stops: Stops::default(),
             failed: OnceLock::new(),
         }
@@ -342,6 +355,21 @@ impl Runners {
         })
         .await
     }
+
+    /// Answers `run.prepare_exec`, and keeps the first failure.
+    async fn prepare_exec(
+        &self,
+        request: pb::PrepareExecRequest,
+        cx: Cx,
+    ) -> anyhow::Result<pb::PrepareExecReply> {
+        let answer = self.prepare(request, cx.clone()).await;
+        let answer = self.stops.told(answer, &cx);
+        if let Err(why) = &answer {
+            // Only the first failure is kept.
+            let _known = self.failed.set(chain_frames(why, None));
+        }
+        answer
+    }
 }
 
 pub(crate) const OVER: &str = "the run is over";
@@ -372,13 +400,7 @@ impl run::Run for Ours {
         request: pb::PrepareExecRequest,
         cx: Cx,
     ) -> anyhow::Result<pb::PrepareExecReply> {
-        let answer = self.runners.prepare(request, cx.clone()).await;
-        let answer = self.runners.stops.told(answer, &cx);
-        if let Err(why) = &answer {
-            // Only the first failure is kept.
-            let _known = self.runners.failed.set(chain_frames(why, None));
-        }
-        answer
+        self.runners.prepare_exec(request, cx).await
     }
 
     fn stdout(

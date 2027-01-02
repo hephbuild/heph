@@ -9,10 +9,14 @@ use hdriver_support::run_log::{RunLog, Streams};
 use hexecrunner::{SpecRewrite, prepare_command};
 use hplugin::diagnostic::{Diagnostic, Stage};
 use hplugin::driver::outputartifact::{Content, ContentPath, ContentRaw, OutputArtifact, Type};
-use hplugin::driver::{Deferred, PtyStdio, RunRequest, RunStdio, SourceMap};
+use hplugin::driver::targetdef::InputOrigin;
+use hplugin::driver::{
+    Deferred, NetworkCheck, NetworkCheckRequest, PtyStdio, RunRequest, RunStdio, SourceMap,
+};
 use hplugin::error::{CancelledError, Exit, ProcessFailed, with_failure_artifacts, with_run_exit};
 use hproc::proc_exec::{Spec, StdioSpec};
 use plugin_sdk::foreground::{ForegroundCommand, PathPolicy, RunnerRef, spawn_foreground};
+use plugin_sdk::network::run_helper;
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
@@ -178,6 +182,33 @@ pub(super) async fn captured(
     let mut log = RunLog::from_request(&mut request, "log.txt");
     let ended = log.output(RunnerRef::local(), spec, Streams::BOTH, token);
     Err(ProcessFailed::from_status(ended.await?.status).into())
+}
+
+/// Starts heph's helper in the target's runner, if it has one, or answers as the target's name says.
+pub(super) async fn check(
+    request: NetworkCheckRequest<'_>,
+    token: &(dyn Cancellable + Send + Sync),
+) -> NetworkCheck {
+    let name = &*request.target.addr.name;
+    if name == "connects_itself" {
+        return NetworkCheck::FromHeph;
+    }
+    let mut inputs = request.target.inputs.iter();
+    let runner = inputs.find(|input| input.origin == InputOrigin::Runner);
+    let runner = match runner {
+        Some(runner) => RunnerRef::target(request.run_id, &runner.r#ref),
+        None => RunnerRef::local(),
+    };
+    let mut env = vec![("PATH".into(), "/bin:/usr/bin".into())];
+    let bundle = request.ca_bundle.into_iter();
+    env.extend(bundle.map(|file| ("SSL_CERT_FILE".into(), file.into())));
+    let unset = ["TOKEN".to_owned()].into();
+    let cwd = request.sandbox_dir;
+    let answer = run_helper(runner, request.helper, cwd, env, unset, token).await;
+    if name == "hides_its_runner" {
+        return NetworkCheck::FromHeph;
+    }
+    answer
 }
 
 /// Hands on the text that a program reads from the file of CAs that heph gives the run, or `no bundle`.
