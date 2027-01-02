@@ -3,7 +3,11 @@
 //! `go mod download` and a module-reading `go list` both fetch: through a proxy, or
 //! directly with `git` for `GOPRIVATE` and `GOPROXY=direct`. See `docs/GO_MODULES.md`.
 
-use std::collections::HashMap;
+use hcore::hasync::Cancellable;
+use hdriver_support::network_check::run_helper;
+use hexecrunner::RunnerRef;
+use hplugin::driver::{NetworkCheck, NetworkCheckRequest, TargetAddr};
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 /// Host variables that say where module bytes come from and how to reach them.
@@ -110,6 +114,24 @@ pub(crate) fn give_cas(env: &mut HashMap<String, String>, ca_bundle: Option<&Pat
         let file = file.to_string_lossy().into_owned();
         env.insert("SSL_CERT_FILE".to_string(), file);
     }
+}
+
+/// Starts heph's helper in place of such a `go`: in `runner`, and with the environment
+/// `env` of a run.
+pub(crate) async fn check_network(
+    req: NetworkCheckRequest<'_>,
+    runner: Option<&TargetAddr>,
+    mut env: HashMap<String, String>,
+    ctoken: &(dyn Cancellable + Send + Sync),
+) -> NetworkCheck {
+    give_cas(&mut env, req.ca_bundle.as_deref());
+    let env = env.into_iter().map(|(k, v)| (k.into(), v.into())).collect();
+    let runner = match runner {
+        Some(addr) => RunnerRef::target(req.run_id, addr),
+        None => RunnerRef::local(),
+    };
+    let unset = BTreeSet::new();
+    run_helper(runner, req.helper, req.sandbox_dir, env, unset, ctoken).await
 }
 
 /// Whether a `go list -e` package error is an answer about the module's contents,

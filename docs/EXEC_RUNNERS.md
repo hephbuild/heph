@@ -558,6 +558,9 @@ With a target, the driver of the target decides how the check connects:
   environment. On macOS they read neither.
 - **The driver of a loaded plugin** answers for itself. If the plugin was built before
   protocol number 7, heph cannot ask it. The check is then refused.
+- **The targets that fetch modules with `go`** start the helper as they start `go`. If
+  `go` fetches a module with `git`, the report says nothing about that: `git` can have a
+  CA file of its own.
 - **Nix and credentials** refuse the check, and the report has the reason.
 
 For a runner target, the check connects as a target in that runner would, if the target
