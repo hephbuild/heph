@@ -114,7 +114,7 @@ fn list_files(dir: &Path, only: Option<&str>, depth: usize, out: &mut Vec<PathBu
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::machine::certs::tests::{der, pem};
+    use crate::certs::test_support::{der, pem};
 
     fn put(root: &Path, file: &str, bytes: impl AsRef<[u8]>) {
         let path = root.join(file);

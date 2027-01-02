@@ -17,7 +17,7 @@
 
 use anyhow::Context as _;
 use hcore::hasync::Cancellable;
-use oci_client::client::{ClientConfig, ClientProtocol};
+use oci_client::client::{Certificate, CertificateEncoding, ClientConfig, ClientProtocol};
 use oci_client::manifest::OciImageIndex;
 use oci_client::{Client, Reference};
 
@@ -98,8 +98,17 @@ async fn push_blob(
 }
 
 /// Build a client for `insecure` (plain HTTP / self-signed) or the default TLS.
+///
+/// Each client gets its own copy of the added roots. `ClientConfig` wants to own them,
+/// and a client keeps its sign-ins, so targets with different credentials cannot share
+/// one.
 fn client(insecure: bool) -> Client {
+    let roots = ca_roots::client::roots().iter().map(|cert| Certificate {
+        encoding: CertificateEncoding::Der,
+        data: cert.to_vec(),
+    });
     Client::new(ClientConfig {
+        extra_root_certificates: roots.collect(),
         protocol: if insecure {
             ClientProtocol::Http
         } else {
@@ -2158,5 +2167,21 @@ mod tests {
             .expect("the digest does not match");
         assert!(format!("{err:#}").contains(&digest), "{err:#}");
         assert_eq!(file_names(store.path()), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_registry_client_trusts_a_ca_that_only_a_variable_names() {
+        let test = concat!(
+            module_path!(),
+            "::a_registry_client_trusts_a_ca_that_only_a_variable_names"
+        );
+        tls_testkit::check_ca_variable(test, |server| {
+            let image = format!("{server}/app:latest");
+            let runtime = tokio::runtime::Runtime::new().expect("runtime");
+            // The server is no registry, so the lookup itself can fail.
+            let found = runtime.block_on(manifest_ref(&image, false, &RegistryCredentials::None));
+            eprintln!("{:?}", found.err());
+        })
+        .expect("trusted");
     }
 }

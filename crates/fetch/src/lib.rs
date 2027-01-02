@@ -112,6 +112,7 @@ impl Fetcher {
             .connect_timeout(self.connect_timeout)
             .read_timeout(self.read_timeout)
             .user_agent(user_agent())
+            .tls_certs_merge(ca_roots::client::certificates())
             .build()
             .context("build download client")?;
         let mut req = client.get(url);

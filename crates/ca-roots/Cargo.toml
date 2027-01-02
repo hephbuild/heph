@@ -1,0 +1,33 @@
+[package]
+name = "ca-roots"
+version = "0.1.0"
+edition = "2024"
+
+[lints]
+workspace = true
+
+[features]
+# `client`: the roots that heph's own HTTP clients add to those of the system.
+client = ["dep:reqwest", "dep:rustls", "dep:rustls-native-certs"]
+# `certs::test_support`: certificates for the tests of other crates.
+test-support = ["dep:base64"]
+
+[dependencies]
+anyhow = "1.0.104"
+base64 = { version = "0.23", optional = true }
+reqwest = { version = "0.13", default-features = false, features = ["rustls"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["std"], optional = true }
+rustls-native-certs = { version = "0.8", optional = true }
+rustls-pki-types = "1.16"
+sha2 = "0.11"
+tracing = "0.1"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+security-framework = "3.7"
+security-framework-sys = "2.17"
+
+[dev-dependencies]
+base64 = "0.23"
+tempfile = "3"
+tls-testkit = { path = "../tls-testkit" }

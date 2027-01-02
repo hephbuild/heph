@@ -39,6 +39,7 @@ mod darwin_linker;
 mod descriptors_gate;
 mod dev_debuginfo;
 mod docs_example;
+mod download_cas_cli;
 mod endpoint_cli;
 mod execrunner_gate;
 mod family_cli;

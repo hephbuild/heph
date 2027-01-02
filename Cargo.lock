@@ -788,6 +788,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.22.1",
+ "ca-roots",
  "chrono",
  "core",
  "enclose",
@@ -802,6 +803,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "template",
+ "tls-testkit",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -862,12 +864,32 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
+name = "ca-roots"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.23.1",
+ "core-foundation",
+ "reqwest",
+ "rustls",
+ "rustls-native-certs",
+ "rustls-pki-types",
+ "security-framework",
+ "security-framework-sys",
+ "sha2 0.11.1",
+ "tempfile",
+ "tls-testkit",
+ "tracing",
+]
+
+[[package]]
 name = "cache-objstore"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "async-trait",
  "bytes",
+ "ca-roots",
  "core",
  "enclose",
  "futures",
@@ -879,6 +901,7 @@ dependencies = [
  "reqwest",
  "rustls",
  "tempfile",
+ "tls-testkit",
  "tokio",
  "tokio-util",
  "tracing",
@@ -2191,8 +2214,8 @@ dependencies = [
  "anyhow",
  "async-trait",
  "base64 0.23.1",
+ "ca-roots",
  "core",
- "core-foundation",
  "futures",
  "libc",
  "model",
@@ -2201,8 +2224,6 @@ dependencies = [
  "proc",
  "rustix",
  "rustls-pki-types",
- "security-framework",
- "security-framework-sys",
  "serde",
  "serde_json",
  "sha2 0.11.1",
@@ -2279,6 +2300,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "bytes",
+ "ca-roots",
  "core",
  "flate2",
  "hex",
@@ -2847,6 +2869,7 @@ dependencies = [
  "attach",
  "base64 0.23.1",
  "builtins",
+ "ca-roots",
  "chrono",
  "clap",
  "clap_complete",
@@ -5581,6 +5604,7 @@ dependencies = [
  "async-trait",
  "aws-lc-rs",
  "base64 0.22.1",
+ "ca-roots",
  "chrono",
  "core",
  "driver-support",
@@ -5597,6 +5621,7 @@ dependencies = [
  "serde_path_to_error",
  "serde_yaml",
  "tempfile",
+ "tls-testkit",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -5760,6 +5785,7 @@ dependencies = [
  "bollard",
  "builtins",
  "bytes",
+ "ca-roots",
  "core",
  "crc32fast",
  "docker_credential",
@@ -5783,6 +5809,7 @@ dependencies = [
  "shlex",
  "tar",
  "tempfile",
+ "tls-testkit",
  "tokio",
  "tracing",
  "xxhash-rust",
@@ -8028,6 +8055,7 @@ dependencies = [
  "rcgen",
  "rustls",
  "rustls-native-certs",
+ "tempfile",
 ]
 
 [[package]]

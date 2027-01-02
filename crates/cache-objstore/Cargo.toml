@@ -17,6 +17,7 @@ async-trait = "0.1.92"
 enclose = "1"
 futures = "0.3.34"
 hplugin = { package = "plugin", path = "../plugin", features = ["in-tree"] }
+ca-roots = { path = "../ca-roots", features = ["client"] }
 # `HttpInfo`, which reqwest leaves on each response: the connection it came on.
 hyper-util = { version = "0.1.21", default-features = false, features = ["client-legacy"] }
 # `http` (the store and the client seam every networked store shares) and no
@@ -42,5 +43,6 @@ http-body-util = "0.1"
 hyper = { version = "1.12", features = ["server", "http1", "http2"] }
 hyper-util = { version = "0.1.21", features = ["tokio"] }
 tempfile = "3.27"
+tls-testkit = { path = "../tls-testkit" }
 tokio = { version = "1.54.1", features = ["fs", "io-util", "time", "rt", "macros", "net", "sync", "test-util"] }
 tracing-subscriber = "0.3"

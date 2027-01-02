@@ -694,6 +694,27 @@ async fn no_log_line_holds_a_secret() {
     assert_eq!(gh.leak_in(&text), None, "{text}");
 }
 
+#[test]
+fn the_apps_client_trusts_a_ca_that_only_a_variable_names() {
+    let test = concat!(
+        module_path!(),
+        "::the_apps_client_trusts_a_ca_that_only_a_variable_names"
+    );
+    tls_testkit::check_ca_variable(test, |server| {
+        let cfg = json!({
+            "app_id": APP_ID,
+            "private_key_env": VAR,
+            "owner": "acme",
+            "api_url": format!("https://{server}"),
+        });
+        let cfg = AppToken::from_config(&cfg).expect("config");
+        let api = Api::new(&cfg, "jwt".into(), REQUEST_TIMEOUT).expect("client");
+        // The server is not GitHub, so its answer is no installation.
+        eprintln!("{:?}", api.installation().err());
+    })
+    .expect("trusted");
+}
+
 /// The source runs no command to hand a credential to, so `credentials` is
 /// refused rather than ignored: written, it reads as where the key comes from.
 #[test]

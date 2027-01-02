@@ -2,10 +2,12 @@
 //! that names any of them.
 //!
 //! A variable that only some tools read does not belong here. The workspace's
-//! config names it ([`super::variables::CaVars`]).
+//! config names it (`CaVars` in the `execrunner` crate).
 
 /// The one CA variable that heph sets without any config. Its file replaces the CA
 /// list of most programs, so a target that declares it has chosen its list.
+///
+/// heph reads it in its own environment too ([`crate::own_file`]).
 pub const MAIN_CA_VAR: &str = "SSL_CERT_FILE";
 
 /// The variables that hold a proxy, in upper or lower case.
@@ -47,7 +49,7 @@ pub(super) const ADDED_DIRS: [AddedDir; 4] = [
 
 /// The systems' own bundles, from the root folder. On Linux heph reads the first one
 /// that exists. A variable that names one of them, with links followed, adds nothing.
-pub(super) const SYSTEM_BUNDLES: [&str; 5] = [
+pub const SYSTEM_BUNDLES: [&str; 5] = [
     "etc/ssl/certs/ca-certificates.crt",
     "etc/pki/tls/certs/ca-bundle.crt",
     "etc/ssl/certs/ca-bundle.crt",

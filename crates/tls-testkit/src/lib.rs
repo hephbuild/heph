@@ -15,7 +15,7 @@ use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
 use rustls::server::{ClientHello, ResolvesServerCert};
 use rustls::sign::CertifiedKey;
 use rustls::{ServerConfig, ServerConnection, Stream};
-use std::io::Write as _;
+use std::io::{BufRead as _, BufReader, Write as _};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -44,6 +44,9 @@ struct Shared {
     stop: AtomicBool,
     trusted: AtomicU32,
     refused: AtomicU32,
+    /// The body of an HTTP answer. Without it, a client gets [`GREETING`] and sends
+    /// nothing.
+    http_body: Option<String>,
 }
 
 /// How the certificates of an [`Interceptor`] differ from the usual ones.
@@ -72,6 +75,45 @@ fn ca_params(name: String) -> CertificateParams {
     ca.distinguished_name = DistinguishedName::new();
     ca.distinguished_name.push(DnType::CommonName, name);
     ca
+}
+
+/// Check that the client in `request` trusts a CA that only `SSL_CERT_FILE` names.
+/// `request` gets the address of an [`Interceptor`] and sends it an HTTPS request,
+/// whose answer does not matter.
+///
+/// heph reads the variable once for each process. So this runs the test `test` again
+/// in a child process that has the variable, and only the child calls `request`.
+/// `test` is the whole path of the calling test, as `module_path!()` gives it.
+///
+/// On Linux, rustls itself reads the variable too. So only macOS shows that the client
+/// has heph's roots.
+pub fn check_ca_variable(test: &str, request: impl FnOnce(SocketAddr)) -> anyhow::Result<()> {
+    const SERVER: &str = "TLS_TESTKIT_SERVER";
+    if let Ok(server) = std::env::var(SERVER) {
+        request(server.parse().context("the address of the server")?);
+        return Ok(());
+    }
+    let server = Interceptor::start_http("{}")?;
+    let mut ca = tempfile::NamedTempFile::new().context("make the CA file")?;
+    ca.write_all(server.ca_pem().as_bytes())
+        .context("write the CA file")?;
+    // The names of tests do not have the name of their crate.
+    let (_, test) = test.split_once("::").context("a path with its crate")?;
+    let child = std::process::Command::new(std::env::current_exe().context("this program")?)
+        .args(["--exact", test, "--nocapture"])
+        .env(SERVER, server.addr().to_string())
+        .env("SSL_CERT_FILE", ca.path())
+        .env("NO_PROXY", "127.0.0.1")
+        .output()
+        .context("run the test again")?;
+    let said = String::from_utf8_lossy(&child.stdout);
+    let errors = String::from_utf8_lossy(&child.stderr);
+    anyhow::ensure!(child.status.success(), "{test} failed: {said}{errors}");
+    anyhow::ensure!(
+        server.trusted() > 0,
+        "the client does not trust the CA: {said}{errors}"
+    );
+    Ok(())
 }
 
 /// A CA called `name` with an RSA key, in PEM. The key is only a number in the right
@@ -145,7 +187,16 @@ impl Interceptor {
         Self::start_with(Certs::default())
     }
 
+    /// As [`Self::start`], but it answers each HTTP request with `body`.
+    pub fn start_http(body: &str) -> anyhow::Result<Self> {
+        Self::start_answering(Certs::default(), Some(body.to_string()))
+    }
+
     pub fn start_with(certs: Certs) -> anyhow::Result<Self> {
+        Self::start_answering(certs, None)
+    }
+
+    fn start_answering(certs: Certs, http_body: Option<String>) -> anyhow::Result<Self> {
         let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).context("listen")?;
         let addr = listener.local_addr().context("the port")?;
 
@@ -202,7 +253,10 @@ impl Interceptor {
             .with_cert_resolver(Arc::new(mint));
         let config = Arc::new(config);
 
-        let shared = Arc::new(Shared::default());
+        let shared = Arc::new(Shared {
+            http_body,
+            ..Shared::default()
+        });
         let accepting = std::thread::spawn({
             let shared = Arc::clone(&shared);
             move || {
@@ -215,7 +269,7 @@ impl Interceptor {
                     std::thread::spawn(move || {
                         // `greet` counts a client before it sends the greeting, so
                         // a client that has the greeting is in the count.
-                        if greet(config, socket, &shared.trusted).is_err() {
+                        if greet(config, socket, &shared).is_err() {
                             shared.refused.fetch_add(1, Ordering::SeqCst);
                         }
                     });
@@ -280,19 +334,28 @@ impl Drop for Interceptor {
     }
 }
 
-fn greet(
-    config: Arc<ServerConfig>,
-    mut socket: TcpStream,
-    trusted: &AtomicU32,
-) -> anyhow::Result<()> {
+fn greet(config: Arc<ServerConfig>, mut socket: TcpStream, shared: &Shared) -> anyhow::Result<()> {
     socket.set_read_timeout(Some(LIMIT))?;
     socket.set_write_timeout(Some(LIMIT))?;
     let mut tls = ServerConnection::new(config)?;
     while tls.is_handshaking() {
         tls.complete_io(&mut socket)?;
     }
-    trusted.fetch_add(1, Ordering::SeqCst);
-    Stream::new(&mut tls, &mut socket).write_all(GREETING.as_bytes())?;
+    shared.trusted.fetch_add(1, Ordering::SeqCst);
+    let mut stream = Stream::new(&mut tls, &mut socket);
+    match &shared.http_body {
+        None => stream.write_all(GREETING.as_bytes())?,
+        Some(body) => {
+            let mut lines = BufReader::new(&mut stream).lines();
+            // An empty line ends the head of a request.
+            while !lines.next().context("the request ended early")??.is_empty() {}
+            let length = body.len();
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {length}\r\nConnection: close\r\n\r\n{body}"
+            )?;
+        }
+    }
     tls.send_close_notify();
     tls.complete_io(&mut socket)?;
     Ok(())

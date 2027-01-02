@@ -108,7 +108,7 @@ pub unsafe fn restore() -> Inherited {
 mod tests {
     use super::*;
     use crate::machine::OwnEnv;
-    use crate::machine::certs::tests::der;
+    use crate::machine::certs::test_support::der;
     use std::ffi::OsStr;
 
     /// The bundle of a heph that sets `SSL_CERT_FILE` and the variables `more`.

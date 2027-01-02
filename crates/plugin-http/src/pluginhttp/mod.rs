@@ -26,6 +26,10 @@
 //! `sha256` (when set) is verified before the target succeeds, and a mismatched
 //! file is removed again. So a changed remote asset fails the build and never
 //! reaches the cache.
+//!
+//! The download trusts the CAs of the system's store and those in the file that
+//! `SSL_CERT_FILE` names in heph's environment. They reach no key. See "heph's own
+//! downloads" in `docs/EXEC_RUNNERS.md`.
 
 use anyhow::Context as _;
 use async_trait::async_trait;

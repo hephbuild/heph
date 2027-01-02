@@ -3491,6 +3491,10 @@ that its kind of client already understands:
 presentation that an HTTP client already understands: a netrc file at `0600`,
 which `NETRC` points at.
 
+The download trusts the CAs of the system's store and those in the file that
+`SSL_CERT_FILE` names in heph's environment. See
+[heph's own downloads](EXEC_RUNNERS.md#hephs-own-downloads).
+
 `heph.auth.netrc([...])` returns a typed presentation, `{"netrc": {machines,
 login, password}}`, not `{files, env}`. So heph knows which machines each
 credential covers, and writes the file itself.

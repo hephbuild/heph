@@ -63,6 +63,11 @@ const UNMARKED: &[(&str, usize, &str)] = &[
         "the benchmark tool, not heph",
     ),
     (
+        "crates/tls-testkit/src/lib.rs",
+        1,
+        "runs a test again in a child process; only tests use this crate",
+    ),
+    (
         "tools/protogen/src/descriptor.rs",
         1,
         "`buf`, for the generator of the protocol's code, not heph",

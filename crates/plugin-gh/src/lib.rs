@@ -1062,6 +1062,7 @@ impl CommentClient {
         self.http.get_or_init(|| {
             reqwest::blocking::Client::builder()
                 .timeout(self.cfg.timeout)
+                .tls_certs_merge(ca_roots::client::certificates())
                 .build()
                 .unwrap_or_default()
         })

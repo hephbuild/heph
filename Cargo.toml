@@ -20,6 +20,7 @@ members = [
     "crates/walk",
     "crates/proc",
     "crates/execrunner",
+    "crates/ca-roots",
     "crates/model",
     "crates/attach",
     "crates/sandboxfuse",
@@ -273,8 +274,9 @@ url = "2.5.8"
 # `heph inspect network --check` (`src/commands/net_check.rs`): a TLS handshake
 # that keeps the certificates it refuses. `ring`, as everything else here.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
-# The verifier that reqwest gives to heph's own clients.
+# The verifier that reqwest gives to heph's own clients, and the roots they add to it.
 rustls-platform-verifier = "0.7"
+ca-roots = { path = "crates/ca-roots", features = ["client"] }
 x509-parser = "0.18"
 # The public CAs, the same on every system.
 webpki-root-certs = "1"
