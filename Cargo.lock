@@ -5460,6 +5460,7 @@ dependencies = [
  "async-trait",
  "core",
  "driver-support",
+ "execrunner",
  "model",
  "plugin",
  "plugin-testkit",
@@ -5470,6 +5471,8 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "walkdir",
+ "which",
  "xxhash-rust",
 ]
 

@@ -961,7 +961,7 @@ impl Bench {
             ("gh", hplugin_gh::managed_drivers()),
             (
                 "devenv",
-                hplugin_devenv::plugindevenv::managed_drivers(&options, &home)?,
+                hplugin_devenv::plugindevenv::managed_drivers(&options, &home, false)?,
             ),
         ];
         for (name, drivers) in plugins.into_iter().chain(more) {

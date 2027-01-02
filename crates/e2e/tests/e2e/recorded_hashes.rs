@@ -775,7 +775,7 @@ async fn runner_json(seam: Seam) -> anyhow::Result<[(&'static str, String); 3]> 
     let more: MorePlugins = vec![
         (
             "stand_in_devenv",
-            hplugin_devenv::plugindevenv::managed_drivers(&options, &home)?,
+            hplugin_devenv::plugindevenv::managed_drivers(&options, &home, false)?,
         ),
         (
             "stand_in_oci",

@@ -1,0 +1,13 @@
+{
+  "config": {
+    "env": {
+      "APP": "stable",
+      "NIX_CFLAGS_COMPILE": "-O2",
+      "PATH": "/usr/bin:/bin"
+    }
+  },
+  "failure_hint": "for a missing variable, name it in the runner's runtime_pass_env (in no cache key) or pass_env (its value is in the cache key of each target), or set it in env of devenv.nix. For a missing tool, add it to packages in devenv.nix.",
+  "fingerprint": "devenv:3629fa93d385538eef30bfd18da46c29",
+  "runner": "wrap",
+  "version": 1
+}

@@ -9,14 +9,15 @@
 //! runner when it has a lifecycle of its own to manage, and devenv does not.
 
 use hplugin_devenv::plugindevenv;
-use plugin_sdk::{CreateCx, Plugin, PluginDef};
+use plugin_sdk::{CreateCx, Plugin, PluginDef, heph};
 
 plugin_sdk::export!(PluginDef::new(build));
 
 /// A bad `bin:` option fails the plugin's load, naming the option.
 fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
     let mut plugin = Plugin::new();
-    for driver in plugindevenv::managed_drivers(&cx.options, &cx.state_dir)? {
+    let recorded_env = cx.heph.has(heph::RUNNER_JSON_RECORDED_ENV);
+    for driver in plugindevenv::managed_drivers(&cx.options, &cx.state_dir, recorded_env)? {
         plugin = plugin.driver(driver.into());
     }
     Ok(plugin)

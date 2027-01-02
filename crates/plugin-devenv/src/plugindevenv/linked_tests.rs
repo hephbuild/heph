@@ -2,18 +2,25 @@
 //! stand-ins for `devenv`, `nix` and the store as the driver's own tests.
 
 use super::ca_tests::{note_cas, noted};
-use super::log_tests::{fake, faked, parse, run_mode, run_with_cas, script};
+use super::log_tests::{Format, fake, faked, parse, run_mode, run_with_cas, script};
 use super::root_tests::{an_earlier_root, env_naming_store_paths, fake_nix, root_path};
 use super::*;
 use hcore::hasync::StdCancellationToken;
 use plugin_testkit::{Loaded, Plugin, same};
 
+in_both_formats!(
+    #[tokio::test(flavor = "multi_thread")]
+    a_loaded_driver_answers_as_the_driver_itself,
+    a_loaded_driver_downloads_with_the_cas_and_records_without,
+    a_loaded_driver_links_in_its_own_directory_and_leaves_the_old_link,
+);
+
 /// [`fake`] as the plugin has it, loaded.
-fn linked(dir: &Path, body: &str) -> Loaded {
+fn linked(format: Format, dir: &Path, body: &str) -> Loaded {
     let (fakes, body) = (dir.to_owned(), body.to_owned());
     let loaded = plugin_testkit::loaded("devenv", dir, &dir.join("home"), move |cx| {
         let driver = Driver::new(&cx.state_dir);
-        let driver = faked(driver, &fakes, &body);
+        let driver = faked(driver, format, &fakes, &body);
         Ok(Plugin::new().driver(Arc::new(driver)))
     });
     loaded.expect("load")
@@ -50,8 +57,7 @@ async fn ran(driver: &dyn ManagedDriver, dir: &Path, mode: Option<&str>) -> anyh
 
 /// The definition with its hash, `runner.json`, the declared paths, the log and
 /// the errors are those of the driver itself.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_loaded_driver_answers_as_the_driver_itself() {
+async fn a_loaded_driver_answers_as_the_driver_itself(format: Format) {
     let dir = tempfile::tempdir().expect("tempdir");
     let (env, _) = env_naming_store_paths(dir.path());
     fake_nix(dir.path());
@@ -59,8 +65,8 @@ async fn a_loaded_driver_answers_as_the_driver_itself() {
         (format!("echo building >&2\n{env}"), true),
         ("echo 'no such attribute' >&2\nexit 3".to_owned(), false),
     ] {
-        let here = fake(dir.path(), &body);
-        let loaded = linked(dir.path(), &body);
+        let here = fake(format, dir.path(), &body);
+        let loaded = linked(format, dir.path(), &body);
         let there = driver(&loaded);
         for mode in [None, Some("session")] {
             let def = |def: TargetDef| serde_json::to_value(def).expect("a def as JSON");
@@ -75,11 +81,10 @@ async fn a_loaded_driver_answers_as_the_driver_itself() {
 
 /// The bundle that heph gives a run reaches the first `devenv` of a loaded
 /// driver, and not the recorded one.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_loaded_driver_downloads_with_the_cas_and_records_without() {
+async fn a_loaded_driver_downloads_with_the_cas_and_records_without(format: Format) {
     let dir = tempfile::tempdir().expect("tempdir");
     let runs = dir.path().join("runs");
-    let loaded = linked(dir.path(), &format!("{}\nenv -0", note_cas(&runs)));
+    let loaded = linked(format, dir.path(), &format!("{}\nenv -0", note_cas(&runs)));
     let driver = driver(&loaded);
     let def = parse(driver, None).await;
     let bundle = dir.path().join("cas.pem");
@@ -98,8 +103,7 @@ async fn a_loaded_driver_downloads_with_the_cas_and_records_without() {
 
 /// A loaded driver links in the plugin's own directory. The link that an
 /// older heph made is neither moved nor deleted.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_loaded_driver_links_in_its_own_directory_and_leaves_the_old_link() {
+async fn a_loaded_driver_links_in_its_own_directory_and_leaves_the_old_link(format: Format) {
     let dir = tempfile::tempdir().expect("tempdir");
     let (env, _) = env_naming_store_paths(dir.path());
     fake_nix(dir.path());
@@ -108,7 +112,7 @@ async fn a_loaded_driver_links_in_its_own_directory_and_leaves_the_old_link() {
     let new = dir.path().join("home/plugin-state/devenv/gcroots");
     let new = new.join(name);
 
-    let loaded = linked(dir.path(), &env);
+    let loaded = linked(format, dir.path(), &env);
     let run = ran(driver(&loaded), dir.path(), None).await;
     let (_, declared, ..) = run.expect("run");
     let root = root_path(dir.path());
