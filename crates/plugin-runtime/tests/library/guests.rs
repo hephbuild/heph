@@ -222,15 +222,15 @@ async fn a_guests_number_is_not_its_hosts() {
     };
     let (relays, adapts, now) = ("passes", "hosts", None);
     for (host, of_host, of_guest, of_heph, numbers, id) in [
-        (relays, "", "", now, (6, 6), true),
-        (relays, "older", "", now, (1, 6), true),
-        (relays, "", "older", now, (6, 1), false),
+        (relays, "", "", now, (7, 7), true),
+        (relays, "older", "", now, (1, 7), true),
+        (relays, "", "older", now, (7, 1), false),
         (relays, "older", "older", now, (1, 1), false),
         (relays, "", "", Some("1"), (1, 1), false),
         // The adapter itself is the guest's side, so this test cannot make a guest of number 1.
         // `tests/guests.rs` makes one by hand.
-        (adapts, "", "", now, (6, 6), true),
-        (adapts, "older", "", now, (1, 6), true),
+        (adapts, "", "", now, (7, 7), true),
+        (adapts, "older", "", now, (1, 7), true),
         (adapts, "", "", Some("1"), (1, 1), false),
     ] {
         let at = format!("{host} {of_host:?}, guest {of_guest:?}, heph {of_heph:?}");

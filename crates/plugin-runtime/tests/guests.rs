@@ -603,7 +603,7 @@ async fn an_adapters_guest_of_number_1_hears_what_that_has() {
     let load = load("by_hand", "first", home.path());
     let guest = host.guest(&load, &json!(1), &entries, Handle::current());
     let guest = guest.expect("a guest");
-    assert_eq!((picked(&own), picked(&guest)), (6, 1));
+    assert_eq!((picked(&own), picked(&guest)), (7, 1));
     let (_, hook) = guest.hooks.first().expect("its hook");
     hook.on_event(&failed);
     let drained = tokio::time::timeout(LONG, hook.drain()).await;

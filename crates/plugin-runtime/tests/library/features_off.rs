@@ -207,13 +207,14 @@ async fn without_runner_host_route_the_build_is_the_same() {
 
 /// The features whose use is refused where they are off. Each has the two parts of the sentence that the
 /// user reads: what lacks the feature, and what helps.
-pub(super) const REFUSED: [(&Feature, &str, &str); 7] = [
+pub(super) const REFUSED: [(&Feature, &str, &str); 8] = [
     // A plugin leaves out what heph lacks, so this plugin reports that heph does not have the feature.
     (&f::PROVIDER, "this heph does not have", "upgrade heph"),
     (&f::CREDENTIAL_PRESENTER_MERGE, OLD_PLUGIN, NEWER_PLUGIN),
     (&f::CREDENTIAL_PRESENTER_HELPER, OLD_PLUGIN, NEWER_PLUGIN),
     (&f::CREDENTIAL_PRESENTER_LISTENER, OLD_PLUGIN, NEWER_PLUGIN),
     (&f::CREDENTIAL_SOURCE_SIGN_IN, OLD_PLUGIN, NEWER_PLUGIN),
+    (&f::DRIVER_NETWORK_CHECK, OLD_PLUGIN, NEWER_PLUGIN),
     // This sentence comes from the plugin. The feature is of protocol number 1, so every heph has it. The
     // plugin therefore blames the connection between the two, and then no upgrade helps.
     (
@@ -237,8 +238,10 @@ const SAME: [&Feature; 7] = [
     &f::RUNNER_START,
 ];
 /// The features of protocol number 2 or later that have a test in which heph speaks only up to the number
-/// before. The tests of `runner.network` and `runner.start` are in `networks.rs`.
-const WITH_AN_OLDER_HEPH: [&Feature; 5] = [
+/// before. The tests of `runner.network` and `runner.start` are in `networks.rs`, and that of
+/// `driver.network_check` is in `driver_checks.rs`.
+const WITH_AN_OLDER_HEPH: [&Feature; 6] = [
+    &f::DRIVER_NETWORK_CHECK,
     &f::FAILURE_LOG_ID,
     &f::RUN_CA_BUNDLE,
     &f::RUNNER_JSON_RECORDED_ENV,
@@ -265,7 +268,7 @@ fn every_feature_has_a_row() {
          build is the same without it"
     );
     assert_eq!(rows, all, "each has one row");
-    assert_eq!(all.len(), 22);
+    assert_eq!(all.len(), 23);
     for feature in f::ALL {
         let Feature { name, since, .. } = feature;
         assert_eq!(
@@ -337,6 +340,12 @@ pub(super) async fn uses(
                 ("login", login.map(drop)),
                 ("status", status.map(drop)),
             ]
+        }
+        "driver.network_check" => {
+            let loaded = lacking(off, |without| loaded_without("drives", without));
+            let loaded = loaded.expect("a plugin");
+            let (_, driver) = loaded.drivers.first().expect("one driver");
+            vec![("a check", super::driver_checks::checked_by(&**driver).await)]
         }
         "plugin.assets" => {
             let loaded = lacking(off, |without| loaded_without("reads_an_asset", without));

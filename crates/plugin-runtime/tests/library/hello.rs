@@ -226,9 +226,10 @@ async fn hello_is_constant() {
 /// ability must not list it, or heph would use an ability that no author wrote. A new ability or kind fails
 /// here until a plugin of the fixture has it.
 ///
-/// `runner.network` and `runner.start` are the exceptions. The SDK cannot see whether an author wrote
-/// these methods of `ExecRunner`. Those that the trait provides answer that the runner does not say, and
-/// start nothing. So every runner lists both.
+/// `driver.network_check`, `runner.network` and `runner.start` are the exceptions. The SDK cannot see
+/// whether an author wrote these methods of `ManagedDriver` and `ExecRunner`. Those that the traits provide
+/// answer that the driver connects from heph, answer that the runner does not say, and start nothing. So
+/// every driver lists the first, and every runner the other two.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_ability_is_opted_into_by_its_author() {
     let listed = |plugin: &str| {
@@ -240,10 +241,14 @@ async fn every_ability_is_opted_into_by_its_author() {
     let kinds = features::ALL.iter().filter(|it| it.class == Class::Kind);
     let all = listed("opts_into_nothing");
     assert_eq!(all.len(), kinds.count(), "one component of each kind");
-    let every_runners = [features::RUNNER_NETWORK.name, features::RUNNER_START.name];
-    assert_eq!(all.concat(), every_runners);
+    let without_opting_in = [
+        features::DRIVER_NETWORK_CHECK.name,
+        features::RUNNER_NETWORK.name,
+        features::RUNNER_START.name,
+    ];
+    assert_eq!(all.concat(), without_opting_in);
 
-    let opted = ["runs_elsewhere", "signs_in", "listens", "acts"].map(listed);
+    let opted = ["drives", "runs_elsewhere", "signs_in", "listens", "acts"].map(listed);
     let opted: BTreeSet<String> = opted.into_iter().flatten().flatten().collect();
     let abilities = features::ALL.iter().filter(|it| it.component);
     let abilities: BTreeSet<String> = abilities.map(|it| it.name.to_owned()).collect();
