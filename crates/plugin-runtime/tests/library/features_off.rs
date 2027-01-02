@@ -154,7 +154,7 @@ async fn runs_the_same_in_a_runner(runner: &serde_json::Value, off: &str) {
     assert!(on.contains(&"MARK=f".to_owned()), "{on:?}");
 }
 
-/// What a runner says of its network is in no key. `networks.rs` tests what heph makes of a plugin without
+/// What a runner says of its machine is in no key. `networks.rs` tests what heph makes of a plugin without
 /// the feature.
 #[tokio::test(flavor = "multi_thread")]
 async fn without_runner_network_the_build_is_the_same() {
@@ -224,21 +224,26 @@ pub(super) const REFUSED: [(&Feature, &str, &str); 7] = [
     (&f::RUN_ATTACHED, HELD_BACK, "unset it"),
 ];
 /// The features without which a build is the same. Each has its own test in this file, except
-/// `failure.log_id`, whose test is in `hooks.rs`, and `run.ca_bundle`, whose test is in `runs.rs`.
-/// `runner_json.recorded_env` changes no message, so `features.rs` only tests that a plugin can ask for it.
-const SAME: [&Feature; 5] = [
+/// `failure.log_id`, whose test is in `hooks.rs`, `run.ca_bundle`, whose test is in `runs.rs`, and
+/// `runner.start`, whose test is in `networks.rs`. `runner_json.recorded_env` changes no message, so
+/// `features.rs` only tests that a plugin can ask for it.
+const SAME: [&Feature; 7] = [
     &f::ARTIFACT_LOCAL_PATH,
     &f::FAILURE_LOG_ID,
     &f::RUNNER_HOST_ROUTE,
     &f::RUN_CA_BUNDLE,
     &f::RUNNER_JSON_RECORDED_ENV,
+    &f::RUNNER_NETWORK,
+    &f::RUNNER_START,
 ];
 /// The features of protocol number 2 or later that have a test in which heph speaks only up to the number
-/// before.
-const WITH_AN_OLDER_HEPH: [&Feature; 3] = [
+/// before. The tests of `runner.network` and `runner.start` are in `networks.rs`.
+const WITH_AN_OLDER_HEPH: [&Feature; 5] = [
     &f::FAILURE_LOG_ID,
     &f::RUN_CA_BUNDLE,
     &f::RUNNER_JSON_RECORDED_ENV,
+    &f::RUNNER_NETWORK,
+    &f::RUNNER_START,
 ];
 
 /// Fails for a new feature until somebody writes down what a build does without it.
@@ -260,7 +265,7 @@ fn every_feature_has_a_row() {
          build is the same without it"
     );
     assert_eq!(rows, all, "each has one row");
-    assert_eq!(all.len(), 20);
+    assert_eq!(all.len(), 22);
     for feature in f::ALL {
         let Feature { name, since, .. } = feature;
         assert_eq!(

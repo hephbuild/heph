@@ -226,8 +226,9 @@ async fn hello_is_constant() {
 /// ability must not list it, or heph would use an ability that no author wrote. A new ability or kind fails
 /// here until a plugin of the fixture has it.
 ///
-/// `runner.network` is the exception. The SDK cannot see whether an author wrote `ExecRunner::network`, and
-/// the method that the trait provides answers that the runner does not say. So every runner lists it.
+/// `runner.network` and `runner.start` are the exceptions. The SDK cannot see whether an author wrote
+/// these methods of `ExecRunner`. Those that the trait provides answer that the runner does not say, and
+/// start nothing. So every runner lists both.
 #[tokio::test(flavor = "multi_thread")]
 async fn every_ability_is_opted_into_by_its_author() {
     let listed = |plugin: &str| {
@@ -239,7 +240,8 @@ async fn every_ability_is_opted_into_by_its_author() {
     let kinds = features::ALL.iter().filter(|it| it.class == Class::Kind);
     let all = listed("opts_into_nothing");
     assert_eq!(all.len(), kinds.count(), "one component of each kind");
-    assert_eq!(all.concat(), [features::RUNNER_NETWORK.name]);
+    let every_runners = [features::RUNNER_NETWORK.name, features::RUNNER_START.name];
+    assert_eq!(all.concat(), every_runners);
 
     let opted = ["runs_elsewhere", "signs_in", "listens", "acts"].map(listed);
     let opted: BTreeSet<String> = opted.into_iter().flatten().flatten().collect();

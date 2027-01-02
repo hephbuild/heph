@@ -51,6 +51,8 @@ mod log_filter;
 mod logins;
 #[path = "library/names.rs"]
 mod names;
+#[path = "library/networks.rs"]
+mod networks;
 #[path = "library/older_heph.rs"]
 mod older_heph;
 #[path = "library/outputs.rs"]
