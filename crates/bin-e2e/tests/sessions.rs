@@ -414,3 +414,53 @@ fn raw_records_no_session() {
         sessions.display()
     );
 }
+
+/// What a target asked to approve can be read after the run is over, from another
+/// process: here a run without a terminal, which refuses, then one with
+/// `--auto-approve`. The notice's source is gone by then, so the text can only
+/// come from the session.
+#[test]
+fn session_approvals_after_exit() {
+    let dist = Dist::locate();
+    let ws = workspace();
+    ws.write("gate/PLAN", "drop the table\n")
+        .expect("write PLAN");
+    ws.write(
+        "gate/BUILD",
+        r#"
+target(
+    name = "apply",
+    driver = "bash",
+    deps = {"plan": "//@heph/fs:file@f=gate/PLAN"},
+    approval = {"required": True, "notice": ["plan"]},
+    run = "true",
+    cache = False,
+)
+"#,
+    )
+    .expect("write BUILD");
+    let refused = ws.run(&dist, &["run", "//gate:apply"]).expect("run");
+    assert_eq!(refused.status.code(), Some(1), "{}", describe(&refused));
+    assert!(
+        String::from_utf8_lossy(&refused.stderr).contains("requires approval"),
+        "the run fails for lack of an approval: {}",
+        describe(&refused)
+    );
+    let approved = ws
+        .run(&dist, &["run", "--auto-approve", "//gate:apply"])
+        .expect("run");
+    assert_eq!(approved.status.code(), Some(0), "{}", describe(&approved));
+    std::fs::remove_file(ws.root().join("gate/PLAN")).expect("remove PLAN");
+
+    for (out, outcome) in [(&refused, "✗ rejected"), (&approved, "✓ approved")] {
+        let dir = session_of(&ws, out);
+        let id = dir.file_name().expect("id").to_string_lossy().into_owned();
+        let read = ws
+            .run(&dist, &["session", "approvals", &id, "//gate:apply"])
+            .expect("approvals");
+        assert_eq!(read.status.code(), Some(0), "{}", describe(&read));
+        let text = String::from_utf8_lossy(&read.stdout);
+        assert!(text.contains(outcome), "{text}");
+        assert!(text.contains("drop the table"), "{text}");
+    }
+}

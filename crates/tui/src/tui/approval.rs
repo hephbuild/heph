@@ -17,27 +17,38 @@
 //! it, and the check in [`ApprovalCenter::request`] are one critical section of
 //! the center's mutex, so no request slips between them.
 //!
-//! Every decision logs one line ([`ApprovalDecision::line`]) once the lock is
-//! released, also when a standing decision made it. These lines are the run's
-//! record of what was approved.
+//! A decision on a queued request logs one line ([`ApprovalDecision::line`])
+//! once the lock is released, also when a standing decision made it. A request
+//! that never had a prompt ([`ApprovalCenter::settled`]) logs none here.
+//!
+//! The run's session records every request and how it ended, whoever decided it.
+//! It also saves the text of each notice ([`ApprovalCenter::save_notices`]).
 //!
 //! [`TuiProgressView`]: crate::tui::progress::TuiProgressView
 
+mod saver;
+
 use std::collections::VecDeque;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use tokio::sync::oneshot;
 
 use crate::tui::LogSink;
+use crate::tui::session::approvals::StagedNotice;
+use crate::tui::session::{
+    ApprovalDecidedRecord, ApprovalHistory, ApprovalPromptNotice, ApprovalRequestedRecord,
+    ApprovalVerdict, NoticeNotSaved, SessionRecordKind, SessionSlot, StopNotice,
+};
 
-pub use crate::tui::session::ApprovalStanding;
+pub use crate::tui::session::{ApprovalStanding, DecidedBy};
+pub use saver::{NoticeTexts, SAVE_WAIT, Saving};
 
 /// One notice of a request: the input group name and the sources its text is
 /// kept in (`hcore::approval_notice`), never the text. The approval view
-/// reads the text from the store when it is on screen, through the one capped
-/// reader every viewer uses. A session records the same sources for a viewer
-/// in another process.
+/// reads the text when it is on screen: the copy the session saved
+/// (`session::approvals`), or the store through the one capped reader. A session
+/// records the same sources for a viewer in another process.
 #[derive(Clone, Debug)]
 pub struct ApprovalNoticeView {
     pub name: String,
@@ -72,6 +83,11 @@ struct Inner {
     /// Standing decisions by build. A center serves one build in practice,
     /// so a list beats a map.
     standing: Vec<(u64, ApprovalStanding)>,
+    /// Every request so far, also the decided ones, which the approval view
+    /// can still open.
+    history: ApprovalHistory,
+    /// The thread that saves notices, once a request had one to save.
+    saver: Option<mpsc::Sender<saver::Job>>,
 }
 
 impl Inner {
@@ -98,6 +114,8 @@ impl Inner {
 #[derive(Clone, Default)]
 pub struct ApprovalCenter {
     inner: Arc<Mutex<Inner>>,
+    /// The run's session, which records each request and its decision.
+    session: Option<Arc<SessionSlot>>,
 }
 
 impl std::fmt::Debug for ApprovalCenter {
@@ -131,13 +149,42 @@ pub struct ApprovalTicket {
     pub rx: oneshot::Receiver<bool>,
 }
 
-/// What decided a request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DecidedBy {
-    /// y or n, on that request.
-    Key,
-    /// A standing Y or N.
-    Standing,
+/// A request that may still be decided ([`ApprovalCenter::cancel_on_drop`]).
+/// Dropped before a decision, it takes the request off the queue and records it
+/// as cancelled.
+#[derive(Debug)]
+pub struct OpenRequest {
+    center: ApprovalCenter,
+    seq: u64,
+}
+
+impl Drop for OpenRequest {
+    fn drop(&mut self) {
+        let mut inner = self.center.lock();
+        if inner.history.is_decided(self.seq) {
+            return;
+        }
+        inner.queue.retain(|p| p.seq != self.seq);
+        let stopped = self.center.note(
+            &mut inner,
+            SessionRecordKind::ApprovalDecided(Box::new(ApprovalDecidedRecord {
+                seq: self.seq,
+                verdict: ApprovalVerdict::Cancelled,
+                by: None,
+                read: Vec::new(),
+            })),
+        );
+        drop(inner);
+        report(stopped);
+    }
+}
+
+/// Say that the session stopped recording, if it did. Called with the center's
+/// lock released: a log line may need it.
+fn report(stopped: Option<StopNotice>) {
+    if let Some(stopped) = stopped {
+        stopped.report();
+    }
 }
 
 /// One decided request, as its decision line reports it.
@@ -173,13 +220,8 @@ impl ApprovalDecision {
         } else {
             "✗ rejected"
         };
-        let by = match (self.by, self.approved) {
-            (DecidedBy::Key, true) => "key (y)",
-            (DecidedBy::Key, false) => "key (n)",
-            (DecidedBy::Standing, true) => "standing approval (Y)",
-            (DecidedBy::Standing, false) => "standing rejection (N)",
-        };
-        let mut details = format!(" · by {by} after {}", hcore::units::human_duration(self.at));
+        let by = self.by.words(self.approved);
+        let mut details = format!(" · {by} after {}", hcore::units::human_duration(self.at));
         if self.notices > 0 {
             if self.read.is_empty() {
                 details.push_str(" · notices not read");
@@ -210,6 +252,37 @@ impl ApprovalDecision {
             read,
         }
     }
+
+    fn as_record(&self) -> SessionRecordKind {
+        decided_record(self.seq, self.approved, self.by, self.read.clone())
+    }
+}
+
+fn decided_record(seq: u64, approved: bool, by: DecidedBy, read: Vec<String>) -> SessionRecordKind {
+    SessionRecordKind::ApprovalDecided(Box::new(ApprovalDecidedRecord {
+        seq,
+        verdict: if approved {
+            ApprovalVerdict::Approved
+        } else {
+            ApprovalVerdict::Rejected
+        },
+        by: Some(by),
+        read,
+    }))
+}
+
+fn requested_record(seq: u64, addr: &str, notices: &[ApprovalNoticeView]) -> SessionRecordKind {
+    SessionRecordKind::ApprovalRequested(Box::new(ApprovalRequestedRecord {
+        seq,
+        addr: addr.to_owned(),
+        notices: notices
+            .iter()
+            .map(|n| ApprovalPromptNotice {
+                name: n.name.clone(),
+                sources: n.sources.clone(),
+            })
+            .collect(),
+    }))
 }
 
 /// Put each decision's line in the scrollback. Called with the center's lock
@@ -271,6 +344,117 @@ impl ApprovalCenter {
         Self::default()
     }
 
+    /// A center whose requests and decisions `session` records.
+    pub fn for_session(session: Arc<SessionSlot>) -> Self {
+        Self {
+            inner: Arc::default(),
+            session: Some(session),
+        }
+    }
+
+    /// Put `kind` in the history and in the session. The caller holds the lock, so
+    /// both have a request before its decision. The session takes it with one
+    /// channel push, and nothing it does takes this lock. The caller reports the
+    /// stop that comes back after the unlock ([`report`]). A session stops once,
+    /// so of several calls at most one returns a stop.
+    #[must_use = "a latched stop must be reported after the unlock"]
+    fn note(&self, inner: &mut Inner, kind: SessionRecordKind) -> Option<StopNotice> {
+        let at = hcore::events::now_unix_ms();
+        inner.history.apply(at, &kind);
+        self.session.as_ref()?.record_approval(at, kind)
+    }
+
+    /// [`ApprovalHistory::revision`] of [`Self::history`], without the copy.
+    pub fn history_revision(&self) -> u64 {
+        self.lock().history.revision()
+    }
+
+    /// Every request so far, pending or over, oldest first.
+    pub fn history(&self) -> ApprovalHistory {
+        self.lock().history.clone()
+    }
+
+    /// The session that saves this run's notices, if it has one.
+    pub fn session(&self) -> Option<&Arc<SessionSlot>> {
+        self.session.as_ref()
+    }
+
+    /// Whether the run's session saves notices. When it does not, nobody needs to
+    /// read one to save it.
+    fn saves_notices(&self) -> bool {
+        self.session.as_ref().is_some_and(|s| s.is_recording())
+    }
+
+    /// Start to save the texts of request `seq`'s notices in the run's session, on
+    /// a thread of its own. The caller waits with [`Saving::done`]. `None`, and
+    /// nothing is read, when no session records or there is no notice. A text that
+    /// is not saved is recorded as such, and never fails the request.
+    pub fn save_notices(&self, seq: u64, texts: NoticeTexts) -> Option<Saving> {
+        if texts.is_empty() || !self.saves_notices() {
+            return None;
+        }
+        let (job, saving) = Saving::new(self, seq, texts);
+        // A job that reaches no thread is dropped. `Saving::done` then records its
+        // notices as not saved.
+        let sent = {
+            let mut inner = self.lock();
+            match &inner.saver {
+                Some(saver) => Ok(saver.send(job).is_ok()),
+                None => saver::spawn().map(|saver| {
+                    let sent = saver.send(job).is_ok();
+                    inner.saver = Some(saver);
+                    sent
+                }),
+            }
+        };
+        match sent {
+            Ok(true) => {}
+            Ok(false) => tracing::debug!("the thread that saves notices is gone"),
+            Err(e) => tracing::debug!(error = %e, "cannot start the thread that saves notices"),
+        }
+        Some(saving)
+    }
+
+    /// Write a notice's text beside its final file, without making it visible.
+    fn stage_notice(
+        &self,
+        seq: u64,
+        index: usize,
+        text: &str,
+    ) -> Result<StagedNotice, NoticeNotSaved> {
+        self.session
+            .as_ref()
+            .ok_or(NoticeNotSaved::WriteFailed)?
+            .stage_notice(seq, index, text)
+    }
+
+    /// Record that the session has no text for notice `index` of request `seq`.
+    fn notice_not_saved(&self, seq: u64, index: usize, reason: NoticeNotSaved) {
+        let kind = SessionRecordKind::ApprovalNoticeNotSaved { seq, index, reason };
+        let stopped = self.note(&mut self.lock(), kind);
+        report(stopped);
+    }
+
+    /// Number and record a request that was decided without the queue, by
+    /// `--auto-approve` or for lack of a terminal. It logs no line. The handler
+    /// without a TUI logs one of its own. Under the TUI's `--auto-approve` only the
+    /// session records the request.
+    pub fn settled(
+        &self,
+        addr: &str,
+        notices: &[ApprovalNoticeView],
+        approved: bool,
+        by: DecidedBy,
+    ) -> u64 {
+        let mut inner = self.lock();
+        let seq = inner.next_seq();
+        let asked = self.note(&mut inner, requested_record(seq, addr, notices));
+        let decided = self.note(&mut inner, decided_record(seq, approved, by, Vec::new()));
+        drop(inner);
+        report(asked.or(decided));
+        seq
+    }
+
     /// Write decision lines to `sink`, the interactive TUI's, instead of
     /// through `tracing`: painted when the sink has colour, with no level in
     /// front.
@@ -325,9 +509,10 @@ impl ApprovalCenter {
         notices: Vec<ApprovalNoticeView>,
     ) -> ApprovalTicket {
         let (tx, rx) = oneshot::channel();
-        let (seq, decided) = {
+        let (seq, decided, stopped) = {
             let mut inner = self.lock_pruned();
             let seq = inner.next_seq();
+            let mut stopped = self.note(&mut inner, requested_record(seq, &addr, &notices));
             let pending = Pending {
                 seq,
                 build: build.id,
@@ -345,6 +530,7 @@ impl ApprovalCenter {
                         ApprovalDecision::of(&pending, approved, DecidedBy::Standing, Vec::new());
                     // The receiver is in hand, so the send cannot fail.
                     let _sent = pending.responder.send(approved);
+                    stopped = stopped.or(self.note(&mut inner, decision.as_record()));
                     Some(decision)
                 }
                 None => {
@@ -352,12 +538,22 @@ impl ApprovalCenter {
                     None
                 }
             };
-            (seq, decided)
+            (seq, decided, stopped)
         };
+        report(stopped);
         if let Some(d) = decided {
             self.record(std::slice::from_ref(&d));
         }
         ApprovalTicket { seq, rx }
+    }
+
+    /// Record request `seq` as cancelled when the result drops, unless it was
+    /// decided by then. The engine's handler holds it while it waits.
+    pub fn cancel_on_drop(&self, seq: u64) -> OpenRequest {
+        OpenRequest {
+            center: self.clone(),
+            seq,
+        }
     }
 
     /// Whether a prompt is currently awaiting a decision.
@@ -483,15 +679,17 @@ impl ApprovalCenter {
     /// its line. Nothing happens, and `None` comes back, when `seq` is no
     /// longer queued: already decided, or its target cancelled.
     pub fn respond(&self, seq: u64, approve: bool, read: Vec<String>) -> Option<ApprovalDecision> {
-        let decision = {
+        let (decision, stopped) = {
             let mut inner = self.lock_pruned();
             let at = inner.queue.iter().position(|p| p.seq == seq)?;
             let pending = inner.queue.remove(at)?;
             let decision = ApprovalDecision::of(&pending, approve, DecidedBy::Key, read);
             // A receiver dropped since the prune: cancelled, nothing decided.
             pending.responder.send(approve).ok()?;
-            decision
+            let stopped = self.note(&mut inner, decision.as_record());
+            (decision, stopped)
         };
+        report(stopped);
         self.record(std::slice::from_ref(&decision));
         Some(decision)
     }
@@ -502,7 +700,7 @@ impl ApprovalCenter {
     /// `seq` is no longer queued.
     pub fn set_standing(&self, seq: u64, standing: ApprovalStanding) -> Vec<ApprovalDecision> {
         let approved = standing == ApprovalStanding::Approve;
-        let decided = {
+        let (decided, stopped) = {
             let mut inner = self.lock_pruned();
             let Some(build) = inner.queue.iter().find(|p| p.seq == seq).map(|p| p.build) else {
                 return Vec::new();
@@ -512,6 +710,7 @@ impl ApprovalCenter {
                 None => inner.standing.push((build, standing)),
             }
             let mut decided = Vec::new();
+            let mut stopped = None;
             let mut kept = VecDeque::with_capacity(inner.queue.len());
             for pending in std::mem::take(&mut inner.queue) {
                 if pending.build != build {
@@ -521,12 +720,14 @@ impl ApprovalCenter {
                 let decision =
                     ApprovalDecision::of(&pending, approved, DecidedBy::Standing, Vec::new());
                 if pending.responder.send(approved).is_ok() {
+                    stopped = stopped.or(self.note(&mut inner, decision.as_record()));
                     decided.push(decision);
                 }
             }
             inner.queue = kept;
-            decided
+            (decided, stopped)
         };
+        report(stopped);
         self.record(&decided);
         decided
     }

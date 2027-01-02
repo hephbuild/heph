@@ -635,3 +635,212 @@ fn a_drags_scroll_stays_with_the_notice_it_came_from() {
     assert_eq!(f[usize::from(row)].trim(), "line1", "{f:#?}");
     assert!(pending(&mut tickets[1]));
 }
+
+/// A decided request stays on the Approvals tab, in the run's own view and in a
+/// viewer's. Enter opens it with its saved notice, also when the store no longer
+/// has the source. No key decides there, a new request does not take the screen,
+/// and All does not lead with it.
+#[test]
+fn a_decided_request_can_be_opened_again() {
+    use crate::tui::session::approvals::notice_file;
+    use crate::tui::session::{SessionFeed, SessionId, SessionRecord, SessionRecordKind};
+
+    let home = tempfile::tempdir().expect("tempdir");
+    let center = ApprovalCenter::new();
+    let build = center.build();
+    let plan = notice(home.path(), "plan", "drop the table");
+    let t = center.request(&build, "//p:gate".into(), vec![plan]);
+    center
+        .respond(t.seq, true, vec!["plan".into()])
+        .expect("pending");
+
+    // The viewer folds the records that the session would hold.
+    let feed = SessionFeed::default();
+    let history = center.history();
+    let entry = &history.entries()[0];
+    let (at_ms, decided) = entry.decided.clone().expect("decided");
+    for (at, kind) in [
+        (
+            entry.requested_unix_ms,
+            SessionRecordKind::ApprovalRequested(Box::new(entry.request.clone())),
+        ),
+        (at_ms, SessionRecordKind::ApprovalDecided(Box::new(decided))),
+    ] {
+        drop(feed.route(SessionRecord::session(at, kind)));
+    }
+    let session = tempfile::tempdir().expect("tempdir");
+    std::fs::write(session.path().join(notice_file(t.seq, 0)), "drop the table").expect("save");
+    std::fs::remove_file(test_store::file(home.path(), "plan")).expect("remove the source");
+    let attached = TuiProgressView::new("heph r build //p:...")
+        .attached(SessionId::new(T0, 7), feed, || {})
+        .with_saved_notices(session.path().to_path_buf());
+
+    for (name, mut v, text) in [
+        (
+            "live",
+            with_store(view(&center), home.path()),
+            "notice unavailable",
+        ),
+        ("attached", attached, "drop the table"),
+    ] {
+        v.apply(&at(T0, start("//p:gate")));
+        v.dashboard_open = true;
+        let all = frame(&mut v, T0).join("\n");
+        assert!(
+            !all.contains("approved"),
+            "{name}: All does not lead with a decided request\n{all}"
+        );
+        assert!(
+            all.contains("Approvals 0"),
+            "{name}: none is pending\n{all}"
+        );
+
+        v.tab(true);
+        assert_eq!(v.list.tab(), Tab::Approvals, "{name}");
+        let rows = frame(&mut v, T0).join("\n");
+        assert!(
+            rows.contains("approved") && rows.contains("by key (y) · notices: plan"),
+            "{name}:\n{rows}"
+        );
+
+        v.open_selected(false);
+        assert!(v.in_approval_view(), "{name}");
+        let shown = texts(&settled(&mut v, T0, COLS, ROWS)).join("\n");
+        assert!(shown.contains(text), "{name}:\n{shown}");
+        assert!(shown.contains("✓ approved by key (y)"), "{name}:\n{shown}");
+        assert!(shown.contains("over · read only"), "{name}:\n{shown}");
+
+        let mut new = center.request(&build, "//p:next".into(), Vec::new());
+        v.advance(T0 + 60_000);
+        for decide in [Decide::Approve, Decide::ApproveAll, Decide::RejectAll] {
+            v.approval_decide(decide, T0 + 60_000);
+        }
+        assert!(pending(&mut new), "{name}: no key decides here");
+        assert!(center.standing().is_none(), "{name}");
+        let still = frame(&mut v, T0 + 60_000).join("\n");
+        assert!(still.contains("✓ approved by key (y)"), "{name}:\n{still}");
+        v.back_to_main();
+        assert!(!v.in_approval_view(), "{name}");
+        center.respond(new.seq, false, Vec::new()).expect("pending");
+    }
+}
+
+/// A viewer of a session whose process died while a request waited. The request
+/// is over: nothing asks for approval anymore, its row says that it was not
+/// decided and shows no wait, and Enter opens it read-only.
+#[test]
+fn a_request_of_a_dead_process_is_over() {
+    use crate::tui::session::{
+        EndKind, SessionEnd, SessionFeed, SessionId, SessionRecord, SessionRecordKind,
+    };
+
+    let center = ApprovalCenter::new();
+    let build = center.build();
+    let _waits = center.request(&build, "//p:gate".into(), Vec::new());
+    let feed = SessionFeed::default();
+    let request = center.history().entries()[0].request.clone();
+    for kind in [
+        SessionRecordKind::ApprovalRequested(Box::new(request)),
+        SessionRecordKind::Approval {
+            prompt: center.prompt().map(Box::new),
+            standing: None,
+        },
+    ] {
+        drop(feed.route(SessionRecord::session(T0, kind)));
+    }
+    let mut v = TuiProgressView::new("heph r build //p:...").attached(
+        SessionId::new(T0, 7),
+        feed.clone(),
+        || {},
+    );
+    v.apply(&at(T0, start("//p:gate")));
+    v.dashboard_open = true;
+    let live = frame(&mut v, T0).join("\n");
+    assert!(live.contains("awaits approval"), "{live}");
+
+    feed.set_ended(SessionEnd {
+        kind: EndKind::Lost,
+        at_ms: T0,
+    });
+    let all = frame(&mut v, T0).join("\n");
+    assert!(!all.contains("awaits approval"), "{all}");
+    v.tab(true);
+    assert_eq!(v.list.tab(), Tab::Approvals);
+    let rows = frame(&mut v, T0);
+    let row = rows
+        .iter()
+        .find(|r| r.contains("//p:gate"))
+        .expect("the request's row");
+    assert!(row.contains("– //p:gate"), "{row}");
+    assert!(row.trim_end().ends_with("not decided"), "no wait: {row}");
+    v.open_selected(false);
+    let shown = frame(&mut v, T0).join("\n");
+    assert!(shown.contains("over · read only"), "{shown}");
+}
+
+/// The rows of decided requests follow what they are made from: a target that the
+/// dashboard learns about later, a new request of the same target, and its end.
+/// The Approvals tab is there on every other tab as soon as it has a row.
+#[test]
+fn decided_rows_follow_every_change() {
+    let center = ApprovalCenter::new();
+    let build = center.build();
+    let mut v = view(&center);
+    v.dashboard_open = true;
+    let first = center.request(&build, "//p:gate".into(), Vec::new());
+    center
+        .respond(first.seq, true, Vec::new())
+        .expect("pending");
+    drop(frame(&mut v, T0));
+    assert!(!v.list.has_approvals(), "the dashboard has no such target");
+
+    v.apply(&at(T0, start("//p:gate")));
+    drop(frame(&mut v, T0));
+    assert!(v.list.has_approvals(), "a row, with All on screen");
+    v.tab(true);
+    let rows = frame(&mut v, T0).join("\n");
+    assert!(rows.contains("approved"), "{rows}");
+
+    let again = center.request(&build, "//p:gate".into(), Vec::new());
+    let rows = frame(&mut v, T0).join("\n");
+    assert!(
+        rows.contains("awaits approval") && !rows.contains("approved"),
+        "the pending request is the target's row:\n{rows}"
+    );
+    center
+        .respond(again.seq, false, Vec::new())
+        .expect("pending");
+    let rows = frame(&mut v, T0).join("\n");
+    assert!(
+        rows.contains("rejected") && !rows.contains("approved"),
+        "the newest request is the target's row:\n{rows}"
+    );
+}
+
+/// A notice is read from the session when it saved one, and from the store when
+/// the file is missing.
+#[test]
+fn a_notice_missing_from_the_session_is_read_from_the_store() {
+    use crate::tui::dashboard::approval::NoticeStore;
+    use crate::tui::session::{SavedNotices, approvals::notice_file};
+
+    let (home, session) = (
+        tempfile::tempdir().expect("tempdir"),
+        tempfile::tempdir().expect("tempdir"),
+    );
+    let kept = notice(home.path(), "plan", "from the store");
+    std::fs::write(session.path().join(notice_file(1, 0)), "saved").expect("save");
+    let store = NoticeStore::saved_first(
+        SavedNotices::Dir(session.path().to_path_buf()),
+        Some(NoticeStore::new(
+            test_store::roots(home.path()),
+            test_store::read,
+        )),
+    );
+    assert_eq!(store.read(1, 0, &kept.sources).as_deref(), Some("saved"));
+    assert_eq!(
+        store.read(2, 0, &kept.sources).as_deref(),
+        Some("from the store")
+    );
+    assert_eq!(store.read(2, 0, &[]), None);
+}

@@ -257,13 +257,16 @@ fn draw_until(view: &mut TuiProgressView, needle: &str) -> Vec<String> {
     }
 }
 
+/// Tab presses from All to Failed: All · Approvals · Running · Pending · Failed.
+/// The Approvals tab stays once its requests are decided.
+const TABS_TO_FAILED: usize = 4;
+
 /// With readers given, the list's LAST LINE column and the failed target's
 /// three screens, as `view` draws them: All tab, then Overview, Log and
 /// Outputs of `//a:bad`. The view is left on the list's All tab.
 fn draw_screens(view: &mut TuiProgressView) -> [Vec<String>; 4] {
     let list = draw_until(view, SLOW_LINE);
-    // All · Running · Pending · Failed, and the failed target is the row.
-    for _ in 0..3 {
+    for _ in 0..TABS_TO_FAILED {
         view.tab(true);
     }
     // A failed target opens on its Log.
@@ -275,7 +278,7 @@ fn draw_screens(view: &mut TuiProgressView) -> [Vec<String>; 4] {
     let overview = draw_until(view, "//a:bad");
     // From the target screen, back to the list.
     view.back_to_main();
-    for _ in 0..3 {
+    for _ in 0..TABS_TO_FAILED {
         view.tab(false);
     }
     [list, overview, log, outputs]
@@ -381,13 +384,12 @@ const NARROW: u16 = 60;
 /// the All tab.
 fn draw_more(view: &mut TuiProgressView) -> [Vec<String>; 3] {
     let narrow = draw_at(view, NARROW);
-    // All · Running · Pending · Failed: three Tabs to Failed.
-    for _ in 0..3 {
+    for _ in 0..TABS_TO_FAILED {
         view.tab(true);
     }
     let failed = draw(view);
     let failed_narrow = draw_at(view, NARROW);
-    for _ in 0..3 {
+    for _ in 0..TABS_TO_FAILED {
         view.tab(false);
     }
     [narrow, failed, failed_narrow]
@@ -432,7 +434,10 @@ fn attached_frames_match_live() {
 
     // The run's view, wired as `run_app` wires it.
     let label = Arc::new(Mutex::new("run //a:...".to_owned()));
-    let center = ApprovalCenter::new();
+    let (rec_id, rec_dir, tap) = (rec.id(), rec.dir().to_path_buf(), rec.tap());
+    let slot = Arc::new(SessionSlot::new());
+    slot.install(rec);
+    let center = ApprovalCenter::for_session(slot.clone());
     let mut live = TuiProgressView::with_header(Box::new(SharedLabel {
         inner: BuildHeader::new("unused"),
         label: label.clone(),
@@ -442,10 +447,9 @@ fn attached_frames_match_live() {
     live.open_dashboard();
     // The backend's receiver resolves the holder before the fold; the events
     // here are applied by hand, so resolve up front.
-    let live_names = HolderNames::new(Some(session_root.clone()), Some(rec.id()));
+    let live_names = HolderNames::new(Some(session_root.clone()), Some(rec_id));
     live_names.resolve_blocking(std::process::id());
     live.name_lock_holders(live_names);
-    let tap = rec.tap();
     let mut view_tap = ViewTap::new(tap.clone(), &live);
 
     for e in events(std::process::id()) {
@@ -469,7 +473,9 @@ fn attached_frames_match_live() {
     let live_prompt = draw(&mut live);
     let live_prompt_line = draw_line(&mut live);
     assert!(live.approval_open());
-    let live_view = draw(&mut live);
+    // The notice has no source, and the run's view looks in its session first, on
+    // another thread.
+    let live_view = draw_until(&mut live, "notice unavailable");
     live.back_to_main();
 
     center.respond(gate.seq, true, Vec::new());
@@ -490,18 +496,18 @@ fn attached_frames_match_live() {
     let finished_at = NOW + 500;
     live.set_finished(finished_at);
     view_tap.finished(&live, finished_at);
-    rec.finish(Some(1), false);
+    slot.finish(Some(1));
     let live_final = live.final_line().expect("a summary");
 
     // The viewer: the same view, attached, fed from the recording.
     let feed = SessionFeed::default();
-    let mut attached = TuiProgressView::new("run //a:...").attached(rec.id(), feed.clone(), || {});
+    let mut attached = TuiProgressView::new("run //a:...").attached(rec_id, feed.clone(), || {});
     attached.open_dashboard();
-    let attached_names = FileSource::new(root.path()).holder_names(rec.id());
+    let attached_names = FileSource::new(root.path()).holder_names(rec_id);
     attached_names.resolve_blocking(std::process::id());
     attached.name_lock_holders(attached_names);
     let mut checkpoints = Vec::new();
-    for record in read_records(rec.dir()) {
+    for record in read_records(&rec_dir) {
         let prompt = match &record.session {
             Some(SessionRecordKind::Approval { prompt, .. }) => Some(prompt.is_some()),
             _ => None,
@@ -611,7 +617,7 @@ fn attached_frames_match_live() {
         "the line, prompt cleared"
     );
 
-    let id = rec.id();
+    let id = rec_id;
     assert_same_but_the_seam(&live_prompt, attached_prompt, id, WIDTH, "prompt shown");
     assert_same_but_the_seam(&live_after, attached_after, id, WIDTH, "prompt cleared");
     assert_same_approval_view(&live_view, attached_view, id);

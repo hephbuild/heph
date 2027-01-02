@@ -17,6 +17,7 @@ use hcore::events::BuildEvent;
 
 use hcore::events::BuildEventKind;
 
+use super::approvals::ApprovalHistory;
 use super::format::{
     ApprovalPrompt, ApprovalStanding, RunLogRecord, SessionRecord, SessionRecordKind,
 };
@@ -36,6 +37,9 @@ struct FeedState {
     approval: Option<ApprovalPrompt>,
     /// The standing Y/N decision, from the press until the build ends.
     standing: Option<ApprovalStanding>,
+    /// Every approval request so far. It outlives `Finished`: a viewer can still
+    /// open what was decided.
+    approvals: ApprovalHistory,
     /// `Finished`'s time: the clock the run's final summary used.
     finished_at_ms: Option<u64>,
     /// `Finished` said the user stopped the run.
@@ -206,6 +210,12 @@ impl SessionFeed {
                 }
                 return Routed::Nothing;
             }
+            kind @ (SessionRecordKind::ApprovalRequested(_)
+            | SessionRecordKind::ApprovalNoticeNotSaved { .. }
+            | SessionRecordKind::ApprovalDecided(_)) => {
+                s.approvals.apply(at, &kind);
+                return Routed::Nothing;
+            }
             SessionRecordKind::Truncated
             | SessionRecordKind::InflightWritten
             | SessionRecordKind::Unknown => return Routed::Nothing,
@@ -227,6 +237,16 @@ impl SessionFeed {
     /// The approval prompt the run shows now.
     pub fn approval(&self) -> Option<ApprovalPrompt> {
         self.lock().approval.clone()
+    }
+
+    /// Every approval request the run made so far, pending or over.
+    pub fn approvals(&self) -> ApprovalHistory {
+        self.lock().approvals.clone()
+    }
+
+    /// [`ApprovalHistory::revision`] of [`Self::approvals`], without the copy.
+    pub fn approvals_revision(&self) -> u64 {
+        self.lock().approvals.revision()
     }
 
     /// The standing Y/N decision in force, for the indicator.
@@ -264,9 +284,19 @@ impl SessionFeed {
     }
 
     /// Call this when the session is over and the viewer stays on it. The view says
-    /// how the session ended, and stays until the user quits.
+    /// how the session ended, and stays until the user quits. A process that died
+    /// wrote no `Finished`, so its prompt is cleared here: nothing waits anymore.
     pub fn set_ended(&self, end: SessionEnd) {
-        self.lock().ended = Some(end);
+        let mut s = self.lock();
+        s.ended = Some(end);
+        s.approval = None;
+        s.standing = None;
+    }
+
+    /// Whether the run is over, so that an undecided request never will be.
+    pub fn is_over(&self) -> bool {
+        let s = self.lock();
+        s.finished_at_ms.or(s.ended_at_ms).is_some() || s.ended.is_some()
     }
 
     /// How the session ended, once [`Self::set_ended`] said so.

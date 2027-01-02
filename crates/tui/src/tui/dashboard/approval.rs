@@ -7,8 +7,12 @@
 //! locked for [`LOCKOUT_MS`] after a request first appears on screen. A press
 //! during that time is dropped, not queued.
 //!
-//! A notice is read from the store by the sources recorded for it, once it is
-//! on screen. Every viewer reads through [`NoticeStore`], which caps the size.
+//! It also opens a request that is over, to read what was decided
+//! ([`ApprovalScreen::over`]). Then no key decides.
+//!
+//! A notice is read once it is on screen: the text the session saved, else the
+//! store, by the sources recorded for it. Every viewer reads through
+//! [`NoticeStore`], which caps the size.
 //! The read runs on its own thread, never on the render task. The text is
 //! sanitized, so that it cannot send control sequences to the terminal, and
 //! the path of heph's home is redacted. A notice that cannot be read shows
@@ -16,6 +20,7 @@
 
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 
 use hcore::approval_notice::{NoticeRoots, NoticeSource, ReadNotice};
@@ -28,7 +33,8 @@ use super::chrome::{CHROME_ROWS, TABS_ROW, end_sub_frame, on_back, sub_tab_rows}
 use super::header::{Title, header_top};
 use super::model::Gauge;
 use crate::tui::app::{DocRow, SelectDoc};
-use crate::tui::approval::QueuedApproval;
+use crate::tui::approval::{NoticeRef, QueuedApproval};
+use crate::tui::session::{ApprovalEntry, ApprovalVerdict, SavedNotices};
 use crate::tui::text::{
     Redact, clean_inline, cut_left, cut_right, expand_tabs, sanitize_log, take_width, width,
 };
@@ -47,42 +53,63 @@ pub const FLASH_HINT: &str = "keys wait for the next request…";
 /// Replaces the decision keys' hint in an attached viewer, which cannot
 /// decide. Only the terminal that runs the build can.
 pub const READ_ONLY_HINT: &str = "read only · decisions happen in the terminal that runs it";
+/// Replaces the decision keys' hint on a request that is over.
+pub const OVER_HINT: &str = "over · read only";
 /// The view's other keys.
 pub const VIEW_HINTS: &str = "←/→ notice · ↑/↓ scroll · esc back";
 
 /// Rows one wheel step moves.
 const WHEEL_ROWS: isize = 3;
 
-/// Where notices are read from: the run's store under `roots` (heph's home
-/// and the workspace root). `read` is the engine's `read_notice_from_store`,
-/// passed in because this crate cannot reach the engine.
+/// Where notices are read from: the text the run's session saved, else the
+/// run's store under `roots` (heph's home and the workspace root). `read` is the
+/// engine's `read_notice_from_store`, passed in because this crate cannot reach
+/// the engine.
 #[derive(Clone)]
 pub struct NoticeStore {
-    roots: NoticeRoots,
-    read: ReadNotice,
+    saved: Option<SavedNotices>,
+    store: Option<(NoticeRoots, ReadNotice)>,
 }
 
 impl std::fmt::Debug for NoticeStore {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("NoticeStore")
-            .field("roots", &self.roots)
+            .field("saved", &self.saved)
+            .field("roots", &self.store.as_ref().map(|(roots, _)| roots))
             .finish_non_exhaustive()
     }
 }
 
 impl NoticeStore {
+    /// Read from the store only.
     pub fn new(roots: NoticeRoots, read: ReadNotice) -> Self {
-        Self { roots, read }
+        Self {
+            saved: None,
+            store: Some((roots, read)),
+        }
     }
 
-    /// The notice kept in `sources`, at most `NOTICE_READ_CAP` bytes plus the
-    /// truncation line. `None` when there is no source, or when one is not
-    /// where it was recorded. This call blocks.
-    pub fn read(&self, sources: &[NoticeSource]) -> Option<String> {
+    /// Read what `saved` has, and the rest from `store`, if there is one.
+    pub fn saved_first(saved: SavedNotices, store: Option<Self>) -> Self {
+        Self {
+            saved: Some(saved),
+            store: store.and_then(|s| s.store),
+        }
+    }
+
+    /// Notice `index` of request `seq`, at most `NOTICE_READ_CAP` bytes plus the
+    /// truncation line: the saved text, else what `sources` hold. `None` when it
+    /// was not saved and there is no source, or one is not where it was recorded.
+    /// This call blocks.
+    pub fn read(&self, seq: u64, index: usize, sources: &[NoticeSource]) -> Option<String> {
+        if let Some(text) = self.saved.as_ref().and_then(|s| s.read(seq, index)) {
+            return Some(text);
+        }
+        let (roots, read) = self.store.as_ref()?;
         if sources.is_empty() {
             return None;
         }
-        (self.read)(&self.roots, sources)
+        read(roots, sources)
     }
 }
 
@@ -118,7 +145,9 @@ impl NoticeFeed {
             .name("heph-notice".into())
             .spawn(move || {
                 while let Ok((key, sources)) = todo.recv() {
-                    let lines = store.read(&sources).map(|text| drawable(&text, &redact));
+                    let lines = store
+                        .read(key.seq, key.index, &sources)
+                        .map(|text| drawable(&text, &redact));
                     if send.send((key, lines)).is_err() {
                         break;
                     }
@@ -127,6 +156,25 @@ impl NoticeFeed {
             .map_err(|e| tracing::debug!(error = %e, "notice reader unavailable"))
             .ok()?;
         Some(Self { ask, found })
+    }
+}
+
+/// How `entry` ended, as its list row shows it.
+pub(in crate::tui) fn outcome_of(entry: &ApprovalEntry) -> super::list::Outcome {
+    let (glyph, word) = entry.verdict_words();
+    super::list::Outcome {
+        glyph,
+        word,
+        color: outcome_color(entry),
+    }
+}
+
+/// The colour of how a request ended.
+fn outcome_color(entry: &ApprovalEntry) -> Color {
+    match entry.decided.as_ref().map(|(_, d)| d.verdict) {
+        Some(ApprovalVerdict::Approved) => Color::Green,
+        Some(ApprovalVerdict::Rejected) => Color::Red,
+        Some(ApprovalVerdict::Cancelled | ApprovalVerdict::Unknown) | None => Color::DarkGray,
     }
 }
 
@@ -226,6 +274,8 @@ pub struct ApprovalScreen {
     body_rows: usize,
     /// The view is in an attached viewer (see [`Self::read_only`]).
     read_only: bool,
+    /// The request is over (see [`Self::over`]).
+    past: Option<Arc<ApprovalEntry>>,
 }
 
 impl ApprovalScreen {
@@ -251,7 +301,31 @@ impl ApprovalScreen {
             rows: 0,
             body_rows: 0,
             read_only: false,
+            past: None,
         }
+    }
+
+    /// The view on a request that is over. It says how the request ended, takes
+    /// no decision key, and stays on it: a request that arrives meanwhile never
+    /// takes the screen, so no key meant for the old one can decide the new one.
+    pub fn over(entry: Arc<ApprovalEntry>, store: Option<NoticeStore>, redact: &Redact) -> Self {
+        let req = QueuedApproval {
+            seq: entry.request.seq,
+            addr: entry.request.addr.clone(),
+            notices: entry
+                .request
+                .notices
+                .iter()
+                .map(|n| NoticeRef {
+                    name: n.name.clone(),
+                    sources: n.sources.clone(),
+                })
+                .collect(),
+            waited: std::time::Duration::ZERO,
+        };
+        let mut screen = Self::open(req, store, redact);
+        screen.past = Some(entry);
+        screen
     }
 
     /// The number of the request on screen.
@@ -273,9 +347,10 @@ impl ApprovalScreen {
 
     /// Whether a decision key acts at `now_ms`: the request has been on
     /// screen for [`LOCKOUT_MS`], and no decision is showing. Never in a
-    /// [`Self::read_only`] view.
+    /// [`Self::read_only`] view, nor on a request that is [`Self::over`].
     pub fn armed(&self, now_ms: u64) -> bool {
         !self.read_only
+            && self.past.is_none()
             && self.flash.is_none()
             && self
                 .shown_since
@@ -315,6 +390,9 @@ impl ApprovalScreen {
     /// the view moves on at once. `false` means that no request is left and
     /// the view closes.
     pub fn advance(&mut self, now_ms: u64, queue: &[QueuedApproval]) -> bool {
+        if self.past.is_some() {
+            return true;
+        }
         match &self.flash {
             Some(f) if now_ms < f.until_ms => return true,
             Some(_) => self.flash = None,
@@ -471,12 +549,12 @@ impl ApprovalScreen {
         if self.texts.contains_key(&key) {
             return;
         }
-        // A notice that names no source is unavailable without asking.
-        let asked = !n.sources.is_empty()
-            && self
-                .feed
-                .as_ref()
-                .is_some_and(|f| f.ask.send((key, n.sources.clone())).is_ok());
+        // Without a feed there is nothing to ask. A notice with no source is
+        // asked for too: the session can have saved its text.
+        let asked = self
+            .feed
+            .as_ref()
+            .is_some_and(|f| f.ask.send((key, n.sources.clone())).is_ok());
         let text = if asked {
             NoticeText::Reading
         } else {
@@ -494,10 +572,16 @@ impl ApprovalScreen {
         };
         match self.texts.get(&key) {
             None | Some(NoticeText::Reading) => vec![Line::styled("  reading the notice…", dim)],
-            Some(NoticeText::Unavailable) => vec![Line::styled(
-                format!("  {}", hcore::approval_notice::NOTICE_UNAVAILABLE),
-                Style::default().fg(Color::Yellow),
-            )],
+            Some(NoticeText::Unavailable) => {
+                let why = match &self.past {
+                    Some(entry) => entry.why_unavailable(key.index),
+                    None => hcore::approval_notice::NOTICE_UNAVAILABLE.to_owned(),
+                };
+                vec![Line::styled(
+                    format!("  {why}"),
+                    Style::default().fg(Color::Yellow),
+                )]
+            }
             Some(NoticeText::Lines(lines)) => {
                 if let Some(r) = self.read.get_mut(self.notice) {
                     *r = true;
@@ -571,14 +655,23 @@ impl ApprovalScreen {
         cols: usize,
     ) -> (Line<'static>, Line<'static>) {
         let pending;
-        let status = match &self.flash {
-            Some(f) => (
+        let status = match (&self.past, &self.flash) {
+            (Some(entry), _) => {
+                pending = entry.outcome();
+                (
+                    pending.as_str(),
+                    Style::default()
+                        .fg(outcome_color(entry))
+                        .add_modifier(Modifier::BOLD),
+                )
+            }
+            (None, Some(f)) => (
                 f.text.as_str(),
                 Style::default()
                     .fg(if f.approved { Color::Green } else { Color::Red })
                     .add_modifier(Modifier::BOLD),
             ),
-            None => {
+            (None, None) => {
                 let at = queue.iter().position(|q| q.seq == self.req.seq);
                 pending = match at {
                     Some(k) => format!("{} of {} pending", k + 1, queue.len()),
@@ -614,7 +707,9 @@ impl ApprovalScreen {
     /// keys are grey while they are locked, without a countdown.
     fn hints(&self, now_ms: u64, cols: usize) -> Line<'static> {
         let room = cols.saturating_sub(2);
-        let keys = if self.read_only {
+        let keys = if self.past.is_some() {
+            OVER_HINT
+        } else if self.read_only {
             READ_ONLY_HINT
         } else if self.flash.is_some() {
             FLASH_HINT

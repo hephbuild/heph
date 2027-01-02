@@ -147,9 +147,9 @@ impl Shared {
 
 const FELL_BEHIND: &str = "the session recorder fell more than 500000 records behind";
 
-/// A recording stop latched by a send made inside the log sink's lock, where
-/// a `warn!` would re-enter the sink and deadlock. Its holder reports it once
-/// it has let go of the lock.
+/// A recording stop latched by a send made inside a lock that a `warn!` must not
+/// run under. Inside the log sink's, it would re-enter the sink and deadlock.
+/// Its holder reports it once it has let go of the lock.
 #[derive(Debug)]
 #[must_use = "a latched stop is reported once, by its holder"]
 pub struct StopNotice(&'static str);
@@ -262,6 +262,14 @@ impl SessionTap {
     /// it stands for (a `Finished`'s is the clock the summary used).
     pub fn view(&self, at_unix_ms: u64, kind: SessionRecordKind) {
         self.send(Msg::View { at_unix_ms, kind });
+    }
+
+    /// Record one step of an approval request. Called with the approval center
+    /// locked, so it never logs: a stop it latched comes back for the caller to
+    /// report after the unlock.
+    #[must_use = "a latched stop must be reported outside the center's lock"]
+    pub fn approval(&self, at_unix_ms: u64, kind: SessionRecordKind) -> Option<StopNotice> {
+        self.try_send(Msg::View { at_unix_ms, kind }).1
     }
 
     /// Record that a run's live log was created, past the cap too.
@@ -525,6 +533,8 @@ fn injected_panic() {}
 /// - `Approval`: a few short lines per gated target. They carry the sources its
 ///   notices are rendered again from, the standing Y/N decision, and its clear,
 ///   without which an earlier prompt would stay on a viewer's screen.
+/// - `ApprovalRequested`, `ApprovalNoticeNotSaved`, `ApprovalDecided`: a few short
+///   lines per gated target, the only record of what was approved.
 /// - `RunLog`: one short line per run that writes anything, and the only way a
 ///   follower finds the log of a run that starts after the cap.
 fn outlives_cap(kind: &SessionRecordKind) -> bool {
@@ -533,7 +543,10 @@ fn outlives_cap(kind: &SessionRecordKind) -> bool {
         | SessionRecordKind::Output { .. }
         | SessionRecordKind::Label { .. }
         | SessionRecordKind::RunLog(_)
-        | SessionRecordKind::Approval { .. } => true,
+        | SessionRecordKind::Approval { .. }
+        | SessionRecordKind::ApprovalRequested(_)
+        | SessionRecordKind::ApprovalNoticeNotSaved { .. }
+        | SessionRecordKind::ApprovalDecided(_) => true,
         SessionRecordKind::Log { .. }
         | SessionRecordKind::End { .. }
         | SessionRecordKind::Truncated
@@ -553,6 +566,8 @@ pub(crate) struct Faults {
     pub(crate) events_cap: Option<u64>,
     /// [`LOG_CEILING`] in its place.
     pub(crate) log_ceiling: Option<u64>,
+    /// [`NOTICES_CAP`](super::approvals::NOTICES_CAP) in its place.
+    pub(crate) notices_cap: Option<u64>,
 }
 
 /// What the recorder thread starts with.
@@ -824,6 +839,9 @@ impl RecorderThread {
                 ))
                 .and_then(|()| self.flush()),
             Msg::View { at_unix_ms, kind } if outlives_cap(&kind) => {
+                if matches!(kind, SessionRecordKind::ApprovalRequested(_)) {
+                    self.mark_approvals();
+                }
                 self.append(&SessionRecord::session(at_unix_ms, kind))
             }
             Msg::View { at_unix_ms, kind } => {
@@ -844,6 +862,21 @@ impl RecorderThread {
         match written {
             Ok(()) => Flow::Continue,
             Err(e) => self.fail("cannot write the session's events", &e),
+        }
+    }
+
+    /// Create [`files::HAS_APPROVALS`]. Without it the session is only kept for a
+    /// shorter time, so a failure does not stop the recording.
+    fn mark_approvals(&self) {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let created = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(self.dir.join(files::HAS_APPROVALS));
+        if let Err(e) = created {
+            tracing::debug!(error = %e, "cannot mark the session as having approvals");
         }
     }
 

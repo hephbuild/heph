@@ -82,9 +82,18 @@ pub(crate) async fn attach(
         stream,
         detach_rx,
         interactive,
-    );
+    )
+    .with_dir(source.dir(entry.id));
     let after = app.after.clone();
-    let outcome = tui::run_app(app, sink.clone(), session, interactive, shutdown).await;
+    // Boxed: the future holds the whole app, too large for its callers' frames.
+    let run = Box::pin(tui::run_app(
+        app,
+        sink.clone(),
+        session,
+        interactive,
+        shutdown,
+    ));
+    let outcome = run.await;
     if let Some(task) = sigint_task {
         task.abort();
     }
@@ -266,6 +275,8 @@ pub(super) struct AttachApp {
     feed: SessionFeed,
     /// The dashboard's log and output readers; `None` on the line backend.
     readers: Option<Readers>,
+    /// The session's directory, where the run saved its notices.
+    dir: Option<std::path::PathBuf>,
     after: AfterTeardown,
     stream: BoxStream<'static, anyhow::Result<SessionItem>>,
     detach_rx: mpsc::UnboundedReceiver<()>,
@@ -296,12 +307,19 @@ impl AttachApp {
             holders,
             feed,
             readers,
+            dir: None,
             after: AfterTeardown::default(),
             stream,
             detach_rx,
             quit_tx,
             quit_rx,
         }
+    }
+
+    /// Read the notices that the run saved in `dir`, the session's directory.
+    pub(super) fn with_dir(mut self, dir: Option<std::path::PathBuf>) -> Self {
+        self.dir = dir;
+        self
     }
 
     /// The feed `run` routes each record into, for a test to route a
@@ -379,9 +397,13 @@ impl App for AttachApp {
             // The app may already be gone; then there is nothing to detach.
             let _gone = quit.send(());
         });
+        let view = match &self.dir {
+            Some(dir) => view.with_saved_notices(dir.clone()),
+            None => view,
+        };
         match &self.readers {
-            // Notices too only from the run's own home; elsewhere each reads
-            // "notice unavailable", never a path.
+            // A notice that the session did not save is read only from the run's
+            // own home; elsewhere it reads "notice unavailable", never a path.
             Some(Readers::Engine {
                 tails,
                 target,

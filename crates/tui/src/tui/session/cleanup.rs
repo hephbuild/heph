@@ -11,14 +11,17 @@
 //!
 //! An ended session (its lock is free) is kept while both of these hold: its last
 //! write is less than [`Retention::max_age`] ago, and it is among the
-//! [`Retention::max_ended`] most recent ended sessions. The byte budget then
-//! applies to the ended sessions still kept, the newest included, and never to a
-//! live one. The oldest are removed until the rest total at most
-//! [`Retention::max_bytes`].
+//! [`Retention::max_ended`] most recent ended sessions. A session where a target
+//! asked for approval ([`files::HAS_APPROVALS`]) is kept for
+//! [`Retention::approvals_max_age`] instead, and is not counted.
 //!
-//! A directory with no `lock` file, written less than `max_age` ago, is a session
+//! The byte budget then applies to the ended sessions still kept, the newest
+//! included, and never to a live one. The oldest are removed until the rest total
+//! at most [`Retention::max_bytes`], those with approvals last.
+//!
+//! A directory with no `lock` file, written less than [`SETTLE`] ago, is a session
 //! being created (`mkdir`, `meta.json`, then the lock). It is neither counted nor
-//! removed.
+//! removed. An older one was killed before it recorded anything, and is removed.
 //!
 //! A shared probe reads the lock state and is released at once. This process then
 //! locks a directory exclusively before it removes it, so two cleanups at the same
@@ -39,14 +42,21 @@ use super::lockfile;
 pub struct Retention {
     pub max_age: Duration,
     pub max_ended: usize,
+    /// [`Self::max_age`] of a session with approvals. `max_ended` does not apply
+    /// to it: many short runs in a row must not remove what somebody approved.
+    pub approvals_max_age: Duration,
     pub max_bytes: u64,
 }
+
+/// How long a directory that is being created or removed is left alone.
+const SETTLE: Duration = Duration::from_secs(10 * 60);
 
 impl Default for Retention {
     fn default() -> Self {
         Self {
-            max_age: Duration::from_secs(10 * 60),
+            max_age: Duration::from_secs(60 * 60),
             max_ended: 20,
+            approvals_max_age: Duration::from_secs(2 * 24 * 60 * 60),
             max_bytes: 256 * 1024 * 1024,
         }
     }
@@ -66,7 +76,7 @@ pub struct CleanupReport {
 /// The name prefix of a session directory being removed (`.removing-<id>-<pid>`):
 /// [`remove`] renames it there first, then deletes it. A tomb remains only when
 /// the delete failed or the process died during it. Nothing else reads a tomb, so
-/// one last written longer than [`Retention::max_age`] ago is removed without a
+/// one last written longer than [`SETTLE`] ago is removed without a
 /// lock. Two cleanups may then remove the same tomb at once, which costs only a
 /// `debug!`.
 const TOMB_PREFIX: &str = ".removing-";
@@ -96,7 +106,7 @@ pub fn cleanup(
     let mut report = CleanupReport::default();
     for tomb in tombs {
         let (last_write, _) = last_write_and_size(&tomb);
-        if now.duration_since(last_write).unwrap_or(Duration::ZERO) < retention.max_age {
+        if now.duration_since(last_write).unwrap_or(Duration::ZERO) < SETTLE {
             continue;
         }
         match std::fs::remove_dir_all(&tomb) {
@@ -132,20 +142,30 @@ pub fn cleanup(
         let age = now.duration_since(last_write).unwrap_or(Duration::ZERO);
         // With no lock file, a recent directory is a session being created. An
         // older one was killed before it took its lock, so it is ended.
-        if !has_lock && age < retention.max_age {
+        if !has_lock && age < SETTLE {
             continue;
         }
-        let keep = age < retention.max_age && kept < retention.max_ended;
-        kept += usize::from(keep);
+        let approvals = dir.join(files::HAS_APPROVALS).exists();
+        let keep = has_lock
+            && if approvals {
+                age < retention.approvals_max_age
+            } else {
+                age < retention.max_age && kept < retention.max_ended
+            };
+        kept += usize::from(keep && !approvals);
         ended.push(Ended {
             id,
             dir,
             bytes,
+            approvals,
             keep,
         });
     }
 
-    // The byte budget over every ended session still kept, oldest dropped first.
+    // The byte budget over every ended session still kept, oldest dropped first,
+    // and those with approvals after all the others. The sort is stable, so each
+    // group stays newest first.
+    ended.sort_by_key(|e| !e.approvals);
     let mut total: u64 = ended
         .iter()
         .filter(|e| e.keep)
@@ -174,6 +194,7 @@ struct Ended {
     id: SessionId,
     dir: PathBuf,
     bytes: u64,
+    approvals: bool,
     keep: bool,
 }
 
@@ -297,15 +318,74 @@ mod tests {
         let old = ended(root.path(), now, Duration::ZERO, 2, 10);
         let lock = lockfile::acquire_owner_lock(&root.path().join(live.encode()).join(files::LOCK))
             .expect("hold");
-        // An hour later, both are too old. Only the one with a free lock is removed.
-        let report = cleanup(root.path(), now + 60 * MIN, Retention::default()).expect("cleanup");
+        // Two hours later, both are too old. Only the one with a free lock is removed.
+        let report = cleanup(root.path(), now + 120 * MIN, Retention::default()).expect("cleanup");
         assert_eq!(report.removed, vec![old]);
         assert_eq!(report.live, 1);
         assert_eq!(remaining(root.path()), vec![live.encode()]);
         drop(lock);
     }
 
-    /// Ended sessions are kept for 10 minutes, and at most 20 of them.
+    /// An [`ended`] session where a target asked for approval.
+    fn ended_with_approvals(
+        root: &Path,
+        now: SystemTime,
+        started_ago: Duration,
+        rand: u8,
+        bytes: usize,
+    ) -> SessionId {
+        let id = ended(root, now, started_ago, rand, bytes);
+        std::fs::write(root.join(id.encode()).join(files::HAS_APPROVALS), b"").expect("marker");
+        id
+    }
+
+    /// A session with approvals is kept for two days, however many others ended
+    /// since. A private root keeps none.
+    #[test]
+    fn cleanup_keeps_approvals_for_two_days() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let now = SystemTime::now();
+        let gated = ended_with_approvals(root.path(), now, MIN, 0, 1);
+        for i in 1..=21 {
+            ended(root.path(), now, Duration::ZERO, i, 1);
+        }
+        let report = cleanup(root.path(), now, Retention::default()).expect("cleanup");
+        assert_eq!(report.removed.len(), 1, "one over the 20 others");
+        assert!(!report.removed.contains(&gated));
+
+        let day = 24 * 60 * MIN;
+        cleanup(root.path(), now + 2 * day - MIN, Retention::default()).expect("cleanup");
+        assert_eq!(remaining(root.path()), vec![gated.encode()]);
+        let report = cleanup(root.path(), now + 2 * day + MIN, Retention::default());
+        assert_eq!(report.expect("cleanup").removed, vec![gated]);
+
+        let private = ended_with_approvals(root.path(), now, Duration::ZERO, 0, 1);
+        let retention = crate::tui::session::private_retention();
+        let report = cleanup(root.path(), now, retention).expect("cleanup");
+        assert_eq!(report.removed, vec![private]);
+    }
+
+    /// Over the byte budget, a session with approvals goes after every other one,
+    /// also after newer ones. It is still counted.
+    #[test]
+    fn cleanup_byte_budget_drops_approvals_last() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let now = SystemTime::now();
+        let older = ended_with_approvals(root.path(), now, 3 * MIN, 1, 300);
+        let newer = ended_with_approvals(root.path(), now, 2 * MIN, 2, 300);
+        let plain = ended(root.path(), now, MIN, 3, 300);
+        let with_budget = |max_bytes| Retention {
+            max_bytes,
+            ..Retention::default()
+        };
+        let report = cleanup(root.path(), now, with_budget(700)).expect("cleanup");
+        assert_eq!(report.removed, vec![plain]);
+        let report = cleanup(root.path(), now, with_budget(400)).expect("cleanup");
+        assert_eq!(report.removed, vec![older]);
+        assert_eq!(remaining(root.path()), vec![newer.encode()]);
+    }
+
+    /// Ended sessions are kept for an hour, and at most 20 of them.
     #[test]
     fn cleanup_keeps_recent_ended() {
         let root = tempfile::tempdir().expect("tempdir");
@@ -320,8 +400,10 @@ mod tests {
         assert_eq!(removed, ids.get(..5).expect("five").to_vec());
         assert_eq!(remaining(root.path()).len(), 20);
 
-        // Eleven minutes later, every one is too old.
-        let report = cleanup(root.path(), now + 11 * MIN, Retention::default()).expect("cleanup");
+        // After an hour, every one is too old.
+        let report = cleanup(root.path(), now + 59 * MIN, Retention::default()).expect("cleanup");
+        assert!(report.removed.is_empty(), "{report:?}");
+        let report = cleanup(root.path(), now + 61 * MIN, Retention::default()).expect("cleanup");
         assert_eq!(report.removed.len(), 20);
         assert!(remaining(root.path()).is_empty());
     }
@@ -364,6 +446,26 @@ mod tests {
         drop(lock);
     }
 
+    /// The notices that a session saved count toward the byte budget, and go with
+    /// the session: a notice can hold a secret.
+    #[test]
+    fn cleanup_counts_and_removes_notices() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let now = SystemTime::now();
+        let old = ended(root.path(), now, MIN, 1, 10);
+        let new = ended(root.path(), now, Duration::ZERO, 2, 10);
+        let notice = crate::tui::session::approvals::notice_file(1, 0);
+        std::fs::write(root.path().join(old.encode()).join(notice), vec![b'x'; 700])
+            .expect("notice");
+        let retention = Retention {
+            max_bytes: 600,
+            ..Retention::default()
+        };
+        let report = cleanup(root.path(), now, retention).expect("cleanup");
+        assert_eq!(report.removed, vec![old]);
+        assert_eq!(remaining(root.path()), vec![new.encode()]);
+    }
+
     /// Cleanup decides on the lock and mtimes alone. A `meta.json` that is garbage,
     /// or of a format this heph cannot read, changes nothing. A session with a held
     /// lock and a garbage `meta.json` is live.
@@ -382,7 +484,7 @@ mod tests {
         }
         let lock = lockfile::acquire_owner_lock(&root.path().join(live.encode()).join(files::LOCK))
             .expect("hold");
-        let report = cleanup(root.path(), now + 60 * MIN, Retention::default()).expect("cleanup");
+        let report = cleanup(root.path(), now + 120 * MIN, Retention::default()).expect("cleanup");
         assert_eq!(report.removed, vec![dead]);
         assert_eq!(remaining(root.path()), vec![live.encode()]);
         drop(lock);
@@ -400,13 +502,13 @@ mod tests {
         // Freshly written: it may be a session being created right now.
         let report = cleanup(root.path(), now, Retention::default()).expect("cleanup");
         assert!(report.removed.is_empty(), "{report:?}");
-        let report = cleanup(root.path(), now + 60 * MIN, Retention::default()).expect("cleanup");
+        let report = cleanup(root.path(), now + 11 * MIN, Retention::default()).expect("cleanup");
         assert_eq!(report.removed, vec![id]);
         assert_eq!(remaining(root.path()), vec!["not-a-session".to_owned()]);
     }
 
     /// A tomb left by a removal that failed or died is removed once it is older
-    /// than the retention age. It is kept before that, because a cleanup may be
+    /// than [`SETTLE`]. It is kept before that, because a cleanup may be
     /// removing it at that moment.
     #[test]
     fn cleanup_removes_stale_tombs() {
@@ -422,7 +524,7 @@ mod tests {
         assert_eq!(report.tombs, 0);
         assert!(tomb.exists(), "a fresh tomb is kept");
 
-        let report = cleanup(root.path(), now + 60 * MIN, Retention::default()).expect("cleanup");
+        let report = cleanup(root.path(), now + 11 * MIN, Retention::default()).expect("cleanup");
         assert_eq!(report.tombs, 1);
         assert!(remaining(root.path()).is_empty(), "the stale tomb is gone");
     }
@@ -439,7 +541,7 @@ mod tests {
         let live = ids.last().copied().expect("one");
         let lock = lockfile::acquire_owner_lock(&root.path().join(live.encode()).join(files::LOCK))
             .expect("hold");
-        let later = now + 60 * MIN;
+        let later = now + 120 * MIN;
         let threads: Vec<_> = (0..4)
             .map(|_| {
                 let root = root.path().to_path_buf();

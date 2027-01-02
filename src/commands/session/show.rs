@@ -18,8 +18,8 @@ use super::{
     list_all, recorded_by_newer, require_known, resolve,
 };
 use crate::tui::session::{
-    ApprovalStanding, HeaderKind, SessionEntry, SessionItem, SessionMeta, SessionRecordKind,
-    SessionSnapshot, SessionSource,
+    ApprovalHistory, ApprovalStanding, HeaderKind, SessionEntry, SessionItem, SessionMeta,
+    SessionRecordKind, SessionSnapshot, SessionSource,
     format::{
         AdmissionWaitEntry, CredentialWaitEntry, ListTotals, LockWaitEntry, RunningTarget,
         SessionEnd, SnapshotCounts,
@@ -67,6 +67,8 @@ struct Folded {
     /// The standing approval decision (Y/N) in force at the fold's end: the
     /// latest `Approval` record's, cleared when the TUI was torn down.
     standing: Option<ApprovalStanding>,
+    /// Every approval request, pending or over.
+    approvals: ApprovalHistory,
 }
 
 async fn fold(
@@ -86,6 +88,7 @@ async fn fold(
         skipped: 0,
         truncated: false,
         standing: None,
+        approvals: ApprovalHistory::default(),
     };
     while let Some(item) = stream.next().await {
         match item.with_context(|| format!("reading session {}", entry.id))? {
@@ -94,6 +97,9 @@ async fn fold(
                 if let Some(ev) = r.build_event() {
                     folded.view.apply(&ev);
                     folded.events += 1;
+                }
+                if let Some(kind) = &r.session {
+                    folded.approvals.apply(r.at_unix_ms, kind);
                 }
                 match r.session {
                     Some(SessionRecordKind::End {
@@ -391,6 +397,14 @@ pub(crate) async fn show(
 
     if let Some(standing) = standing {
         text.push_str(&standing_line(standing));
+    }
+    if !folded.approvals.is_empty() {
+        text.push_str(&format!(
+            "Approvals: {} ({} rejected): heph session approvals {}\n",
+            folded.approvals.entries().len(),
+            folded.approvals.rejected(),
+            entry.id
+        ));
     }
     text.push_str(&stuck);
     // The command alone on its line, so it can be copied; the reason below.

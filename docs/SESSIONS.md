@@ -10,6 +10,7 @@ heph session list [--all] [--json]
 heph session show <id> [--json]
 heph session attach <id>
 heph session inflight <id> [--json]
+heph session approvals <id> [<addr>] [--json]
 ```
 
 The line backend announces the session on stderr when it starts, never on
@@ -33,6 +34,7 @@ the time. Two runs started within about 2 minutes share a 5-character prefix.
 | `list` | Prints one row per session of this workspace, live ones first. `--all` prints every workspace's. Outside a workspace it prints every workspace's too, with a note on stderr. Columns: ID, WORKTREE, COMMAND, STATE, EXIT, PROGRESS, NOW. Reads `meta.json` and `status.json` only. | 0 |
 | `show <id>` | Prints the TUI's frame once as text, then a "Stuck on" block and one `Next:` line. The block lists lock waits, admission waits, waits for a remote cache's credential, waits for the download of a plugin's asset, and targets running over 30s. A lock wait names the session that holds the lock, followed to the root of the chain, or the pid if there is no such session. | 0 |
 | `attach <id>` | Opens the interactive TUI on the session and follows it live, on the dashboard. There is no line view and no `-D` (a `gc` session has no dashboard and shows the line). `q` or Ctrl-C detaches and never cancels the session. Once the session has ended, or if it was over when attached, the view stays up until `q` or Ctrl-C, with a notice that says how it ended. Without a terminal it follows in line form and exits at the end. | the session's end: 0, 1 or 130, on quit after the end; 0 on detach |
+| `approvals <id> [<addr>]` | Prints one line per approval request and how it ended, also once the session is over. With an address, prints what that target's notices said. Fails for an address that did not ask, and for a session that an older heph recorded. | 0 |
 | `inflight <id>` | Prints the session's in-flight report (what the `SIGQUIT` dump carries). It asks for the report through the session directory and waits 5s. | 0 |
 
 Every error of `heph session` itself exits **1**, like every heph command's
@@ -139,6 +141,8 @@ touch `sessions/`. That holds even for a workspace rooted at `$HOME`, whose home
 | `lock` | `flock` taken at start, held until exit | nothing: held means alive |
 | `events.ndjson` | appended, flushed every 250ms and at exit | one record per line |
 | `status.json` | temp + rename, at most once a second, only when changed | a `SessionSnapshot`, each list capped at its first 100 entries |
+| `notice-<seq>-<index>.txt` | once per notice, temp + rename | the text of an approval notice (see [Approvals](#approvals)) |
+| `has-approvals` | at the first approval request | nothing: cleanup keeps the session for longer (see [Retention](#retention)) |
 | `inflight.request` | by a viewer, temp + rename | nothing; the owner consumes it |
 | `inflight.txt` | by the owner, temp + rename | the last in-flight report |
 
@@ -204,21 +208,21 @@ so that `attach` can draw it (see [Attach](#attach)):
       relative to the workspace root.
     - `view {source, paths}`: a `relocate` of another origin, as
       `(source path, path)` pairs.
-  - The record never has the notice's content. No notice is written anywhere or held
-    whole in memory. The running process and every viewer read it from the store by
-    `sources`, through the same reader (`ApprovalPromptNotice::read` with the engine's
-    `read_notice_from_store`). The reader is read-only: no build, no fetch, no write. It
-    is rooted at the session's home and at `meta.workspace_root`.
+  - The record never has the notice's text. That is in a file of the session (see
+    [Approvals](#approvals)). When there is no such file, the running process and every
+    viewer read the text from the store by `sources`, through the same reader (the
+    engine's `read_notice_from_store`). The reader is read-only: no build, no fetch, no
+    write. It is rooted at the session's home and at `meta.workspace_root`.
   - The revision of a `cache = False` input would otherwise live only in the run's
     memory. So heph writes the input into the durable local cache before the gate asks,
     under its own `{hashin}_{nanos}` key, which no lookup hits.
   - The reader stops at 4 MiB (`NOTICE_READ_CAP`). Past it the
     text ends with `… notice truncated: N of M bytes shown; full text: heph
     inspect outputs <addr>`.
-  - A notice reads as "notice unavailable" when a source is not where it was recorded: gc
-    removed the revision, or a source file changed or is gone. It reads the same when the
-    record has no `sources`. A record from an older heph, whose sources have another shape, does not
-    decode: there is no fallback.
+  - A notice that the session did not save reads as "notice unavailable" when a source is
+    not where it was recorded: gc removed the revision, or a source file changed or is
+    gone. It reads the same when the record has no `sources`. Sources of a shape that this
+    heph does not know read as none, and the rest of the record is kept.
   - `standing` is `approve` or `reject` once Y or N set a standing decision for the
     build, and absent otherwise.
 - `Finished`: the TUI was torn down. `at_unix_ms` is the instant against which its final
@@ -226,6 +230,71 @@ so that `attach` can draw it (see [Attach](#attach)):
 - `Output {text}`: text the process wrote straight to its terminal, which is the
   failure report printed after the teardown. It holds the first 1 MiB, with a marker
   line when it was cut.
+
+### Approvals
+
+Every approval request is recorded, also one that no prompt showed: under a standing Y
+or N, with `--auto-approve`, or without a terminal.
+
+- `ApprovalRequested {seq, addr, notices}`: a target asked. `seq` numbers the requests of
+  the session from 1. `notices` has the shape it has in `Approval`.
+- `ApprovalDecided {seq, verdict, by, read}`: the request is over.
+  - `verdict` is `approved`, `rejected`, or `cancelled` when the target was cancelled while
+    it waited.
+  - `by` is `key` (y or n), `standing` (Y or N), `auto_approve` (`--auto-approve`) or
+    `no_prompt` (no terminal to ask in). It is absent for a cancelled request.
+  - `read` names the notices that were on screen before the decision.
+  - A request without this record is pending while the session is live. After the end, it
+    was never decided.
+- `ApprovalNoticeNotSaved {seq, index, reason}`: the session has no text for a notice.
+  `reason` is `session_limit`, `read_failed`, `write_failed`, or `timed_out` when heph gave
+  up after 2 seconds.
+
+If the recorder stops while the run goes on, for example on a full disk, the requests after
+that are missing from the session. The run's terminal says that the recording stopped.
+
+The text of notice `index` of request `seq` is the file `notice-<seq>-<index>.txt` in the
+session's directory.
+
+- **A notice can hold a secret**, for example a Terraform plan. Its text stays on disk until
+  cleanup removes the session (see [Retention](#retention)). Only the user can read it.
+- heph reads the text while the prompt waits, with the same reader and the same 4 MiB limit.
+  A decided target starts after its notices are saved, because it can change the file that a
+  notice comes from. That wait ends after 2 seconds, so a slow disk does not hold the build.
+  A text that is not saved by then never is.
+- A thread of its own saves the notices. heph can exit while that thread hangs on a disk.
+- One session saves at most **64 MiB** of notices. A text past that is not saved.
+- A failure to save a text never fails the build or the request.
+- The files are written whole, by rename, and are not in a subdirectory: cleanup counts only
+  the files directly in a session's directory.
+
+A viewer shows the saved text. Without one it reads the store by the recorded sources, and
+then says that the notice is unavailable, and why.
+
+`meta.json`'s `capabilities` lists `approvals` when the session records them. `heph session
+approvals` refuses a session that does not list it, because an older heph wrote it, and no
+record would then read as "nothing asked".
+
+`heph session approvals <id> --json` is an array of requests, in the order they were made:
+`{seq, addr, decision, by, requested_unix_ms, decided_unix_ms, notices}`.
+
+- `decision` is one of:
+  - `approved`, `rejected` or `cancelled`: the `verdict`;
+  - `pending`: not decided yet, and the session still runs;
+  - `undecided`: the session is over and nothing decided the request;
+  - `unknown`: a verdict from a newer heph.
+- `by` is `key`, `standing`, `auto_approve`, `no_prompt`, or `unknown` for a decider from a
+  newer heph. It is `null` when nothing decided the request.
+- Each notice is `{name, read, path, text, unavailable}`. `path` is the saved file.
+- `text` is filled only when the command names an address, because one text can be 4 MiB.
+- `unavailable` then says why a `text` is `null`. It is the recorded `reason`, `unknown` for
+  a reason from a newer heph, or `not_recorded` when the session has no reason.
+- A later heph can add a value to each of these. Treat one you do not know as `unknown`.
+
+The command lists every request. The TUI's Approvals tab has one row per target: its pending
+request, else its newest one.
+
+### Run logs in the log
 
 `RunLog {addr, hashin, file}` says where a running target's live log is.
 `file` is relative to `meta.json`'s home (`runs/<id>/<n>.log`). The recorder writes the
@@ -384,7 +453,7 @@ the viewer.
 | I3 | Only the owning process writes a session directory, and only it cleans. A viewer's **only** write is `inflight.request`. |
 | I4 | `events.ndjson` is append-only, one complete record per line. A reader ignores a trailing partial line until it is complete. |
 | I5 | A record's `kind` is a `BuildEvent` exactly as on the plugin wire. `meta.json` carries its format, and a viewer refuses a newer one by name. |
-| I6 | A session holds nothing the terminal would not have shown (argv, log lines, the ends of failing logs), and only the user can read it. |
+| I6 | A session holds nothing the terminal would not have shown (argv, log lines, the ends of failing logs), except the text of every approval notice, which it holds also when nobody opened it. Only the user can read it. |
 | I7 | A viewer **never signals** a process. `inflight` writes `inflight.request`. The owner's diag sweeper (one `stat` per 200ms tick) writes `inflight.txt`, removes the request and records `InflightWritten`, which the viewer waits for. `meta.json`'s `capabilities` must list `inflight`. |
 
 ### Recording
@@ -422,8 +491,8 @@ paused. The recorder is its own OS thread behind an unbounded channel:
   - The failure report (`Output`). An `Output` record keeps at most the first 1 MiB of
     its text, then a line that says how many bytes were left out. A process prints the
     report at most twice, so it exceeds the cap by a bounded amount.
-  - Every `Approval`: a few short records per gated target, with the notices' sources and
-    the standing decision.
+  - Every `Approval`, `ApprovalRequested`, `ApprovalNoticeNotSaved` and `ApprovalDecided`:
+    a few short records per gated target.
   - Up to **256 MiB** of `Log` records. The first one over that limit ends
     them, and no later line is written even if it would fit.
 - The `LogSink` numbers every line it takes, a log line at the terminal's
@@ -491,6 +560,7 @@ the only things that differ between the two:
 | Screen | the line; Tab opens the dashboard, Esc closes it (`-D`: open from the start) | the dashboard, whenever the header has one (`dashboard_up`); no line, Esc does not close it, no `-D` |
 | Approval queue | the engine's; `y`/`n`/Enter answer it | none: the keys do nothing |
 | Approval banner | shared `approval_banner`, with the keys and the `enter view` preview | the same banner from the recorded `Approval`, with no keys and no preview |
+| Approvals tab | the pending requests, then those that are over with how they ended, one row per target (its pending request, else its newest); Enter opens one. A request that is over takes no decision key, and the tab stays while the run has made any request | the same, from `ApprovalRequested` and `ApprovalDecided`, also once the session has ended |
 | Approval bell | each request that joins the queue rings the terminal twice, the first ring with a desktop notification that names it (`take_approval_bell`; dialects in `backend/notify.rs`) | never, live or when replaying a session that is over: the run's terminal rang |
 | `q` while running | nothing (Ctrl-C cancels the run) | detaches (Ctrl-C detaches too) |
 | `q` after the end | the run has exited already | quits, with the session's exit code (Ctrl-C too) |
@@ -607,10 +677,14 @@ Cleanup runs only at session start, on the new session's recorder thread.
 `list` and every other viewer stay read-only. Cleanup decides on lock state and
 modification times only, **never** on `meta.json`:
 
-- An ended session (lock free) is kept while its last write is under **10 minutes** ago
+- An ended session (lock free) is kept while its last write is under **1 hour** ago
   and it is among the **20** most recent ended sessions.
-- After that, cleanup removes the oldest ended ones until the ended sessions total at most
-  **256 MiB**.
+- An ended session where a target asked for approval is kept for **2 days**, and the limit
+  of 20 neither counts nor removes it. The empty file `has-approvals`, which the run creates
+  at the first request, tells cleanup so. An older heph does not know the file: when one
+  starts on the same machine, its cleanup removes such a session after 10 minutes.
+- After that, cleanup removes ended sessions until they total at most **256 MiB**. It
+  removes the oldest first, and those with approvals only after all the others.
 - A live session is never removed or counted.
 - A directory with no `lock` yet, younger than 10 minutes, is a
   session being created and is left alone.

@@ -1728,6 +1728,11 @@ pub struct TuiProgressView {
     /// Where the approval view reads notices: the run's store
     /// ([`Self::with_notices`]).
     notices: Option<crate::tui::dashboard::approval::NoticeStore>,
+    /// An attached view's session directory, where the run saved its notices
+    /// ([`Self::with_saved_notices`]). A live view asks its own session.
+    saved_notices: Option<std::path::PathBuf>,
+    /// What the list's requests that are over were made from.
+    past_made_from: PastMadeFrom,
     /// Whether the approval glyph flashes (`✦`/`❖`). Only `NO_COLOR` turns it
     /// off: there is no config key for it.
     motion: bool,
@@ -1797,6 +1802,20 @@ fn approval_prompt_row(glyph: &'static str, addr: &str, pending: u64, live: bool
     ])
 }
 
+/// Everything that the Approvals tab's rows for the requests that are over depend
+/// on. While it is the same, the rows are too. The default is that of no request.
+#[derive(Debug, Default)]
+struct PastMadeFrom {
+    /// `ApprovalHistory::revision`.
+    revision: u64,
+    /// The run is over, so an undecided request is too.
+    over: bool,
+    /// The pending requests: a target with one shows that one.
+    queue: Vec<u64>,
+    /// How many targets the dashboard knew, when it did not know one that asked.
+    ids_wanted: Option<usize>,
+}
+
 /// The pending requests a session recorded, as an attached viewer's queue.
 /// Their waits are measured at `now_unix_ms`.
 fn recorded_queue(
@@ -1861,6 +1880,8 @@ impl TuiProgressView {
             pinned: false,
             approval: None,
             notices: None,
+            saved_notices: None,
+            past_made_from: PastMadeFrom::default(),
             motion: std::env::var_os("NO_COLOR").is_none(),
             bell_through: 0,
         }
@@ -1878,6 +1899,14 @@ impl TuiProgressView {
         self.notices = Some(crate::tui::dashboard::approval::NoticeStore::new(
             roots, read,
         ));
+        self
+    }
+
+    /// Read an attached view's notices from `dir`, its session's directory, before
+    /// the store. They are there wherever the viewer runs on this machine, also
+    /// once the store no longer has them.
+    pub fn with_saved_notices(mut self, dir: std::path::PathBuf) -> Self {
+        self.saved_notices = Some(dir);
         self
     }
 
@@ -1926,20 +1955,158 @@ impl TuiProgressView {
                 Some(ApprovalRow {
                     id,
                     seq: q.seq,
-                    waited_ms: u64::try_from(q.waited.as_millis()).unwrap_or(u64::MAX),
+                    waited_ms: Some(u64::try_from(q.waited.as_millis()).unwrap_or(u64::MAX)),
                     notices: if names.is_empty() {
                         String::new()
                     } else {
                         format!("notices: {}", names.join(", "))
                     },
+                    outcome: None,
                 })
             })
             .collect();
+        self.sync_past_approvals(queue);
         self.list.set_approvals(&self.state.dash, rows, glyph);
     }
 
-    /// Open the approval view on request `seq`, when it is still pending
-    /// (or on the oldest, for `None`). `false`: nothing to open.
+    /// Give the list the requests that are over, when they changed. This runs on
+    /// every frame and key, so it copies nothing while they are the same.
+    fn sync_past_approvals(&mut self, queue: &[crate::tui::approval::QueuedApproval]) {
+        let (revision, over) = match &self.role {
+            Role::Live { approval } => (
+                approval
+                    .as_ref()
+                    .map_or(0, crate::tui::approval::ApprovalCenter::history_revision),
+                false,
+            ),
+            // A viewer can hold a request that the run never decided. It is over
+            // only once the run is.
+            Role::Attached { feed, .. } => (feed.approvals_revision(), feed.is_over()),
+        };
+        let ids = self.state.dash.id_count();
+        let made = &self.past_made_from;
+        let same = made.revision == revision
+            && made.over == over
+            && made.queue.iter().eq(queue.iter().map(|q| &q.seq))
+            && made.ids_wanted.is_none_or(|had| had == ids);
+        if same {
+            return;
+        }
+        let (rows, waits_for_id) = self.past_approvals(queue, over);
+        self.list.set_past(rows);
+        self.past_made_from = PastMadeFrom {
+            revision,
+            over,
+            queue: queue.iter().map(|q| q.seq).collect(),
+            ids_wanted: waits_for_id.then_some(ids),
+        };
+    }
+
+    /// Every request so far, pending or over: the run's own, or as a viewer read
+    /// them from the session.
+    fn approval_history(&self) -> crate::tui::session::ApprovalHistory {
+        match &self.role {
+            Role::Live { approval } => approval
+                .as_ref()
+                .map(crate::tui::approval::ApprovalCenter::history)
+                .unwrap_or_default(),
+            Role::Attached { feed, .. } => feed.approvals(),
+        }
+    }
+
+    /// The Approvals tab's rows for the requests that are over, newest first, and
+    /// whether one is left out because the dashboard does not know its target yet.
+    /// Every request is over when the run is (`run_over`). A row stands for a
+    /// target, so one that asked more than once shows its pending request, else its
+    /// newest. `heph session approvals` lists them all.
+    fn past_approvals(
+        &self,
+        queue: &[crate::tui::approval::QueuedApproval],
+        run_over: bool,
+    ) -> (Vec<crate::tui::dashboard::list::ApprovalRow>, bool) {
+        use crate::tui::dashboard::list::ApprovalRow;
+        let history = self.approval_history();
+        let mut waits_for_id = false;
+        let mut seen = std::collections::HashSet::new();
+        for q in queue {
+            match self.state.dash.id(&q.addr) {
+                Some(id) => {
+                    seen.insert(id);
+                }
+                None => waits_for_id = true,
+            }
+        }
+        let rows = history
+            .entries()
+            .iter()
+            .rev()
+            .filter(|e| run_over || e.decided.is_some())
+            .filter_map(|e| {
+                let Some(id) = self.state.dash.id(&e.request.addr) else {
+                    waits_for_id = true;
+                    return None;
+                };
+                if !seen.insert(id) {
+                    return None;
+                }
+                let names: Vec<&str> = e.request.notices.iter().map(|n| n.name.as_str()).collect();
+                let by = e.by_words().map(str::to_owned);
+                let notices = (!names.is_empty()).then(|| format!("notices: {}", names.join(", ")));
+                Some(ApprovalRow {
+                    id,
+                    seq: e.request.seq,
+                    // Nothing says how long an undecided request waited.
+                    waited_ms: e
+                        .decided
+                        .as_ref()
+                        .map(|(at, _)| at.saturating_sub(e.requested_unix_ms)),
+                    notices: [by, notices]
+                        .into_iter()
+                        .flatten()
+                        .collect::<Vec<_>>()
+                        .join(" · "),
+                    outcome: Some(crate::tui::dashboard::approval::outcome_of(e)),
+                })
+            })
+            .collect();
+        (rows, waits_for_id)
+    }
+
+    /// Where the approval view reads notices: what the session saved, then the
+    /// run's store.
+    fn notice_store(&self) -> Option<crate::tui::dashboard::approval::NoticeStore> {
+        use crate::tui::dashboard::approval::NoticeStore;
+        use crate::tui::session::SavedNotices;
+        let saved = match &self.role {
+            Role::Live { approval } => approval
+                .as_ref()
+                .and_then(|c| c.session())
+                .map(|s| SavedNotices::Own(std::sync::Arc::clone(s))),
+            Role::Attached { .. } => self.saved_notices.clone().map(SavedNotices::Dir),
+        };
+        match saved {
+            Some(saved) => Some(NoticeStore::saved_first(saved, self.notices.clone())),
+            None => self.notices.clone(),
+        }
+    }
+
+    /// Open the approval view on request `seq` when it is over. `false`: there is
+    /// no such request.
+    fn open_past_approval(&mut self, seq: u64) -> bool {
+        let history = self.approval_history();
+        let Some(entry) = history.entries().iter().find(|e| e.request.seq == seq) else {
+            return false;
+        };
+        self.approval = Some(crate::tui::dashboard::approval::ApprovalScreen::over(
+            std::sync::Arc::clone(entry),
+            self.notice_store(),
+            &self.state.redact,
+        ));
+        true
+    }
+
+    /// Open the approval view on request `seq`, pending or over (or on the
+    /// oldest pending one, for `None`). `false`: nothing to open.
     fn open_approval(&mut self, seq: Option<u64>) -> bool {
         let queue = self.approval_queue();
         let req = match seq {
@@ -1947,11 +2114,11 @@ impl TuiProgressView {
             None => queue.into_iter().next(),
         };
         let Some(req) = req else {
-            return false;
+            return seq.is_some_and(|seq| self.open_past_approval(seq));
         };
         let screen = crate::tui::dashboard::approval::ApprovalScreen::open(
             req,
-            self.notices.clone(),
+            self.notice_store(),
             &self.state.redact,
         );
         // A viewer can only read the notices. The terminal that runs the build

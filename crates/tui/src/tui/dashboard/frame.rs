@@ -31,7 +31,13 @@ pub fn dashboard_frame(
     let gauges = inp.model.gauges();
     let mut counts = inp.model.counts(st.scope);
     counts.approvals = st.approvals().len();
-    counts.approval_glyph = st.approval_glyph();
+    counts.approvals_tab = st.has_approvals();
+    // The glyph flashes to ask for an answer, so it is still once none is due.
+    counts.approval_glyph = if counts.approvals > 0 {
+        st.approval_glyph()
+    } else {
+        super::model::APPROVAL_GLYPH
+    };
     let (header, _, tabs) = header_lines_hits(title, &gauges, &counts, st.tab(), cols);
     let mut out: Vec<Line<'static>> = header.into_iter().collect();
     let list_rows = rows.saturating_sub(CHROME_ROWS);
