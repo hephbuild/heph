@@ -481,7 +481,7 @@ fn a_check_with_a_target_connects_as_the_target_does_and_does_not_run_it() {
 }
 
 /// A `group` starts no command, so the check connects as heph's own clients do. They
-/// read `SSL_CERT_FILE` on Linux only.
+/// trust the file of `SSL_CERT_FILE` on every system.
 #[test]
 fn a_check_of_a_target_without_commands_trusts_what_heph_itself_trusts() {
     let corp = tls_testkit::Interceptor::start().expect("start");
@@ -499,14 +499,10 @@ fn a_check_of_a_target_without_commands_trusts_what_heph_itself_trusts() {
     let host = corp.addr().to_string();
 
     let out = inspect(ws.path(), &["//p:g", "--check", &host, "--json"], &env);
-    let (code, result) = if cfg!(target_os = "macos") {
-        (1, "untrusted")
-    } else {
-        (0, "verified")
-    };
-    let check = check_of(&out, code);
+    let check = check_of(&out, 0);
     assert_eq!(check["connected_from"], "heph", "{check:#}");
-    assert_eq!(check["result"], result, "{check:#}");
+    assert_eq!(check["result"], "verified", "{check:#}");
+    assert_eq!(check["ca_file"], ca, "{check:#}");
 }
 
 /// A proxy that opens a connection to `to` for a client that asks for `authority`.

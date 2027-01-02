@@ -418,7 +418,7 @@ fn print(
 
 /// What the user can do after a check that did not succeed. `gets` is what heph
 /// gives to the commands there.
-fn next_step(check: &Report, from: CheckedFrom, gets: &NetworkOutcome) -> Option<String> {
+fn next_step(check: &Report, gets: &NetworkOutcome) -> Option<String> {
     match check.result {
         CheckResult::NoBundle
             if check.system_trusts == Some(true)
@@ -456,10 +456,6 @@ fn next_step(check: &Report, from: CheckedFrom, gets: &NetworkOutcome) -> Option
             let own = own.filter(|f| !bundle::is_bundle_path(Path::new(f)));
             Some(match own {
                 Some(file) => format!("{get} Add it to {file}, which SSL_CERT_FILE names."),
-                // On macOS, the clients of heph do not read the variable.
-                None if from == CheckedFrom::Heph => {
-                    format!("{get} Add it to the system's trust store.")
-                }
                 None => format!(
                     "{get} Add it to the system's trust store, or set SSL_CERT_FILE to a file \
                      with it in the environment of heph."
@@ -527,7 +523,7 @@ fn record(
 ) -> NetworkRecord {
     let proxies = proxies(own_env);
     let check = check.map(|c| {
-        let next = next_step(&c.report, c.from, &report.outcome);
+        let next = next_step(&c.report, &report.outcome);
         check_view(c, report.found.as_ref(), next)
     });
     let NetworkReport {
@@ -1324,9 +1320,8 @@ mod tests {
             for not in ["heph does not pass", "s3cret"] {
                 assert!(!text.contains(not), "{not}: {text}");
             }
-            // The search reads the variable on every system. The clients do not.
             assert!(search.contains("SSL_CERT_FILE"), "{text}");
-            assert!(!of_check.contains("SSL_CERT_FILE"), "{text}");
+            assert!(!of_check.contains("with the CA file"), "{text}");
             text
         };
 
@@ -1339,7 +1334,8 @@ mod tests {
         let text = check(unknown(), other.ca_pem());
         assert!(text.contains(&refuses), "{text}");
         let end = format!(
-            "\nNext: get the CA {issuer:?} from your admin. Add it to the system's trust store.\n"
+            "\nNext: get the CA {issuer:?} from your admin. Add it to the system's trust store, or \
+             set SSL_CERT_FILE to a file with it in the environment of heph.\n"
         );
         assert!(text.ends_with(&end), "{text}");
 
@@ -1348,22 +1344,24 @@ mod tests {
         assert!(text.ends_with(&end), "{text}");
     }
 
-    /// On Linux the variable replaces the system's list for heph's clients. On macOS
-    /// they do not read it.
+    /// Without this, the check refuses a server that a download of heph accepts.
     #[test]
-    fn a_ca_file_of_heph_counts_only_where_its_clients_read_it() {
-        let server = tls_testkit::Interceptor::start().expect("start");
-        let dir = tempfile::tempdir().expect("tempdir");
-        let file = dir.path().join("ca.pem");
-        std::fs::write(&file, server.ca_pem()).expect("write");
-        let env = [("SSL_CERT_FILE".into(), file.clone().into())].into();
-        let system = lists("", server.ca_pem(), "").system;
-        let report = net_check::check_from_heph(&server.addr().to_string(), env, system);
-        let report = report.expect("a report");
-        // The clients read the variable of this process, which does not name the file.
-        assert_eq!(report.result, CheckResult::Untrusted, "{report:?}");
-        let shown = cfg!(target_os = "linux").then(|| file.display().to_string());
-        assert_eq!(report.ca_file, shown);
+    fn a_check_from_heph_itself_trusts_the_file_of_the_variable_as_its_downloads_do() {
+        let test = concat!(
+            module_path!(),
+            "::a_check_from_heph_itself_trusts_the_file_of_the_variable_as_its_downloads_do"
+        );
+        tls_testkit::check_ca_variable(test, |server| {
+            let env: OwnEnv = std::env::vars_os().collect();
+            let file = std::env::var("SSL_CERT_FILE").ok();
+            // The system does not have the CA, so the signer comes from the file.
+            let system = lists("", "", "").system;
+            let report = net_check::check_from_heph(&server.to_string(), env, system);
+            let report = report.expect("a report");
+            assert_eq!(report.result, CheckResult::Verified, "{report:?}");
+            assert_eq!(report.ca_file, file);
+        })
+        .expect("trusted");
     }
 
     /// Without this, nobody learns that a target can get the CAs of the system.

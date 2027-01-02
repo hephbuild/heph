@@ -71,13 +71,17 @@ impl Lists {
     }
 }
 
-/// The CAs of the system when `SSL_CERT_DIR` replaces them. heph does not read those
-/// folders to explain an answer.
-struct Replaced;
+/// The CAs of the system and those that heph's own clients add to them.
+struct WithRoots(Arc<dyn OsStore>);
 
-impl OsStore for Replaced {
+impl OsStore for WithRoots {
     fn read(&self) -> anyhow::Result<OsCas> {
-        anyhow::bail!("SSL_CERT_DIR replaces the system's list of CAs")
+        let cas = self.0.read()?;
+        let roots = ca_roots::client::roots().iter().cloned().collect();
+        Ok(OsCas {
+            added: cas.added.union(&roots),
+            ..cas
+        })
     }
 }
 
@@ -257,33 +261,27 @@ pub fn check(host: &str, env: OwnEnv, lists: Lists) -> anyhow::Result<Report> {
 }
 
 /// Like [`check`], but as heph's own clients connect. `env` is the environment of
-/// heph, and `system` the CAs of this machine.
+/// this process, and `system` the CAs of this machine.
 ///
-/// On Linux, `SSL_CERT_FILE` or `SSL_CERT_DIR` replaces the system's list for these
-/// clients. On macOS they read neither.
+/// The verifier is the one that reqwest makes for these clients, with the same roots.
 pub fn check_from_heph(
     host: &str,
-    mut env: OwnEnv,
+    env: OwnEnv,
     system: Arc<dyn OsStore>,
 ) -> anyhow::Result<Report> {
-    if cfg!(target_os = "macos") {
-        env.retain(|name, _| name != "SSL_CERT_FILE" && name != "SSL_CERT_DIR");
-    }
+    use rustls_platform_verifier::Verifier;
     let provider = Arc::new(ring::default_provider());
-    let own = match rustls_platform_verifier::Verifier::new(provider) {
+    let roots = ca_roots::client::roots().iter().cloned();
+    let own = match Verifier::new_with_extra_roots(roots, provider) {
         Ok(own) => Arc::new(own),
         Err(e) => {
             let why = format!("heph's own clients cannot load the CAs that they trust: {e}");
             return Report::not_run(host, why);
         }
     };
-    let system = match var(&env, "SSL_CERT_DIR") {
-        Some(_) => Arc::new(Replaced),
-        None => system,
-    };
     let lists = Lists {
         own: Some(own),
-        ..Lists::new(system)
+        ..Lists::new(Arc::new(WithRoots(system)))
     };
     check(host, env, lists)
 }
@@ -631,6 +629,8 @@ impl Connection {
             |e: String| Failed(CheckResult::Unreachable, format!("TLS handshake: {e}"));
         // A tool finds a relative path from its folder, but `read_source` refuses one.
         let ca_file = var(&self.env, "SSL_CERT_FILE")
+            // For heph itself, the file only adds to the system's list ([`WithRoots`]).
+            .filter(|_| self.lists.own.is_none())
             .map(|file| std::path::absolute(file).unwrap_or_else(|_| PathBuf::from(file)));
         let provider = Arc::new(ring::default_provider());
         let verifier = Arc::new(Recorder {

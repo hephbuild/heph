@@ -904,7 +904,7 @@ fields:
 | `connected_from` | `heph` if the driver of the target connects from heph itself. Else `runner` if the target has a runner or is one, and `this_machine` if not. If `result` is `not_run`, perhaps nothing connected |
 | `result` | one of the values below |
 | `reason` | why `result` is not `verified`; null after a success |
-| `ca_file` | the file with the CAs that the target accepts; null if it has none. From `heph`, the file that `SSL_CERT_FILE` names in heph's own environment; null on macOS, where heph's own clients do not read it |
+| `ca_file` | the file with the CAs that the target accepts; null if it has none. From `heph`, the file that `SSL_CERT_FILE` names in heph's own environment, which adds to the system's CAs |
 | `proxy` | the scheme, host and port of the proxy that the check used; null without one |
 | `not_tested` | the names of the target's variables that the check did not have, sorted, because their value needs a build or a sign-in. If one of them is a proxy variable or `SSL_CERT_FILE`, `result` is `not_run`. Variables that come from the target's deps and tools are not there either, and are not in this list |
 | `presented` | the certificates that the server sent, its own first: `{name, issuer, sha256}`. `name` and `issuer` are null if heph cannot read them |
