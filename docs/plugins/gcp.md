@@ -1019,6 +1019,18 @@ also says what the command sees, and how to read the warning when it still fails
   skipped it, and which one won. Under each source it compares what the source
   yields with what its presentation accepts. `heph tool plugin list` shows whether
   `gcp` (and `gh`, for the CI source) loaded.
+- `gcloud` fails with a certificate error on a network that intercepts TLS: `gcloud`
+  reads its CA file from `CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE`. Add that name to
+  `caVariables` of the `exec` plugin, and heph sets it on a machine with added CAs:
+
+  ```yaml
+  plugins:
+    - builtin: exec
+      options:
+        caVariables: [CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE]
+  ```
+
+  See [The CAs added to this machine](../CREDENTIALS.md#the-cas-added-to-this-machine).
 - The plugin is not configured: `heph.gcp.access_token: no plugin named "gcp"; …`
   and
   ``A plugin's functions exist once the workspace configures it: add its entry to `plugins:` in `.hephconfig` ``.

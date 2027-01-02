@@ -451,6 +451,14 @@ Each `exec` or `bash` target, and each entrypoint, then gets `SSL_CERT_FILE`, wh
 names the bundle. Most tools read this variable. heph always sets it with the bundle,
 without any config. "Which value wins" below has the exceptions.
 
+The commands that heph starts itself get the CAs too:
+
+- the docker CLI and the credential helpers that the [`oci`
+  plugin](plugins/oci.md#the-cas-added-to-this-machine) runs;
+- the commands of the [`nix` plugin](plugins/nix.md#the-cas-added-to-this-machine);
+- the `go` commands of the `go` plugin;
+- the commands that sign in or get [a credential](CREDENTIALS.md#the-cas-added-to-this-machine).
+
 A tool that reads another variable needs that variable in `caVariables`, an option of
 the `exec` plugin in `.hephconfig`. heph then points it at the bundle too. For example,
 some builds of git and Node do not read `SSL_CERT_FILE`, and this covers them:
@@ -687,6 +695,10 @@ for each.
   if it is in `caVariables`. The bundle can lack the CAs in its file.
 - The bundle replaces what the runner's environment sets.
 
+The commands of a credential have one other rule: an `SSL_CERT_FILE` that `pass_env`
+passes from the host counts as chosen by the credential, and stays. See
+[CREDENTIALS.md](CREDENTIALS.md#the-cas-added-to-this-machine).
+
 `runtime_pass_env` replaces `env` in the `exec` and `bash` drivers (rows 4 and 7
 above). So if a target names `SSL_CERT_FILE` in both, or uses
 `runtime_pass_env = ["*"]`, the host's value replaces the declared one, and heph
@@ -719,7 +731,13 @@ the Keychain, or if that takes longer than 5 seconds, it warns and adds no CA.
 - Programs with a built-in CA list or a pinned certificate.
 - Tools that read only a variable that is not in `caVariables`.
 - Proxies. heph gives targets no proxy variable: pass `HTTPS_PROXY` yourself.
-- Targets of other drivers than `exec` and `bash`.
+- What a daemon downloads, such as that of docker or nix. heph gives the CAs only to the
+  commands that it starts. The daemon must trust the CA itself: see
+  [docker](plugins/oci.md#the-cas-added-to-this-machine) and
+  [nix](plugins/nix.md#the-cas-added-to-this-machine).
+- The `RUN` steps of a docker build. They have the CAs of their image.
+- The credential helpers that docker's own config names (`ambient_credentials`). They
+  have only the environment that heph was started with.
 - Targets under a runner that is on another machine, or that does not say on which
   machine it is.
 

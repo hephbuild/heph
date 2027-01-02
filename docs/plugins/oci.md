@@ -316,6 +316,9 @@ build fails with a certificate error such as `x509: certificate signed by unknow
 authority`, add the CA where the failed step runs. `heph inspect network --check <host>`
 shows which CA signed the server's certificate.
 
+The same is true of `oci.runner`: heph starts its container with `docker run`, and the
+docker daemon pulls the image. So the daemon must trust the CA of your network itself.
+
 | What failed | Where the CA goes |
 |---|---|
 | a `RUN` step | the image. Stage the CA through `context`, and install it in a step before the download, for example with `update-ca-certificates` |

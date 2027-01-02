@@ -266,6 +266,19 @@ They choose the transport, never the identity, and are part of no key. Set them
 in the environment heph runs in. heph does not read the `ca_bundle` and proxy
 settings of `~/.aws/config`.
 
+On a machine where an admin added CAs, heph can set `AWS_CA_BUNDLE` for the commands of
+every credential and target. Name it in `caVariables` of the `exec` plugin:
+
+```yaml
+plugins:
+  - builtin: exec
+    options:
+      caVariables: [AWS_CA_BUNDLE]
+```
+
+An `AWS_CA_BUNDLE` in heph's own environment keeps its value. See [The CAs added to this
+machine](../CREDENTIALS.md#the-cas-added-to-this-machine).
+
 #### What it costs
 
 - The first `heph auth login` asks for a device code even when you already
