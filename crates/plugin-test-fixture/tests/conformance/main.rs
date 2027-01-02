@@ -26,6 +26,7 @@ mod late;
 mod link;
 mod logs;
 mod materials;
+mod network;
 mod presenter;
 mod provider;
 mod recordings;
@@ -49,6 +50,7 @@ use hook::hooks;
 use link::Protocol;
 use logs::{log_filter, log_secrets, logs};
 use materials::materials;
+use network::network_checks;
 use presenter::{presenters, presenters_full};
 use provider::{callbacks, lists, provider, provider_full, slice};
 use run::{run_failures, run_failures_full, run_given, run_given_full};
@@ -99,6 +101,7 @@ macro_rules! scenarios { ($to:ident! $($first:tt)*) => { $to! { $($first)*
     drivers_full,
     transitive,
     transitive_full,
+    network_checks,
     run_given,
     run_given_full,
     without_ids,

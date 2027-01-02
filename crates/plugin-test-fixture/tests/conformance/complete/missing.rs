@@ -18,6 +18,7 @@ const NO_WINSIZE: &str = "the protocol has none: heph gives it to a `--shell` al
     loaded driver's target runs in a driver within heph";
 const NEVER_SENT: &str = "heph never gives a run this, and refuses to send it (`convert/run.rs`, \
     and plugin-runtime `run.rs`)";
+const ABSOLUTE: &str = "refused by `convert/network_check.rs`: the path of a check is absolute";
 const AS_NONE: &str = "a path that is empty is none, and crosses as none (`convert/run.rs`)";
 const FOREGROUND: &str = "the plugin's `Foreground` is one of plugin-sdk's own (`next/attached.rs`), \
     with an `on_exit` always and never a handover or an offer of a terminal: heph acts on those";
@@ -150,6 +151,23 @@ const FIELDS: &[Missing] = &[
     ),
     ("*driver.parse", "targetdef::TargetDef.pty true", NO_PTY),
     ("*driver.parse", "targetdef::InputMode::Link", NO_LINK),
+    (
+        "driver.network_check",
+        "targetdef::TargetDef.demand full",
+        NO_DEMAND,
+    ),
+    (
+        "driver.network_check",
+        "targetdef::TargetDef.pty true",
+        NO_PTY,
+    ),
+    (
+        "driver.network_check",
+        "targetdef::InputMode::Link",
+        NO_LINK,
+    ),
+    ("driver.network_check", ".ca_bundle empty", ABSOLUTE),
+    ("driver.network_check", ".cwd empty", ABSOLUTE),
     ("driver.run", "targetdef::InputMode::Link", NO_LINK),
     ("*", "sandbox::Env.append true", NO_LINK),
     ("*", "sandbox::Env.append_prefix full", NO_LINK),
@@ -338,10 +356,10 @@ pub const MEMBERS: &[Missing] = &[
          one of its own, which waits for the event stream to end",
     ),
     (
-        "ManagedDriver",
-        "check_network",
-        "the protocol has no op for it: plugin-runtime `driver.rs` refuses a check of a loaded \
-         driver",
+        "NetworkCheckRequest",
+        "run_id",
+        "not a part of the fixture's journal: plugin-runtime `tests/library/driver_checks.rs` \
+         starts a helper in a runner with it",
     ),
     (
         "ManagedDriver",

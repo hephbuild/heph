@@ -20,8 +20,8 @@ use hplugin::driver::outputartifact::{
 use hplugin::driver::targetdef::TargetDef;
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse,
-    CredentialMount, DeferredValue, DriverSchema, HostPath, ParseRequest, ParseResponse, RunInput,
-    ScratchMount, inputartifact,
+    CredentialMount, DeferredValue, DriverSchema, HostPath, NetworkCheck, NetworkCheckRequest,
+    ParseRequest, ParseResponse, RunInput, ScratchMount, inputartifact,
 };
 use hplugin::driver::{RunDef, RunDefInput, RunDefOutput, RunDefPath};
 use hproc::proc_exec;
@@ -273,6 +273,38 @@ fn request(req: &ManagedRunRequest<'_, '_>) -> anyhow::Result<Json> {
         all["ca_bundle"] = ca_bundle.to_plain();
     }
     Ok(all)
+}
+
+choice!(NetworkCheck { FromHeph;; Ran { stdout, unset_env }, Refused { reason, said } });
+
+/// A check's request. The id of the run is left out, because it is a new one in
+/// each library.
+fn check(request: &NetworkCheckRequest<'_>) -> Json {
+    let NetworkCheckRequest {
+        request_id,
+        run_id: _,
+        target,
+        sandbox_dir,
+        ca_bundle,
+        tree_root_path,
+        cwd,
+        base_env,
+        host,
+        helper,
+        limit,
+    } = request;
+    json!({
+        "has_request_id": !request_id.is_empty(),
+        "target": target.to_plain(),
+        "sandbox_dir": sandbox_dir.to_plain(),
+        "ca_bundle": ca_bundle.to_plain(),
+        "tree_root_path": tree_root_path.to_plain(),
+        "cwd": cwd.to_plain(),
+        "base_env": base_env.to_plain(),
+        "host": host,
+        "helper": helper,
+        "limit": limit.to_plain(),
+    })
 }
 
 /// What a run can do while it runs.
@@ -553,6 +585,18 @@ impl ManagedDriver for Drives {
                 .map(|p| HostPath::new(p))
                 .collect::<anyhow::Result<_>>()?,
         })
+    }
+
+    async fn check_network(
+        &self,
+        request: NetworkCheckRequest<'_>,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<NetworkCheck> {
+        let at = self.at("network_check");
+        self.0.note(&at, "req", check(&request));
+        let steps = keyed(self.says("check_network"), &request.target.addr.format());
+        let reply = self.0.play(&at, steps, &mut NoPort, Some(ctoken)).await?;
+        NetworkCheck::from_plain(&reply)
     }
 
     fn streams_log(&self) -> bool {
