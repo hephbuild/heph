@@ -10,6 +10,7 @@
 use crate::engine::Engine;
 use crate::engine::driver::targetdef::{Input, InputOrigin, TargetDef};
 use crate::engine::driver::{Driver, TargetAddr};
+use crate::engine::error::CancelledError;
 use crate::engine::expand::{HashinRunner, RunnerGroupSelection, keyed_on_hashin};
 use crate::engine::meta::keyed_entries;
 use crate::engine::network_check::{is_runner, runner_of};
@@ -24,9 +25,10 @@ use hexecrunner::registry::{Network, RunnerRegistry};
 use hexecrunner::{PrepareOutcome, RunnerHost, SpecRewrite};
 use hmodel::htaddr::Addr;
 use hplugin::eresult::EResult;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError, Weak};
+use std::time::Duration;
 
 /// Resolves runner addresses against the live engine and dispatches through the
 /// registry.
@@ -52,6 +54,9 @@ pub struct EngineRunnerHost {
     /// The answer of each runner target, with the config it was asked for. heph
     /// asks a runner again only if its config changes.
     networks: Mutex<HashMap<Addr, (RunnerConfig, NetworkAnswer)>>,
+    /// The reasons that heph has warned of. Many runner targets can have the same
+    /// one, such as an old plugin.
+    warned: Mutex<HashSet<Arc<str>>>,
 }
 
 /// The runs in progress in an engine, by [`RunRequest::run_id`]. The engine
@@ -81,12 +86,25 @@ pub(crate) struct LiveRun {
     hint: Mutex<String>,
 }
 
-/// The CAs of a runner that is on this machine's network
-/// ([`RunnerRegistry::network`]). `None` if the runner does not say. The error is
-/// why heph could not find out, which it has logged as a warning.
-pub(crate) type RunnerAnswer = Result<Option<Arc<RunnerCas>>, Arc<str>>;
+/// On which machine the commands in a runner run ([`RunnerRegistry::network`]).
+#[derive(Debug, Clone)]
+pub(crate) enum RunnerAnswer {
+    /// This machine. These are the CAs that the runner's environment trusts
+    /// already.
+    ThisMachine(Arc<RunnerCas>),
+    OtherMachine,
+    /// The runner cannot say, or heph could not find out, for this reason. heph has
+    /// logged a warning.
+    Unknown(Arc<str>),
+}
 
-type NetworkAnswer = Arc<Attempts<Option<Arc<RunnerCas>>>>;
+/// heph keeps each answer, also [`RunnerAnswer::Unknown`]. Only after an error does
+/// it ask again.
+type NetworkAnswer = Arc<Attempts<RunnerAnswer>>;
+
+/// How long a runner has to say on which machine its commands run. Its targets wait
+/// for that.
+const NETWORK_LIMIT: Duration = Duration::from_secs(5);
 
 /// Holds a run in [`LiveRuns`], until the driver's `run` returned or was
 /// dropped.
@@ -167,13 +185,14 @@ impl EngineRunnerHost {
             registry,
             parsed: Mutex::new(HashMap::new()),
             networks: Mutex::default(),
+            warned: Mutex::default(),
         }
     }
 
     /// The CAs of the runner at `addr`, which the run `run_id` declares.
     ///
-    /// Fails only where the spawn would fail too: heph cannot read the runner, or
-    /// the runner does not start.
+    /// Fails only where the spawn would fail too: heph cannot read the runner, the
+    /// runner does not start, or the run is cancelled.
     async fn runner_cas(
         &self,
         engine: &Engine,
@@ -212,18 +231,37 @@ impl EngineRunnerHost {
         };
         let answer = answer.get(|| async {
             let cas = async {
-                match self.registry.network(&runner, cfg, ctoken).await? {
-                    Network::ThisMachine { env } => {
-                        Ok(Some(Arc::new(engine.machine.of_runner(env).await?)))
+                let asked = self.registry.network(&runner, cfg, ctoken);
+                let network = tokio::time::timeout(NETWORK_LIMIT, asked).await;
+                let network = network.with_context(|| {
+                    format!(
+                        "the exec runner `{}` did not say within {} seconds on which machine its \
+                         commands run",
+                        cfg.runner,
+                        NETWORK_LIMIT.as_secs()
+                    )
+                })??;
+                match network {
+                    Network::ThisMachine { env, cas } => {
+                        let of_runner = engine.machine.of_runner(env).await?;
+                        let of_runner = of_runner.and_pem(cas).await?;
+                        Ok(RunnerAnswer::ThisMachine(Arc::new(of_runner)))
                     }
-                    Network::Unanswered => {
+                    Network::OtherMachine => {
                         tracing::debug!(
                             runner,
-                            "the exec runner does not say which network it is on; its targets run \
-                             without the CAs added to this machine"
+                            "the commands in the exec runner run on another machine, whose CAs heph \
+                             cannot read yet; they get no CA bundle"
                         );
-                        Ok(None)
+                        Ok(RunnerAnswer::OtherMachine)
                     }
+                    Network::Unknown { reason } => {
+                        let reason = Arc::from(reason);
+                        self.warn_unknown(&runner, &reason);
+                        Ok(RunnerAnswer::Unknown(reason))
+                    }
+                    // `Network` is open for the authors of plugins.
+                    other => anyhow::bail!("{other:?} is no answer that heph knows"),
                 }
             };
             cas.await.inspect_err(|e: &anyhow::Error| {
@@ -235,7 +273,27 @@ impl EngineRunnerHost {
                 );
             })
         });
-        Ok(answer.await)
+        // Dropped on a cancel, so that it does not count as an attempt. The targets
+        // of another request that wait for it then make their own.
+        tokio::select! {
+            biased;
+            () = ctoken.cancelled() => Err(CancelledError.into()),
+            answer = answer => Ok(answer.unwrap_or_else(RunnerAnswer::Unknown)),
+        }
+    }
+
+    /// Warn that the runner at the address `runner` does not say on which machine its
+    /// commands run. Each reason gets one warning.
+    fn warn_unknown(&self, runner: &str, reason: &Arc<str>) {
+        let mut warned = self.warned.lock().unwrap_or_else(PoisonError::into_inner);
+        if warned.insert(Arc::clone(reason)) {
+            tracing::warn!(
+                runner,
+                reason = &**reason,
+                "heph does not know on which machine the commands in the exec runner run; its targets \
+                 run without the CAs added to this machine"
+            );
+        }
     }
 
     /// The live run this exec belongs to.
@@ -378,9 +436,11 @@ pub enum NetworkOutcome {
     /// The path of its bundle.
     Bundle(PathBuf),
     Nothing(Nothing),
-    /// The runner does not say which network it is on, or heph could not find out,
-    /// for this reason.
-    RunnerUnanswered(Option<Arc<str>>),
+    /// The runner does not say on which machine its commands run, or heph could not
+    /// find out, for this reason.
+    RunnerUnanswered(Arc<str>),
+    /// The commands run on another machine, whose CAs heph cannot read yet.
+    OtherMachine,
     /// There is a bundle, but it cannot reach the driver
     /// ([`Driver::gets_ca_bundle`]).
     PluginCannotReceive,
@@ -398,23 +458,26 @@ impl NetworkOutcome {
     pub(crate) fn bundle(self) -> Option<PathBuf> {
         match self {
             Self::Bundle(path) => Some(path),
-            Self::Nothing(_) | Self::RunnerUnanswered(_) | Self::PluginCannotReceive => None,
+            Self::Nothing(_)
+            | Self::RunnerUnanswered(_)
+            | Self::OtherMachine
+            | Self::PluginCannotReceive => None,
         }
     }
 }
 
 impl Engine {
     /// What a run gets on a machine with added CAs, in a runner with the answer
-    /// `cas`.
-    async fn bundle_with(&self, cas: RunnerAnswer) -> NetworkOutcome {
-        match cas {
+    /// `answer`.
+    async fn bundle_with(&self, answer: RunnerAnswer) -> NetworkOutcome {
+        match answer {
             // `machine` has already warned about a failure.
-            Ok(Some(cas)) => match self.machine.bundle(&cas.cas).await {
+            RunnerAnswer::ThisMachine(runner) => match self.machine.bundle(&runner.cas).await {
                 Ok(path) => NetworkOutcome::Bundle(path),
                 Err(why) => NetworkOutcome::Nothing(why),
             },
-            Ok(None) => NetworkOutcome::RunnerUnanswered(None),
-            Err(why) => NetworkOutcome::RunnerUnanswered(Some(why)),
+            RunnerAnswer::OtherMachine => NetworkOutcome::OtherMachine,
+            RunnerAnswer::Unknown(why) => NetworkOutcome::RunnerUnanswered(why),
         }
     }
 
@@ -460,13 +523,16 @@ impl Engine {
         };
         let runner_addr = runner.as_ref().map(|(_, r)| r.r#ref.clone());
         let checked = self.machine.check().await;
-        let cas = match (&checked, &runner) {
+        let answer = match (&checked, &runner) {
             (Ok(()), Some((rs, addr))) => self.runner_answer(rs, addr).await?.1,
-            _ => Ok(Some(Arc::default())),
+            _ => RunnerAnswer::ThisMachine(Arc::default()),
         };
-        let of_runner = cas.clone().ok().flatten().unwrap_or_default();
+        let of_runner = match &answer {
+            RunnerAnswer::ThisMachine(cas) => Arc::clone(cas),
+            RunnerAnswer::OtherMachine | RunnerAnswer::Unknown(_) => Arc::default(),
+        };
         let outcome = match checked {
-            Ok(()) => self.bundle_with(cas).await,
+            Ok(()) => self.bundle_with(answer).await,
             Err(why) => NetworkOutcome::Nothing(why),
         };
         let outcome = match driver {
@@ -699,15 +765,17 @@ impl Engine {
             }
             let mut inputs = target.inputs.iter();
             let runner = inputs.find(|i| i.origin == InputOrigin::Runner);
-            let cas = match (runner, self.runner_host.get()) {
-                (None, _) => Ok(Some(Arc::default())),
+            let answer = match (runner, self.runner_host.get()) {
+                (None, _) => RunnerAnswer::ThisMachine(Arc::default()),
                 (Some(runner), Some(host)) => {
                     host.runner_cas(self, run_id, &runner.r#ref, ctoken).await?
                 }
-                // The spawn says that no host is installed.
-                (Some(_), None) => Ok(None),
+                // The spawn fails for this reason too.
+                (Some(_), None) => {
+                    RunnerAnswer::Unknown("no host for exec runners is installed".into())
+                }
             };
-            Ok(self.bundle_with(cas).await)
+            Ok(self.bundle_with(answer).await)
         };
         tokio::select! {
             biased;
@@ -949,8 +1017,308 @@ impl RunnerHost for EngineRunnerHost {
 mod tests {
     use super::*;
     use hcore::hasync::StdCancellationToken;
+    use hexecrunner::machine::settings::{MachineConfig, Mode};
+    use hexecrunner::machine::store::{OsCas, OsStore};
     use hmodel::htpkg::PkgBuf;
     use std::path::PathBuf;
+
+    /// What [`Says`] does when heph asks on which machine its commands run.
+    enum Reply {
+        Answers(Network),
+        /// Answers the first question only after the limit.
+        IsLateOnce(Network),
+        Hangs,
+    }
+
+    /// A runner that gives one answer, and counts how often it is asked.
+    struct Says(Reply, Arc<std::sync::atomic::AtomicUsize>);
+
+    #[async_trait::async_trait]
+    impl hexecrunner::registry::ExecRunner for Says {
+        fn name(&self) -> &str {
+            "says"
+        }
+
+        async fn prepare(
+            &self,
+            _: &hexecrunner::registry::RunnerCtx<'_>,
+            command: SpecRewrite,
+        ) -> anyhow::Result<SpecRewrite> {
+            Ok(command)
+        }
+
+        async fn network(
+            &self,
+            _: &hexecrunner::registry::RunnerCtx<'_>,
+        ) -> anyhow::Result<Network> {
+            let before = self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            match &self.0 {
+                Reply::Answers(network) => Ok(network.clone()),
+                Reply::IsLateOnce(network) => {
+                    if before == 0 {
+                        tokio::time::sleep(NETWORK_LIMIT + Duration::from_secs(1)).await;
+                    }
+                    Ok(network.clone())
+                }
+                Reply::Hangs => std::future::pending().await,
+            }
+        }
+    }
+
+    /// Asks a runner that replies with `reply` three times. Returns why its targets
+    /// get no CAs, for each time, and how often the runner was asked.
+    async fn asked_three_times(reply: Reply) -> anyhow::Result<(Vec<Option<String>>, usize)> {
+        let root = hcore::fsutil::tempdir()?;
+        let engine = Arc::new(Engine::new(crate::engine::Config::for_tests(root.path()))?);
+        let asked = Arc::default();
+        let mut registry = RunnerRegistry::with_builtins();
+        registry.register(Arc::new(Says(reply, Arc::clone(&asked))))?;
+        let host = EngineRunnerHost::new(Arc::downgrade(&engine), Arc::new(registry));
+        let cfg: RunnerConfig = serde_json::from_value(
+            serde_json::json!({"version": 1, "fingerprint": "f", "runner": "says"}),
+        )?;
+        let addr = hmodel::htaddr::parse_addr("//t:r")?;
+        // A cancelled run does not use up an attempt.
+        let stopped = StdCancellationToken::new();
+        stopped.cancel();
+        let e = host.cas_of(&engine, &addr, &cfg, &stopped).await;
+        let e = e.map(drop).expect_err("cancelled");
+        assert!(hplugin::error::is_cancelled(&e));
+
+        let (ctoken, mut why) = (StdCancellationToken::new(), Vec::new());
+        for _ in 0..3 {
+            why.push(match host.cas_of(&engine, &addr, &cfg, &ctoken).await? {
+                RunnerAnswer::ThisMachine(_) => None,
+                RunnerAnswer::OtherMachine => Some("another machine".to_string()),
+                RunnerAnswer::Unknown(why) => Some(why.to_string()),
+            });
+        }
+        Ok((why, asked.load(std::sync::atomic::Ordering::SeqCst)))
+    }
+
+    /// A container engine can be slow only while it starts. The targets after that
+    /// get the CAs.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_answer_about_the_machine_does_not_count() -> anyhow::Result<()> {
+        let network = Network::this_machine(Vec::new());
+        let (why, asked) = asked_three_times(Reply::IsLateOnce(network)).await?;
+        assert_eq!(asked, 2);
+        let [Some(first), None, None] = &why[..] else {
+            panic!("{why:?}");
+        };
+        let says = "`says` did not say within 5 seconds";
+        assert!(first.contains(says), "{first}");
+        Ok(())
+    }
+
+    /// Without this, a plugin that is too old to answer causes one warning for each
+    /// of its runner targets.
+    #[tokio::test]
+    async fn runners_with_the_same_reason_get_one_warning() -> anyhow::Result<()> {
+        let root = hcore::fsutil::tempdir()?;
+        let engine = Arc::new(Engine::new(crate::engine::Config::for_tests(root.path()))?);
+        let mut registry = RunnerRegistry::with_builtins();
+        let old = Network::unknown("the plugin is old");
+        let asked = Arc::default();
+        registry.register(Arc::new(Says(Reply::Answers(old), Arc::clone(&asked))))?;
+        let host = EngineRunnerHost::new(Arc::downgrade(&engine), Arc::new(registry));
+        let cfg: RunnerConfig = serde_json::from_value(
+            serde_json::json!({"version": 1, "fingerprint": "f", "runner": "says"}),
+        )?;
+        let token = StdCancellationToken::new();
+        let all = async {
+            for addr in ["//t:a", "//t:b", "//t:c"] {
+                let addr = hmodel::htaddr::parse_addr(addr)?;
+                let got = host.cas_of(&engine, &addr, &cfg, &token).await?;
+                assert!(
+                    matches!(&got, RunnerAnswer::Unknown(why) if &**why == "the plugin is old")
+                );
+            }
+            host.warn_unknown("//t:d", &Arc::from("the daemon does not answer"));
+            anyhow::Ok(())
+        };
+        let warn = tracing_subscriber::filter::LevelFilter::WARN;
+        let (ran, log) = crate::engine::result::tests::capture_logs(warn, all).await;
+        ran?;
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 3);
+        assert_eq!(log.matches("the plugin is old").count(), 1, "{log}");
+        assert!(log.contains("the daemon does not answer"), "{log}");
+        assert_eq!(log.matches("WARN").count(), 2, "{log}");
+        Ok(())
+    }
+
+    /// The base64 of a certificate that says it is a CA.
+    const CA: &str = "MBQwEgIBAQYDVR0TAQH/BAUwAwEB/w==";
+
+    /// The same for the public CA of [`OnlyPublic`].
+    const PUBLIC_CA: &str = "MBQwEgIBAgYDVR0TAQH/BAUwAwEB/w==";
+
+    fn pem(base64: &str) -> Vec<u8> {
+        format!("-----BEGIN CERTIFICATE-----\n{base64}\n-----END CERTIFICATE-----\n").into_bytes()
+    }
+
+    /// A machine without added CAs.
+    #[derive(Debug)]
+    struct OnlyPublic;
+
+    impl OsStore for OnlyPublic {
+        fn read(&self) -> anyhow::Result<OsCas> {
+            let public = hexecrunner::machine::certs::parse(&pem(PUBLIC_CA))?;
+            Ok(OsCas {
+                public: public.into_iter().collect(),
+                ..OsCas::default()
+            })
+        }
+    }
+
+    /// What a run gets in a runner that answers `network`: the text of its bundle, or
+    /// why it has none. Also heph's warnings.
+    async fn bundle_in_runner(
+        network: Network,
+    ) -> anyhow::Result<(Result<String, NetworkOutcome>, String)> {
+        use hbuiltins::pluginstatictarget::{Provider, Target};
+        use hcore::htvalue::Value;
+
+        let json = r#"{"version": 1, "fingerprint": "fp", "runner": "says", "config": {}}"#;
+        let runner = Target {
+            addr: "//t:r".to_string(),
+            driver: "bash".to_string(),
+            run: Some(format!("echo '{json}' > $OUT")),
+            out: HashMap::from([(String::new(), vec![RUNNER_JSON.to_string()])]),
+            ..Default::default()
+        };
+        let declares = ("runner".to_string(), Value::String("//t:r".to_string()));
+        let consumer = Target {
+            addr: "//t:c".to_string(),
+            driver: "bash".to_string(),
+            run: Some("true".to_string()),
+            raw_config: HashMap::from([declares]),
+            ..Default::default()
+        };
+        let provider = Provider::new(vec![runner, consumer])?;
+        let root = hcore::fsutil::tempdir()?;
+        let mut engine = Engine::new(crate::engine::Config {
+            // With `On`, a run gets a bundle on a machine without added CAs too.
+            machine: MachineConfig {
+                mode: Mode::On,
+                store: Arc::new(OnlyPublic),
+                ..Default::default()
+            },
+            ..crate::engine::Config::for_tests(root.path())
+        })?;
+        engine.register_managed_driver(|_| {
+            Box::new(hplugin_exec::pluginexec::Driver::new_bash().with_host_path())
+        })?;
+        engine.register_provider(move |_| Box::new(provider))?;
+        engine.register_exec_runner(Arc::new(Says(Reply::Answers(network), Arc::default())))?;
+        let engine = Arc::new(engine);
+        let registry = Arc::clone(&engine.exec_runners);
+        let host = EngineRunnerHost::new(Arc::downgrade(&engine), registry);
+        assert!(engine.runner_host.set(Arc::new(host)).is_ok());
+
+        let consumer = hmodel::htaddr::parse_addr("//t:c")?;
+        let rs = engine.new_state().with_parent(consumer.clone());
+        let def = Arc::clone(&engine)
+            .get_def_no_track(Arc::clone(&rs), &consumer)
+            .await?;
+        let driver = Arc::clone(&engine.drivers_by_name["bash"]);
+        let run = engine.begin_run(&rs, &def.target_def, &driver);
+        let token = StdCancellationToken::new();
+        let asked = engine.ca_bundle(run.id(), &def.target_def, &token);
+        let warn = tracing_subscriber::filter::LevelFilter::WARN;
+        let (got, log) = crate::engine::result::tests::capture_logs(warn, asked).await;
+        Ok(match got? {
+            NetworkOutcome::Bundle(path) => (Ok(std::fs::read_to_string(path)?), log),
+            other => (Err(other), log),
+        })
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_gets_the_cas_that_its_runner_has() -> anyhow::Result<()> {
+        for (cas, has) in [(pem(CA), true), (Vec::new(), false)] {
+            let (bundle, log) = bundle_in_runner(Network::this_machine(cas)).await?;
+            let bundle = bundle.expect("a bundle");
+            assert_eq!(bundle.contains(CA), has, "{bundle}");
+            assert!(bundle.contains(PUBLIC_CA), "{bundle}");
+            assert_eq!(log, "");
+        }
+        Ok(())
+    }
+
+    /// The file of the bundle does not exist on another machine. A variable that
+    /// names it would break every download there.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_on_another_machine_gets_no_bundle() -> anyhow::Result<()> {
+        let (bundle, log) = bundle_in_runner(Network::OtherMachine).await?;
+        assert!(
+            matches!(bundle, Err(NetworkOutcome::OtherMachine)),
+            "{bundle:?}"
+        );
+        assert_eq!(log, "");
+        Ok(())
+    }
+
+    /// The run still starts, and heph says why it gets nothing.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_run_on_an_unknown_machine_gets_no_bundle_and_a_warning() -> anyhow::Result<()> {
+        for (network, says) in [
+            (Network::unknown("no idea"), "no idea"),
+            (
+                Network::this_machine(b"not PEM".to_vec()),
+                "there is no certificate in it",
+            ),
+        ] {
+            let (bundle, log) = bundle_in_runner(network).await?;
+            let Err(NetworkOutcome::RunnerUnanswered(why)) = bundle else {
+                panic!("{bundle:?}");
+            };
+            assert!(why.contains(says), "{why}");
+            assert_eq!(log.matches("WARN").count(), 1, "{log}");
+            for part in [says, "//t:r", "without"] {
+                assert!(log.contains(part), "no {part:?}: {log}");
+            }
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn an_answer_about_the_machine_is_kept() -> anyhow::Result<()> {
+        for (network, reason) in [
+            (Network::this_machine(Vec::new()), None),
+            (Network::OtherMachine, Some("another machine")),
+            (Network::unknown("no idea"), Some("no idea")),
+        ] {
+            let (why, asked) = asked_three_times(Reply::Answers(network)).await?;
+            assert_eq!(why, vec![reason.map(str::to_owned); 3]);
+            assert_eq!(asked, 1);
+        }
+        Ok(())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_runner_that_does_not_say_its_machine_in_time_is_asked_twice() -> anyhow::Result<()> {
+        let (why, asked) = asked_three_times(Reply::Hangs).await?;
+        assert_eq!(asked, 2);
+        for why in why {
+            let why = why.expect("no CAs");
+            assert!(why.contains("`says` did not say within 5 seconds"), "{why}");
+        }
+        Ok(())
+    }
+
+    /// Without the check, a runner's answer could put any text into the file that
+    /// tools take their CAs from.
+    #[tokio::test]
+    async fn an_answer_without_certificates_gives_no_cas() -> anyhow::Result<()> {
+        let network = Network::this_machine(b"not PEM".to_vec());
+        let (why, asked) = asked_three_times(Reply::Answers(network)).await?;
+        assert_eq!(asked, 2);
+        for why in why {
+            let why = why.expect("no CAs");
+            assert!(why.contains("there is no certificate in it"), "{why}");
+        }
+        Ok(())
+    }
 
     /// The host refuses a runner ref that selects a group, however the driver
     /// labelled the input. It refuses before it resolves anything, so this test

@@ -148,22 +148,28 @@ pub trait ExecRunner: Send + Sync {
         Ok(())
     }
 
-    /// Say whose network the targets of this runner are on, and which variables
-    /// that the runner gives them can name a CA file.
+    /// Say on which machine the commands in this runner run, and which CA
+    /// certificates its environment has of its own.
     ///
-    /// heph asks at run time, at most once for each runner target. For a target's
-    /// own command it asks only on a machine that has CAs to add
+    /// heph asks at run time, once for each runner target, and keeps the answer.
+    /// For a target's own command it asks only on a machine that has CAs to add
     /// ([`crate::machine`]). For `heph inspect network <target> --check` it asks on
     /// every machine. The answer reaches no `runner.json`, fingerprint or key.
     /// heph trusts it and does not check it.
     ///
+    /// heph waits at most 5 seconds. After an error or a late answer it asks at
+    /// most once more. The environment may not be started yet.
+    ///
     /// On a machine with nothing to add, a runner can leave its variables out of
-    /// the answer, as the session runner does: only whose network it is matters.
+    /// the answer, as the session runner does: only the machine matters.
     ///
     /// Under a runner that does not say, targets run without the CAs added to
-    /// this machine.
+    /// this machine, and heph warns with the reason.
     async fn network(&self, _ctx: &RunnerCtx<'_>) -> anyhow::Result<Network> {
-        Ok(Network::Unanswered)
+        Ok(Network::unknown(format!(
+            "the exec runner `{}` does not say on which machine its commands run",
+            self.name()
+        )))
     }
 
     /// Release anything held open, such as a session or a container.
@@ -193,29 +199,62 @@ pub trait ExecRunner: Send + Sync {
     }
 }
 
-/// Whose network a runner's targets are on ([`ExecRunner::network`]).
+/// On which machine the commands in a runner run ([`ExecRunner::network`]).
 #[derive(Clone, PartialEq, Eq)]
-#[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
+#[non_exhaustive]
 pub enum Network {
-    /// The targets are on the network of this machine.
+    /// The machine that heph runs on. That is right for a container or a virtual
+    /// machine too, if its connections go out through this machine.
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
     ThisMachine {
         /// The variables that the runner adds to a target's own. It may leave out
-        /// those that cannot name a CA file. The files are on this machine.
+        /// those that cannot name a CA file. The files are on this machine. Only
+        /// heph's own runners have them, because they do not cross to heph from a
+        /// loaded plugin.
         env: Vec<(OsString, OsString)>,
+        /// The CA certificates that the environment has of its own, as PEM.
+        cas: Vec<u8>,
     },
-    /// The runner does not say.
-    Unanswered,
+    /// Another machine. heph cannot read its CA certificates yet, so the commands get
+    /// none, and never those of this machine.
+    OtherMachine,
+    /// The runner cannot say, for `reason`.
+    #[cfg_attr(not(feature = "in-tree"), non_exhaustive)]
+    Unknown { reason: String },
+}
+
+impl Network {
+    /// [`Network::ThisMachine`] for an environment that has the CA certificates
+    /// `cas` of its own, such as those of a container's image. They are PEM, at
+    /// most 8 MiB, and can be empty. heph adds them to those of this machine, for
+    /// the targets of this environment only.
+    pub fn this_machine(cas: Vec<u8>) -> Self {
+        Self::ThisMachine {
+            env: Vec::new(),
+            cas,
+        }
+    }
+
+    /// [`Network::Unknown`]. The user reads `reason`, as a part of a sentence:
+    /// "the daemon does not answer".
+    pub fn unknown(reason: impl Into<String>) -> Self {
+        Self::Unknown {
+            reason: reason.into(),
+        }
+    }
 }
 
 /// Shows only the names of the variables, because a value can be a secret.
 impl std::fmt::Debug for Network {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::ThisMachine { env } => f
+            Self::ThisMachine { env, cas } => f
                 .debug_struct("ThisMachine")
                 .field("env_names", &env.iter().map(|(k, _)| k).collect::<Vec<_>>())
+                .field("cas_bytes", &cas.len())
                 .finish(),
-            Self::Unanswered => f.write_str("Unanswered"),
+            Self::OtherMachine => f.write_str("OtherMachine"),
+            Self::Unknown { reason } => f.debug_struct("Unknown").field("reason", reason).finish(),
         }
     }
 }
@@ -411,7 +450,7 @@ impl RunnerRegistry {
         runner.start(&ctx).await
     }
 
-    /// Ask the runner that `cfg` names whose network its targets are on
+    /// Ask the runner that `cfg` names on which machine its commands run
     /// ([`ExecRunner::network`]).
     pub async fn network(
         &self,
@@ -488,7 +527,7 @@ impl ExecRunner for LocalRunner {
     }
 
     async fn network(&self, _ctx: &RunnerCtx<'_>) -> anyhow::Result<Network> {
-        Ok(Network::ThisMachine { env: Vec::new() })
+        Ok(Network::this_machine(Vec::new()))
     }
 
     async fn prepare(
@@ -528,8 +567,10 @@ impl ExecRunner for WrapRunner {
     }
 
     async fn network(&self, ctx: &RunnerCtx<'_>) -> anyhow::Result<Network> {
-        let env = wrap_env(&wrap_config(ctx)?).collect();
-        Ok(Network::ThisMachine { env })
+        Ok(Network::ThisMachine {
+            env: wrap_env(&wrap_config(ctx)?).collect(),
+            cas: Vec::new(),
+        })
     }
 
     async fn prepare(

@@ -143,11 +143,36 @@ impl CaFile {
     }
 }
 
-/// The CAs that a runner's environment trusts already ([`Machine::of_runner`]).
+/// The CAs that a runner's environment trusts already: those in the files that it
+/// names ([`Machine::of_runner`]), and those that the runner answered with
+/// ([`RunnerCas::and_pem`]).
 #[derive(Debug, Clone, Default)]
 pub struct RunnerCas {
     pub cas: CertSet,
     files: Vec<CaFile>,
+}
+
+impl RunnerCas {
+    /// These, and the certificates in `pem`, which a runner answered with. Fails
+    /// for a text that holds no certificate or is larger than a CA file may be.
+    pub async fn and_pem(mut self, pem: Vec<u8>) -> anyhow::Result<Self> {
+        if pem.is_empty() {
+            return Ok(self);
+        }
+        anyhow::ensure!(
+            pem.len() as u64 <= certs::MAX_SOURCE_BYTES,
+            "the CA certificates are larger than {} MiB",
+            certs::MAX_SOURCE_BYTES / (1024 * 1024)
+        );
+        let parsed = on_a_thread("read a runner's CA certificates", move || {
+            Ok(certs::parse(&pem)?.into_iter().collect::<CertSet>())
+        });
+        let parsed = parsed
+            .await
+            .context("the CA certificates that the runner answered with")?;
+        self.cas = self.cas.union(&parsed);
+        Ok(self)
+    }
 }
 
 /// The CAs of this machine.
@@ -516,6 +541,27 @@ mod tests {
     use crate::machine::certs::tests::{der, pem};
     use crate::machine::store::Place;
     use std::sync::atomic::{AtomicU32, Ordering};
+
+    #[tokio::test]
+    async fn certificates_that_a_runner_answers_with_are_among_its_cas() {
+        let key = "-----BEGIN PRIVATE KEY-----\nAAAA\n-----END PRIVATE KEY-----\n";
+        let text = format!("{key}{}{}", pem(&der(1)), pem(&der(2)));
+        let cas = RunnerCas::default().and_pem(text.into_bytes()).await;
+        let cas = cas.expect("two certificates").cas;
+        assert!(cas == [der(1), der(2)].into_iter().collect::<CertSet>());
+
+        let none = RunnerCas::default().and_pem(Vec::new()).await;
+        assert!(none.expect("no certificate").cas == CertSet::default());
+        let large = vec![b'\n'; certs::MAX_SOURCE_BYTES as usize + 1];
+        for (hostile, says) in [
+            (large, "larger than 8 MiB"),
+            (b"PATH=/x".to_vec(), "there is no certificate in it"),
+        ] {
+            let got = RunnerCas::default().and_pem(hostile).await;
+            let e = format!("{:#}", got.map(drop).expect_err("refused"));
+            assert!(e.contains(says), "{e}");
+        }
+    }
 
     const SSL: &str = "SSL_CERT_FILE";
     /// A variable that the config adds.

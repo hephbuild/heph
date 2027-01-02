@@ -129,13 +129,9 @@ async fn with_an_older_plugin_the_build_is_the_same() {
     assert_eq!(texts, ["user: from dep"; 2]);
 }
 
-/// heph asks the runner for a route only for a target that gets a credential over a connection to heph.
-/// Without the feature there is no route, and every other target runs in the same way.
-#[tokio::test(flavor = "multi_thread")]
-async fn without_runner_host_route_the_build_is_the_same() {
-    const OFF: &str = "-runner.host_route";
-    let runner = json!({"version": 1, "fingerprint": "f", "runner": "elsewhere",
-                        "config": {"do": "wraps", "route": "direct"}});
+/// Fails if a target that runs in the runner described by `runner` depends on whether the plugin says `off`,
+/// in the syntax of `fixture/says.rs`.
+async fn runs_the_same_in_a_runner(runner: &serde_json::Value, off: &str) {
     let engine = |root: &Path, ran: &Path, on: bool| {
         let file = ran.to_str().expect("a path");
         let json = runner.to_string();
@@ -146,7 +142,7 @@ async fn without_runner_host_route_the_build_is_the_same() {
         ];
         let plugins = ["makes", "runs_elsewhere"];
         let engine = || engine_with(root, targets, &plugins, Vec::new());
-        saying(if on { "" } else { OFF }, engine).expect("a library")
+        saying(if on { "" } else { off }, engine).expect("a library")
     };
     let texts = same_key_either_way("//a:user", engine, "runner.json user", |_| &[]).await;
     // `ASKED` is left out: it holds the id of the run, which differs each time.
@@ -156,6 +152,25 @@ async fn without_runner_host_route_the_build_is_the_same() {
     });
     assert_eq!(on, off);
     assert!(on.contains(&"MARK=f".to_owned()), "{on:?}");
+}
+
+/// What a runner says of its network is in no key. `networks.rs` tests what heph makes of a plugin without
+/// the feature.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_runner_network_the_build_is_the_same() {
+    let runner = json!({"version": 1, "fingerprint": "f", "runner": "elsewhere",
+                        "config": {"do": "wraps", "network": "this"}});
+    runs_the_same_in_a_runner(&runner, "-runner.network").await;
+}
+
+/// heph asks the runner for a route only for a target that gets a credential over a connection to heph.
+/// Without the feature there is no route, and every other target runs in the same way.
+#[tokio::test(flavor = "multi_thread")]
+async fn without_runner_host_route_the_build_is_the_same() {
+    const OFF: &str = "-runner.host_route";
+    let runner = json!({"version": 1, "fingerprint": "f", "runner": "elsewhere",
+                        "config": {"do": "wraps", "route": "direct"}});
+    runs_the_same_in_a_runner(&runner, OFF).await;
 
     let (config, token) = (&runner["config"], StdCancellationToken::new());
     for (edits, wanted) in [

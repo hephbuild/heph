@@ -305,7 +305,7 @@ impl ExecRunner for Asked {
         self.times.fetch_add(1, Ordering::SeqCst);
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         anyhow::ensure!(!self.fails, "no answer");
-        Ok(Network::ThisMachine { env: Vec::new() })
+        Ok(Network::this_machine(Vec::new()))
     }
 }
 
@@ -326,7 +326,7 @@ fn failing(name: &str, extra: &str) -> String {
     format!("target(name = \"{name}\", driver = \"bash\", run = \"exit 1\", {extra})\n")
 }
 
-/// A runner that does not say whose network its targets are on, like any runner
+/// A runner that does not say on which machine its commands run, like any runner
 /// that keeps the default `network`.
 pub(super) struct Silent;
 
@@ -405,10 +405,13 @@ async fn the_report_says_what_a_target_gets_and_builds_only_its_runner() -> anyh
     let rs = ws.engine.new_state();
     let addr = parse_addr("//p:unanswered")?;
     let report = ws.engine.network_report(Some((&rs, &addr))).await?;
-    assert!(matches!(
-        report.outcome,
-        NetworkOutcome::RunnerUnanswered(None)
-    ));
+    let NetworkOutcome::RunnerUnanswered(why) = report.outcome else {
+        panic!("{:?}", report.outcome);
+    };
+    assert_eq!(
+        &*why,
+        "the exec runner `silent` does not say on which machine its commands run"
+    );
 
     let off = MachineConfig {
         mode: Mode::Off,
@@ -628,7 +631,9 @@ async fn a_check_does_not_start_in_a_runner_that_does_not_say_its_network() -> a
     let script = format!("echo > '{}'", started.display());
     let expected = NetworkChecked {
         from: ConnectedFrom::Runner(parse_addr("//p:runner")?),
-        came: NetworkCheck::refused("the runner does not say which network it is on"),
+        came: NetworkCheck::refused(
+            "the exec runner `silent` does not say on which machine its commands run",
+        ),
     };
     for addr in ["//p:t", "//p:runner"] {
         assert_eq!(check(&ws, addr, &script).await?, expected, "{addr}");

@@ -875,7 +875,8 @@ target or a credential can set the same variables.
 | `given` | the run is given the bundle |
 | `nothing_to_add` | heph found no added CA, so the run is given no bundle |
 | `off` | `HEPH_ADDED_CAS` is `off`. heph did not look, so `added` and `looked_in` are empty |
-| `runner_unanswered` | the runner does not say which network it is on, or did not answer |
+| `runner_unanswered` | the runner does not say on which machine its commands run, or did not answer |
+| `other_machine` | the runner runs the commands on another machine, whose CAs heph cannot read yet |
 | `plugin_cannot_receive` | the plugin of the target's driver was built before heph could give a run its CAs, or its host cannot pass on the file. Update the plugin |
 | `discovery_failed` | heph could not find the CAs, or could not write the bundle |
 

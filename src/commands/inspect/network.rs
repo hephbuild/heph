@@ -149,6 +149,8 @@ pub enum NetworkState {
     NothingToAdd,
     Off,
     RunnerUnanswered,
+    /// The commands in the target's runner run on another machine.
+    OtherMachine,
     /// The plugin of the target's driver cannot receive the file.
     PluginCannotReceive,
     DiscoveryFailed,
@@ -543,12 +545,9 @@ fn record(
             (NetworkState::DiscoveryFailed, Some(why.to_string()), None)
         }
         NetworkOutcome::RunnerUnanswered(why) => {
-            let why = why.map_or_else(
-                || "the runner does not say which network it is on".to_string(),
-                |why| why.to_string(),
-            );
-            (NetworkState::RunnerUnanswered, Some(why), None)
+            (NetworkState::RunnerUnanswered, Some(why.to_string()), None)
         }
+        NetworkOutcome::OtherMachine => (NetworkState::OtherMachine, None, None),
         NetworkOutcome::PluginCannotReceive => {
             let why = "the plugin was built before heph could give a run its CAs, or its host \
                        cannot pass on the file. Update the plugin."
@@ -689,6 +688,11 @@ fn text(record: &NetworkRecord) -> Result<String, std::fmt::Error> {
         NetworkState::RunnerUnanswered => {
             writeln!(out, "\n{who} get none of them, because of the runner:")?;
         }
+        NetworkState::OtherMachine => writeln!(
+            out,
+            "\n{who} get none of them, because the runner runs them on another machine.\n\
+             heph cannot read the CAs of that machine yet."
+        )?,
         // Other targets in the same place can have a driver that receives the file.
         NetworkState::PluginCannotReceive => writeln!(
             out,
@@ -1018,16 +1022,29 @@ mod tests {
     fn a_runner_that_does_not_say_its_network_is_the_reason_that_a_target_gets_nothing() {
         let target = crate::htaddr::parse_addr("//p:t").expect("addr");
         for (why, reason) in [
-            (None, "the runner does not say which network it is on"),
-            (Some("no\nanswer".into()), "no\n  answer"),
+            ("it does not say", "it does not say"),
+            ("no\nanswer", "no\n  answer"),
         ] {
-            let report = report(NetworkOutcome::RunnerUnanswered(why));
+            let report = report(NetworkOutcome::RunnerUnanswered(why.into()));
             let record = record(Some(target.clone()), report, &OwnEnv::new(), None);
             assert_eq!(record.state, NetworkState::RunnerUnanswered);
             let text = text(&record).expect("text");
             let end = format!("get none of them, because of the runner:\n  {reason}\n");
             assert!(text.ends_with(&end), "{text}");
         }
+    }
+
+    #[test]
+    fn a_runner_on_another_machine_is_why_a_target_gets_nothing() {
+        let target = crate::htaddr::parse_addr("//p:t").expect("addr");
+        let report = report(NetworkOutcome::OtherMachine);
+        let record = record(Some(target), report, &OwnEnv::new(), None);
+        assert_eq!(record.state, NetworkState::OtherMachine);
+        assert_eq!((&record.reason, &record.bundle), (&None, &None));
+        let text = text(&record).expect("text");
+        let end = "get none of them, because the runner runs them on another machine.\n\
+                   heph cannot read the CAs of that machine yet.\n";
+        assert!(text.ends_with(end), "{text}");
     }
 
     /// Without the reason, the user looks for the fault in the machine's CAs.
@@ -1157,7 +1174,7 @@ mod tests {
             (ran, "the check printed no report"),
         ] {
             let check = read("a.corp:443", came);
-            let report = report(NetworkOutcome::RunnerUnanswered(None));
+            let report = report(NetworkOutcome::RunnerUnanswered("no answer".into()));
             let record = record(Some(target.clone()), report, &OwnEnv::new(), Some(check));
             let check = record.check.as_ref().expect("a check");
             assert_eq!(check.host, "a.corp");

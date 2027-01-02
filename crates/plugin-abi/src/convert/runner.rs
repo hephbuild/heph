@@ -11,10 +11,11 @@ use super::run::attached::{check_absolute_bytes, check_key, env_var_from_pb, env
 use super::run::{path_from_pb, path_to_pb};
 use super::value::{Templates, json_from_pb, json_to_pb};
 use super::{each, from_msg, not_empty, required};
+use crate::limits::RUNNER_CAS_MAX_BYTES;
 use crate::protocol::pb;
 use anyhow::{Context as _, bail};
 use hexecrunner::client::{ClientEndpoint, ClientRoute};
-use hexecrunner::registry::{ExecRunner, RunnerCtx};
+use hexecrunner::registry::{ExecRunner, Network, RunnerCtx};
 use hexecrunner::{PathPolicy, SpecRewrite};
 use hmodel::htaddr::{Addr, parse_addr};
 use std::collections::BTreeMap;
@@ -459,6 +460,171 @@ pub fn host_route_reply_from_pb(r: pb::HostRouteReply) -> anyhow::Result<ClientR
             ClientRoute::unreachable(required(reason, "Unreachable.reason")?)
         }
     })
+}
+
+// ---- `runner.start` ----
+
+pub fn start_to_pb(e: Environment) -> anyhow::Result<pb::RunnerStartRequest> {
+    let Environment {
+        addr,
+        fingerprint,
+        config,
+        visible_dirs,
+    } = e;
+    Ok(pb::RunnerStartRequest {
+        addr: addr_to_pb(&addr).context("RunnerStartRequest.addr")?.into(),
+        fingerprint: Some(not_empty(
+            Some(fingerprint),
+            "RunnerStartRequest.fingerprint",
+        )?),
+        config: config_to_pb(&config)
+            .context("RunnerStartRequest.config")?
+            .into(),
+        visible_dirs: visible_dirs_to_pb(&visible_dirs, "RunnerStartRequest.visible_dirs")?,
+        __buffa_unknown_fields: Default::default(),
+    })
+}
+
+pub fn start_from_pb(r: pb::RunnerStartRequest) -> anyhow::Result<Environment> {
+    let pb::RunnerStartRequest {
+        addr,
+        fingerprint,
+        config,
+        visible_dirs,
+        __buffa_unknown_fields: _,
+    } = r;
+    Ok(Environment {
+        addr: from_msg(addr, "RunnerStartRequest.addr", addr_from_pb)?,
+        fingerprint: not_empty(fingerprint, "RunnerStartRequest.fingerprint")?,
+        config: from_msg(config, "RunnerStartRequest.config", config_from_pb)?,
+        visible_dirs: visible_dirs_from_pb(visible_dirs, "RunnerStartRequest.visible_dirs")?,
+    })
+}
+
+// ---- `runner.network` ----
+
+pub fn network_to_pb(e: Environment) -> anyhow::Result<pb::RunnerNetworkRequest> {
+    let Environment {
+        addr,
+        fingerprint,
+        config,
+        visible_dirs,
+    } = e;
+    Ok(pb::RunnerNetworkRequest {
+        addr: addr_to_pb(&addr)
+            .context("RunnerNetworkRequest.addr")?
+            .into(),
+        fingerprint: Some(not_empty(
+            Some(fingerprint),
+            "RunnerNetworkRequest.fingerprint",
+        )?),
+        config: config_to_pb(&config)
+            .context("RunnerNetworkRequest.config")?
+            .into(),
+        visible_dirs: visible_dirs_to_pb(&visible_dirs, "RunnerNetworkRequest.visible_dirs")?,
+        __buffa_unknown_fields: Default::default(),
+    })
+}
+
+pub fn network_from_pb(r: pb::RunnerNetworkRequest) -> anyhow::Result<Environment> {
+    let pb::RunnerNetworkRequest {
+        addr,
+        fingerprint,
+        config,
+        visible_dirs,
+        __buffa_unknown_fields: _,
+    } = r;
+    Ok(Environment {
+        addr: from_msg(addr, "RunnerNetworkRequest.addr", addr_from_pb)?,
+        fingerprint: not_empty(fingerprint, "RunnerNetworkRequest.fingerprint")?,
+        config: from_msg(config, "RunnerNetworkRequest.config", config_from_pb)?,
+        visible_dirs: visible_dirs_from_pb(visible_dirs, "RunnerNetworkRequest.visible_dirs")?,
+    })
+}
+
+/// Fails for variables: a path does not say on whose machine the file is, so
+/// only the certificates themselves cross.
+pub fn network_reply_to_pb(n: Network) -> anyhow::Result<pb::RunnerNetworkReply> {
+    use pb::runner_network_reply::{OtherMachine, ThisMachine, Unknown};
+    let network = match n {
+        variant!(Network::ThisMachine { env, cas }) => {
+            if !env.is_empty() {
+                bail!("a plugin's runner answers with CA certificates, and not with variables");
+            }
+            check_cas(&cas)?;
+            pb::runner_network_reply::Network::from(ThisMachine {
+                cas: Some(cas),
+                __buffa_unknown_fields: Default::default(),
+            })
+        }
+        Network::OtherMachine => OtherMachine {
+            __buffa_unknown_fields: Default::default(),
+        }
+        .into(),
+        variant!(Network::Unknown { reason }) => Unknown {
+            reason: Some(reason),
+            __buffa_unknown_fields: Default::default(),
+        }
+        .into(),
+        _ => bail!("the runner's answer is one that does not cross"),
+    };
+    Ok(pb::RunnerNetworkReply {
+        network: Some(network),
+        __buffa_unknown_fields: Default::default(),
+    })
+}
+
+/// An answer with a part that this side does not know is [`Network::Unknown`].
+/// The part could say that the targets are not on this machine after all.
+pub fn network_reply_from_pb(r: pb::RunnerNetworkReply) -> anyhow::Result<Network> {
+    use pb::runner_network_reply::{Network as Reply, OtherMachine, ThisMachine, Unknown};
+    let newer = || Network::unknown("its answer is one that this heph does not know");
+    let pb::RunnerNetworkReply {
+        network,
+        __buffa_unknown_fields: rest,
+    } = r;
+    if !rest.is_empty() {
+        return Ok(newer());
+    }
+    Ok(match network {
+        None => newer(),
+        Some(Reply::ThisMachine(this)) => {
+            let ThisMachine {
+                cas,
+                __buffa_unknown_fields: rest,
+            } = *this;
+            if !rest.is_empty() {
+                return Ok(newer());
+            }
+            let cas = cas.unwrap_or_default();
+            check_cas(&cas)?;
+            Network::this_machine(cas)
+        }
+        Some(Reply::OtherMachine(other)) => {
+            let OtherMachine {
+                __buffa_unknown_fields: _,
+            } = *other;
+            Network::OtherMachine
+        }
+        Some(Reply::Unknown(unknown)) => {
+            let Unknown {
+                reason,
+                __buffa_unknown_fields: _,
+            } = *unknown;
+            let reason = reason.filter(|reason| !reason.trim().is_empty());
+            Network::unknown(reason.unwrap_or_else(|| "it gives no reason".to_owned()))
+        }
+    })
+}
+
+fn check_cas(cas: &[u8]) -> anyhow::Result<()> {
+    if cas.len() > RUNNER_CAS_MAX_BYTES {
+        bail!(
+            "ThisMachine.cas has {} bytes, and at most {RUNNER_CAS_MAX_BYTES} are allowed",
+            cas.len()
+        );
+    }
+    Ok(())
 }
 
 // ---- `run.prepare_exec` ----

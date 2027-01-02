@@ -5,7 +5,7 @@ use crate::load::Created;
 use anyhow::Context as _;
 use hexecrunner::SpecRewrite;
 use hexecrunner::client::{ClientEndpoint, ClientRoute};
-use hexecrunner::registry::{ExecRunner, HostRoute, RunnerCtx};
+use hexecrunner::registry::{ExecRunner, HostRoute, Network, RunnerCtx};
 use hmodel::htaddr::Addr;
 use hplugin::diagnostic::Stage;
 use hplugin::error::CancelledError;
@@ -123,6 +123,40 @@ impl RemoteRunner {
         convert::host_route_reply_from_pb(reply).map_err(|why| self.refused(why, ctx, &addr))
     }
 
+    /// Waits until the environment is there. A runner without the ability starts it in `prepare`.
+    async fn started(&self, ctx: &RunnerCtx<'_>) -> anyhow::Result<()> {
+        let environment = convert::Environment::of(ctx)?;
+        let addr = environment.addr.clone();
+        let start = self.handle.start(convert::start_to_pb(environment)?);
+        let asked =
+            self.caller
+                .answered_or_stated(start, ctx.ctoken, None, Stage::Run, Some(&addr));
+        self.at_most(ctx, asked).await?;
+        Ok(())
+    }
+
+    /// Whose network the targets are on. A runner that does not say is named with its plugin.
+    async fn whose_network(&self, ctx: &RunnerCtx<'_>) -> anyhow::Result<Network> {
+        let environment = convert::Environment::of(ctx)?;
+        let addr = environment.addr.clone();
+        let network = self.handle.network(convert::network_to_pb(environment)?);
+        let asked =
+            self.caller
+                .answered_or_stated(network, ctx.ctoken, None, Stage::Run, Some(&addr));
+        let reply = self.at_most(ctx, asked).await?;
+        let network =
+            convert::network_reply_from_pb(reply).map_err(|why| self.refused(why, ctx, &addr))?;
+        Ok(match network {
+            Network::Unknown { reason } => Network::unknown(format!(
+                "the exec runner `{}` of the {} does not say on which machine its commands \
+                 run: {reason}",
+                self.name,
+                self.caller.who()
+            )),
+            known => known,
+        })
+    }
+
     /// The error for an answer that heph does not accept. It is the runner's failure, like an error that
     /// the runner returns.
     fn refused(&self, why: anyhow::Error, ctx: &RunnerCtx<'_>, addr: &Addr) -> anyhow::Error {
@@ -157,6 +191,21 @@ impl ExecRunner for RemoteRunner {
     /// protocol gives for the missing ability.
     fn host_route(&self) -> Option<&dyn HostRoute> {
         Some(self)
+    }
+
+    async fn start(&self, ctx: &RunnerCtx<'_>) -> anyhow::Result<()> {
+        let started = self.started(ctx).await;
+        started.with_context(|| format!("exec runner {}: starting", ctx.addr))
+    }
+
+    async fn network(&self, ctx: &RunnerCtx<'_>) -> anyhow::Result<Network> {
+        self.whose_network(ctx).await.with_context(|| {
+            format!(
+                "ask the exec runner `{}` of the {} on which machine its commands run",
+                self.name,
+                self.caller.who()
+            )
+        })
     }
 
     /// The engine calls it on a thread of its own, so it may block.

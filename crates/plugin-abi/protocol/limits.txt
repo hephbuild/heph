@@ -32,6 +32,7 @@ ENDPOINT_NAME_MAX_BYTES 32 unit=Bytes receiver=Heph over=Refused later=Up
 ENDPOINT_PROTOCOL_MAX_BYTES 32 unit=Bytes receiver=Heph over=Refused later=Up
 DOC_MAX_BYTES 16384 unit=Bytes receiver=Heph over=Cut later=Either
 DOC_TITLE_MAX_CHARS 120 unit=Chars receiver=Heph over=Cut later=Either
+RUNNER_CAS_MAX_BYTES 8388608 unit=Bytes receiver=Heph over=Refused later=Up
 HOST_REQUIRES_SUMMARY_MAX_BYTES 256 unit=Bytes receiver=Heph over=Refused later=Up
 STATE_FILE_MAX_BYTES 1048576 unit=Bytes receiver=Heph over=Refused later=Up
 STATE_PATH_MAX_BYTES 1024 unit=Bytes receiver=Heph over=Refused later=Up

@@ -366,8 +366,15 @@ no_key RunOptions.Inherited input and terminal of a target that its caller runs,
 no_key RunOptions.Terminal input and terminal of a target that its caller runs, which heph never caches
 no_key RunRequest a run sees paths, its allotment, scratch directories and credentials here that no key covers, and none may reach an output; its def and inputs are keyed themselves
 no_key RunnerDecl how heph uses a runner; the runner itself is keyed as an input, by the content of runner.json
+no_key RunnerNetworkReply on which machine a target's commands run and which CAs their environment has, which may not reach an output
+no_key RunnerNetworkReply.OtherMachine on which machine a target's commands run and which CAs their environment has, which may not reach an output
+no_key RunnerNetworkReply.ThisMachine on which machine a target's commands run and which CAs their environment has, which may not reach an output
+no_key RunnerNetworkReply.Unknown on which machine a target's commands run and which CAs their environment has, which may not reach an output
+no_key RunnerNetworkRequest on which machine a target's commands run and which CAs their environment has, which may not reach an output
 no_key RunnerPrepareReply a command and its environment: what the target asks for is in its def hash, and what the runner adds follows from runner.json, whose content is a hashed input
 no_key RunnerPrepareRequest a command and its environment: what the target asks for is in its def hash, and what the runner adds follows from runner.json, whose content is a hashed input
+no_key RunnerStartReply an environment that heph starts before a target's command, whose failure fails the target and is never cached
+no_key RunnerStartRequest an environment that heph starts before a target's command, whose failure fails the target and is never cached
 no_key Schema option names and types reach only the def hash of heph's build-lint-check, which computes it from what heph received, so an option or type that is left out is neither checked nor hashed
 no_key SchemaField option names and types reach only the def hash of heph's build-lint-check, which computes it from what heph received, so an option or type that is left out is neither checked nor hashed
 no_key ScratchMount a run sees a directory that no key covers: a scratch input is never hashed, and its content may not decide an output

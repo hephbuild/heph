@@ -6,6 +6,7 @@ use crate::engine::driver::targetdef::path::Content;
 use crate::engine::driver::targetdef::{InputOrigin, TargetDef};
 use crate::engine::driver::{NetworkCheck, NetworkCheckRequest, TargetAddr, Timeout};
 use crate::engine::error::CancelledError;
+use crate::engine::execrunner_host::RunnerAnswer;
 use crate::engine::invoke_sandbox::{InvokeSandbox, invoke_parent};
 use crate::engine::request_state::RequestState;
 use crate::engine::run_timeout::{GRACE, enforce, is_timed_out};
@@ -209,15 +210,17 @@ impl Engine {
     ) -> anyhow::Result<Result<CheckedRunner, String>> {
         // Asked also on a machine with nothing to add. A runner that does not answer
         // can be another machine, where the helper does not exist.
-        let (cfg, cas) = self.runner_answer(rs, addr).await?;
-        Ok(match cas {
-            Ok(Some(cas)) => Ok(CheckedRunner {
+        let (cfg, answer) = self.runner_answer(rs, addr).await?;
+        Ok(match answer {
+            RunnerAnswer::ThisMachine(cas) => Ok(CheckedRunner {
                 addr: addr.r#ref.clone(),
                 cfg,
                 cas,
             }),
-            Ok(None) => Err("the runner does not say which network it is on".to_string()),
-            Err(why) => Err(why.to_string()),
+            RunnerAnswer::OtherMachine => {
+                Err("the commands in the runner run on another machine".to_string())
+            }
+            RunnerAnswer::Unknown(why) => Err(why.to_string()),
         })
     }
 

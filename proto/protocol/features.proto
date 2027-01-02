@@ -202,4 +202,25 @@ option (heph.declare) = {
   }
   effect: "the `runner.json` of a plugin's runner can hold values of this machine and its user, so other machines do not share its cache keys"
 };
+option (heph.declare) = {
+  name: "runner.network"
+  since: 5
+  side: PLUGIN
+  scope: COMPONENT
+  absent: {
+    default: {reply: "{\"unknown\": {\"reason\": \"it was built without an answer to that; a newer version of the plugin may have one\"}}"}
+  }
+  effect: "the targets of the runner do not get the CA certificates added to this machine"
+};
+option (heph.declare) = {
+  name: "runner.start"
+  since: 6
+  side: PLUGIN
+  scope: COMPONENT
+  absent: {
+    default: {reply: "{}"}
+  }
+  effect: "the start of the runner's environment counts against the time that the runner has to say on which machine its commands run"
+};
 option (heph.unused_op) = 43;
+option (heph.unused_op) = 68;

@@ -164,7 +164,7 @@ target(name = "bash", driver = "bash", run = "exit 3")
         let report = ws.engine.network_report(Some((&rs, &target))).await?;
         let same = match report.outcome {
             NetworkOutcome::PluginCannotReceive => state == "plugin_cannot_receive",
-            NetworkOutcome::RunnerUnanswered(None) => state == "runner_unanswered",
+            NetworkOutcome::RunnerUnanswered(_) => state == "runner_unanswered",
             NetworkOutcome::Bundle(_) => state == "given",
             _ => false,
         };

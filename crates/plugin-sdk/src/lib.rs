@@ -218,7 +218,7 @@ pub mod value {
 pub mod exec_runner {
     pub use hexecrunner::SpecRewrite;
     pub use hexecrunner::client::{ClientEndpoint, ClientRoute};
-    pub use hexecrunner::registry::{ExecRunner, HostRoute, RunnerCtx};
+    pub use hexecrunner::registry::{ExecRunner, HostRoute, Network, RunnerCtx};
 }
 
 /// The third-party crates that the signatures of an author's traits name, in the versions that these

@@ -1,0 +1,8 @@
+feature runner.start side=plugin scope=component fallback=default:-
+field RunnerStartRequest.1 name=addr type=message:Addr label=optional gate=base
+field RunnerStartRequest.2 name=fingerprint type=string label=optional gate=base
+field RunnerStartRequest.3 name=config type=message:Value label=optional gate=base
+field RunnerStartRequest.4 name=visible_dirs type=string label=repeated gate=base
+message RunnerStartReply
+message RunnerStartRequest
+op 70 name=runner.start to=plugin kind=start req=RunnerStartRequest reply=RunnerStartReply gate=feature:runner.start

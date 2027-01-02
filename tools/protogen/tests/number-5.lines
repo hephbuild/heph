@@ -1,0 +1,16 @@
+feature runner.network side=plugin scope=component fallback=default:1a540a52697420776173206275696c7420776974686f757420616e20616e7377657220746f20746861743b2061206e657765722076657273696f6e206f662074686520706c7567696e206d61792068617665206f6e65
+field RunnerNetworkReply.1 name=this_machine type=message:RunnerNetworkReply.ThisMachine label=oneof:network gate=base
+field RunnerNetworkReply.2 name=other_machine type=message:RunnerNetworkReply.OtherMachine label=oneof:network gate=base
+field RunnerNetworkReply.3 name=unknown type=message:RunnerNetworkReply.Unknown label=oneof:network gate=base
+field RunnerNetworkReply.ThisMachine.1 name=cas type=bytes label=optional gate=base
+field RunnerNetworkReply.Unknown.1 name=reason type=string label=optional gate=base
+field RunnerNetworkRequest.1 name=addr type=message:Addr label=optional gate=base
+field RunnerNetworkRequest.2 name=fingerprint type=string label=optional gate=base
+field RunnerNetworkRequest.3 name=config type=message:Value label=optional gate=base
+field RunnerNetworkRequest.4 name=visible_dirs type=string label=repeated gate=base
+message RunnerNetworkReply
+message RunnerNetworkReply.OtherMachine
+message RunnerNetworkReply.ThisMachine
+message RunnerNetworkReply.Unknown
+message RunnerNetworkRequest
+op 69 name=runner.network to=plugin kind=start req=RunnerNetworkRequest reply=RunnerNetworkReply gate=feature:runner.network

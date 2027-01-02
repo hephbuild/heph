@@ -211,6 +211,12 @@ limits! {
     DOC_TITLE_MAX_CHARS = 120, Chars, Heph, Cut, Either,
         [("spec.proto", "a title over 120 characters")];
 
+    // Runners.
+
+    /// Of the CA certificates that a runner's environment has of its own.
+    RUNNER_CAS_MAX_BYTES = 8 * MIB, Bytes, Heph, Refused, Up,
+        [("runner.proto", "At most 8 MiB")];
+
     // Hosts.
 
     /// Of the text in which a host says what it takes in `requires`.
