@@ -10,6 +10,7 @@ workspace = true
 # The hook contract and the option decoding, as for any plugin.
 hplugin = { package = "plugin", path = "../plugin" }
 hcore = { package = "core", path = "../core" }
+ca-roots = { path = "../ca-roots", features = ["client"] }
 anyhow = "1.0.104"
 tracing = "0.1"
 # Updates the PR comment during a run, over the GitHub REST API. The client is
@@ -50,6 +51,7 @@ chrono = "0.4"
 test-support = []
 
 [dev-dependencies]
+tls-testkit = { path = "../tls-testkit" }
 # The presenter fixtures (`hplugin::credential::kit::testing`).
 hplugin = { package = "plugin", path = "../plugin", features = ["test-support"] }
 tempfile = "3"

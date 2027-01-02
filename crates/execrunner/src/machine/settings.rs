@@ -131,18 +131,6 @@ struct CaFile {
     cas: CertSet,
 }
 
-impl CaFile {
-    /// `root` is `/` outside tests.
-    fn read(root: &Path, variable: String, path: PathBuf) -> Self {
-        Self {
-            cas: read_source_or_skip(&variable, &path).into_iter().collect(),
-            system: is_the_systems(root, &path),
-            variable,
-            path,
-        }
-    }
-}
-
 /// The CAs that a runner's environment trusts already: those in the files that it
 /// names ([`Machine::of_runner`]), and those that the runner answered with
 /// ([`RunnerCas::and_pem`]).
@@ -296,8 +284,14 @@ impl Machine {
         }
         on_a_thread("read a runner's CA files", move || {
             let files = env.into_iter().map(|(name, path)| {
-                let name = name.to_string_lossy().into_owned();
-                CaFile::read(Path::new("/"), name, path.into())
+                let variable = name.to_string_lossy().into_owned();
+                let path = PathBuf::from(path);
+                CaFile {
+                    cas: read_source_or_skip(&variable, &path).into_iter().collect(),
+                    system: is_the_systems(Path::new("/"), &path),
+                    variable,
+                    path,
+                }
             });
             let files: Vec<_> = files.collect();
             let all = files.iter();
@@ -518,9 +512,13 @@ fn is_the_systems(root: &Path, path: &Path) -> bool {
 fn find(cfg: &MachineConfig, root: &Path) -> anyhow::Result<MachineCas> {
     let store = cfg.store.read().context("read the system's CA store")?;
 
-    let named = cfg.env.get(OsStr::new(MAIN_CA_VAR));
-    let named = named.filter(|v| !v.is_empty()).map(PathBuf::from);
-    let file = named.map(|path| CaFile::read(root, MAIN_CA_VAR.to_string(), path));
+    let own = ca_roots::own_file(|name| cfg.env.get(OsStr::new(name)).cloned());
+    let file = own.map(|(path, cas)| CaFile {
+        variable: MAIN_CA_VAR.to_string(),
+        system: is_the_systems(root, &path),
+        path,
+        cas,
+    });
     let file = file.filter(|f| !f.cas.is_empty());
     let applies = cfg.mode == Mode::On
         || !store.added.is_empty()
@@ -548,7 +546,7 @@ fn find(cfg: &MachineConfig, root: &Path) -> anyhow::Result<MachineCas> {
 mod tests {
     use super::*;
     use crate::machine::certs::read_source;
-    use crate::machine::certs::tests::{der, pem};
+    use crate::machine::certs::test_support::{der, pem};
     use crate::machine::store::Place;
     use std::sync::atomic::{AtomicU32, Ordering};
 

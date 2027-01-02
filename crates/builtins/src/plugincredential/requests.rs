@@ -473,7 +473,8 @@ impl CredentialSource for Http {
             let what = what.clone();
             hcore::blocking::run(move || {
                 let body = send(
-                    reqwest::blocking::Client::builder(),
+                    reqwest::blocking::Client::builder()
+                        .tls_certs_merge(ca_roots::client::certificates()),
                     reqwest::Method::GET,
                     url,
                     &exp,

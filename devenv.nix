@@ -243,6 +243,7 @@ let
     "walk"
     "proc"
     "execrunner"
+    "ca-roots"
     "model"
     "attach"
     "sandboxfuse"

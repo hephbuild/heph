@@ -1024,6 +1024,19 @@ fn a_merge_queue_run_adopting_a_body_from_before_the_blocks_keeps_it_as_the_pr_s
 }
 
 #[test]
+fn the_comment_client_trusts_a_ca_that_only_a_variable_names() {
+    let test = concat!(
+        module_path!(),
+        "::the_comment_client_trusts_a_ca_that_only_a_variable_names"
+    );
+    tls_testkit::check_ca_variable(test, |server| {
+        let c = CommentClient::new(config(&format!("https://{server}"), "s", "1"));
+        assert!(c.fetch_existing(None).is_none());
+    })
+    .expect("trusted");
+}
+
+#[test]
 fn the_merge_queue_heading_names_the_base_and_commit_it_tested() {
     let gh = FakeGitHub::start(create_flow());
     let c = CommentClient::new(CommentConfig {

@@ -4,10 +4,10 @@ use anyhow::Context as _;
 use rustls_pki_types::CertificateDer;
 use rustls_pki_types::pem::PemObject as _;
 use sha2::{Digest as _, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read as _;
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// The largest CA file that heph reads. The public list is about 250 KB.
 pub const MAX_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
@@ -188,21 +188,32 @@ fn read_bytes(path: &Path) -> anyhow::Result<Vec<u8>> {
 
 /// Like [`read_source`], but a failure is a warning and gives no certificates.
 /// `named_by` says in the warning who names the file.
+///
+/// heph's commands and its own downloads can read the same file. Only the first
+/// failure of each `named_by` and `path` is a warning.
 pub fn read_source_or_skip(named_by: &str, path: &Path) -> Vec<CertificateDer<'static>> {
+    static WARNED: Mutex<BTreeSet<(String, PathBuf)>> = Mutex::new(BTreeSet::new());
     read_source(path).unwrap_or_else(|e| {
-        tracing::warn!(
-            path = %path.display(),
-            named_by,
-            reason = %format!("{e:#}"),
-            "skipped a CA file"
-        );
+        let is_new = WARNED
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert((named_by.to_string(), path.to_path_buf()));
+        if is_new {
+            tracing::warn!(
+                path = %path.display(),
+                named_by,
+                reason = %format!("{e:#}"),
+                "skipped a CA file"
+            );
+        }
         Vec::new()
     })
 }
 
-#[cfg(test)]
-pub(crate) mod tests {
-    use super::*;
+/// Certificates for tests.
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_support {
+    use super::CertificateDer;
     use base64::Engine as _;
 
     /// The basic constraints extension of a CA, without its outer sequence.
@@ -242,14 +253,20 @@ pub(crate) mod tests {
     }
 
     /// The certificate of a CA, another one for each `n`.
-    pub(crate) fn der(n: u8) -> CertificateDer<'static> {
+    pub fn der(n: u8) -> CertificateDer<'static> {
         certificate(&[1, n], &IS_A_CA)
     }
 
-    pub(crate) fn pem(cert: &[u8]) -> String {
+    pub fn pem(cert: &[u8]) -> String {
         let body = base64::engine::general_purpose::STANDARD.encode(cert);
         format!("-----BEGIN CERTIFICATE-----\n{body}\n-----END CERTIFICATE-----\n")
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{der, pem};
+    use super::*;
 
     #[test]
     fn only_certificates_are_taken_from_a_file_that_holds_a_key() {

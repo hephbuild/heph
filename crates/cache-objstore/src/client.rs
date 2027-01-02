@@ -6,7 +6,7 @@ use object_store::client::{
     HttpClient, HttpConnector, HttpError, HttpErrorKind, HttpRequest, HttpResponse, HttpService,
     ReqwestConnector,
 };
-use object_store::{ClientOptions, RetryConfig};
+use object_store::{Certificate, ClientOptions, RetryConfig};
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::future::Future;
@@ -84,7 +84,9 @@ pub(crate) const HTTP2_CONNECTIONS: usize = 10;
 
 impl HttpConnector for NegotiatingConnector {
     fn connect(&self, _options: &ClientOptions) -> object_store::Result<HttpClient> {
-        spread_client(&self.cache, reqwest::Client::builder)
+        spread_client(&self.cache, || {
+            reqwest::Client::builder().tls_certs_merge(ca_roots::client::certificates())
+        })
     }
 }
 
@@ -239,7 +241,11 @@ pub struct StatusConnector<C = ReqwestConnector>(pub C);
 
 impl<C: HttpConnector> HttpConnector for StatusConnector<C> {
     fn connect(&self, options: &ClientOptions) -> object_store::Result<HttpClient> {
-        Ok(HttpClient::new(StatusClient(self.0.connect(options)?)))
+        let mut options = options.clone();
+        for root in ca_roots::client::roots() {
+            options = options.with_root_certificate(Certificate::from_der(root)?);
+        }
+        Ok(HttpClient::new(StatusClient(self.0.connect(&options)?)))
     }
 }
 

@@ -370,6 +370,7 @@ impl<'a> Api<'a> {
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
             .timeout(timeout)
+            .tls_certs_merge(ca_roots::client::certificates())
             .build()
             .context("build the HTTP client")?;
         Ok(Self {

@@ -237,6 +237,23 @@ fn secret_http(base: &str) -> serde_json::Value {
     ])
 }
 
+#[test]
+fn an_http_source_trusts_a_ca_that_only_a_variable_names() {
+    let test = concat!(
+        module_path!(),
+        "::an_http_source_trusts_a_ca_that_only_a_variable_names"
+    );
+    tls_testkit::check_ca_variable(test, |server| {
+        let cfg = secret_http(&format!("https://{server}"));
+        let ctx = ctx(&[("SECRET", CANARY)]);
+        let runtime = tokio::runtime::Runtime::new().expect("runtime");
+        let got = runtime.block_on(acquire(&Http, &ctx, &cfg));
+        // The answer `{}` has no token.
+        eprintln!("{:?}", got.err());
+    })
+    .expect("trusted");
+}
+
 /// Each way a request fails is an error that names the declared request. The
 /// error, its debug form and the log lines never quote the header, the expanded
 /// URL or the body.

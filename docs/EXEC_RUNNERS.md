@@ -554,8 +554,7 @@ With a target, the driver of the target decides how the check connects:
   does not run.
 - **A driver that connects from heph itself**, such as `http_fetch`, says so. heph then
   connects with the trust and the proxy of its own clients, and the report is about
-  "heph". On Linux, these clients read `SSL_CERT_FILE` and `SSL_CERT_DIR` in heph's own
-  environment. On macOS they read neither.
+  "heph". See [heph's own downloads](#hephs-own-downloads).
 - **The driver of a loaded plugin** answers for itself. If the plugin was built before
   protocol number 7, heph cannot ask it. The check is then refused.
 - **The targets that fetch modules with `go`** start the helper as they start `go`. If
@@ -647,6 +646,9 @@ certificate.
 | Python | `CERTIFICATE_VERIFY_FAILED` | `REQUESTS_CA_BUNDLE`, for the `requests` library |
 | Nix | `SSL peer certificate or SSH remote key was not OK` | `NIX_SSL_CERT_FILE` |
 
+For `heph does not trust the certificate of …`, which an `http_fetch` prints, see
+[heph's own downloads](#hephs-own-downloads).
+
 First, check the server as the target connects to it. Take the host from the message, or
 from the URL near it in the log:
 
@@ -691,6 +693,26 @@ above). So if a target names `SSL_CERT_FILE` in both, or uses
 then points the variable at the bundle. To keep your own file, leave the variable
 out of `runtime_pass_env`.
 
+#### heph's own downloads
+
+heph also downloads files itself: for `http_fetch`, the remote caches, the OCI
+registries, plugins and credentials. These downloads do not read the bundle. They
+trust:
+
+- the system's store;
+- the CAs in the file that `SSL_CERT_FILE` names in heph's own environment. The file
+  only adds CAs, also on Linux. heph reads no other variable for this.
+
+`HEPH_ADDED_CAS` does not apply to these downloads, and no CA reaches a cache key.
+
+If an `http_fetch` fails because a certificate does not verify, the error has the
+`heph inspect network` command to run. The error names the host of the target's URL. If
+that server redirects, the certificate can be that of the other server: check that one too.
+
+heph adds no CA that the macOS Keychain denies for TLS ("Never Trust"). It reads the
+file once, before its first download. If heph cannot read the file or the settings of
+the Keychain, or if that takes longer than 5 seconds, it warns and adds no CA.
+
 #### What is not covered
 
 - Java, which reads a trust store in its own format.
@@ -700,7 +722,6 @@ out of `runtime_pass_env`.
 - Targets of other drivers than `exec` and `bash`.
 - Targets under a runner that is on another machine, or that does not say on which
   machine it is.
-- heph's own downloads, which do not read the bundle.
 
 For a tool in this list, declare what it needs on the target.
 

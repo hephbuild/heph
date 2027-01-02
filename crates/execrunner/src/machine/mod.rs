@@ -19,16 +19,13 @@
 
 pub mod attempts;
 pub mod bundle;
-pub mod certs;
 pub(crate) mod handoff;
 pub mod inherit;
 mod runner_json;
 pub mod settings;
-pub mod store;
-pub mod table;
-#[cfg(any(test, target_os = "macos"))]
-mod trust_settings;
 pub mod variables;
+
+pub use ca_roots::{certs, store, table};
 
 /// The environment of heph itself, or the part of it that matters here.
 pub type OwnEnv = std::collections::BTreeMap<std::ffi::OsString, std::ffi::OsString>;

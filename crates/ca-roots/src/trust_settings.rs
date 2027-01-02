@@ -158,7 +158,7 @@ mod keychain {
     /// The certificates that the trust settings name. A certificate that is only
     /// in a keychain does not count, because an interceptor's intermediates are
     /// there too.
-    pub(in crate::machine) fn read() -> anyhow::Result<OsCas> {
+    pub(crate) fn read() -> anyhow::Result<OsCas> {
         let mut found: HashMap<CertificateDer<'static>, Settings> = HashMap::new();
         for (domain, os) in [
             (Domain::User, OsDomain::User),
@@ -325,7 +325,7 @@ mod keychain {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::machine::certs::tests::der;
+    use crate::certs::test_support::der;
 
     const fn entry(tls: bool, limited: bool, answer: Answer) -> Entry {
         Entry {

@@ -93,7 +93,7 @@ pub fn pem_of(certs: &CertSet) -> String {
 mod tests {
     use super::*;
     use crate::machine::OwnEnv;
-    use crate::machine::certs::tests::der;
+    use crate::machine::certs::test_support::der;
 
     fn set(certs: &[u8]) -> CertSet {
         certs.iter().map(|n| der(*n)).collect()

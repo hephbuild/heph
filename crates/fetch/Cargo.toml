@@ -20,10 +20,16 @@ zstd = { version = "0.14", optional = true }
 flate2 = { version = "1.1.11", optional = true }
 anyhow = "1.0.104"
 hcore = { package = "core", path = "../core" }
+ca-roots = { path = "../ca-roots", features = ["client"] }
 # `Body::chunk`'s item: reqwest's own chunk type, already in reqwest's tree.
 bytes = "1.12"
 hex = "0.4"
 sha2 = "0.11"
 reqwest = { version = "0.13", default-features = false, features = ["rustls"] }
+# The type of reqwest's TLS errors.
+rustls = { version = "0.23", default-features = false, features = ["std"] }
 tokio = { version = "1.54.1", features = ["rt", "time"] }
 tracing = "0.1"
+
+[dev-dependencies]
+tls-testkit = { path = "../tls-testkit" }
