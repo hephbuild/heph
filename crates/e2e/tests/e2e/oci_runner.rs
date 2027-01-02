@@ -22,8 +22,13 @@
 //! run in a Linux image from a macOS host, and these tests run anywhere a
 //! daemon does.
 
+use super::added_cas::{CA_1, CA_2};
+use super::added_cas_client::machine;
 use crate::common;
 
+use hexecrunner::machine::settings::MachineConfig;
+use hexecrunner::machine::table::MAIN_CA_VAR;
+use hexecrunner::machine::variables::CaVars;
 use hplugin_oci::pluginoci;
 use htestkit::WorkspaceBuilder;
 use std::process::Command;
@@ -141,30 +146,30 @@ fn image_id(tag: &str) -> Option<String> {
 }
 
 fn workspace() -> htestkit::Workspace {
-    WorkspaceBuilder::new()
-        .expect("workspace tempdir")
-        .with_provider(|init| {
-            Box::new(heph::pluginbuildfile::Provider::new(
-                init.root.to_path_buf(),
-                init.runtime.clone(),
-                std::sync::Arc::clone(&init.functions),
-            ))
-        })
-        .with_managed_driver(Box::new(
-            heph::pluginexec::Driver::new_bash().with_host_path(),
-        ))
+    workspace_on(MachineConfig::default()).expect("build workspace")
+}
+
+/// The CA variable that the config of these workspaces adds.
+const ADDED_VAR: &str = "CURL_CA_BUNDLE";
+
+/// A builder for a heph on `machine`, whose config names [`ADDED_VAR`].
+fn builder_on(machine: MachineConfig) -> anyhow::Result<WorkspaceBuilder> {
+    super::added_cas::builder_with(machine, CaVars::new([ADDED_VAR.to_string()]))
+}
+
+/// A workspace whose heph is on `machine`.
+fn workspace_on(machine: MachineConfig) -> anyhow::Result<htestkit::Workspace> {
+    builder_on(machine)?
         // The runner is what the cdylib hands the host through `NamedRunner`;
         // an in-process harness puts it in the plugin's parts directly.
-        .with_plugin("oci", |_| {
+        .with_plugin("oci", |init| {
             let mut parts = heph::engine::PluginParts::default()
                 .with_managed_driver(Box::new(pluginoci::runner::Driver::new()));
-            parts
-                .runners
-                .push(std::sync::Arc::new(pluginoci::exec_runner::OciRunner::new()));
+            let runner = pluginoci::exec_runner::OciRunner::new(&*init.home);
+            parts.runners.push(std::sync::Arc::new(runner));
             Ok(parts)
         })
         .build()
-        .expect("build workspace")
 }
 
 fn write_runner(ws: &htestkit::Workspace, image: &str) {
@@ -225,31 +230,31 @@ target(name = "user", driver = "bash", run = "true", runner = ":runner")
 /// answers every call with whatever `digest` holds, beside it in `bin`.
 #[cfg(unix)]
 fn stub_docker_workspace(bin: &std::path::Path) -> anyhow::Result<htestkit::Workspace> {
+    let answer = format!("cat '{}/digest'\n", bin.display());
+    stub_docker_workspace_with(bin, &answer, MachineConfig::default())
+}
+
+/// [`stub_docker_workspace`] on `machine`, whose `docker` answers with the
+/// shell script `answer`.
+fn stub_docker_workspace_with(
+    bin: &std::path::Path,
+    answer: &str,
+    machine: MachineConfig,
+) -> anyhow::Result<htestkit::Workspace> {
     let docker = bin.join("docker");
     let dir = bin.to_string_lossy();
     hcore::fsutil::write_executable(
         &docker,
-        format!("#!/bin/sh\necho \"$@\" >> '{dir}/calls.log'\ncat '{dir}/digest'\n").as_bytes(),
+        format!("#!/bin/sh\necho \"$@\" >> '{dir}/calls.log'\n{answer}").as_bytes(),
     )?;
-    WorkspaceBuilder::new()?
-        .with_provider(|init| {
-            Box::new(heph::pluginbuildfile::Provider::new(
-                init.root.to_path_buf(),
-                init.runtime.clone(),
-                std::sync::Arc::clone(&init.functions),
-            ))
-        })
-        .with_managed_driver(Box::new(
-            heph::pluginexec::Driver::new_bash().with_host_path(),
-        ))
-        .with_plugin("oci", move |_| {
+    builder_on(machine)?
+        .with_plugin("oci", move |init| {
             let docker = docker.to_string_lossy().into_owned();
             let mut parts = heph::engine::PluginParts::default().with_managed_driver(Box::new(
                 pluginoci::runner::Driver::new().with_docker_bin(docker),
             ));
-            parts
-                .runners
-                .push(std::sync::Arc::new(pluginoci::exec_runner::OciRunner::new()));
+            let runner = pluginoci::exec_runner::OciRunner::new(&*init.home);
+            parts.runners.push(std::sync::Arc::new(runner));
             Ok(parts)
         })
         .build()
@@ -604,6 +609,134 @@ target(
         "the target must have run inside the image, which is the only place that marker \
          exists; got {got:?}"
     );
+    Ok(())
+}
+
+/// A line of the only certificate in `pem`. No other certificate has it.
+fn line_of(pem: &str) -> &str {
+    pem.lines().nth(4).expect("a certificate")
+}
+
+/// What a target in a container checks: each variable names one file, which has the
+/// certificates `cas`.
+fn checks_bundle(cas: &[&str]) -> String {
+    let has = cas.iter().map(|ca| {
+        let line = line_of(ca);
+        format!(" && grep -qF '{line}' \"$SSL_CERT_FILE\"")
+    });
+    let has: String = has.collect();
+    format!(r#"[ "${ADDED_VAR}" = "$SSL_CERT_FILE" ]{has}"#)
+}
+
+/// A target in a container gets the CAs added to this machine and those of the
+/// image, in one file that it can read. This holds for an image that sets a CA
+/// variable itself, and for a container that runs as another user.
+///
+/// The targets write no output, because another user cannot write to the sandbox on
+/// Linux.
+#[tokio::test]
+async fn a_target_in_a_container_gets_the_cas_of_this_machine_and_of_the_image()
+-> anyhow::Result<()> {
+    skip_unless_docker!();
+    let of_image = tls_testkit::Interceptor::start()?.ca_pem().to_string();
+    let of_variable = tls_testkit::Interceptor::start()?.ca_pem().to_string();
+    let escaped = |pem: &str| pem.trim().replace('\n', "\\n");
+    let (bundle, named) = (escaped(&of_image), escaped(&of_variable));
+    // The path that heph reads is a link, as on many distributions. Only the variable
+    // leads to the other file.
+    let dockerfile = format!(
+        "FROM debian:stable-slim\n\
+         RUN mkdir -p /etc/ssl/certs && printf '{bundle}\\n' > /opt/own.pem \
+         && ln -sf /opt/own.pem /etc/ssl/certs/ca-certificates.crt \
+         && printf '{named}\\n' > /opt/named.pem\n\
+         ENV {ADDED_VAR}=/opt/own.pem SSL_CERT_FILE=/opt/named.pem\n"
+    );
+    let Some(image) = FixtureImage::build("cas", &dockerfile) else {
+        eprintln!("skipping: could not build the fixture image");
+        return Ok(());
+    };
+    for run_args in ["[]", r#"["--user", "4321:4321"]"#] {
+        let ws = workspace_on(machine(&[CA_1])?)?;
+        // The other user has to reach the sandbox, and a temporary directory is
+        // private.
+        std::fs::set_permissions(
+            ws.dir.path(),
+            std::os::unix::fs::PermissionsExt::from_mode(0o755),
+        )?;
+        ws.write_build_file(
+            "svc",
+            &format!(
+                r#"
+target(name = "runner", driver = "oci.runner", image = "{}", run_args = {run_args})
+target(name = "inside", driver = "bash", runner = ":runner", run = '''{}''')
+"#,
+                image.tag(),
+                checks_bundle(&[CA_1, CA_2, &of_image, &of_variable]),
+            ),
+        );
+        let ran = ws.run("//svc:inside").await;
+        ran.map_err(|e| e.context(format!("run_args = {run_args}")))?;
+    }
+    Ok(())
+}
+
+/// The same with a `docker` that runs the commands of its containers on this
+/// machine, without its CA variables, so it needs no daemon. The container is started once, and its command
+/// gets the variables from `docker exec`. The docker client itself does not get
+/// them.
+#[tokio::test]
+async fn docker_exec_carries_the_bundle_into_the_container() -> anyhow::Result<()> {
+    if std::env::var_os("DOCKER_HOST").is_some() {
+        eprintln!("skipping: heph would use the daemon that DOCKER_HOST names");
+        return Ok(());
+    }
+    let of_image = tls_testkit::Interceptor::start()?.ca_pem().to_string();
+    let bin = tempfile::tempdir()?;
+    let dir = bin.path().to_string_lossy();
+    std::fs::write(bin.path().join("ca.crt"), &of_image)?;
+    let packed = Command::new("tar")
+        .args(["-cf", "ca.tar", "ca.crt"])
+        .current_dir(bin.path())
+        .status()?;
+    assert!(packed.success());
+    let ws = stub_docker_workspace_with(
+        bin.path(),
+        &format!(
+            "case \"$1\" in\n\
+             image) echo sha256:one ;;\n\
+             context) echo unix:///run/docker.sock ;;\n\
+             run) echo cid ;;\n\
+             inspect) echo sha256:one; echo PATH=/usr/bin:/bin ;;\n\
+             cp) cat '{dir}/ca.tar' ;;\n\
+             exec) shift\n\
+               case \"$SSL_CERT_FILE\" in */machine/*) exit 9 ;; esac\n\
+               unset {MAIN_CA_VAR} {ADDED_VAR}\n\
+               while :; do case \"$1\" in\n\
+                 -w) cd \"$2\"; shift 2 ;;\n\
+                 -e) export \"$2\"; shift 2 ;;\n\
+                 *) break ;;\n\
+               esac; done\n\
+               shift; exec \"$@\" ;;\n\
+             esac\n"
+        ),
+        machine(&[CA_1])?,
+    )?;
+    let check = checks_bundle(&[CA_1, CA_2, &of_image]);
+    ws.write_build_file(
+        "svc",
+        &format!(
+            r#"
+target(name = "runner", driver = "oci.runner", image = "img")
+target(name = "one", driver = "bash", runner = ":runner", run = '''{check}''')
+target(name = "two", driver = "bash", runner = ":runner", run = '''{check}''', deps = [":one"])
+"#
+        ),
+    );
+    ws.run("//svc:two").await?;
+    let calls = std::fs::read_to_string(bin.path().join("calls.log"))?;
+    let count = |start: &str| calls.lines().filter(|c| c.starts_with(start)).count();
+    assert_eq!(count("run "), 1, "{calls}");
+    assert_eq!(count("cp "), 1, "{calls}");
     Ok(())
 }
 

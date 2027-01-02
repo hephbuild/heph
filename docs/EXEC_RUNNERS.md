@@ -451,6 +451,14 @@ Each `exec` or `bash` target, and each entrypoint, then gets `SSL_CERT_FILE`, wh
 names the bundle. Most tools read this variable. heph always sets it with the bundle,
 without any config. "Which value wins" below has the exceptions.
 
+The commands that heph starts itself get the CAs too:
+
+- the docker CLI and the credential helpers that the [`oci`
+  plugin](plugins/oci.md#the-cas-added-to-this-machine) runs;
+- the commands of the [`nix` plugin](plugins/nix.md#the-cas-added-to-this-machine);
+- the `go` commands of the `go` plugin;
+- the commands that sign in or get [a credential](CREDENTIALS.md#the-cas-added-to-this-machine).
+
 A tool that reads another variable needs that variable in `caVariables`, an option of
 the `exec` plugin in `.hephconfig`. heph then points it at the bundle too. For example,
 some builds of git and Node do not read `SSL_CERT_FILE`, and this covers them:
@@ -560,7 +568,7 @@ With a target, the driver of the target decides how the check connects:
 - **The targets that fetch modules with `go`** start the helper as they start `go`. If
   `go` fetches a module with `git`, the report says nothing about that: `git` can have a
   CA file of its own.
-- **Nix and credentials** refuse the check, and the report has the reason.
+- **Nix, credentials and docker builds** refuse the check, and the report has the reason.
 
 For a runner target, the check connects as a target in that runner would, if the target
 sets no variables of its own.
@@ -687,6 +695,10 @@ for each.
   if it is in `caVariables`. The bundle can lack the CAs in its file.
 - The bundle replaces what the runner's environment sets.
 
+The commands of a credential have one other rule: an `SSL_CERT_FILE` that `pass_env`
+passes from the host counts as chosen by the credential, and stays. See
+[CREDENTIALS.md](CREDENTIALS.md#the-cas-added-to-this-machine).
+
 `runtime_pass_env` replaces `env` in the `exec` and `bash` drivers (rows 4 and 7
 above). So if a target names `SSL_CERT_FILE` in both, or uses
 `runtime_pass_env = ["*"]`, the host's value replaces the declared one, and heph
@@ -719,7 +731,13 @@ the Keychain, or if that takes longer than 5 seconds, it warns and adds no CA.
 - Programs with a built-in CA list or a pinned certificate.
 - Tools that read only a variable that is not in `caVariables`.
 - Proxies. heph gives targets no proxy variable: pass `HTTPS_PROXY` yourself.
-- Targets of other drivers than `exec` and `bash`.
+- What a daemon downloads, such as that of docker or nix. heph gives the CAs only to the
+  commands that it starts. The daemon must trust the CA itself: see
+  [docker](plugins/oci.md#the-cas-added-to-this-machine) and
+  [nix](plugins/nix.md#the-cas-added-to-this-machine).
+- The `RUN` steps of a docker build. They have the CAs of their image.
+- The credential helpers that docker's own config names (`ambient_credentials`). They
+  have only the environment that heph was started with.
 - Targets under a runner that is on another machine, or that does not say on which
   machine it is.
 
@@ -727,9 +745,9 @@ For a tool in this list, declare what it needs on the target.
 
 #### Runners
 
-Targets get the bundle without a runner and under `wrap` and `session`. If the
-runner's own environment names CA files, the bundle for its targets has those CAs
-too. The targets of other runners do not get them.
+Targets get the bundle without a runner, under `wrap` and `session`, and in the
+containers of `oci` (see below). If the runner's own environment names CA files, the
+bundle for its targets has those CAs too. The targets of other runners do not get them.
 
 A runner says with `ExecRunner::network` on which machine its commands run:
 
@@ -742,6 +760,46 @@ A runner says with `ExecRunner::network` on which machine its commands run:
 
 The runner of a loaded plugin can say it too:
 [PLUGINS.md](PLUGINS.md#the-machine-of-your-exec-runner).
+
+**A container of `oci`** gets the bundle if it runs for this machine. Both of these
+must be true:
+
+- The docker client reaches its daemon over a unix socket. `DOCKER_HOST` names the
+  socket, or the docker context does.
+- The container can read a file that heph just wrote in its home. heph then deletes
+  the file.
+
+A container in a VM on this machine, as with Docker Desktop, OrbStack or Colima,
+passes both if it shares heph's home with the VM. With a daemon on another machine,
+targets run without the bundle, and heph starts no container there to ask.
+
+One case passes both although the daemon is on another machine: its socket is
+forwarded to this machine, and heph's home is on a network folder that both machines
+mount at the same path. The targets there then get the bundle of this machine. To
+prevent this, give `DOCKER_HOST` the `ssh://` address of the daemon, or keep heph's
+home on a local disk.
+
+The bundle then also has the CAs of the container, because it can have some that
+this machine does not. heph copies these files with `docker cp`:
+
+- the image's own bundle, from the paths that the Linux distributions use, such as
+  `/etc/ssl/certs/ca-certificates.crt`;
+- the file that `SSL_CERT_FILE` names in the container's own environment. That is the
+  `ENV` of the image and the `-e` of `run_args`. heph replaces the variable, but the
+  CAs stay in the bundle.
+
+If this variable names no file, a relative path, or a file that is no list of CAs,
+heph warns once with the path, and still replaces the variable. heph reads no other
+variable of the container. If your image names a CA file in a variable that is also in
+`caVariables`, the bundle can lack the CAs in that file.
+
+The user of the container must be able to read heph's home. If it cannot, its targets
+run without the bundle, and heph warns with the reason:
+
+- The container does not see the file that heph wrote: the daemon is on another
+  machine, or its VM does not share heph's home.
+- The user cannot search heph's home or a folder above it, or cannot read the files
+  in it. Open them to other users, or run the container as your own user.
 
 **The launch command of a session gets the bundle too**, so that an environment
 tool can download. The bundle replaces a CA file that `launch_env` names, and has
@@ -1279,6 +1337,9 @@ nothing would report it. heph tells the runner both directories when a target ru
 in the key of every consumer and would differ between two checkouts. A
 `runner.json` that an older heph wrote lists them as `mounts`, and heph still reads
 it.
+
+Targets in a container get the CAs that are added to this machine, if the docker
+daemon is on this machine too: see [Runners](#runners).
 
 ## Go
 

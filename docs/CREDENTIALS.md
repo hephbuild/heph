@@ -454,6 +454,46 @@ The core does not know which CI system a job runs in:
 - When heph drops a probe at the bound, a command that the host runs for it stops.
 - `exec`'s `timeout` bounds the acquire, not the probe.
 
+### The CAs added to this machine
+
+Some networks intercept TLS and sign every connection with a CA that an admin adds to
+each machine. The commands that heph starts to sign in, or to get or renew a
+credential, get [the CAs added to this
+machine](EXEC_RUNNERS.md#the-cas-added-to-this-machine), as targets do. heph sets
+`SSL_CERT_FILE`, and each name in the `caVariables` of the `exec` plugin, to a file with
+the public and the added CAs. This needs no change to the credential.
+
+The CLIs of the cloud vendors read a variable of their own. Add it to `caVariables` in
+`.hephconfig`:
+
+```yaml
+plugins:
+  - builtin: exec
+    options:
+      caVariables:
+        - AWS_CA_BUNDLE                       # aws
+        - CLOUDSDK_CORE_CUSTOM_CA_CERTS_FILE  # gcloud
+        - REQUESTS_CA_BUNDLE                  # az
+```
+
+- **The credential's own value wins.** That is a value in the `env` of the source, in the
+  `transitive` env of its tools, from a credential that the source names, or from
+  `pass_env`.
+- **A credential that sets or passes `SSL_CERT_FILE` has chosen its CAs.** heph then sets
+  none of these variables.
+- **The `login` of an `exec` source** has the whole environment of your shell. heph
+  replaces the `SSL_CERT_FILE` of the shell with its file, which has the CAs of that file
+  too. Any other CA variable of the shell keeps its value.
+- **With a `runner`**, the file also has the CAs of the runner. In a runner that is on
+  another machine, or that does not say where it is, the commands get no variable from
+  heph.
+- **The CAs are in no key.** Nobody has to sign in again after they change.
+- If heph cannot find the CAs, it warns, and the command runs without them.
+
+The sources that heph runs itself, such as `heph.auth.http`, start no command. See
+[heph's own downloads](EXEC_RUNNERS.md#hephs-own-downloads).
+<!-- tested: crates/e2e/tests/e2e/added_cas_credential.rs, crates/e2e/tests/credential.rs::a_ca_file_that_a_credential_passes_from_the_host_stays -->
+
 ### `http` and `socket`: one request whose response is the credential
 
 Some endpoints hand out a token on request: a cloud metadata server, a local token
@@ -1833,6 +1873,9 @@ environment in this order:
    the next time. So `pass_env` must never name a variable that selects an
    identity.
 4. The source's own `env`.
+
+heph then adds the variables that name [the CAs added to this
+machine](#the-cas-added-to-this-machine).
 
 A login also gets the display variables, set under the env of the tools:
 `DISPLAY`, `WAYLAND_DISPLAY`, `BROWSER`, `XDG_RUNTIME_DIR`,
@@ -3418,7 +3461,9 @@ later, point `tools` at a pinned target (see
 The command does not get heph's environment. It gets `PATH`, `HOME`, `TMPDIR`,
 `LANG`, `LC_ALL` and `TERM`, then the `transitive` env of the source's `tools`,
 then the host variables that its `pass_env` names, then the source's own `env`.
-See [The security boundary](#the-security-boundary) and [The chain](#the-chain). So:
+See [The security boundary](#the-security-boundary) and [The chain](#the-chain). On a
+machine with added CAs, it also gets the variables that name them: see
+[The CAs added to this machine](#the-cas-added-to-this-machine). So:
 
 - The CLI finds a login kept under `HOME`: `~/.config/gcloud`, `~/.aws`,
   `~/.azure`.

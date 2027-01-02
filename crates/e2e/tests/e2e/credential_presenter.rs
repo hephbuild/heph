@@ -929,12 +929,12 @@ fn listener_workspace(
         })
         // The oci cdylib hands this runner to the host. In process, the runner
         // joins the plugin's parts.
-        .with_plugin("oci", move |_| {
+        .with_plugin("oci", move |init| {
             let mut parts = heph::engine::PluginParts::default().with_managed_driver(Box::new(
                 hplugin_oci::pluginoci::runner::Driver::new().with_docker_bin(docker.clone()),
             ));
             parts.runners.push(Arc::new(
-                hplugin_oci::pluginoci::exec_runner::OciRunner::new(),
+                hplugin_oci::pluginoci::exec_runner::OciRunner::new(&*init.home),
             ));
             Ok(parts)
         })

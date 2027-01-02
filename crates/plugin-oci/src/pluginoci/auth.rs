@@ -32,6 +32,7 @@
 
 use anyhow::Context as _;
 use hcore::hasync::Cancellable;
+use hexecrunner::machine::table::MAIN_CA_VAR;
 use hplugin::driver::{CredentialMount, RunDef};
 use oci_client::secrets::RegistryAuth;
 use std::collections::BTreeMap;
@@ -62,6 +63,8 @@ pub(crate) enum RegistryCredentials<'a> {
         /// cwd of the plugin process, because a plugin must not assume anything
         /// about that.
         cwd: &'a Path,
+        /// The CA file of the run, for the helper.
+        ca_bundle: Option<&'a Path>,
         ctoken: &'a (dyn Cancellable + Send + Sync),
         /// The address of the credential [`resolve`](Self::resolve) picked,
         /// so a refusal names the one the registry saw. It is set once, because
@@ -84,6 +87,7 @@ impl<'a> RegistryCredentials<'a> {
         ambient: bool,
         mounts: &'a [CredentialMount],
         cwd: &'a Path,
+        ca_bundle: Option<&'a Path>,
         ctoken: &'a (dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<Self> {
         if !hdriver_support::credential::check_presented(target, mounts)? {
@@ -98,6 +102,7 @@ impl<'a> RegistryCredentials<'a> {
         Ok(Self::Declared {
             mounts,
             cwd,
+            ca_bundle,
             ctoken,
             sent: std::sync::OnceLock::new(),
         })
@@ -140,7 +145,8 @@ impl<'a> RegistryCredentials<'a> {
         match self {
             Self::None => Ok(RegistryAuth::Anonymous),
             // Off the async worker: a `credsStore` of `osxkeychain` or `desktop`
-            // makes this spawn and wait on a helper.
+            // makes this spawn and wait on a helper. `docker_credential` starts it with
+            // the environment of this process, so it does not get the CA file of the run.
             Self::Ambient => {
                 let registry = registry.to_string();
                 Ok(hcore::blocking::run(move || ambient(&registry)).await)
@@ -148,6 +154,7 @@ impl<'a> RegistryCredentials<'a> {
             Self::Declared {
                 mounts,
                 cwd,
+                ca_bundle,
                 ctoken,
                 sent,
             } => {
@@ -155,7 +162,7 @@ impl<'a> RegistryCredentials<'a> {
                 // Only an earlier resolve of this operation can have set it, for
                 // the same registry and so the same mount.
                 sent.get_or_init(|| mount.addr.format());
-                call_helper(mount, &helper, cwd, *ctoken).await
+                call_helper(mount, &helper, cwd, *ca_bundle, *ctoken).await
             }
         }
     }
@@ -308,6 +315,7 @@ async fn call_helper(
     mount: &CredentialMount,
     helper: &Helper,
     cwd: &Path,
+    ca_bundle: Option<&Path>,
     ctoken: &(dyn Cancellable + Send + Sync),
 ) -> anyhow::Result<RegistryAuth> {
     let addr = mount.addr.format();
@@ -331,6 +339,12 @@ async fn call_helper(
         .collect();
     if let Some(path) = hexecrunner::join_path(mount.path_prefix.iter().map(|p| p.into())) {
         env.push(("PATH".into(), path));
+    }
+    // The helper can ask a server for the password.
+    if let Some(file) = ca_bundle
+        && !mount.env.contains_key(MAIN_CA_VAR)
+    {
+        env.push((MAIN_CA_VAR.into(), file.into()));
     }
     let spec = hproc::proc_exec::Spec {
         program,
@@ -452,10 +466,15 @@ fn parse_helper_answer(stdout: &[u8]) -> anyhow::Result<RegistryAuth> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    use super::super::testfake::{Sandbox, run_request};
     use super::*;
     use hcore::hasync::StdCancellationToken;
+    use hcore::htvalue::Value;
     use hmodel::htaddr::parse_addr;
     use hplugin::driver::targetdef::TargetDef;
+    use hplugin::driver::{ConfigRequest, ParseRequest};
+    use hplugin::provider::TargetSpec;
+    use std::sync::Arc;
 
     /// A presented credential the way the host writes one for
     /// `heph.oci.docker(registries)`: a `DOCKER_CONFIG` naming `heph`, and a
@@ -531,10 +550,81 @@ pub(crate) mod tests {
             false,
             mounts,
             cwd.path(),
+            None,
             &ctoken,
         )?
         .resolve(registry)
         .await
+    }
+
+    /// Without the CA file, a helper that asks a server for the password fails behind
+    /// a proxy that decrypts TLS. A variable that the credential itself sets stays.
+    #[tokio::test]
+    async fn the_helper_of_every_registry_driver_gets_the_added_cas() {
+        const BUNDLE: &str = "/machine/bundle.pem";
+        let run_id = "r".to_string();
+        let text = |v: &str| Value::String(v.to_string());
+        let config = |with: &[(&str, Value)]| {
+            let common = [
+                ("ref", text("reg.test/acme/app:1")),
+                ("credentials", Value::List(vec![text("//auth:c0")])),
+            ];
+            let all = common.iter().chain(with);
+            all.map(|(k, v)| (k.to_string(), v.clone())).collect()
+        };
+        let mut left = BTreeMap::from([
+            ("pull", config(&[])),
+            ("push", config(&[("image", text(":img"))])),
+            ("tag", config(&[("tags", Value::List(vec![text("2")]))])),
+            ("exists", config(&[])),
+        ]);
+        for driver in super::super::managed_drivers() {
+            let name = driver.config(ConfigRequest {}).expect("config").name;
+            let Some(config) = left.remove(name.as_str()) else {
+                continue;
+            };
+            let ctoken = StdCancellationToken::new();
+            let parse = ParseRequest {
+                request_id: run_id.clone(),
+                target_spec: Arc::new(TargetSpec {
+                    addr: parse_addr("//app:t").expect("addr"),
+                    driver: format!("oci.{name}"),
+                    config,
+                    ..Default::default()
+                }),
+            };
+            let def = driver.parse(parse, &ctoken).await.expect("parse");
+            let sandbox = Sandbox::new("app");
+            let image = sandbox.ws.join("img");
+            std::fs::create_dir_all(&image).expect("mkdir");
+            let index = r#"{"schemaVersion":2,"manifests":[]}"#;
+            std::fs::write(image.join("index.json"), index).expect("write layout");
+            let deps = [("image", vec![image])];
+
+            for (bundle, own, want) in [
+                (Some(BUNDLE), None, BUNDLE),
+                (Some(BUNDLE), Some("/own.pem"), "/own.pem"),
+                (None, None, "none"),
+            ] {
+                let mut p = Presented::new("//auth:reg", &["reg.test"], "{}");
+                let own = own.map(|file| (MAIN_CA_VAR.to_string(), file.to_string()));
+                p.mount.env.extend(own);
+                // It fails after it wrote down what it got, so no request is sent.
+                let asked = p.dir.path().join("asked");
+                let shim = format!(
+                    "#!/bin/sh\nprintf '%s' \"${{{MAIN_CA_VAR}:-none}}\" > {asked:?}\nexit 1\n"
+                );
+                let path = p.mount.path_prefix[0].join("docker-credential-heph");
+                hcore::fsutil::write_executable(&path, shim.as_bytes()).expect("rewrite shim");
+
+                let mut req = run_request(&run_id, "h", &def.target_def, &sandbox, &deps);
+                req.request.credentials = vec![p.mount.clone()];
+                req.request.ca_bundle = bundle.map(PathBuf::from);
+                let err = driver.run(req, &ctoken).await.err().expect("no password");
+                assert_eq!(p.asked(), want, "{name}: {err:#}");
+            }
+        }
+        assert!(left.is_empty(), "no such driver: {:?}", left.keys());
     }
 
     /// The whole round trip: the shim is called with `get` and reads the
@@ -620,11 +710,17 @@ pub(crate) mod tests {
     fn declared_credentials_without_mounts_are_refused() {
         let cwd = tempfile::tempdir().expect("tempdir");
         let ctoken = StdCancellationToken::new();
-        let err =
-            match RegistryCredentials::for_run((&def(1)).into(), false, &[], cwd.path(), &ctoken) {
-                Ok(_) => panic!("must refuse"),
-                Err(e) => format!("{e:#}"),
-            };
+        let err = match RegistryCredentials::for_run(
+            (&def(1)).into(),
+            false,
+            &[],
+            cwd.path(),
+            None,
+            &ctoken,
+        ) {
+            Ok(_) => panic!("must refuse"),
+            Err(e) => format!("{e:#}"),
+        };
         assert!(err.contains("//img:app"), "{err}");
         assert!(err.contains("host presented 0"), "{err}");
     }
@@ -937,6 +1033,7 @@ pub(crate) mod tests {
             false,
             std::slice::from_ref(mount),
             cwd.path(),
+            None,
             &ctoken,
         )?;
         super::super::registry::pull_layout(
@@ -990,11 +1087,11 @@ pub(crate) mod tests {
         let cwd = tempfile::tempdir().expect("tempdir");
         let ctoken = StdCancellationToken::new();
         assert!(matches!(
-            RegistryCredentials::for_run((&def(0)).into(), false, &[], cwd.path(), &ctoken),
+            RegistryCredentials::for_run((&def(0)).into(), false, &[], cwd.path(), None, &ctoken),
             Ok(RegistryCredentials::None)
         ));
         assert!(matches!(
-            RegistryCredentials::for_run((&def(0)).into(), true, &[], cwd.path(), &ctoken),
+            RegistryCredentials::for_run((&def(0)).into(), true, &[], cwd.path(), None, &ctoken),
             Ok(RegistryCredentials::Ambient)
         ));
     }
@@ -1007,8 +1104,9 @@ pub(crate) mod tests {
         let cwd = tempfile::tempdir().expect("tempdir");
         let blobs = tempfile::tempdir().expect("tempdir");
         let ctoken = StdCancellationToken::new();
-        let creds = RegistryCredentials::for_run((&def(0)).into(), false, &[], cwd.path(), &ctoken)
-            .expect("none");
+        let creds =
+            RegistryCredentials::for_run((&def(0)).into(), false, &[], cwd.path(), None, &ctoken)
+                .expect("none");
         let err = super::super::registry::pull_layout(
             &format!("{}/acme/app:1", stub.host()),
             &super::super::pull::PlatformSelect::Only(vec!["linux/amd64".to_string()]),
@@ -1034,6 +1132,7 @@ pub(crate) mod tests {
                 true,
                 std::slice::from_ref(&mount),
                 cwd.path(),
+                None,
                 &ctoken
             )
             .is_err()

@@ -311,6 +311,7 @@ impl ManagedDriver for Driver {
             def.ambient_credentials,
             &req.request.credentials,
             &req.sandbox_dir,
+            req.request.ca_bundle.as_deref(),
             ctoken,
         )?;
         let digest =

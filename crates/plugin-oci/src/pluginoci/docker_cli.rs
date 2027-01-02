@@ -45,9 +45,12 @@ use std::time::Duration;
 /// is almost always exiting.
 const MAX_POLL: Duration = Duration::from_millis(50);
 
+/// How many bytes of a client's stderr are kept.
+const MAX_STDERR: usize = 64 * 1024;
+
 /// Run `docker <args>` to completion and collect its output, as
-/// [`Command::output`] does (stdin null, stdout and stderr captured), without
-/// blocking the calling thread.
+/// [`Command::output`] does (stdin null, stdout and the end of stderr captured),
+/// without blocking the calling thread.
 ///
 /// `Err` carrying [`hplugin::error::CancelledError`] when `ctoken` was
 /// cancelled first; the child is killed. Dropping the future kills it too.
@@ -61,8 +64,31 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    docker_output_within(docker, args, ctoken, None).await
+    docker_output_limited(docker, args, ctoken, Limits::default()).await
 }
+
+/// What a `docker` call may use. A call that reaches a limit fails, and its client
+/// is killed.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Limits {
+    /// How long the call may take ([`DeadlineExceeded`]).
+    pub(crate) deadline: Option<Duration>,
+    /// How many bytes the client may write to its stdout, which are held in
+    /// memory ([`StdoutTooLong`]).
+    pub(crate) stdout: Option<u64>,
+}
+
+/// A `docker` client that wrote more to its stdout than [`Limits::stdout`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct StdoutTooLong(pub(crate) u64);
+
+impl std::fmt::Display for StdoutTooLong {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "wrote more than {} bytes", self.0)
+    }
+}
+
+impl std::error::Error for StdoutTooLong {}
 
 /// A `docker` call that had not answered when its deadline passed; the client
 /// was killed.
@@ -99,6 +125,24 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
+    let limits = Limits {
+        deadline,
+        ..Limits::default()
+    };
+    docker_output_limited(docker, args, ctoken, limits).await
+}
+
+/// [`docker_output`] under `limits`.
+pub(crate) async fn docker_output_limited<I, S>(
+    docker: &str,
+    args: I,
+    ctoken: &(dyn Cancellable + Send + Sync),
+    limits: Limits,
+) -> anyhow::Result<Output>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
     if ctoken.is_cancelled() {
         return Err(anyhow::Error::new(hplugin::error::CancelledError));
     }
@@ -121,11 +165,11 @@ where
         .spawn(move || {
             // After a cancel the receiver is gone and nobody wants the answer,
             // but `wait` has still reaped the child.
-            drop(tx.send(wait(&waited, stdout, stderr)));
+            drop(tx.send(wait(&waited, stdout, stderr, limits.stdout)));
         })
         .context("start the thread that waits for `docker`")?;
     // Held to the end of the call: its drop wakes and ends the deadline thread.
-    let (_stop_clock, deadline_passed) = deadline_arm(deadline)?;
+    let (_stop_clock, deadline_passed) = deadline_arm(limits.deadline)?;
     let deadline_passed = std::pin::pin!(deadline_passed);
     let stopped = futures::future::select(ctoken.cancelled(), deadline_passed);
 
@@ -189,27 +233,49 @@ fn deadline_arm(
 /// fills one pipe while the other is unread cannot deadlock. The exit is
 /// polled with `try_wait`, so the lock is only held for a non-blocking call:
 /// [`KillOnDrop`] takes the same lock from async code.
+///
+/// A child that writes more than `max_stdout` bytes is killed, and this fails
+/// with [`StdoutTooLong`]. Of its stderr, only the last [`MAX_STDERR`] bytes are
+/// kept: a long one is progress with the error at its end.
 fn wait(
     child: &Mutex<Child>,
     stdout: Option<std::process::ChildStdout>,
     stderr: Option<std::process::ChildStderr>,
-) -> std::io::Result<Output> {
+    max_stdout: Option<u64>,
+) -> anyhow::Result<Output> {
+    let locked = || {
+        child
+            .lock()
+            .map_err(|_poisoned| std::io::Error::other("docker child lock poisoned"))
+    };
     let err_reader = stderr.map(|mut s| {
         std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            s.read_to_end(&mut buf).map(|_n| buf)
+            let mut end = Vec::new();
+            // Read to the end, because a client whose stderr is full waits.
+            while (&mut s).take(MAX_STDERR as u64).read_to_end(&mut end)? > 0 {
+                let excess = end.len().saturating_sub(MAX_STDERR);
+                drop(end.drain(..excess));
+            }
+            std::io::Result::Ok(end)
         })
     });
     let mut out = Vec::new();
+    let mut too_long = None;
     if let Some(mut s) = stdout {
-        s.read_to_end(&mut out)?;
+        match max_stdout {
+            None => drop(s.read_to_end(&mut out)?),
+            Some(max) => {
+                s.take(max.saturating_add(1)).read_to_end(&mut out)?;
+                if out.len() as u64 > max {
+                    too_long = Some(StdoutTooLong(max));
+                    locked()?.kill()?;
+                }
+            }
+        }
     }
     let mut pause = Duration::from_millis(1);
     let status = loop {
-        let exited = child
-            .lock()
-            .map_err(|_poisoned| std::io::Error::other("docker child lock poisoned"))?
-            .try_wait()?;
+        let exited = locked()?.try_wait()?;
         if let Some(status) = exited {
             break status;
         }
@@ -222,6 +288,9 @@ fn wait(
             .map_err(|_panic| std::io::Error::other("the stderr reader panicked"))??,
         None => Vec::new(),
     };
+    if let Some(e) = too_long {
+        return Err(e.into());
+    }
     Ok(Output {
         status,
         stdout: out,
@@ -249,5 +318,44 @@ impl Drop for KillOnDrop {
         if let Ok(mut c) = child.lock() {
             drop(c.kill());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A pull writes its progress to stderr, and an error comes after it. Without the
+    /// limit, heph would hold all of it in memory.
+    #[tokio::test]
+    async fn only_the_end_of_a_long_stderr_is_kept() {
+        let ctoken = hcore::hasync::StdCancellationToken::new();
+        let long = "i=0; while [ $i -lt 20000 ]; do echo 'Pulling fs layer' >&2; i=$((i+1)); \
+                    done; echo no space >&2; exit 3";
+        let call = docker_output("/bin/sh", ["-c", long], &ctoken);
+        let out = call.await.expect("an answer");
+        assert_eq!(out.status.code(), Some(3));
+        assert!(out.stderr.ends_with(b"\nno space\n"));
+        assert_eq!(out.stderr.len(), 64 * 1024);
+
+        let short = ["-c", "echo no space >&2"];
+        let out = docker_output("/bin/sh", short, &ctoken).await;
+        assert_eq!(out.expect("an answer").stderr, b"no space\n");
+    }
+
+    /// A file in an image can be of any size. Without the limit, heph would hold
+    /// all of it in memory. This client never ends by itself.
+    #[tokio::test]
+    async fn a_client_that_writes_too_much_is_stopped() {
+        let ctoken = hcore::hasync::StdCancellationToken::new();
+        let limits = Limits {
+            stdout: Some(1_000),
+            ..Limits::default()
+        };
+        let endless = ["-c", "while :; do echo more; done"];
+        let call = docker_output_limited("/bin/sh", endless, &ctoken, limits);
+        let call = tokio::time::timeout(Duration::from_secs(20), call).await;
+        let e = call.expect("still running").expect_err("too much");
+        assert!(format!("{e:#}").contains("more than 1000 bytes"), "{e:#}");
     }
 }

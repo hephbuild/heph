@@ -143,6 +143,11 @@ impl PreparedRunner {
     pub fn addr(&self) -> &Addr {
         &self.addr.r#ref
     }
+
+    /// The parsed `runner.json` of the runner target.
+    pub fn config(&self) -> &config::RunnerConfig {
+        &self.config
+    }
 }
 
 impl std::fmt::Debug for PreparedRunner {

@@ -49,6 +49,7 @@ const LAYOUTS: &[Layout] = &[
             "run_terminal.rs",
             "failure_memory.rs",
             "nix_locked.rs",
+            "nix_network.rs",
         ],
         support: &["common"],
     },

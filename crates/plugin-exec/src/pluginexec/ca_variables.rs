@@ -1,14 +1,10 @@
-//! The environment variables that tell the programs of a target about the CA
-//! bundle of its run, and the `caVariables` option that names them.
+//! The `caVariables` option, which names the environment variables that tell programs
+//! about the CA bundle of their run.
 
-use hexecrunner::machine::table::MAIN_CA_VAR;
 use hexecrunner::machine::variables::CaVars;
 use hplugin::config::{Options, decode_opt};
 use serde::{Deserialize, Deserializer, de};
-use std::collections::BTreeSet;
-use std::ffi::OsString;
 use std::fmt;
-use std::path::Path;
 
 pub(super) const OPTION: &str = "caVariables";
 
@@ -80,34 +76,10 @@ impl<'de> Deserialize<'de> for Name {
     }
 }
 
-/// Point the variables `vars` of `env` at `bundle`.
-///
-/// `declared` has the names that the target, a scratch or a credential sets. A
-/// target that sets [`MAIN_CA_VAR`] has chosen its CAs, so it gets no variable. A
-/// [`MAIN_CA_VAR`] passed from the host gets the bundle, which has the CAs of the
-/// host's file. Any other variable that is set already keeps its value, because the
-/// bundle can lack the CAs in its file.
-pub(super) fn set(
-    env: &mut Vec<(OsString, OsString)>,
-    vars: &CaVars,
-    bundle: &Path,
-    declared: &BTreeSet<String>,
-) {
-    if declared.contains(MAIN_CA_VAR) {
-        return;
-    }
-    for name in vars.iter() {
-        match env.iter_mut().find(|(k, _)| k == name) {
-            Some((_, value)) if name == MAIN_CA_VAR => *value = bundle.into(),
-            Some(_) => {}
-            None => env.push((name.into(), bundle.into())),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hexecrunner::machine::table::MAIN_CA_VAR;
 
     fn named(list: &str) -> anyhow::Result<Vec<String>> {
         let opts = serde_yaml::from_str(&format!("{OPTION}: {list}"))?;
@@ -133,29 +105,6 @@ mod tests {
         ] {
             let error = format!("{:#}", named(bad).expect_err(bad));
             assert!(error.contains(OPTION), "{bad}: {error}");
-        }
-    }
-
-    #[test]
-    fn what_the_target_or_the_host_set_decides_which_variables_name_the_bundle() {
-        let vars = CaVars::new(["TOOL_CA".to_string()]);
-        let (main, tool, bundle) = (MAIN_CA_VAR, "TOOL_CA", "/bundle");
-        // What is set, which of it is declared, and the values of both variables.
-        for (given, declared, want) in [
-            (&[][..], &[][..], (Some(bundle), Some(bundle))),
-            (&[(main, "/mine")], &[main], (Some("/mine"), None)),
-            (&[(tool, "/mine")], &[tool], (Some(bundle), Some("/mine"))),
-            (&[(main, "/host")], &[], (Some(bundle), Some(bundle))),
-            (&[(tool, "/host")], &[], (Some(bundle), Some("/host"))),
-        ] {
-            let mut env = given.iter().map(|(k, v)| (k.into(), v.into())).collect();
-            let declared = declared.iter().map(|k| k.to_string()).collect();
-            set(&mut env, &vars, Path::new(bundle), &declared);
-            let value = |name: &str| {
-                let found = env.iter().find(|(k, _)| k == name);
-                found.and_then(|(_, v)| v.to_str())
-            };
-            assert_eq!((value(main), value(tool)), want, "{given:?}");
         }
     }
 }

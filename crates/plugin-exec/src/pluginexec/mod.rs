@@ -2954,7 +2954,7 @@ impl Driver {
         // Here for every way to spawn, so that a build, a `--shell` and an
         // entrypoint all get the CAs added to this machine.
         if let Some(bundle) = &rreq.ca_bundle {
-            ca_variables::set(&mut env_pairs, &self.ca_vars, bundle, &declared);
+            self.ca_vars.point_at(bundle, &mut env_pairs, &declared);
         }
         let program_path = PathBuf::from(&program);
         let spawn_size = SpawnSize::of(&program, &args_os, &env_pairs);

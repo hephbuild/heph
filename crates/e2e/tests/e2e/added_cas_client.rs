@@ -293,9 +293,9 @@ async fn a_runner_that_records_a_proxy_runs_with_a_warning() -> anyhow::Result<(
 
 /// A runner that counts how often heph asks for its network. It answers that its
 /// targets are on this machine, or fails if `fails` is set.
-struct Asked {
-    times: Arc<AtomicU32>,
-    fails: bool,
+pub(super) struct Asked {
+    pub(super) times: Arc<AtomicU32>,
+    pub(super) fails: bool,
 }
 
 #[async_trait::async_trait]
@@ -1061,7 +1061,7 @@ async fn a_runner_that_does_not_say_its_network_gives_its_targets_nothing() -> a
 }
 
 /// The store of a machine whose settings cannot be read.
-struct Broken;
+pub(super) struct Broken;
 
 impl OsStore for Broken {
     fn read(&self) -> anyhow::Result<OsCas> {

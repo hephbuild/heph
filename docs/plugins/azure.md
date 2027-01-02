@@ -476,6 +476,18 @@ says what the command sees, and how to read the warning when it still fails.
   `heph auth explain //auth:azure` prints the chain: each source, why heph skipped
   it, and which one won. It also compares what the source yields with what the
   presentation reads.
+- `az` fails with a certificate error on a network that intercepts TLS: the Azure CLI
+  reads its CA file from `REQUESTS_CA_BUNDLE`. Add that name to `caVariables` of the
+  `exec` plugin, and heph sets it on a machine with added CAs:
+
+  ```yaml
+  plugins:
+    - builtin: exec
+      options:
+        caVariables: [REQUESTS_CA_BUNDLE]
+  ```
+
+  See [The CAs added to this machine](../CREDENTIALS.md#the-cas-added-to-this-machine).
 - The plugin is not configured, for a cache:
 
   ```
