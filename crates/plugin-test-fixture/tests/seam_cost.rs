@@ -621,16 +621,16 @@ const PROTOCOL: &[Row] = &[
     (Call::ReadSmall, [same(5, 341, 200), same(12, 1723, 608)]),
     (Call::WriteSmall, [same(5, 317, 200), same(12, 1719, 704)]),
     (Call::Present, [same(28, 3403, 808), same(31, 8790, 3280)]),
-    (Call::Run(0), [same(47, 9594, 2592), same(39, 13852, 5888)]),
+    (Call::Run(0), [same(47, 9594, 2592), same(39, 14140, 6032)]),
     (
         Call::Run(10),
-        [same(402, 67401, 3920), same(323, 58822, 6272)],
+        [same(402, 67401, 3920), same(323, 59110, 6272)],
     ),
     (
         Call::Run(1000),
         [
             same(35078, 7_915_515, 1_048_576),
-            same(27072, 4_091_016, 401_408),
+            same(27072, 4_091_304, 401_408),
         ],
     ),
     (Call::RunFiles(1), PROTOCOL_FILES),
@@ -641,7 +641,7 @@ const PROTOCOL: &[Row] = &[
 /// The budget is the same for any number of files. If heph looked at each file, or
 /// told the plugin about each, it would do so 15,000 times for a toolchain, and
 /// again for every target that uses the toolchain.
-const PROTOCOL_FILES: Halves = [same(101, 18527, 2592), same(74, 19323, 5888)];
+const PROTOCOL_FILES: Halves = [same(101, 18527, 2592), same(74, 19611, 6032)];
 
 /// The amounts that a call may allocate less than its row says. They depend on
 /// when each answer arrives. An item holds allocations and bytes, first for heph's

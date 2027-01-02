@@ -134,12 +134,19 @@ fn unused(dir: &Path) -> anyhow::Result<PathBuf> {
 }
 
 /// Writes the script that replaces the tool. It answers with the file `says`. As `devenv`, it first
-/// prints its arguments.
+/// prints its arguments, between the marks that the driver's own command prints around the environment.
+///
+/// If the host sets a CA variable, the driver first runs `devenv` once more with it. That run does not
+/// count, so the count is the same on each host.
 fn stand_in(dir: &Path) -> anyhow::Result<()> {
     let at = |name: &str| dir.join(name).display().to_string();
     let script = format!(
-        "#!/bin/sh\nprintf x >> '{}'\n[ \"$1\" = image ] || printf 'ARGS=%s\\0' \"$*\"\n\
-         exec /bin/cat '{}'\n",
+        "#!/bin/sh\n\
+         cas=\"${{NIX_SSL_CERT_FILE+x}}${{SSL_CERT_FILE+x}}${{SSL_CERT_DIR+x}}${{CURL_CA_BUNDLE+x}}\"\n\
+         if [ \"$1\" = image ] || [ -z \"$cas\" ]; then printf x >> '{}'; fi\n\
+         [ \"$1\" = image ] || printf '\\0heph-env\\0ARGS=%s\\0' \"$*\"\n\
+         /bin/cat '{}'\n\
+         [ \"$1\" = image ] || printf '\\0heph-env-end\\0'\n",
         at("ran"),
         at("says")
     );
@@ -158,7 +165,7 @@ fn oci() -> Runner {
     }
 }
 
-/// One runner for each source of a fingerprint: the variables that devenv prints, with any bytes in
+/// One runner for each source of a fingerprint: the variables that devenv prints, with any text in
 /// them; the profile that devenv prints; and the image that docker prints.
 fn runners() -> [Runner; 5] {
     let unset = json!(["HEPH_FIXTURE_UNSET"]);
@@ -167,14 +174,14 @@ fn runners() -> [Runner; 5] {
             name: "wrap",
             tool: "devenv",
             says: b"Z=last\0A=st\xc3\xa4ble\0EMPTY=\0EQ=a=b=\0LINES= one\n\ttwo\n\0QUOTE=\"\\\0\
-                    NOT_TEXT=\xff\0PATH=/tools/bin\0",
+                    PATH=/tools/bin\0",
             config: json!({"pass_env": unset}),
         },
         Runner {
             name: "wrap, one variable is another",
             tool: "devenv",
             says: b"Z=last\0A=st\xc3\xa4ble\0EMPTY= \0EQ=a=b=\0LINES= one\n\ttwo\n\0QUOTE=\"\\\0\
-                    NOT_TEXT=\xff\0PATH=/tools/bin\0",
+                    PATH=/tools/bin\0",
             config: json!({"pass_env": unset}),
         },
         Runner {
@@ -212,11 +219,16 @@ async fn each_runner_has_a_fingerprint_and_its_targets_a_key_of_their_own() -> a
     }
     assert_eq!(prints.len(), runners.len(), "{prints:?}");
     assert_eq!(keys.len(), runners.len(), "the keys of {USER}");
-    for whole in [
-        "\"devenv:0a1b-devenv-profile\"",
-        "\"oci:sha256:0123456789abcdef\"",
-    ] {
-        assert!(prints.contains(whole), "{whole} is not in {prints:?}");
+    let (devenv, oci): (Vec<_>, Vec<_>) = prints
+        .iter()
+        .map(|print| print.trim_matches('"'))
+        .partition(|print| print.starts_with("devenv:"));
+    assert_eq!(oci, ["oci:sha256:0123456789abcdef"]);
+    // The older format has 16 digits, or the name of the profile.
+    for print in devenv {
+        let digits = print.trim_start_matches("devenv:");
+        let is_hash = digits.len() == 32 && digits.bytes().all(|b| b.is_ascii_hexdigit());
+        assert!(is_hash, "{print} is not of the current format");
     }
     Ok(())
 }

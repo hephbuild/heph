@@ -60,8 +60,10 @@ async fn a_plugin_asks_what_heph_has() {
         "failure.log_id",
         "plugin.assets",
         "run.attached",
+        "runner_json.recorded_env",
     ];
-    for without in ["", all[0], all[1], all[2], all[3], &all.join(",")] {
+    let every = all.join(",");
+    for without in all.into_iter().chain(["", &every]) {
         let there = all.iter().filter(|name| !without.contains(**name));
         let there: std::collections::BTreeSet<_> = there.collect();
         let expected = all.map(|name| format!("{name}: {}", there.contains(&name)));
@@ -70,6 +72,24 @@ async fn a_plugin_asks_what_heph_has() {
             format!("{}, {there:?}", expected.join(", "))
         );
     }
+}
+
+/// heph refuses a `runner.json` with a field that it does not know. So a plugin that does not see that heph
+/// is older breaks every target in its runner.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plugin_sees_that_an_older_heph_does_not_read_a_recorded_environment() {
+    let sees = async |max: &str| {
+        let home = tempfile::tempdir().expect("heph's home");
+        let mut given = given("asks_what_heph_has", home.path());
+        let own = heph_hello("heph").expect("its hello");
+        given.switches = Switches::parse(Some(max.as_ref()), None, &own).expect("switches");
+        let provider = only(load(&library(), &given, Handle::current()).expect("a plugin"));
+        let found = get(&provider, "//a:built_from").await.expect("a target");
+        let all = says(&found).expect("its text").to_owned();
+        all.contains("runner_json.recorded_env: true")
+    };
+    assert!(!sees("3").await);
+    assert!(sees("4").await);
 }
 
 /// Where heph gives no path, the plugin reads through `open`. The unused way is broken in each case: with

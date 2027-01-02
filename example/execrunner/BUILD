@@ -32,9 +32,9 @@ target(
     name = "devenv_session",
     driver = "devenv.runner",
     mode = "session",
-    # The files that define the environment. An edit of one makes the runner build
-    # again. The fingerprint does NOT come from them, because devenv.nix can import
-    # files that nobody declared. It comes from the environment itself.
+    # The files that define the environment. An edit of one makes the runner and each
+    # target that uses it build again. heph also refuses to open a session whose
+    # variables differ from those that these files give.
     deps = [glob("devenv.*")],
 )
 

@@ -335,12 +335,12 @@ pub const MEMBERS: &[Missing] = &[
         "the protocol has no op for it: plugin-runtime `driver.rs` refuses a check of a loaded \
          driver",
     ),
-    ("ManagedDriver", "run_shell", NO_SHELL),
     (
-        "RunRequest",
-        "ca_bundle",
-        "the protocol has no field for it: a loaded driver gets `None`",
+        "ManagedDriver",
+        "gets_ca_bundle",
+        "heph answers it from the feature `run.ca_bundle`: plugin-runtime `driver.rs`",
     ),
+    ("ManagedDriver", "run_shell", NO_SHELL),
     (
         "RunRequest",
         "source_map",

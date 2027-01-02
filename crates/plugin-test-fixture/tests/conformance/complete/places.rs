@@ -185,6 +185,7 @@ fn run() -> Shape {
         "winsize": Option<(u16, u16)>, "allotment": Option<BTreeMap<String, String>>,
         "endpoints": BTreeMap<String, u16>, "log_capture": bool,
     };
+    let of = and(of, "ca_bundle", Shape::IfSet(Box::new(Shape::Leaf)));
     let of = and(of, "target", named("RunDef", run_def));
     let of = and(of, "stdio", named("RunStdio", stdio));
     and(of, "inputs", list(named("RunInput", run_input)))
@@ -676,6 +677,7 @@ pub const MEMBERS: &[Members] = &[
             ("allotment", "driver.run"),
             ("endpoints", "driver.run"),
             ("log_capture", "driver.run"),
+            ("ca_bundle", "driver.run"),
             ("clock", "driver.run clock_start"),
         ],
     ),

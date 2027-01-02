@@ -187,12 +187,13 @@ pub(crate) fn scrub_line(text: &str, scrub: &Scrub) -> String {
 /// 1. a builtin driver's hints about its run;
 /// 2. what the engine saw beside the run, such as a credential whose refresh
 ///    ahead of its expiry failed;
-/// 3. the command of a sign-in;
-/// 4. a fresh invocation ID;
-/// 5. how to break a credential loop;
-/// 6. for material that lapsed before its run started, the sign-in that renews
+/// 3. the hint of the exec runner that the command ran in, on one line;
+/// 4. the command of a sign-in;
+/// 5. a fresh invocation ID;
+/// 6. how to break a credential loop;
+/// 7. for material that lapsed before its run started, the sign-in that renews
 ///    the source's session, when one does, then the fix that fits the reason;
-/// 7. a sign-in that may repair a failed source.
+/// 8. a sign-in that may repair a failed source.
 ///
 /// When `heph auth login` already signed in to a credential and it still
 /// fails ([`SignedInAndStillFails`]), no hint offers that credential's
@@ -213,6 +214,9 @@ pub fn chain_hints(e: &anyhow::Error) -> Vec<Hint> {
     }
     if let Some(h) = downcast_chain_ref::<hplugin::diagnostic::HintFrame>(e) {
         hints.extend(h.0.iter().cloned());
+    }
+    if let Some(h) = downcast_chain_ref::<hplugin::diagnostic::RunnerHintFrame>(e) {
+        hints.push(Hint::new(HintKind::Other, one_line(&h.0)));
     }
     // The command is a hint of its own, never part of the message.
     if let Some(a) = sign_in_frame::<AuthRequiredError>(e, still_fails, |a| &a.addr) {
@@ -639,6 +643,14 @@ fn exec_facts(e: &anyhow::Error) -> (Option<ExitData>, Option<hcore::events::Tim
 pub(crate) fn process_ended(e: &anyhow::Error) -> bool {
     let (exit, timed_out) = exec_facts(e);
     exit.is_some() || timed_out.is_some()
+}
+
+/// Whether `e` is a command that ended by itself and failed, or whose program was
+/// not found. A timeout is neither.
+pub(crate) fn command_failed(e: &anyhow::Error) -> bool {
+    let (exit, timed_out) = exec_facts(e);
+    let not_found = || downcast_chain_ref::<hplugin::error::RunHints>(e).is_some();
+    timed_out.is_none() && (exit.is_some() || not_found())
 }
 
 /// What a terminal wrapper is told of `addr`'s run the moment its process

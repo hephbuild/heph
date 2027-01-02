@@ -1146,12 +1146,13 @@ pub(crate) fn render_anyhow_in(
 /// stays: only it names the target whose step failed. Each frame is heph's
 /// message: workspace paths are relative, and control bytes are shown escaped.
 fn render_chain(e: &anyhow::Error, ctx: &RenderCtx) -> Option<String> {
-    use hplugin::diagnostic::{DriverCall, HintFrame, RefreshEventsFrame};
+    use hplugin::diagnostic::{DriverCall, HintFrame, RefreshEventsFrame, RunnerHintFrame};
     let frames: Vec<String> = hcore::hmemoizer::frames(e)
         .into_iter()
         .filter(|f| {
             f.downcast_ref::<HintFrame>().is_none()
                 && f.downcast_ref::<RefreshEventsFrame>().is_none()
+                && f.downcast_ref::<RunnerHintFrame>().is_none()
                 && f.downcast_ref::<DriverCall>().is_none()
         })
         .map(|f| f.error().to_string())
@@ -1611,6 +1612,27 @@ mod tests {
                  │   lines\n\
                  ╰─▶ root cause\n\
                  help: try again\n      with feeling\n"
+            )
+        );
+    }
+
+    /// The hint of a runner is a `help:` row after the other hints, and never also
+    /// a cause.
+    #[test]
+    fn a_chain_says_the_hint_of_a_runner_once() {
+        use hcore::diagnostic::{Hint, HintKind};
+        use hplugin::diagnostic::{HintFrame, RunnerHintFrame};
+        let e = anyhow::anyhow!("root cause")
+            .context(RunnerHintFrame("ask\n  the owner".to_owned()))
+            .context(HintFrame(vec![Hint::new(HintKind::Other, "try again")]))
+            .context("top");
+        assert_eq!(
+            render_anyhow_to_string(&e, false).as_deref(),
+            Some(
+                "error: top\n\
+                 ╰─▶ root cause\n\
+                 help: try again\n\
+                 help: ask the owner\n"
             )
         );
     }

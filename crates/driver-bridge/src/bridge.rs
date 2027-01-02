@@ -117,6 +117,10 @@ impl Driver for ManagedDriverBridge {
         self.os.driver.arms_run_clock()
     }
 
+    fn gets_ca_bundle(&self) -> bool {
+        self.os.driver.gets_ca_bundle()
+    }
+
     fn forwards_transitive(&self) -> bool {
         self.os.driver.forwards_transitive()
     }

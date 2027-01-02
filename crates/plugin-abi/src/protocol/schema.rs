@@ -33,8 +33,8 @@ impl Protocol for PluginProtocol {
 /// What each `link` feature needs the two sides to share.
 fn crosses(feature: &Feature, Shares { files, process }: Shares) -> bool {
     match feature.name {
-        // Both hand over a path of heph's.
-        "artifact.local_path" | "plugin.assets" => files,
+        // Each hands over a path of heph's.
+        "artifact.local_path" | "plugin.assets" | "run.ca_bundle" => files,
         // The process that the plugin starts gets the descriptors of heph's own.
         "run.attached" => process,
         // A `link` feature without a line here is off everywhere, and the test below fails.
@@ -82,10 +82,15 @@ mod tests {
             let on = link.filter(|f| (SCHEMA.crosses)(f, Shares { files, process }));
             on.map(|f| f.name).collect::<Vec<_>>()
         };
-        let all = ["artifact.local_path", "plugin.assets", "run.attached"];
+        let all = [
+            "artifact.local_path",
+            "plugin.assets",
+            "run.attached",
+            "run.ca_bundle",
+        ];
         assert_eq!(on(true, true), all);
-        assert_eq!(on(true, false), all[..2]);
-        assert_eq!(on(false, true), all[2..]);
+        assert_eq!(on(true, false), [all[0], all[1], all[3]]);
+        assert_eq!(on(false, true), [all[2]]);
         assert_eq!(on(false, false), [""; 0]);
         let known = features::ALL.iter().filter(|f| f.class == Class::Link);
         assert_eq!(known.count(), all.len());

@@ -127,7 +127,9 @@ renamed.
   that declares no output group `tpyo`, because it would key nothing. heph
   refuses it when it expands the target's inputs, for every kind of input
   (`deps`, `tools`, `hash_deps`, a deferred `${read://}` producer). A runner
-  takes no `|group` at all: it is read whole.
+  takes no `|group` at all: it is read whole. A devenv runner puts nothing of
+  the machine or the user into that content. [EXEC_RUNNERS.md](EXEC_RUNNERS.md#what-moves-the-key-of-a-target)
+  lists what moves the keys of its targets.
 - **A group's own def decides its selection.** heph reads what `//p:G|x` takes
   from a transparent group in `G`'s def, never from what a member produced. The
   def gives its dep names or, when it has one unnamed dep, that dep's declared

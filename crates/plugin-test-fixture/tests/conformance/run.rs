@@ -287,6 +287,7 @@ async fn given(link: &dyn Link, scenario: &'static str, full: bool) -> anyhow::R
     req.request.clock = clock;
     req.request.winsize = Some(winsize);
     req.request.log_capture = true;
+    req.request.ca_bundle = Some(s.path("cas.pem"));
     let bare = match full {
         true => json!({"addr": "//p:scratch", "path": "t/u", "env": "T", "dir": s.path("scratch")}),
         false => json!({"addr": "//p:scratch", "path": "", "env": "", "dir": ""}),

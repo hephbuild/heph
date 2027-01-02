@@ -180,6 +180,38 @@ pub(super) async fn captured(
     Err(ProcessFailed::from_status(ended.await?.status).into())
 }
 
+/// Hands on the text that a program reads from the file of CAs that heph gives the run, or `no bundle`.
+async fn trusts(
+    mut request: RunRequest<'_, '_>,
+    token: &(dyn Cancellable + Send + Sync),
+) -> anyhow::Result<ManagedRunResponse> {
+    let mut env = vec![("PATH".into(), "/bin:/usr/bin".into())];
+    env.extend(
+        request
+            .ca_bundle
+            .take()
+            .map(|file| ("SSL_CERT_FILE".into(), file.into())),
+    );
+    let script = "if [ -n \"${SSL_CERT_FILE+set}\" ]; then cat \"$SSL_CERT_FILE\"; \
+                  else printf 'no bundle'; fi";
+    let spec = Spec {
+        program: "/bin/sh".into(),
+        args: vec!["-c".into(), script.into()],
+        env,
+        cwd: request.sandbox_dir.clone(),
+        stdin: StdioSpec::Null,
+        stdout: StdioSpec::Piped,
+        stderr: StdioSpec::Piped,
+        setsid: true,
+        ctty: false,
+    };
+    let mut log = RunLog::from_request(&mut request, "log.txt");
+    let ended = log.output(RunnerRef::local(), spec, Streams::STDERR, token);
+    let ended = ended.await?;
+    anyhow::ensure!(ended.status.success(), "the program cannot read its CAs");
+    Ok(handed(String::from_utf8(ended.stdout)?))
+}
+
 /// Runs [`PROGRAM`], or the script in `file`, in the caller's place, as a driver of an entrypoint does.
 /// After the former it waits for `file` with the extension `heard`.
 async fn attached(
@@ -312,6 +344,7 @@ pub(super) async fn run(
         }
         "asks_after_it" => return after_it(request.request, &file.context("no file")?),
         "script" => return captured(request.request, file, token).await,
+        "trusts" => return trusts(request.request, token).await,
         // Whatever comes of what it wrote, only its own drop ends it.
         "waits_for_its_output" => {
             let _last = super::Last(file.context("no file")?, "ended");

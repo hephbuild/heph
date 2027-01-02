@@ -5,7 +5,8 @@
       "PATH": "/tools/bin"
     }
   },
-  "fingerprint": "devenv:0da8be7981f03826",
+  "failure_hint": "for a missing variable, name it in the runner's runtime_pass_env (in no cache key) or pass_env (its value is in the cache key of each target), or set it in env of devenv.nix. For a missing tool, add it to packages in devenv.nix.",
+  "fingerprint": "devenv:dcb66044518bc0f2cb88e0ecac9c98d0",
   "runner": "wrap",
   "version": 1
 }

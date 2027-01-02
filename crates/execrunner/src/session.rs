@@ -45,14 +45,16 @@
 //! not.
 
 use crate::SpecRewrite;
-use crate::agent::{AGENT_SUBCOMMAND, CLIENT_SUBCOMMAND, SOCK_ENV};
+use crate::agent::{AGENT_SUBCOMMAND, CLIENT_SUBCOMMAND, PLAN_FLAG, SOCK_ENV};
 use crate::machine::handoff::{Files, Handoff};
 use crate::machine::settings::Machine;
+use crate::opened::{self, Check, DropFolder, Plan, RecordedEnv};
 use crate::registry::{ExecRunner, HostRoute, Network, OnThisHost, RunnerCtx};
 use anyhow::Context as _;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
+use std::hash::RandomState;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
@@ -94,10 +96,60 @@ pub struct SessionConfig {
     /// agent inside. This is what the launch needs to get there (`PATH` to find
     /// `devenv`, `HOME` for nix's settings). **Hashed**: it lives in
     /// `runner.json`, so the runner target's hashout, and through it every
-    /// consumer's key, covers it. Nothing of heph's own environment reaches the
-    /// launch any other way.
+    /// consumer's key, covers it. The launch gets nothing else of heph's own
+    /// environment, except [`launch_pass_env`](Self::launch_pass_env) and the CA
+    /// variables.
     #[serde(default)]
     pub launch_env: BTreeMap<String, String>,
+    /// Variables that the launch command gets from the host, unless `launch_env`
+    /// declares them. Only the names are in a key.
+    ///
+    /// Targets do not get them: the agent removes each one that still has the
+    /// host's value. It cannot do that if the environment changed the value, for
+    /// example by adding to `PATH`. [`recorded_env`](Self::recorded_env) finds
+    /// such a change.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub launch_pass_env: BTreeSet<String>,
+    /// Variables that targets get with their exact value, also if it names one of
+    /// [`drop_folders`](Self::drop_folders). Needs
+    /// [`recorded_env`](Self::recorded_env), which has the hash of that value, so
+    /// the value is in the key and is compared.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub declared_pass_env: BTreeSet<String>,
+    /// Variables that targets get from the host if the environment does not set
+    /// them. Only the names are in a key, also if the environment sets a value.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub runtime_pass_env: BTreeSet<String>,
+    /// Variables to drop from the opened environment. Needs
+    /// [`recorded_env`](Self::recorded_env).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub drop_env: BTreeSet<String>,
+    /// A variable whose value names one of these folders is dropped. Needs
+    /// [`recorded_env`](Self::recorded_env).
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub drop_folders: BTreeSet<DropFolder>,
+    /// The environment that the runner target recorded. If the opened one
+    /// differs, no target runs. With it, targets get the environment that
+    /// [`crate::normalize`] returns.
+    ///
+    /// Record it without the CAs of the machine. The CA variables of heph are not
+    /// compared, so the session opens the same with any CA and with none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recorded_env: Option<RecordedEnv>,
+}
+
+impl SessionConfig {
+    /// The host's variables that the launch command gets as they are.
+    fn passed_to_launch(
+        &self,
+        host: impl Fn(&str) -> Option<OsString>,
+    ) -> Vec<(OsString, OsString)> {
+        self.launch_pass_env
+            .iter()
+            .filter(|name| !self.launch_env.contains_key(*name))
+            .filter_map(|name| Some((name.into(), host(name)?)))
+            .collect()
+    }
 }
 
 /// A live agent.
@@ -240,14 +292,25 @@ impl SessionRunner {
         let exe = std::env::current_exe()
             .map_err(|e| anyhow::anyhow!("runner {}: locate the heph binary: {e}", ctx.addr))?;
 
-        // Short and fixed-width, for `sun_path`. The pid disambiguates two heph
-        // processes sharing a directory; the digest, two sessions in one.
-        let name = format!("{}-{}.sock", short_digest(ctx), std::process::id());
-        let socket = socket_path(&self.socket_root, &name)
+        // Short, for `sun_path`. No two launches share a name. Otherwise the end
+        // of one deletes the files of the other. Two containers can share the
+        // folder and have equal process numbers, so the last part is random.
+        let random = std::hash::BuildHasher::hash_one(&RandomState::new(), 0_u8);
+        let stem = format!("{}-{}-{random:016x}", short_digest(ctx), std::process::id());
+        let socket = socket_path(&self.socket_root, &format!("{stem}.sock"))
             .with_context(|| format!("runner {}: place the agent socket", ctx.addr))?;
+        if let Some(dir) = socket.parent() {
+            // No launch lasts longer, so none needs an older file.
+            opened::delete_files_of_the_dead(dir, HANDSHAKE_TIMEOUT);
+        }
 
-        let (program, args) = build_launch_argv(cfg, &exe, &socket)
-            .with_context(|| format!("runner {}", ctx.addr))?;
+        let mut env: BTreeMap<OsString, OsString> = cfg
+            .launch_env
+            .iter()
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect();
+        let launch_only = cfg.passed_to_launch(|name| std::env::var_os(name));
+        env.extend(launch_only.iter().cloned());
 
         let files = Files::beside(&socket);
         let handoff = tokio::select! {
@@ -256,9 +319,21 @@ impl SessionRunner {
                 "runner {}: cancelled while starting the session agent",
                 ctx.addr
             ),
-            handoff = self.handoff(cfg) => handoff,
+            handoff = self.handoff(&env) => handoff,
         };
         let nothing_to_add = handoff.is_none();
+        let handoff = handoff.map(|mut handoff| {
+            for (name, was) in &mut handoff.was {
+                // Targets do not get a value that only the launch has from the host.
+                if launch_only
+                    .iter()
+                    .any(|(launch_only, _)| launch_only == name)
+                {
+                    *was = None;
+                }
+            }
+            handoff
+        });
         let handoff = handoff.filter(|handoff| {
             let handed = files.hand_over(handoff);
             if let Err(e) = &handed {
@@ -270,6 +345,21 @@ impl SessionRunner {
             }
             handed.is_ok()
         });
+        if let Some(Handoff { bundle, was }) = &handoff {
+            env.extend(was.iter().map(|(name, _)| (name.clone(), bundle.into())));
+        }
+
+        let opened = opened::Files::beside(&socket);
+        let plan = self
+            .plan(cfg, &cwd, launch_only, handoff.as_ref())
+            .with_context(|| format!("runner {}", ctx.addr))?;
+        if let Some(plan) = &plan {
+            opened
+                .hand_over(plan)
+                .with_context(|| format!("runner {}", ctx.addr))?;
+        }
+        let (program, args) = build_launch_argv(cfg, &exe, &socket, plan.is_some())
+            .with_context(|| format!("runner {}", ctx.addr))?;
 
         // `std::process::Command`, not `proc_exec`, which would deadlock on
         // exit.
@@ -283,7 +373,7 @@ impl SessionRunner {
         // has already run.
         //
         // `has_exited` is non-blocking and needs no thread at all.
-        let mut cmd = launch_command(cfg, handoff.as_ref(), &cwd, &program, &args, &socket);
+        let mut cmd = launch_command(&env, &cwd, &program, &args, &socket);
         cmd
             // Piped, and never inherited. An inherited descriptor makes the
             // agent a co-owner of heph's own stdout and stderr, and the agent
@@ -322,10 +412,11 @@ impl SessionRunner {
             let keys: Vec<&str> = cfg.launch_env.keys().map(String::as_str).collect();
             anyhow::anyhow!(
                 "runner {}: start the session agent via {:?}: {e}\n\
-                 hint: the launch runs with only the runner's `launch_env` ({keys:?}), \
-                 not heph's environment",
+                 hint: the launch runs with only the runner's `launch_env` ({keys:?}) and \
+                 `launch_pass_env` ({:?}), not the rest of heph's environment",
                 ctx.addr,
-                cfg.launch
+                cfg.launch,
+                cfg.launch_pass_env,
             )
         })?;
         let pgid = child.id() as i32;
@@ -359,7 +450,14 @@ impl SessionRunner {
             socket: &socket,
             child: Some(child),
         };
-        await_socket(&socket, pgid, &tail, ctx).await?;
+        await_socket(&socket, &opened, pgid, &tail, ctx).await?;
+        // An agent that does not know the plan serves without checking anything.
+        anyhow::ensure!(
+            plan.is_none() || opened.was_applied(),
+            "runner {}: the session agent did not check its environment. It may be another \
+             version of heph",
+            ctx.addr
+        );
 
         // `child` is dropped without a wait, which reaps nothing: the agent's
         // number stays its own, exited or not, for as long as heph runs. That
@@ -398,8 +496,85 @@ impl SessionRunner {
 
     /// The CAs of this machine for the launch, or `None` if there is nothing to
     /// add.
-    async fn handoff(&self, cfg: &SessionConfig) -> Option<Handoff> {
-        self.machine.as_ref()?.launch(&cfg.launch_env).await
+    async fn handoff(&self, env: &BTreeMap<OsString, OsString>) -> Option<Handoff> {
+        self.machine.as_ref()?.launch(env).await
+    }
+
+    /// What the agent does with the environment that it opens. `None` if `cfg`
+    /// asks for nothing.
+    fn plan(
+        &self,
+        cfg: &SessionConfig,
+        cwd: &Path,
+        launch_only: Vec<(OsString, OsString)>,
+        handoff: Option<&Handoff>,
+    ) -> anyhow::Result<Option<Plan>> {
+        for (field, empty) in [
+            ("declared_pass_env", cfg.declared_pass_env.is_empty()),
+            ("drop_env", cfg.drop_env.is_empty()),
+            ("drop_folders", cfg.drop_folders.is_empty()),
+        ] {
+            anyhow::ensure!(
+                empty || cfg.recorded_env.is_some(),
+                "the session's `{field}` has an effect only with `recorded_env`"
+            );
+        }
+        let asks = cfg.recorded_env.is_some()
+            || !(cfg.launch_pass_env.is_empty() && cfg.runtime_pass_env.is_empty());
+        if !asks {
+            return Ok(None);
+        }
+
+        // Without a variable, the handoff names heph's home and not a bundle.
+        let given_ca: Option<OsString> = handoff
+            .filter(|handoff| !handoff.was.is_empty())
+            .map(|handoff| handoff.bundle.clone().into());
+
+        let check = cfg.recorded_env.clone().map(|recorded| {
+            let machine = self.machine.as_ref();
+            let mut folders: Vec<OsString> = machine.map(|s| s.dir().into()).into_iter().collect();
+            let mut folders_of = Vec::new();
+            for folder in &cfg.drop_folders {
+                match folder {
+                    DropFolder::Project => {
+                        folders.extend([self.workspace_root.clone().into(), cwd.into()]);
+                    }
+                    DropFolder::HephHome => {
+                        let home = machine.and_then(|machine| machine.dir().parent());
+                        folders.extend(home.map(OsString::from));
+                    }
+                    DropFolder::Home => {
+                        folders.extend(std::env::home_dir().map(OsString::from));
+                    }
+                    DropFolder::Temp => folders.push(std::env::temp_dir().into()),
+                    DropFolder::ValueOf(name) => folders_of.push(name.clone()),
+                }
+            }
+            Check {
+                recorded,
+                drop: cfg.drop_env.clone(),
+                exact: cfg.declared_pass_env.clone(),
+                ca_vars: machine
+                    .map(|machine| machine.vars().clone())
+                    .unwrap_or_default()
+                    .iter()
+                    .map(str::to_string)
+                    .collect(),
+                folders,
+                folders_of,
+            }
+        });
+        Ok(Some(Plan {
+            launch_only,
+            given_ca,
+            unkeyed: cfg.runtime_pass_env.clone(),
+            fill: cfg
+                .runtime_pass_env
+                .iter()
+                .filter_map(|name| Some((name.into(), std::env::var_os(name)?)))
+                .collect(),
+            check,
+        }))
     }
 
     /// Reap a half-started environment rather than leaving it behind for the
@@ -476,11 +651,13 @@ impl TailSource {
     }
 }
 
-/// `<launch...> <heph> __runner-agent --socket <path>`.
+/// `<launch...> <heph> __runner-agent --socket <path>`, and [`PLAN_FLAG`] if heph
+/// wrote a plan for the agent.
 fn build_launch_argv(
     cfg: &SessionConfig,
     exe: &Path,
     socket: &Path,
+    has_plan: bool,
 ) -> anyhow::Result<(PathBuf, Vec<OsString>)> {
     let mut it = cfg.launch.iter();
     let head = it
@@ -490,11 +667,12 @@ fn build_launch_argv(
     // default path. It would report a bare `No such file or directory` for a
     // program that is on the user's `PATH`, and so blame the tool instead of
     // the missing `PATH`.
-    if !head.contains('/') && !cfg.launch_env.contains_key("PATH") {
+    let has_path = cfg.launch_env.contains_key("PATH") || cfg.launch_pass_env.contains("PATH");
+    if !head.contains('/') && !has_path {
         anyhow::bail!(
             "the `launch` program {head:?} is a bare name, but `launch_env` declares no PATH to \
              find it on. The launch starts from an empty environment, not heph's: add \"PATH\" \
-             to `launch_env`, or give `launch` an absolute path"
+             to `launch_env` or to `launch_pass_env`, or give `launch` an absolute path"
         );
     }
     let mut args: Vec<OsString> = it.map(OsString::from).collect();
@@ -502,6 +680,7 @@ fn build_launch_argv(
     args.push(OsString::from(AGENT_SUBCOMMAND));
     args.push(OsString::from("--socket"));
     args.push(socket.as_os_str().to_os_string());
+    args.extend(has_plan.then(|| PLAN_FLAG.into()));
     Ok((PathBuf::from(head), args))
 }
 
@@ -535,14 +714,13 @@ fn launch_dir(workspace_root: &Path, cwd: Option<&str>) -> anyhow::Result<PathBu
 
 /// The launch `Command`'s argv, cwd and environment.
 ///
-/// The environment is the config's `launch_env`, then the CA variables of
-/// `handoff`, which the agent puts back. [`SOCK_ENV`] comes last, so a config
-/// cannot point the agent at another socket. `cwd` is [`launch_dir`]'s. Nothing
-/// else of heph's own environment or working directory gets through: the module
-/// docs say why that would be a cache leak.
+/// The environment is `env`: what the config declares, and CA variables that the
+/// agent undoes. [`SOCK_ENV`] comes last, so a config cannot point the agent at
+/// another socket. `cwd` is [`launch_dir`]'s. Nothing else of heph's own
+/// environment or working directory gets through: the module docs say why that
+/// would be a cache leak.
 fn launch_command(
-    cfg: &SessionConfig,
-    handoff: Option<&Handoff>,
+    env: &BTreeMap<OsString, OsString>,
     cwd: &Path,
     program: &Path,
     args: &[OsString],
@@ -552,11 +730,8 @@ fn launch_command(
     cmd.args(args)
         .current_dir(cwd)
         .env_clear()
-        .envs(&cfg.launch_env);
-    if let Some(Handoff { bundle, was }) = handoff {
-        cmd.envs(was.iter().map(|(name, _)| (name, bundle)));
-    }
-    cmd.env(SOCK_ENV, socket);
+        .envs(env)
+        .env(SOCK_ENV, socket);
     cmd
 }
 
@@ -690,12 +865,21 @@ fn has_exited(pid: i32) -> rustix::io::Result<bool> {
 /// would ignore it for minutes.
 async fn await_socket(
     socket: &Path,
+    opened: &opened::Files,
     agent: i32,
     tail: &Arc<Mutex<String>>,
     ctx: &RunnerCtx<'_>,
 ) -> anyhow::Result<()> {
     let deadline = Instant::now() + HANDSHAKE_TIMEOUT;
     loop {
+        // Before the reason is read, so that an agent which gives one and exits
+        // in between is not reported as one that failed to start.
+        let exited = has_exited(agent).unwrap_or(true);
+        // The launch command can outlive an agent that refused, so its exit does
+        // not replace this.
+        if let Some(why) = opened.refusal() {
+            anyhow::bail!("runner {}: {why}", ctx.addr);
+        }
         if ctx.ctoken.is_cancelled() {
             anyhow::bail!(
                 "runner {}: cancelled while starting the session agent",
@@ -705,16 +889,13 @@ async fn await_socket(
         if std::os::unix::net::UnixStream::connect(socket).is_ok() {
             return Ok(());
         }
-        // Checked *after* the connect, so an agent that started and exited in
-        // the same tick is still noticed as started.
-        //
         // Without this check, an agent that cannot run in its container image
         // looks like a hung build until `HANDSHAKE_TIMEOUT`. The message
         // carries the end of the launch command's own output, from `tail`.
         //
         // Seen without reaping it: its number is on `live` for a `shutdown` to
         // signal, and `end_failed_launch` has yet to kill its group.
-        if has_exited(agent).unwrap_or(true) {
+        if exited {
             anyhow::bail!(
                 "runner {}: the session agent exited before it started listening.\n  launch: \
                  {:?}\n  output: {}\nA container runner most often fails here because the \
@@ -841,6 +1022,9 @@ fn session_config(ctx: &RunnerCtx<'_>) -> anyhow::Result<SessionConfig> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::machine::settings::MachineConfig;
+    use crate::machine::variables::CaVars;
+    use std::ffi::OsStr;
 
     /// A cancelled run drops the launch that it waits for. Without this, the
     /// launched process stays.
@@ -881,12 +1065,13 @@ mod tests {
             launch_env: BTreeMap::from([("PATH".to_string(), "/bin".to_string())]),
             ..SessionConfig::default()
         };
-        let (program, args) = build_launch_argv(
-            &cfg,
-            Path::new("/usr/local/bin/heph"),
-            Path::new("/run/x.sock"),
-        )
-        .expect("argv");
+        let argv = |has_plan| {
+            let (exe, socket) = (Path::new("/usr/local/bin/heph"), Path::new("/run/x.sock"));
+            build_launch_argv(&cfg, exe, socket, has_plan).expect("argv")
+        };
+        let last = argv(true).1.pop();
+        assert_eq!(last, Some(PLAN_FLAG.into()), "the agent must miss its plan");
+        let (program, args) = argv(false);
         assert_eq!(program, PathBuf::from("devenv"));
         assert_eq!(
             args,
@@ -957,7 +1142,7 @@ mod tests {
     #[test]
     fn an_empty_launch_argv_is_rejected() {
         let cfg = SessionConfig::default();
-        build_launch_argv(&cfg, Path::new("/heph"), Path::new("/s.sock"))
+        build_launch_argv(&cfg, Path::new("/heph"), Path::new("/s.sock"), false)
             .expect_err("an empty launch argv has no command to run");
     }
 
@@ -975,16 +1160,12 @@ mod tests {
             "the test needs an ambient variable to be absent from the launch"
         );
         let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = SessionConfig {
-            launch: vec!["/usr/bin/env".to_string()],
-            cwd: None,
-            launch_env: BTreeMap::from([
-                ("XR_DECLARED".to_string(), "yes".to_string()),
-                (SOCK_ENV.to_string(), "/not/this.sock".to_string()),
-            ]),
-        };
+        let declared = BTreeMap::from([
+            ("XR_DECLARED".into(), "yes".into()),
+            (SOCK_ENV.into(), "/not/this.sock".into()),
+        ]);
         let (env, sock) = (Path::new("/usr/bin/env"), Path::new("/s.sock"));
-        let out = launch_command(&cfg, None, dir.path(), env, &[], sock)
+        let out = launch_command(&declared, dir.path(), env, &[], sock)
             .output()
             .expect("run env");
         assert!(out.status.success(), "{out:?}");
@@ -1010,6 +1191,239 @@ mod tests {
         assert!(cfg.launch_env.is_empty());
     }
 
+    fn names(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|n| n.to_string()).collect()
+    }
+
+    /// A `runner.json` is in cache keys, so an empty field must not appear in it.
+    #[test]
+    fn a_config_writes_only_the_optional_fields_it_uses() {
+        let old = r#"{"launch":["/usr/bin/env"],"cwd":null,"launch_env":{"A":"1"}}"#;
+        let new = concat!(
+            r#"{"launch":["/usr/bin/env"],"cwd":null,"launch_env":{"A":"1"},"#,
+            r#""launch_pass_env":["HOME","PATH"],"declared_pass_env":["GOPATH"],"#,
+            r#""runtime_pass_env":["PGHOST"],"drop_env":["SHLVL"],"#,
+            r#""drop_folders":["project","heph","home","temp","$STATE"],"#,
+            r#""recorded_env":{"version":1,"vars":{"CFLAGS":"ab12"}}}"#,
+        );
+        for text in [old, new] {
+            let cfg: SessionConfig = serde_json::from_str(text).expect("parse");
+            assert_eq!(serde_json::to_string(&cfg).expect("json"), text);
+        }
+    }
+
+    #[test]
+    fn the_plan_names_the_ca_variables_and_the_folders_of_this_machine() {
+        let ca_vars = CaVars::new(["XR_CA".to_string()]);
+        let machine = Arc::new(Machine::new(
+            MachineConfig::default(),
+            ca_vars,
+            Path::new("/h"),
+        ));
+        let runner = SessionRunner::with_socket_root("/ws".into(), "/tmp".into())
+            .with_machine(Arc::clone(&machine));
+        let cfg = SessionConfig {
+            launch_pass_env: names(&["A", "PATH", "XR_NOT_ON_HOST"]),
+            runtime_pass_env: names(&["HOME"]),
+            launch_env: BTreeMap::from([("A".to_string(), "1".to_string())]),
+            drop_folders: BTreeSet::from([DropFolder::Project]),
+            recorded_env: Some(RecordedEnv::default()),
+            ..SessionConfig::default()
+        };
+        let host = |name: &str| std::env::var_os(name).filter(|_| name != "XR_NOT_ON_HOST");
+        let passed = cfg.passed_to_launch(host);
+        assert_eq!(passed, [("PATH".into(), host("PATH").expect("PATH"))]);
+
+        let given = Handoff {
+            bundle: "/h/machine/x.pem".into(),
+            was: vec![("SSL_CERT_FILE".into(), None)],
+        };
+        // heph found a CA but could not write the bundle.
+        let failed = Handoff {
+            bundle: "/h".into(),
+            was: Vec::new(),
+        };
+        for (handoff, ca) in [
+            (None, None),
+            (Some(&failed), None),
+            (Some(&given), Some("/h/machine/x.pem".into())),
+        ] {
+            let plan = runner.plan(&cfg, Path::new("/elsewhere"), passed.clone(), handoff);
+            let plan = plan.expect("plan").expect("asks for a check");
+            assert_eq!(plan.given_ca, ca);
+            assert_eq!(plan.fill, [("HOME".into(), host("HOME").expect("HOME"))]);
+            let check = plan.check.expect("a check");
+            assert_eq!(check.ca_vars, names(&["SSL_CERT_FILE", "XR_CA"]));
+            for folder in ["/ws".into(), "/elsewhere".into(), machine.dir().into()] {
+                let folders = &check.folders;
+                assert!(folders.contains(&folder), "{folder:?} in {folders:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_field_that_needs_the_recorded_environment_is_refused_without_it() {
+        let runner = SessionRunner::with_socket_root("/ws".into(), "/tmp".into());
+        let plan = |cfg: SessionConfig| runner.plan(&cfg, Path::new("/"), Vec::new(), None);
+        assert!(plan(SessionConfig::default()).expect("plan").is_none());
+        let none = SessionConfig::default;
+        for (field, cfg) in [
+            (
+                "`declared_pass_env`",
+                SessionConfig {
+                    declared_pass_env: names(&["GOPATH"]),
+                    ..none()
+                },
+            ),
+            (
+                "`drop_env`",
+                SessionConfig {
+                    drop_env: names(&["SHLVL"]),
+                    ..none()
+                },
+            ),
+        ] {
+            let err = plan(cfg).expect_err("refused").to_string();
+            assert!(err.contains(field), "{err}");
+            assert!(err.contains("`recorded_env`"), "{err}");
+        }
+    }
+
+    /// [`launch_checked_in`] a folder of its own.
+    async fn launch_checked(script: &str, then: impl FnOnce(&Path)) -> String {
+        let root = tempfile::tempdir_in("/tmp").expect("tempdir");
+        launch_checked_in(root.path(), script, then).await
+    }
+
+    /// Run a launch that stands in for one with an agent. `then` gets the path
+    /// of the socket after the script calls `up`. `refuse` ends the launch, so a
+    /// script calls `up` first. The sockets are below `root`.
+    async fn launch_checked_in(root: &Path, script: &str, then: impl FnOnce(&Path)) -> String {
+        let up = root.join("up");
+        _ = std::fs::remove_file(&up);
+        let script = format!(
+            r#"put() {{ echo "$1" > "$2.new"; /bin/mv "$2.new" "$2"; }}
+               up() {{ put "$HEPH_RUNNER_SOCK" "$UP"; }}
+               refuse() {{ put "$1" "${{HEPH_RUNNER_SOCK%.sock}}.refusal"; }}
+               {script}
+               exec /bin/sleep 60"#
+        );
+        let cfg = SessionConfig {
+            launch: ["/bin/sh", "-c", &script].map(String::from).to_vec(),
+            launch_env: BTreeMap::from([("UP".to_string(), up.display().to_string())]),
+            recorded_env: Some(RecordedEnv::default()),
+            ..SessionConfig::default()
+        };
+        let runner = SessionRunner::with_socket_root(root.into(), root.into());
+        let ctoken = hcore::hasync::StdCancellationToken::new();
+        let ctx = RunnerCtx::new("//r:r", "fp", &serde_json::Value::Null, &ctoken);
+        let started = async {
+            while !up.exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            let socket = std::fs::read_to_string(&up).expect("the socket's path");
+            then(Path::new(socket.trim()));
+        };
+        let launch = tokio::time::timeout(Duration::from_secs(30), runner.launch(&ctx, &cfg));
+        let (launched, ()) = tokio::join!(launch, started);
+        let err = launched.expect("it does not hang").err().expect("refused");
+        assert!(runner.live.lock().expect("lock").is_empty());
+        format!("{err:#}")
+    }
+
+    /// Without the file, heph waits for a launch command that hides the exit of
+    /// its agent.
+    #[tokio::test]
+    async fn a_refusal_ends_a_launch_that_outlives_its_agent() {
+        let err = launch_checked("up; refuse 'extra: A'", |_| {}).await;
+        assert_eq!(err, "runner //r:r: extra: A\n");
+    }
+
+    #[tokio::test]
+    async fn an_agent_that_leaves_the_plan_unread_is_refused() {
+        let mut listener = None;
+        let err = launch_checked("up", |socket| {
+            listener = Some(std::os::unix::net::UnixListener::bind(socket).expect("bind"));
+        })
+        .await;
+        assert!(err.contains("did not check its environment"), "{err}");
+    }
+
+    /// Something else can delete the plan, for example the user or another heph.
+    #[tokio::test]
+    async fn an_agent_that_says_nothing_of_a_missing_plan_is_refused() {
+        let mut listener = None;
+        let script = r#"/bin/rm "${HEPH_RUNNER_SOCK%.sock}.plan"; up"#;
+        let err = launch_checked(script, |socket| {
+            listener = Some(std::os::unix::net::UnixListener::bind(socket).expect("bind"));
+        })
+        .await;
+        assert!(err.contains("did not check its environment"), "{err}");
+    }
+
+    const REFUSE: &str = "up; refuse no";
+
+    /// With one name, the end of the first launch deletes the plan of the second. Two
+    /// containers can share `/tmp` and have equal process numbers, so the number is
+    /// not enough.
+    #[tokio::test]
+    async fn two_launches_of_one_runner_have_different_files() {
+        let root = tempfile::tempdir_in("/tmp").expect("tempdir");
+        let mut sockets = BTreeSet::new();
+        for _ in 0..2 {
+            launch_checked_in(root.path(), REFUSE, |socket| {
+                sockets.insert(socket.to_path_buf());
+            })
+            .await;
+        }
+        assert_eq!(sockets.len(), 2, "{sockets:?}");
+        for socket in &sockets {
+            let stem = socket.file_stem().and_then(OsStr::to_str).expect("a name");
+            let random = stem.rsplit('-').next().expect("a last part");
+            // A counter is short, and starts again in each process.
+            assert_eq!(random.len(), 16, "{stem}");
+        }
+    }
+
+    /// The files hold values of the environment. A heph in another container looks
+    /// dead from here, so only the age of a file shows that no launch needs it.
+    #[tokio::test]
+    async fn a_launch_deletes_the_old_files_of_a_dead_heph_and_no_others() {
+        let root = tempfile::tempdir_in("/tmp").expect("tempdir");
+        let mut child = std::process::Command::new("/usr/bin/true")
+            .spawn()
+            .expect("spawn");
+        let (dead, mine) = (child.id(), std::process::id());
+        child.wait().expect("wait");
+        let digest = "0123456789abcdef";
+        let any = private_socket_path(root.path(), "any").expect("a folder");
+        let folder = any.parent().expect("a folder");
+        let (old, new) = ("00000000000000aa", "00000000000000bb");
+        let stay = [
+            format!("{digest}-{dead}-{new}.plan"),
+            format!("{digest}-{mine}-{old}.plan"),
+            format!("{digest}-{dead}-{old}.txt"),
+            format!("{digest}-{old}.plan"),
+            format!("cred-{dead}-{old}.sock"),
+            format!("notes-{dead}-{old}.plan"),
+        ];
+        let go =
+            ["plan", "env", "cas", "refusal"].map(|ext| format!("{digest}-{dead}-{old}.{ext}"));
+        let long_ago = std::time::SystemTime::now() - HANDSHAKE_TIMEOUT - Duration::from_secs(1);
+        for name in stay.iter().chain(&go) {
+            let file = std::fs::File::create(folder.join(name)).expect("create");
+            if name.contains(old) {
+                file.set_modified(long_ago).expect("set the time");
+            }
+        }
+        launch_checked_in(root.path(), REFUSE, |_| {}).await;
+        let left = std::fs::read_dir(folder).expect("list");
+        let left: BTreeSet<_> = left
+            .map(|e| e.expect("entry").file_name().into_string().expect("utf-8"))
+            .collect();
+        assert_eq!(left, BTreeSet::from(stay));
+    }
+
     /// A bare launch program with no declared `PATH` would be searched for on
     /// libc's default path and fail as a bare ENOENT. It is refused up front,
     /// naming the cause. An older `runner.json` without `launch_env` hits this
@@ -1021,19 +1435,27 @@ mod tests {
             launch_env: BTreeMap::from([("HOME".to_string(), "/h".to_string())]),
             ..SessionConfig::default()
         };
-        let err = build_launch_argv(&cfg, Path::new("/heph"), Path::new("/s.sock"))
-            .expect_err("a bare name needs a PATH to be found on");
+        let argv = |cfg: &SessionConfig| {
+            build_launch_argv(cfg, Path::new("/heph"), Path::new("/s.sock"), false)
+        };
+        let err = argv(&cfg).expect_err("a bare name needs a PATH to be found on");
         let msg = format!("{err:#}");
         assert!(msg.contains("\"devenv\""), "{msg}");
         assert!(msg.contains("launch_env"), "{msg}");
         assert!(msg.contains("PATH"), "{msg}");
+
+        let cfg = SessionConfig {
+            launch_pass_env: BTreeSet::from(["PATH".to_string()]),
+            ..cfg
+        };
+        argv(&cfg).expect("host PATH");
 
         // An absolute program needs no PATH.
         let cfg = SessionConfig {
             launch: vec!["/usr/bin/env".to_string()],
             ..SessionConfig::default()
         };
-        build_launch_argv(&cfg, Path::new("/heph"), Path::new("/s.sock")).expect("absolute");
+        argv(&cfg).expect("absolute");
     }
 
     /// A token that is cancelled once `0` exists.
@@ -1164,7 +1586,7 @@ mod tests {
         };
         let cwd = launch_dir(Path::new("/ws"), cfg.cwd.as_deref()).expect("no cwd");
         let (pwd, sock) = (Path::new("/bin/pwd"), Path::new("/s.sock"));
-        let out = launch_command(&cfg, None, &cwd, pwd, &[], sock)
+        let out = launch_command(&BTreeMap::new(), &cwd, pwd, &[], sock)
             .output()
             .expect("run pwd");
         assert!(out.status.success(), "{out:?}");

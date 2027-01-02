@@ -118,6 +118,7 @@ fn build(cx: CreateCx) -> anyhow::Result<Plugin> {
                 heph::FAILURE_LOG_ID,
                 heph::PLUGIN_ASSETS,
                 heph::RUN_ATTACHED,
+                heph::RUNNER_JSON_RECORDED_ENV,
             ];
             let has = asked.map(|it| format!("{}: {}", it.name(), cx.heph.has(it)));
             let mut targets = targets(&cx)?;

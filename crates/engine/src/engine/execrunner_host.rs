@@ -8,11 +8,11 @@
 //! list of hosts, as it does with `hproc`'s supervisor sink.
 
 use crate::engine::Engine;
-use crate::engine::driver::TargetAddr;
 use crate::engine::driver::targetdef::{Input, InputOrigin, TargetDef};
+use crate::engine::driver::{Driver, TargetAddr};
 use crate::engine::expand::{HashinRunner, RunnerGroupSelection, keyed_on_hashin};
 use crate::engine::meta::keyed_entries;
-use crate::engine::network_check::runner_of;
+use crate::engine::network_check::{is_runner, runner_of};
 use crate::engine::request_state::{AddrKey, RequestState};
 use crate::engine::result::ResultOptions;
 use anyhow::Context as _;
@@ -76,6 +76,9 @@ pub(crate) struct LiveRun {
     /// forbids. The first resolution of the run is on `rs` too, so it already
     /// made the edge that shows a cycle.
     resolved: Mutex<HashMap<TargetAddr, RunnerConfig>>,
+    /// The `failure_hint` of the runner that prepared the run's last command.
+    /// Empty if no runner did, or if the runner supplies none.
+    hint: Mutex<String>,
 }
 
 /// The CAs of a runner that is on this machine's network
@@ -95,6 +98,24 @@ pub(crate) struct RunRegistration {
 impl RunRegistration {
     pub(crate) fn id(&self) -> &str {
         &self.id
+    }
+
+    /// `e`, the failure of this run, with the hint that the runner of its command
+    /// supplies. Only a command that failed gets it: the hint does not explain a
+    /// stop, a timeout or a failure of heph.
+    pub(crate) fn with_runner_hint(&self, e: anyhow::Error) -> anyhow::Error {
+        if hplugin::error::is_cancelled(&e) || !crate::engine::failure_record::command_failed(&e) {
+            return e;
+        }
+        let run = self.engine.live_runs.lock().get(&self.id).cloned();
+        let hint = run.map(|run| {
+            let mut hint = run.hint.lock().unwrap_or_else(PoisonError::into_inner);
+            std::mem::take(&mut *hint)
+        });
+        match hint {
+            Some(hint) if !hint.is_empty() => e.context(hplugin::diagnostic::RunnerHintFrame(hint)),
+            _ => e,
+        }
     }
 }
 
@@ -360,13 +381,24 @@ pub enum NetworkOutcome {
     /// The runner does not say which network it is on, or heph could not find out,
     /// for this reason.
     RunnerUnanswered(Option<Arc<str>>),
+    /// There is a bundle, but it cannot reach the driver
+    /// ([`Driver::gets_ca_bundle`]).
+    PluginCannotReceive,
 }
 
 impl NetworkOutcome {
+    /// What a run of `driver` gets.
+    pub(crate) fn for_driver(self, driver: &dyn Driver) -> Self {
+        match self {
+            Self::Bundle(_) if !driver.gets_ca_bundle() => Self::PluginCannotReceive,
+            other => other,
+        }
+    }
+
     pub(crate) fn bundle(self) -> Option<PathBuf> {
         match self {
             Self::Bundle(path) => Some(path),
-            Self::Nothing(_) | Self::RunnerUnanswered(_) => None,
+            Self::Nothing(_) | Self::RunnerUnanswered(_) | Self::PluginCannotReceive => None,
         }
     }
 }
@@ -410,12 +442,21 @@ impl Engine {
         self: &Arc<Self>,
         target: Option<(&Arc<RequestState>, &Addr)>,
     ) -> anyhow::Result<NetworkReport> {
-        let runner = match target {
+        let (runner, driver) = match target {
             Some((rs, addr)) => {
                 let def = Arc::clone(self).get_def(Arc::clone(rs), addr).await?;
-                runner_of(&def.target_def).map(|runner| (Arc::clone(rs), runner))
+                // The runs in a runner are those of other targets, and each has the
+                // driver of its own target.
+                let driver = if is_runner(&def.target_def) {
+                    None
+                } else {
+                    let driver = self.drivers_by_name.get(&def.driver);
+                    Some(driver.with_context(|| format!("find the driver of {addr}"))?)
+                };
+                let runner = runner_of(&def.target_def);
+                (runner.map(|runner| (Arc::clone(rs), runner)), driver)
             }
-            None => None,
+            None => (None, None),
         };
         let runner_addr = runner.as_ref().map(|(_, r)| r.r#ref.clone());
         let checked = self.machine.check().await;
@@ -427,6 +468,10 @@ impl Engine {
         let outcome = match checked {
             Ok(()) => self.bundle_with(cas).await,
             Err(why) => NetworkOutcome::Nothing(why),
+        };
+        let outcome = match driver {
+            Some(driver) => outcome.for_driver(&*driver.driver),
+            None => outcome,
         };
         Ok(NetworkReport {
             found: self.machine.found(&of_runner).await.ok(),
@@ -625,6 +670,7 @@ impl Engine {
             target: Arc::clone(target),
             driver: Arc::clone(driver),
             resolved: Mutex::default(),
+            hint: Mutex::default(),
         });
         self.live_runs.lock().insert(id.clone(), run);
         RunRegistration {
@@ -890,9 +936,12 @@ impl RunnerHost for EngineRunnerHost {
     ) -> anyhow::Result<PrepareOutcome> {
         let (cfg, run) = self.resolve(run_id, addr).await?;
         let request_id = Some(run.rs.request_id().as_str());
-        self.registry
+        let prepared = self
+            .registry
             .prepare(request_id, &addr.r#ref.format(), &cfg, rewrite, tty, ctoken)
-            .await
+            .await?;
+        *run.hint.lock().unwrap_or_else(PoisonError::into_inner) = cfg.failure_hint;
+        Ok(prepared)
     }
 }
 

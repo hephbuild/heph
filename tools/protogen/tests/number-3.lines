@@ -1,0 +1,2 @@
+feature run.ca_bundle side=plugin scope=connection fallback=drop link=1
+field RunRequest.16 name=ca_bundle type=string label=optional gate=feature:run.ca_bundle

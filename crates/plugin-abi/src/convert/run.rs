@@ -90,6 +90,7 @@ pub struct Run<'a> {
     pub allotment: Option<Allotment>,
     /// `None` for the run of a build.
     pub options: Option<Options>,
+    pub ca_bundle: Option<PathBuf>,
 }
 
 pub fn run_to_pb(r: Run<'_>) -> anyhow::Result<pb::RunRequest> {
@@ -109,6 +110,7 @@ pub fn run_to_pb(r: Run<'_>) -> anyhow::Result<pb::RunRequest> {
         templates,
         allotment,
         options,
+        ca_bundle,
     } = r;
     check_hashin(hashin.as_deref(), options.as_ref())?;
     check_options(&target, options.as_ref())?;
@@ -135,6 +137,10 @@ pub fn run_to_pb(r: Run<'_>) -> anyhow::Result<pb::RunRequest> {
         templates: templates.into_iter().map(resolved_template_to_pb).collect(),
         allotment: allotment.map(|a| allotment_to_pb(&a)).transpose()?.into(),
         options: options.map(options_to_pb).transpose()?.into(),
+        ca_bundle: ca_bundle
+            .map(|p| path_to_pb(&p, "RunRequest.ca_bundle"))
+            .transpose()?
+            .flatten(),
         __buffa_unknown_fields: Default::default(),
     })
 }
@@ -156,6 +162,7 @@ pub fn run_from_pb(r: pb::RunRequest) -> anyhow::Result<Run<'static>> {
         templates,
         allotment,
         options,
+        ca_bundle,
         __buffa_unknown_fields: _,
     } = r;
     let target = from_msg(target, "RunRequest.target", run_def_from_pb)?;
@@ -190,6 +197,9 @@ pub fn run_from_pb(r: pb::RunRequest) -> anyhow::Result<Run<'static>> {
             .map(|a| allotment_from_pb(a).context("RunRequest.allotment"))
             .transpose()?,
         options,
+        ca_bundle: ca_bundle
+            .map(|p| path_from_pb(Some(p), "RunRequest.ca_bundle"))
+            .transpose()?,
     })
 }
 

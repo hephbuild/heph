@@ -507,6 +507,7 @@ inspect network	state	"discovery_failed"	free	default
 inspect network	state	"given"	free	default
 inspect network	state	"nothing_to_add"	free	default
 inspect network	state	"off"	free	default
+inspect network	state	"plugin_cannot_receive"	free	default
 inspect network	state	"runner_unanswered"	free	default
 inspect network	state	string	free	default
 inspect network	target	string?	free	default

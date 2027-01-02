@@ -81,6 +81,9 @@ pub const PATH_SUFFIX_ENV: &str = "HEPH_RUNNER_PATH_SUFFIX";
 
 /// The `heph __runner-agent` subcommand name.
 pub const AGENT_SUBCOMMAND: &str = "__runner-agent";
+/// Tells the agent that heph wrote a plan beside the socket, so that a missing
+/// one is an error.
+pub const PLAN_FLAG: &str = "--plan";
 /// The `heph __runner-exec` subcommand name.
 pub const CLIENT_SUBCOMMAND: &str = "__runner-exec";
 
@@ -640,13 +643,21 @@ fn finish(outcome: ExecOutcome) -> ! {
 ///
 /// Runs until its stdin closes ([`watch_parent`]) or it gets a `SIGTERM`
 /// ([`on_sigterm`]). Like the client it is dispatched before clap, so `main`
-/// parses its `--socket` flag by hand.
-pub fn agent_main(socket: PathBuf) -> ! {
+/// parses its `--socket` flag and [`PLAN_FLAG`] by hand.
+pub fn agent_main(socket: PathBuf, has_plan: bool) -> ! {
     // This comes before `serve` opens the socket, because heph reads the answer
     // as soon as it can connect.
     // SAFETY: no other thread exists. `main` starts none before it calls this,
     // and the threads below start later.
-    if let Err(e) = unsafe { crate::machine::handoff::take_over(&socket) } {
+    let handoff = unsafe { crate::machine::handoff::take_over(&socket) };
+    // SAFETY: as above.
+    let opened = has_plan.then(|| unsafe { crate::opened::take_over(&socket) });
+    if let Some(Err(e)) = opened {
+        eprintln!("heph {AGENT_SUBCOMMAND}: {e:#}");
+        std::process::exit(1);
+    }
+    let answered = handoff.and_then(|answer| answer.map_or(Ok(()), |answer| answer.write()));
+    if let Err(e) = answered {
         // The agent serves all the same, and heph warns that there is no answer.
         // heph shows this line only if the launch fails.
         eprintln!("heph {AGENT_SUBCOMMAND}: take over the CA variables: {e:#}");
@@ -880,6 +891,7 @@ fn teardown(socket: &Path, in_flight: &InFlight) {
 fn remove_files(socket: &Path) {
     _ = std::fs::remove_file(socket);
     drop(crate::machine::handoff::Files::beside(socket));
+    drop(crate::opened::Files::beside(socket));
 }
 
 fn raise_fd_limit() {
@@ -906,10 +918,15 @@ async fn handle_conn(conn: UnixStream, fds: [OwnedFd; 3], in_flight: Arc<InFligh
     }
 }
 
+/// The variable with the user's id and language that macOS adds to a process by
+/// itself.
+const MACOS_USER_ENV: &str = "__CF_USER_TEXT_ENCODING";
+
 /// `env_clear` + the runner's environment + the target's.
 ///
 /// The runner's half is this process's own `environ`: the environment the
-/// launch command (`devenv shell --`, `docker run …`) put the agent in. The
+/// launch command (`devenv shell --`, `docker run …`) put the agent in, after
+/// [`crate::opened`] checked and changed it as the session config asks. The
 /// launch itself starts from `env_clear` plus the session config's hashed
 /// `launch_env` ([`crate::session`]), so heph's own environment is no part of
 /// it. The target's half is `request`, which is the client's `environ` and
@@ -949,6 +966,8 @@ fn agent_environment(request: Vec<(OsString, OsString)>) -> Vec<(OsString, OsStr
     if let Some(path) = crate::join_path(target_path.into_iter().chain(runner_path).chain(suffix)) {
         env.push((OsString::from("PATH"), path));
     }
+    // Both this process and the client can have it.
+    env.retain(|(name, _)| name != MACOS_USER_ENV);
     env
 }
 
@@ -1126,7 +1145,15 @@ mod tests {
     #[test]
     fn a_teardown_leaves_no_file_of_the_session() {
         let dir = tempfile::tempdir().expect("tempdir");
-        for name in ["s.sock", "s.env", "s.cas", "other.env"] {
+        for name in [
+            "s.sock",
+            "s.env",
+            "s.cas",
+            "s.plan",
+            "s.refusal",
+            "s.applied",
+            "other.env",
+        ] {
             std::fs::write(dir.path().join(name), "").expect("write");
         }
         remove_files(&dir.path().join("s.sock"));
@@ -1227,6 +1254,17 @@ mod tests {
         env.iter()
             .find(|(k, _)| k == "PATH")
             .map(|(_, v)| v.clone())
+    }
+
+    /// macOS adds this variable to the client, which sends its environment. Without
+    /// the filter, each target of a session gets the id of the user, which is in no
+    /// cache key.
+    #[test]
+    fn a_target_does_not_get_the_variable_that_macos_adds_for_the_user() {
+        let var = |name: &str, value: &str| (OsString::from(name), OsString::from(value));
+        let env = agent_environment(vec![var(MACOS_USER_ENV, "0x1F5:0:2"), var("OUT", "a.txt")]);
+        assert!(env.contains(&var("OUT", "a.txt")));
+        assert!(!env.iter().any(|(name, _)| name == MACOS_USER_ENV));
     }
 
     /// The order a devenv or nix runner must produce: the target's own entries,

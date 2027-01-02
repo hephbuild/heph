@@ -272,21 +272,22 @@ async fn the_runner_output_is_identical_across_two_workspaces() -> anyhow::Resul
     Ok(())
 }
 
-/// Session mode emits a `session` config whose launch enters devenv, and a
-/// fingerprint derived in the same way as in wrap mode. Session mode needs the
-/// evaluation only for the fingerprint, which must describe the environment
-/// itself and not the files that declare it.
+/// Session mode emits a `session` config whose launch enters devenv. A target in the
+/// session can see what `enterShell` does besides setting variables. So the
+/// fingerprint also covers the declared files, and even a comment moves it. In wrap
+/// mode a target sees only the variables, so a comment must not move it.
 #[tokio::test]
-async fn session_mode_emits_a_launch_and_the_same_fingerprint() -> anyhow::Result<()> {
+async fn session_mode_emits_a_launch_and_hashes_the_declared_files() -> anyhow::Result<()> {
     skip_unless_opted_in!();
 
-    let wrap_ws = workspace();
-    write_env(&wrap_ws, "wrap", "");
-    let wrap = common::artifact_string(&*wrap_ws.run("//env:runner").await?);
-
-    let session_ws = workspace();
-    write_env(&session_ws, "session", "");
-    let session = common::artifact_string(&*session_ws.run("//env:runner").await?);
+    let run = async |mode: &str, comment: &str| {
+        let ws = workspace();
+        write_env(&ws, mode, "");
+        ws.write_file("env/devenv.nix", &format!("{DEVENV_NIX}{comment}"));
+        anyhow::Ok(common::artifact_string(&*ws.run("//env:runner").await?))
+    };
+    let wrap = run("wrap", "").await?;
+    let session = run("session", "").await?;
 
     assert!(session.contains("\"runner\": \"session\""), "got {session}");
     assert!(session.contains("\"launch\""), "got {session}");
@@ -295,11 +296,6 @@ async fn session_mode_emits_a_launch_and_the_same_fingerprint() -> anyhow::Resul
         "the launch must enter the devenv shell; got {session}"
     );
 
-    // Both modes derive the fingerprint from the resolved environment, so the
-    // same environment has the same fingerprint in both. The *configs* differ,
-    // so the hashouts still differ. That is correct: a target's output can
-    // depend on its parent processes, so the two modes must not share cache
-    // entries.
     let fp = |doc: &str| {
         doc.lines()
             .find(|l| l.contains("\"fingerprint\""))
@@ -307,11 +303,12 @@ async fn session_mode_emits_a_launch_and_the_same_fingerprint() -> anyhow::Resul
             .map(str::to_string)
             .expect("a fingerprint line")
     };
-    assert_eq!(fp(&wrap), fp(&session));
-    assert_ne!(
-        wrap, session,
-        "the two modes must not emit identical bytes, or they would share a cache entry"
-    );
+    // The result of a target can depend on its parent processes, so the modes must
+    // not share cache entries.
+    assert_ne!(fp(&wrap), fp(&session));
+    let comment = "# a comment\n";
+    assert_eq!(fp(&run("wrap", comment).await?), fp(&wrap));
+    assert_ne!(fp(&run("session", comment).await?), fp(&session));
     Ok(())
 }
 

@@ -569,6 +569,7 @@ run_unseen ApplyTransitiveRequest.request_id names heph's own request, and stand
 run_unseen ArtifactInfo.path the same bytes are read through artifact.open
 run_unseen CredentialMount.addr for messages only
 run_unseen ParseRequest.request_id names heph's own request, and stands in nothing a target gets
+run_unseen RunRequest.ca_bundle a run without it is the same as one on a machine with no added CAs: a command can fail without them, and no output may differ
 run_unseen RunRequest.request_id names heph's own request, and stands in nothing a target gets
 run_unseen RunRequest.run where a run's output and events go
 run_unseen RunnerPrepareRequest.request_id names heph's own request, and stands in nothing a target gets

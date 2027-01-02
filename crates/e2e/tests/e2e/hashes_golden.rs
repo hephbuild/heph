@@ -443,6 +443,7 @@ fn tables() -> anyhow::Result<Vec<Table>> {
                 "mode": "session", "root": "sub", "profile": "ci",
                 // Cargo sets it for a test: a variable that is the same everywhere.
                 "pass_env": ["CARGO_PKG_NAME"],
+                "launch_pass_env": ["AT_LAUNCH"], "runtime_pass_env": ["AT_RUN"],
             }),
             json!({"deps": ["$0", "$90"]}),
             unhashed(json!({}))?,

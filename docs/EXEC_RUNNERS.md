@@ -89,6 +89,34 @@ valid runner.
 heph checks `version` by exact match. `fingerprint` is required. The cache is
 correct only if this field is correct (see "The fingerprint, and why it exists").
 
+### A hint for failed targets
+
+A runner knows why commands fail in it, for example because targets get no `HOME`.
+The optional field `failure_hint` tells the user:
+
+```json
+{ "version": 1, "fingerprint": "…", "runner": "wrap", "config": {},
+  "failure_hint": "for a missing tool, add it to packages in tools.nix" }
+```
+
+heph shows it on a target whose command failed in this runner: the command exited
+with an error, a signal ended it, or its program was not found. It is a hint row in
+the text, and an entry of `hints` with the kind `other` in `--json`.
+
+heph does not show it for any other failure:
+
+- The target was cancelled, or ran out of time.
+- The runner did not start.
+- The command passed, but an output is missing.
+
+The rules for the text:
+
+- It has at most 256 bytes. heph refuses a longer one.
+- heph shows it on one line, and escapes control characters.
+- It is in the key of each target that uses the runner, as the whole file is. A new
+  text builds all of them again.
+- An older heph refuses a file that has this field.
+
 ### The builtin runners
 
 | name | what it does | needs |
@@ -222,7 +250,8 @@ The `wrap` config has no `pass_env` and no `cwd`, on purpose:
   `env_clear`. It holds what `launch` needs to start: `PATH` to find `devenv`,
   `HOME` for the settings of nix.
   - **Hashed**, because it is in the output of the runner target.
-  - Nothing of heph's own environment reaches the launch in any other way.
+  - Nothing else of heph's own environment reaches the launch, except the names in
+    `launch_pass_env` and the CA variables.
   - **A hand-written runner declares at least `PATH`**, unless `launch` names an
     absolute program. heph refuses a bare name with no `PATH` before anything
     runs.
@@ -233,6 +262,67 @@ The `wrap` config has no `pass_env` and no `cwd`, on purpose:
               "launch_env": { "PATH": "/run/current-system/sw/bin:/usr/bin:/bin",
                               "HOME": "/home/me" } } }
 ```
+
+These fields are optional. An empty one is left out of the file:
+
+- `launch_pass_env`: names of host variables that only the launch command gets.
+  `launch_env` wins for a name in both. The names are hashed, the values are not.
+  - The agent removes each one that still has the host's value, so targets do not
+    get it.
+  - It cannot remove a value that the environment changed. A `PATH` that starts
+    with the environment's folders still has those of the host. `recorded_env`
+    finds this.
+  - `PATH` here is enough for a `launch` that is a bare name.
+- `runtime_pass_env`: names of host variables that targets get, if the environment
+  does not set them. No key has the value, also if the environment sets one.
+- `recorded_env`: a hash of each variable that the environment must have, and the
+  `version` of the rule that made the hashes. See below.
+- `drop_env`: names of variables to drop before the comparison. `SHELL` and
+  `__CF_USER_TEXT_ENCODING` are always dropped.
+- `drop_folders`: folders that differ per machine. A variable whose value names one
+  is dropped, and `PATH` loses only those entries. The file holds labels, and each
+  machine fills in its own paths:
+  - `project`: the workspace root, and the folder that the launch runs in.
+  - `heph`: heph's home, which also holds the sandboxes.
+  - `home` and `temp`: the user's home folder, and the one for temporary files.
+  - `$NAME`: the folder that this variable of the opened environment names.
+- `declared_pass_env`: names that `drop_env` and `drop_folders` do not drop. Targets
+  get the exact value, also if it names a folder of this machine. `recorded_env` has
+  the hash of that value, so it is in the key, and the session check compares it.
+
+An older heph refuses a `runner.json` that has one of these fields. A plugin writes
+them only if heph has the protocol feature `runner_json.recorded_env`.
+
+**With `recorded_env`, the session is checked when it opens.** The launch runs in
+the real workspace, where a file that the runner target does not declare can
+change the environment. The agent drops what differs per machine, hashes the rest,
+and compares:
+
+- If the hashes are the same, targets get exactly that environment, plus the
+  variables of `runtime_pass_env`.
+- If they differ, no target runs. The error lists the names that are extra,
+  missing or changed, without values. It is not cached. Declare the file that
+  changed the environment, or add the name to `runtime_pass_env`.
+
+The rule is in `crates/execrunner/src/normalize.rs`, for whoever records the
+environment. `drop_env`, `drop_folders` and `declared_pass_env` without `recorded_env`
+are an error.
+
+**A CA of this machine does not change whether a session opens.** Record the
+environment without the CAs of the machine. The launch command gets the bundle (see
+[The CAs added to this machine](#the-cas-added-to-this-machine)), and the agent then
+treats CAs like this:
+
+- `SSL_CERT_FILE` and the names that the `exec` driver's `caVariables` adds are not
+  compared. A value that the environment sets stays, unless `drop_env` has the name.
+- Another variable whose whole value is the path of the bundle counts as unset, and
+  is not compared either.
+- A variable that has the path inside a longer value is dropped. If the environment
+  was recorded with that variable, the session is refused. Add the name to
+  `drop_env` or to `runtime_pass_env`.
+
+heph sends the values to the agent in a file beside the agent's socket. Only the
+user can read the file, and the agent deletes it once it has read it.
 
 `launch_env` is not the environment of the targets. The launch puts the agent
 *inside* the environment, so the agent's own `environ` **is** the environment. A
@@ -246,9 +336,11 @@ like `devenv shell --` passes the environment that it starts with to the agent.
 If the launch inherited heph's environment, every target would get what the user
 exported in the shell that ran heph, such as `GOFLAGS` or `CGO_ENABLED`. None of
 that would be in any key (https://github.com/hephbuild/heph/issues/580). This is
-why the launch gets `env_clear`, then `launch_env`, and a fixed `cwd`. The devenv
-runner fills `launch_env` with the `pass_env` snapshot under which it runs its
-fingerprinted capture. The session therefore starts exactly as that capture did.
+why the launch gets `env_clear`, then `launch_env`, and a fixed `cwd`.
+
+The devenv runner puts its `pass_env` into `launch_env`, and only the names of the
+host variables that devenv itself needs into `launch_pass_env`. The session starts
+as the capture did, and `recorded_env` checks the result.
 
 heph does not hash what those strings point to: the tools in the directories that
 `PATH` names, and the files under `HOME`. A changed binary behind an unchanged
@@ -316,6 +408,9 @@ environment is the base, and the target's half goes on top**:
   │   session   the agent's own environ — what-  │
   │   (devenv,    ever the launch argv put it in │
   │    nix)       (launch: `launch_env`, hashed) │
+  │             with `recorded_env`, only what   │
+  │               was recorded          (hashed) │
+  │             config `runtime_pass_env`  (not) │
   │   oci       the image's Config.Env           │
   │             (target's half via docker -e)    │
   ├──────────────────────────────────────────────┤
@@ -347,7 +442,10 @@ For a target with a runner, the bundle also has the CAs that the runner's
 environment trusts already.
 
 heph gives each run the path of its bundle as data (`RunRequest::ca_bundle`), and the
-driver tells its tools. The path reaches no driver of a loaded plugin.
+driver tells its tools. The driver of a loaded plugin gets the path too, unless the
+plugin was built before heph could pass it on, or its host cannot. `heph inspect
+network <addr>` then has the state `plugin_cannot_receive`, and an update of the plugin
+helps. What a plugin does with the path: [PLUGINS.md](PLUGINS.md#commands-and-the-cas-of-the-machine).
 
 Each `exec` or `bash` target, and each entrypoint, then gets `SSL_CERT_FILE`, which
 names the bundle. Most tools read this variable. heph always sets it with the bundle,
@@ -792,20 +890,246 @@ no devenv process per target, and no target waits for a shell evaluation. **Star
 here.**
 
 `session` holds one `devenv shell` open for the build and runs targets inside it.
-Targets get the environment of that shell because they start inside it (see
-above). They also get what the environment has beyond its variables: shell
-activation with side effects, services that devenv starts, and state under
-`.devenv/`. Use it when targets need to be child processes of the shell, not only
-to have its `environ`.
+They also get what the environment has beyond its variables: shell activation with
+side effects, services that devenv starts, and state under `.devenv/`. Use it when
+targets need to be child processes of the shell, not only to have its `environ`.
 
-Both modes resolve the environment to fingerprint it. `session` does not need that
-evaluation to run targets. It pays for it to get a fingerprint that describes the
-environment and not only its source files.
+Both modes open the environment when the runner target is built, and record it.
+`session` needs the record for the key of its targets, and to check the shell that
+it opens later.
+
+Both modes run `devenv shell --clean`, so that the variables of your own shell do not
+reach the environment. Use devenv 2.0.4 or later: older versions have no such option,
+or keep the wrong variables. heph is tested with devenv 2.4. If devenv does not have
+the option, the runner target fails and says so.
+
+A target whose command fails in a devenv runner shows how to add a missing tool or
+variable (see [A hint for failed targets](#a-hint-for-failed-targets)).
+
+### Which host variables a target gets
+
+None, unless you name them. The runner target has three lists:
+
+| Option | Who gets the variable | Is the value in the key of the targets? | Default |
+|---|---|---|---|
+| `launch_pass_env` | the `devenv` command only | no | what devenv needs to reach the nix store and the network |
+| `pass_env` | the devenv shell and the targets | yes | empty |
+| `runtime_pass_env` | the targets, not the shell | no | empty |
+
+```python
+target(
+    name = "runner",
+    driver = "devenv.runner",
+    deps = glob("devenv.*"),
+    pass_env = ["APP_CHANNEL"],
+    runtime_pass_env = ["SSH_AUTH_SOCK"],
+)
+```
+
+- `launch_pass_env` replaces its default. The default is `HOME`, `USER`, `PATH`,
+  `NIX_PATH`, `XDG_CACHE_HOME`, `XDG_CONFIG_HOME`, and the proxy variables
+  `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` in both cases. Repeat in your own list
+  the names that devenv needs. Without `PATH`, for example, heph does not find
+  `devenv` and `nix`.
+- If `devenv.nix` also sets a variable of `runtime_pass_env`, its value is in no
+  key either. In `session`, targets get the value of `devenv.nix`. In `wrap`, they
+  get the value of the host.
+- heph refuses a name that is in both `pass_env` and `runtime_pass_env`.
+- heph refuses a name in `pass_env` or `runtime_pass_env` that targets never get from
+  the runner, such as `PWD`, `TMPDIR` or `NIX_BUILD_CORES`. The list of what heph
+  removes is below. `SHELL` is accepted, and so is a variable that names a folder.
+- The runner target warns if `pass_env` has a variable that differs per user, such as
+  `HOME`, `USER` or `PATH`, because other users then get no cache hits. Move a name
+  that only devenv needs to `launch_pass_env`, and one that targets need to
+  `runtime_pass_env`.
+- A value in `pass_env` must be UTF-8. In `wrap`, a variable of the devenv shell
+  that is not UTF-8 does not reach targets, and the runner target warns about it.
+- A target with `cache.key_on = "inputs"` refuses a runner that has a
+  `runtime_pass_env`.
+
+So a target does not get `HOME`, `USER`, `SHELL`, your own `PATH`, or the proxy
+variables of your shell. What to write instead:
+
+| The target needs | Write |
+|---|---|
+| a tool from your own `PATH` | the tool in `packages` of `devenv.nix` |
+| a variable with a fixed value | `env.NAME = "…"` in `devenv.nix` |
+| a home folder, but not yours | `env = {"HOME": "/some/folder"}` on the target |
+| your real `HOME`, `USER` or `SHELL` | the name in `runtime_pass_env` |
+| the proxy variables of your shell | their names in `runtime_pass_env` |
+| a host variable that changes the result | the name in `pass_env` |
+
+One target can also name a variable in its own `pass_env` or `runtime_pass_env`.
+The other targets of the runner then do not get it.
+
+heph also removes what belongs to this machine from the environment that devenv
+makes:
+
+- a variable whose value names your home folder, the project folder, the workspace or
+  the folder for temporary files, such as `DEVENV_ROOT`;
+- the entries of `PATH` in those folders;
+- `SHELL`, and variables that differ per run, such as `PWD` and `TMPDIR`;
+- `out`, `outputs` and `NIX_BUILD_CORES`, which describe the build that nix runs to
+  make the shell. `out` differs per project folder, and `NIX_BUILD_CORES` comes from
+  the number of CPUs;
+- `SHELLOPTS`, the options of the shell, and `shellHook`, its setup script.
+
+heph does not remove a variable that names heph's own home folder, if `homeDir` puts
+that folder outside the four above. Do not name that folder in `devenv.nix`, or the
+key differs per machine.
+
+The runner target warns about the variables and `PATH` entries that it removes
+because of a folder. Two options keep such a variable:
+
+- `pass_env`, if your own environment sets the variable. Targets get the exact value,
+  and it is in the key. This has no effect if devenv replaces the value. For example,
+  `languages.go` sets `GOPATH` to a folder of the project.
+- `runtime_pass_env`, for a value that must not be in the key. In `wrap`, targets get
+  the value of the host, and not the one of `devenv.nix`.
+
+Text that `enterShell` or its background jobs print is not a part of the environment.
+heph ignores it.
+
+### What moves the key of a target
+
+The key of a target under the runner has the content of `runner.json`. That file is
+the same for two users, and for two folders of one project. `HOME`, `USER`, the
+values of `launch_pass_env` and the CAs of the machine are not in it.
+
+The key moves in both modes when one of these changes:
+
+- the value of a variable that targets get, except those of `runtime_pass_env`;
+- the script that sets up the shell, which nix exports as `shellHook`;
+- the names in `runtime_pass_env`.
+
+In `session`, it also moves when one of these changes:
+
+- the path, the content or the executable bit of a file in `deps`, also if only a
+  comment changes;
+- the command that opens the shell: `profile`, `root`, the names in `pass_env` and
+  `launch_pass_env`, or the driver option `bin`.
+
+The reason is that a target of a session can see more than variables. For example,
+a line of `enterShell` that writes a file changes no variable.
+
+In `wrap`, an edit of `devenv.nix` that changes none of the above runs the runner
+again, but not the targets.
+
+**The key of the runner target itself is different.** It does have the values of
+`launch_pass_env`, such as your `HOME` and `PATH`. A new `NIX_PATH`, for example, then
+records the environment again. This costs other machines nothing, because heph caches
+the runner only locally. If the new `runner.json` has the same bytes, no target runs
+again. The value of a CA variable in `launch_pass_env` is not in this key either.
+
+### When a session is refused
+
+The capture runs in a sandbox that has only the files in `deps`. The session opens
+in your workspace, where devenv can read other files. heph therefore compares the
+two environments. If they differ, no target runs:
+
+```text
+the environment that the session opened differs from the one that the runner target recorded, so no target runs in it.
+  extra: MY_LOCAL_SETTING
+The likely cause is a file that changes the environment but that the runner target does not declare. …
+```
+
+The error lists the names of the variables, never their values. The usual cause is
+a `devenv.local.nix` that is not in `deps`. There are three ways out:
+
+- Declare the file in `deps`.
+- Remove the file.
+- Add the name to `runtime_pass_env`, if the variable may differ between machines.
+  Targets then get its value, and no key has it.
+
+Another version of devenv can also open a different environment. heph records the
+environment again when the path of the `devenv` program changes, with its links
+followed. If a new version has the same path, run
+`heph run --force <the runner target>`.
+
+### What the key does not cover
+
+- **Files in the home folder.** `devenv` reads the settings of nix there. A tool of
+  a target can also find the folder without `HOME`, and read its own settings.
+- **Services that the shell starts**, and their state. A target can talk to a
+  database that another build changed.
+- **Files that the shell writes or reads**, except through `deps`.
+- **An undeclared file that changes no variable.** The session check compares
+  variables only, and not the script of `enterShell`. For example, a
+  `devenv.local.nix` that is not in `deps` can add a line to `enterShell` that writes
+  a file. heph then does not refuse the session, and the key does not change.
+- **A `devenv.nix` that reads the machine**, for example with `builtins.getEnv`. If
+  what it reads ends up in a variable, the key differs per machine. If not, the key
+  does not show it.
+
+A target must not depend on these.
+
+### devenv and the CAs of the machine
+
+Nix needs the CAs added to the machine to download on a network that intercepts
+TLS. But a machine with such CAs and one without them must have the same key and the
+same `runner.json`. So the values of `NIX_SSL_CERT_FILE`, `SSL_CERT_FILE`,
+`SSL_CERT_DIR` and `CURL_CA_BUNDLE` are not recorded, and heph runs devenv twice where
+there are CAs to pass:
+
+1. **The run that downloads** has the CAs. `NIX_SSL_CERT_FILE` and `SSL_CERT_FILE` name
+   the bundle of the run (see [above](#the-cas-added-to-this-machine)). If there is no
+   bundle, the four variables have the values of heph's own environment. heph throws
+   the captured environment away. If this run fails, the target fails.
+2. **The recorded run** has none of the four variables. Nix finds everything in its
+   store. Only this environment goes into `runner.json`.
+
+Without a bundle, and with none of the four variables in heph's environment, there is
+only the recorded run.
+
+What follows from this:
+
+- **`enterShell` runs twice** on a machine with CAs. The log has the output of both
+  runs.
+- **A download in `enterShell` can fail in the recorded run**, because that run has no
+  CA settings. Skip the download if the first run has already made it, or move it to a
+  target. The error says which of the two runs failed.
+- **`runner.json` has no CA variables of the host**, so targets do not get them from
+  the runner. They get `SSL_CERT_FILE` from heph if there is a bundle. A variable that
+  `devenv.nix` itself sets is recorded as before.
+- **The launch of a session** gets its CAs from heph, as for every session runner.
+  `launch_env` has none of the four variables.
+- **One of the four names in `pass_env`** works as if it were in `runtime_pass_env`.
+  Targets get the value of the host, which is in no key and not in `runner.json`. The
+  recorded run does not have it. A target with `cache.key_on = "inputs"` then refuses
+  the runner.
+- **A name that you put in `launch_pass_env`** changes nothing. devenv gets the CAs
+  without it.
+
+### Upgrading from the older format
+
+An older heph has no check of a recorded environment (the feature
+`runner_json.recorded_env`). Under it, the plugin writes the older format and refuses
+`launch_pass_env` and `runtime_pass_env`. There, `pass_env` has the default that
+`launch_pass_env` has here, and targets get those values.
+
+With the new format, each devenv runner and each target under one runs again once.
+Check your runner targets:
+
+| What changes | What to do |
+|---|---|
+| Targets get no host variable by default. They no longer get your `HOME`, `USER` and `PATH`, or the proxy variables of your shell | Add tools to `packages` in `devenv.nix`. Name a variable that targets need in `runtime_pass_env` (not in the key) or `pass_env` (in the key) |
+| `pass_env` has a new meaning: the shell and the targets get the variable, and its value is in the key | Move names that only devenv needs to `launch_pass_env`. That list replaces its default, so repeat the other names that devenv needs |
+| devenv must have `devenv shell --clean` | Use devenv 2.0.4 or later |
+| heph refuses a session that differs from the recorded environment | Declare the file in `deps`, remove it, or name the variable in `runtime_pass_env` |
+| On macOS, targets of any `session` runner no longer get `__CF_USER_TEXT_ENCODING` | Nothing. It holds the id and language of the user |
+
+heph still accepts an old `pass_env`, but puts its values in keys. For example, an old
+`pass_env = ["NIX_PATH"]` puts the value of `NIX_PATH` in the key of each target under
+the runner. Two machines with different values then share no results. Write
+`launch_pass_env` instead, with the other names that devenv needs.
+
+### Store paths and gcroots
 
 heph caches a devenv runner locally, never remotely, because the captured
-environment names the nix store paths of this machine.
+environment names the nix store paths of this machine. The targets under it use the
+remote cache as usual.
 
-heph keeps those paths alive. Each run does three things:
+heph keeps the store paths that `runner.json` names alive. Each run does three things:
 
 1. It builds one store path whose closure covers every store path that its
    `runner.json` names.
@@ -815,14 +1139,9 @@ heph keeps those paths alive. Each run does three things:
    anyway, the engine turns the cached runner into a cache miss and runs it again.
    Otherwise heph would serve an environment that points at deleted paths.
 
-Making the gcroot needs `nix` on the `pass_env` PATH of the runner whenever its
-output names a store path. Without `nix`, the run fails and writes no
-`runner.json`.
-
-A runner that an older heph cached with a format version of the driver below 4
-declares no `host_paths`. After an upgrade from such a heph, each devenv runner
-runs again once. The bytes of its `runner.json` stay the same, so consumers keep
-their keys.
+Making the gcroot needs `nix` on the `PATH` that the `devenv` command gets, whenever
+the output of the runner names a store path. Without `nix`, the run fails and
+writes no `runner.json`.
 
 The lifecycle of the gcroot:
 

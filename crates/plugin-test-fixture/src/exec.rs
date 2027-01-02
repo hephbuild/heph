@@ -219,7 +219,7 @@ fn request(req: &ManagedRunRequest<'_, '_>) -> anyhow::Result<Json> {
         .iter()
         .map(|(name, port)| (name.to_string(), json!(port)))
         .collect();
-    Ok(json!({
+    let mut all = json!({
         "has_request_id": !r.request_id.is_empty(),
         "target": target(r.target),
         "tree_root_path": r.tree_root_path.to_plain(),
@@ -246,7 +246,13 @@ fn request(req: &ManagedRunRequest<'_, '_>) -> anyhow::Result<Json> {
         }),
         "endpoints": endpoints,
         "log_capture": r.log_capture,
-    }))
+    });
+    // Written only if it is set, because the recordings of protocol numbers 1 and 2 do
+    // not have it and must not change.
+    if let Some(ca_bundle) = &r.ca_bundle {
+        all["ca_bundle"] = ca_bundle.to_plain();
+    }
+    Ok(all)
 }
 
 /// What a run can do while it runs.

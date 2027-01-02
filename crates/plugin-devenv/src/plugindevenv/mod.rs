@@ -36,12 +36,22 @@
 //! `devenv.nix` is not enough: it is Nix source and can `import ./nix/rust.nix`
 //! or read `devenv.local.nix`, which the declared inputs do not see.
 //!
-//! The capture must also be a *pure function of declared inputs*. Otherwise the
-//! runner target's own hashout differs per machine and every consumer always
-//! misses. So `devenv` runs under a cleared environment that holds only
-//! [`TargetSpec::pass_env`], whose values are snapshotted and hashed at parse.
-//! With a pinned input environment the output is deterministic. That is why it
-//! is sound to take the whole captured environment, minus per-process noise.
+//! `session` also folds in the content of the declared files. Its `enterShell`
+//! can write a file or set a umask, which changes no variable. A target in
+//! `wrap` gets only the variables, so there such an effect does not count.
+//!
+//! The file must also hold nothing that differs per machine, user or folder.
+//! Otherwise every consumer on another machine always misses. So `devenv shell`
+//! runs with `--clean`, which lets only [`TargetSpec::pass_env`] and the CA
+//! variables into the shell. The rule in [`hexecrunner::normalize`] then drops
+//! what names a folder of this machine.
+//!
+//! The CAs of the machine are no input. Where there are any, `devenv` runs twice:
+//! first with them, to download, and then without them, to record
+//! (see [`capture_env`](Driver::capture_env)).
+//!
+//! A heph without the feature `runner_json.recorded_env` cannot read such a file.
+//! Under it, the plugin writes what [`older_heph`] says.
 //!
 //! # Keeping what `runner.json` names alive
 //!
@@ -67,6 +77,7 @@ use hcore::hasync::Cancellable;
 use hcore::htvalue::signature::ParamType;
 use hdriver_support::driver_managed::{ManagedDriver, ManagedRunRequest, ManagedRunResponse};
 use hdriver_support::run_log::{RunLog, exit_failure, output_logging_stderr};
+use hexecrunner::normalize::Folder;
 use hplugin::driver::targetdef::path::{CodegenMode, Content, Path as OutPath};
 use hplugin::driver::targetdef::{CacheConfig, Input, InputMode, InputOrigin, Output, TargetDef};
 use hplugin::driver::{
@@ -75,6 +86,7 @@ use hplugin::driver::{
 };
 use hplugin::htspec::{FromSpecValue, Spec};
 use hproc::proc_exec;
+use recorded::Recorded;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsString;
 use std::hash::Hash as _;
@@ -82,41 +94,81 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use xxhash_rust::xxh3::Xxh3;
 
+mod older_heph;
+mod recorded;
+
+/// The exit code of devenv for arguments that it does not accept.
+const USAGE_ERROR: i32 = 2;
+
+/// Where a run opens the environment.
+struct Place<'a> {
+    /// The devenv root in the sandbox.
+    root: &'a Path,
+    /// The folder in the sandbox that holds the declared files.
+    declared: &'a Path,
+    /// The folders of this machine, user or checkout that heph need not tell.
+    folders: Vec<Folder>,
+}
+
 /// Bump it when what this driver writes changes shape, to re-derive every runner
-/// it produced. What an entry cached under an older version lacks:
+/// it produced. Before 5, a `runner.json` holds values of the machine and the
+/// user, and its fingerprint misses changes of `env.*` and `enterShell`. The older
+/// versions are at [`older_heph::FORMAT_VERSION`].
+const FORMAT_VERSION: u32 = 5;
+
+/// What heph shows on a target whose command failed in this runner. It is in
+/// `runner.json`, and so in the key of every target that uses the runner. A new
+/// text therefore needs a new [`FORMAT_VERSION`]. heph refuses more than 256 bytes.
 ///
-/// - Before 2: results built under a `session` runner did not get its
-///   environment, because the agent started a target from an empty one. The file
-///   has the same shape, but those results must not be served.
-/// - Before 3: a `session` config has no `launch_env` (the `pass_env` snapshot).
-///   The session runner starts the launch from an empty environment, so such a
-///   runner would launch `devenv` with no `PATH`.
-///   <https://github.com/hephbuild/heph/issues/580>
-/// - Before 4: an entry declares no `host_paths`, so nothing would notice that a
-///   store path it names was garbage-collected. The `runner.json` bytes are the
-///   same in 4. This version reaches the def hash only, not the fingerprint, so
-///   consumers keep their keys.
-const FORMAT_VERSION: u32 = 4;
+/// It must not name the runner: a renamed runner would then move those keys.
+const FAILURE_HINT: &str = "for a missing variable, name it in the runner's runtime_pass_env (in \
+                            no cache key) or pass_env (its value is in the cache key of each \
+                            target), or set it in env of devenv.nix. For a missing tool, add it \
+                            to packages in devenv.nix.";
 
 /// The file a runner target must produce.
 const OUT_FILE: &str = "runner.json";
 
-/// Host variables `devenv` itself needs to resolve an environment: to find the
-/// nix store and channels, to validate TLS for flake fetches, and to route
-/// through a corporate proxy. Mirrors the list `plugin-nix` passes to `nix`.
+/// The variables that tell devenv, nix and curl which CAs to trust.
 ///
-/// These are the *default* `pass_env`. They are snapshotted and hashed at parse
-/// like any other `pass_env`, so the capture stays a pure function of declared
-/// inputs. A switch of nixpkgs channel therefore re-derives the runner.
-const DEFAULT_PASS_ENV: &[&str] = &[
-    "HOME",
-    "USER",
-    "PATH",
-    "NIX_PATH",
+/// Their values differ between machines, so they are in no key. Only the run that
+/// fills the store gets them (see [`Driver::capture_env`]). Under an older heph, a
+/// variable that `pass_env` names is hashed and recorded.
+///
+/// The names are in the `launch` of a session's `runner.json`, so a change to this
+/// list moves keys.
+const CA_VARS: &[&str] = &[
     "NIX_SSL_CERT_FILE",
     "SSL_CERT_FILE",
     "SSL_CERT_DIR",
     "CURL_CA_BUNDLE",
+];
+
+/// The variables of [`CA_VARS`] that name the CA bundle of a run. Nix reads the
+/// second one only if the first one is not set.
+const CA_BUNDLE_VARS: &[&str] = &["NIX_SSL_CERT_FILE", "SSL_CERT_FILE"];
+
+/// Why the recorded run can fail after the run with the CAs passed.
+const RECORDED_RUN_WHY: &str = "The same command passed just before with the CAs of this machine. \
+                                This run, which heph records, has no CA settings on purpose, so \
+                                that the result is the same on each machine. A download in \
+                                `enterShell` must not need the added CAs, or must be skipped when \
+                                the first run has already made it.";
+
+/// Host variables `devenv` itself needs to resolve an environment: to find the
+/// nix store and channels, and to route through a corporate proxy.
+///
+/// These are the default `launch_pass_env`. Their values are hashed at parse, so
+/// a switch of nixpkgs channel re-derives the runner. `runner.json` has only the
+/// names. Under a heph without the feature `runner_json.recorded_env` they are the
+/// default `pass_env`.
+///
+/// The names in [`CA_VARS`] are not here. An older heph's keys have the values.
+const DEFAULT_LAUNCH_PASS_ENV: &[&str] = &[
+    "HOME",
+    "USER",
+    "PATH",
+    "NIX_PATH",
     "XDG_CACHE_HOME",
     "XDG_CONFIG_HOME",
     "HTTPS_PROXY",
@@ -137,13 +189,15 @@ const DEFAULT_PASS_ENV: &[&str] = &[
 /// The `DEVENV_*` entries are also wrong to pass on. They point at the runner
 /// target's **sandbox**, which is deleted as soon as the target is cached, so a
 /// consumer would get paths that do not exist. `DEVENV_PROFILE` is not in this
-/// list on purpose: it is a stable, content-addressed store path, and the
-/// fingerprint is derived from it.
+/// list on purpose: it is a stable, content-addressed store path.
 ///
 /// A denylist is sound here only because the *input* environment is a strict
-/// hashed allowlist. With the input pinned, what devenv adds is a function of
-/// the declared inputs plus these few volatile variables.
-const CAPTURE_DENY: &[&str] = &[
+/// allowlist. With the input pinned, what devenv adds is a function of the
+/// declared inputs plus these few volatile variables.
+///
+/// An older heph's keys depend on this list, so it never changes. A new name goes
+/// into the list in [`recorded`].
+const DEVENV_VOLATILE: &[&str] = &[
     "PWD",
     "OLDPWD",
     "SHLVL",
@@ -159,10 +213,6 @@ const CAPTURE_DENY: &[&str] = &[
     "DEVENV_STATE",
     "DEVENV_TASK_FILE",
 ];
-
-/// The variable that holds devenv's resolved profile: a content-addressed nix
-/// store path, and the strongest fingerprint available.
-const DEVENV_PROFILE: &str = "DEVENV_PROFILE";
 
 /// The nix store, where every path a run roots lives.
 const NIX_STORE_DIR: &str = "/nix/store";
@@ -297,24 +347,6 @@ fn root_expr(paths: &BTreeSet<String>) -> String {
     expr
 }
 
-/// Strip per-invocation noise from *inside* a value.
-///
-/// `NIX_CFLAGS_COMPILE` carries `-frandom-seed=<token>`, which nix regenerates
-/// on every invocation. If it stays in, two evaluations of an identical
-/// environment give different captures. A denylist of names cannot remove it,
-/// because the rest of the variable is wanted. The seed only feeds symbol-name
-/// generation, so dropping it costs nothing.
-fn normalize_value(value: &str) -> String {
-    if !value.contains("-frandom-seed=") {
-        return value.to_string();
-    }
-    value
-        .split_whitespace()
-        .filter(|tok| !tok.starts_with("-frandom-seed="))
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 #[derive(Spec)]
 pub(crate) struct TargetSpec {
     /// `wrap` (default) captures the environment and runs targets locally in it.
@@ -329,12 +361,28 @@ pub(crate) struct TargetSpec {
     /// anything they import), as target addresses, typically a `glob`.
     ///
     /// These make the runner rebuild when the environment's definition changes.
-    /// The fingerprint is not derived from them: a `devenv.nix` can import files
-    /// nobody declared, so it comes from the *resolved* environment instead.
+    /// In `session`, any change to their content also rebuilds the targets that
+    /// use the runner. In `wrap`, only a change to the environment does.
     pub deps: Vec<String>,
-    /// Host environment variables `devenv` may see, hashed at parse.
-    /// Defaults to the set devenv needs to reach the nix store and the network.
+    /// Host variables that only the `devenv` command gets. The shell and the
+    /// targets do not get them, and their values are in no target's cache key.
+    /// Defaults to the set devenv needs to reach the nix store and the network. Your
+    /// list replaces the default, so repeat the names that devenv needs, such as
+    /// `PATH` and `HOME`.
+    ///
+    /// A variable that names CAs, such as `SSL_CERT_FILE`, need not be in the list:
+    /// devenv gets it anyway, and its value is in no key.
+    pub launch_pass_env: Vec<String>,
+    /// Host variables that the shell and the targets get. Their values are in the
+    /// cache key of each target that uses the runner. Empty by default.
+    ///
+    /// A variable that names CAs, such as `SSL_CERT_FILE`, is different: its value is
+    /// in no key, as if it were in `runtime_pass_env`.
     pub pass_env: Vec<String>,
+    /// Host variables that the targets get, but not the shell. Their values are in
+    /// no cache key, also when `devenv.nix` sets one. In `session` the value from
+    /// `devenv.nix` wins. In `wrap` the targets always get the host's.
+    pub runtime_pass_env: Vec<String>,
     /// What the target reserves from the resource pools while it runs, e.g.
     /// `{"cpu": 2}`. Defaults to 1 cpu. Never hashed.
     pub resources: hplugin::driver::Resources,
@@ -349,6 +397,49 @@ pub struct DevenvDef {
     /// Snapshotted at parse and hashed, which keeps the capture a pure function
     /// of declared inputs.
     pub pass_env: BTreeMap<String, String>,
+    /// The names of `pass_env`, also those that the host does not set, but without
+    /// those of [`CA_VARS`]. The arguments of devenv have them all, so that they
+    /// are the same everywhere.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub shell_names: BTreeSet<String>,
+    /// The host's value of each name in `launch_pass_env`, if it has one. The
+    /// runner is cached only on this machine, so its own hash may have them. A name
+    /// of [`CA_VARS`] never has its value here, because a CA may be in no key.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub launch_pass_env: BTreeMap<String, Option<String>>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub runtime_pass_env: BTreeSet<String>,
+}
+
+/// The file that a command with the environment `env` runs for `bin`, with its links
+/// followed. Each version of a tool from nix has a path of its own. Reads the disk,
+/// so it blocks.
+fn resolved_bin(bin: &str, env: &[(OsString, OsString)]) -> Option<PathBuf> {
+    let path = env.iter().find(|(name, _)| name == "PATH");
+    // The folder that heph happens to run in does not count.
+    let found = which::which_in(bin, path.map(|(_, value)| value), "/").ok()?;
+    found.canonicalize().ok()
+}
+
+impl DevenvDef {
+    /// The host's variables that the devenv command gets. `pass_env` wins.
+    fn launch_env(&self) -> Vec<(OsString, OsString)> {
+        let launch = self.launch_pass_env.iter();
+        let launch = launch.filter(|(name, _)| !self.pass_env.contains_key(*name));
+        let launch = launch.filter_map(|(name, value)| Some((name, value.as_ref()?)));
+        launch
+            .chain(&self.pass_env)
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect()
+    }
+
+    /// The environment of a command that the driver starts: the host's variables
+    /// of the def, and `cas`.
+    fn child_env(&self, cas: &[(OsString, OsString)]) -> Vec<(OsString, OsString)> {
+        let mut env = self.launch_env();
+        env.extend(cas.iter().cloned());
+        env
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -411,11 +502,16 @@ impl Mode {
 /// older heph made them in `<home>/devenv-runner`. Those are left as they are:
 /// they still keep what a cached `runner.json` names, and only the user deletes
 /// them.
+///
+/// `has_recorded_env` says whether this heph has the feature `runner_json.recorded_env`.
 pub fn managed_drivers(
     opts: &hplugin::config::Options,
     state_dir: &Path,
+    has_recorded_env: bool,
 ) -> anyhow::Result<Vec<Box<dyn ManagedDriver>>> {
-    Ok(vec![Box::new(Driver::from_options(opts, state_dir)?)])
+    let mut driver = Driver::from_options(opts, state_dir)?;
+    driver.has_recorded_env = has_recorded_env;
+    Ok(vec![Box::new(driver)])
 }
 
 #[derive(Debug)]
@@ -423,9 +519,17 @@ pub struct Driver {
     /// The `devenv` binary. From the driver's `bin:` option so a workspace can
     /// pin it; `devenv` off `PATH` otherwise.
     devenv_bin: String,
-    /// The `nix` that roots the environment, found on the runner's `pass_env`
-    /// `PATH` as `devenv` is. Never hashed: it decides what is kept alive, not
-    /// what `runner.json` says.
+    /// Whether this heph has the feature `runner_json.recorded_env`. Only this decides between
+    /// the current format and [`older_heph`].
+    has_recorded_env: bool,
+    /// What a test has instead of heph's own environment.
+    host_env: Option<BTreeMap<String, OsString>>,
+    /// The user's home folder and the one for temporary files.
+    home: Option<PathBuf>,
+    temp: PathBuf,
+    /// The `nix` that roots the environment, found on the `PATH` that `devenv` is
+    /// found on. Never hashed: it decides what is kept alive, not what
+    /// `runner.json` says.
     nix_bin: String,
     /// `<state_dir>/gcroots`. One root per runner address.
     gcroots_dir: PathBuf,
@@ -434,10 +538,15 @@ pub struct Driver {
 }
 
 impl Driver {
-    /// A driver keeping its gcroots in `state_dir`, the plugin's own directory.
+    /// A driver keeping its gcroots in `state_dir`, the plugin's own directory. It
+    /// needs a heph that has the feature `runner_json.recorded_env`.
     pub fn new(state_dir: &Path) -> Self {
         Self {
             devenv_bin: "devenv".to_string(),
+            has_recorded_env: true,
+            host_env: None,
+            home: std::env::home_dir(),
+            temp: std::env::temp_dir(),
             nix_bin: "nix".to_string(),
             gcroots_dir: state_dir.join(GCROOTS_SUBDIR),
             store_dir: NIX_STORE_DIR.to_string(),
@@ -452,6 +561,37 @@ impl Driver {
             driver.devenv_bin = bin;
         }
         Ok(driver)
+    }
+
+    /// The variable `name` of heph's own environment.
+    fn host_var(&self, name: &str) -> Option<OsString> {
+        match &self.host_env {
+            Some(env) => env.get(name).cloned(),
+            None => std::env::var_os(name),
+        }
+    }
+
+    /// The CA variables for the commands that may download: those of the run's
+    /// bundle, or else the host's own. A variable that `pass_env` passes keeps
+    /// its value.
+    ///
+    /// Read at run and never at parse, because nothing of it may be in the def.
+    fn ca_settings(&self, def: &DevenvDef, ca_bundle: Option<&Path>) -> Vec<(OsString, OsString)> {
+        let names = match ca_bundle {
+            Some(_) => CA_BUNDLE_VARS,
+            None => CA_VARS,
+        };
+        names
+            .iter()
+            .filter(|name| !def.pass_env.contains_key(**name))
+            .filter_map(|name| {
+                let value = match ca_bundle {
+                    Some(bundle) => bundle.as_os_str().to_owned(),
+                    None => self.host_var(name)?,
+                };
+                Some((OsString::from(name), value))
+            })
+            .collect()
     }
 }
 
@@ -474,38 +614,39 @@ impl ManagedDriver for Driver {
     ) -> anyhow::Result<ParseResponse> {
         let spec = TargetSpec::from(&req.target_spec.config)?;
         let pkg = req.target_spec.addr.package.clone();
-        let mode = spec.mode;
         check_root(&spec.root)?;
 
-        let names: Vec<String> = if spec.pass_env.is_empty() {
-            DEFAULT_PASS_ENV.iter().map(|s| (*s).to_string()).collect()
-        } else {
-            spec.pass_env.clone()
-        };
         // Snapshotted here, not read in `run`: these are *inputs*, and hashing
         // them is what makes a changed `NIX_PATH` re-derive the environment
         // instead of serving one captured against the old channel.
-        let pass_env: BTreeMap<String, String> = names
-            .into_iter()
-            .filter_map(|n| std::env::var(&n).ok().map(|v| (n, v)))
-            .collect();
-
-        let def = DevenvDef {
-            mode,
-            root: spec.root.clone(),
-            profile: spec.profile.clone(),
-            pass_env,
-        };
+        let def = self.def(&spec)?;
 
         let mut h = Xxh3::new();
         h.update(b"devenv_runner");
-        h.update(&FORMAT_VERSION.to_le_bytes());
+        let version = match self.has_recorded_env {
+            true => FORMAT_VERSION,
+            false => older_heph::FORMAT_VERSION,
+        };
+        h.update(&version.to_le_bytes());
         h.update(format!("{:?}", def.mode).as_bytes());
         // `Hash` puts a boundary after each string, `update` does not.
         def.root.hash(&mut h);
         def.profile.hash(&mut h);
         self.devenv_bin.hash(&mut h);
         def.pass_env.hash(&mut h);
+        if self.has_recorded_env {
+            def.shell_names.hash(&mut h);
+            def.launch_pass_env.hash(&mut h);
+            def.runtime_pass_env.hash(&mut h);
+            // Another devenv can open another environment, which a session refuses.
+            // The runner is cached only on this machine, so its own hash may have a
+            // path of it. `runner.json` may not.
+            let (bin, env) = (self.devenv_bin.clone(), def.launch_env());
+            let path = hcore::blocking::run(move || resolved_bin(&bin, &env)).await;
+            if let Some(path) = path {
+                path.hash(&mut h);
+            }
+        }
         let hash = format!("{:x}", h.digest()).into_bytes();
 
         let inputs = spec
@@ -544,9 +685,8 @@ impl ManagedDriver for Driver {
                         collect: true,
                     }],
                 }],
-                // Cached locally, never remotely. The captured environment names
-                // this machine's nix store paths. If it were published, one
-                // host's environment would key another host's builds.
+                // Cached locally, never remotely. A `wrap` environment names nix
+                // store paths, which another machine may not have.
                 cache: CacheConfig::on(false),
                 hash,
                 resources: spec.resources,
@@ -587,8 +727,29 @@ impl ManagedDriver for Driver {
             req.sandbox_pkg_dir.join(&def.root)
         };
 
-        let captured = self
-            .capture_env(&root, &def, log.as_mut(), ctoken)
+        let package = req.request.target.addr.package.as_str();
+        let cwd = launch_cwd(package, &def.root);
+        let project = req.request.tree_root_path.join(package).join(&def.root);
+        let folders = [
+            ("project", Some(root.clone())),
+            ("project", Some(project)),
+            ("workspace", Some(req.sandbox_ws_dir.clone())),
+            ("workspace", Some(req.request.tree_root_path.clone())),
+            ("sandbox", Some(req.sandbox_dir.clone())),
+            ("home", self.home.clone()),
+            ("temp", Some(self.temp.clone())),
+        ];
+        let cas = self.ca_settings(&def, req.request.ca_bundle.as_deref());
+        let place = Place {
+            root: &root,
+            declared: &req.sandbox_ws_dir,
+            folders: folders
+                .into_iter()
+                .filter_map(|(label, path)| Some(Folder { label, path: path? }))
+                .collect(),
+        };
+        let (fingerprint, config) = self
+            .environment(place, &def, cwd, &cas, log.as_mut(), ctoken)
             .await
             .with_context(|| {
                 format!(
@@ -598,16 +759,18 @@ impl ManagedDriver for Driver {
                 )
             })?;
 
-        let fingerprint = fingerprint_of(&captured);
-        let cwd = launch_cwd(req.request.target.addr.package.as_str(), &def.root);
-        let config = self.runner_config(&def, cwd, captured);
-
-        let doc = serde_json::json!({
+        let mut doc = serde_json::json!({
             "version": 1,
             "fingerprint": fingerprint,
             "runner": match def.mode { Mode::Wrap => "wrap", Mode::Session => "session" },
             "config": config,
         });
+        // An older heph refuses a file with a field that it does not know.
+        if self.has_recorded_env {
+            doc.as_object_mut()
+                .context("runner.json is an object")?
+                .insert("failure_hint".to_string(), FAILURE_HINT.into());
+        }
 
         let bytes = serde_json::to_vec_pretty(&doc).context("encoding runner.json")?;
 
@@ -616,7 +779,7 @@ impl ManagedDriver for Driver {
         let host_paths = self
             .root_store_paths(
                 &bytes,
-                &def,
+                def.child_env(&cas),
                 &req.request.target.addr.hash_str(),
                 &req.sandbox_dir,
                 log.as_mut(),
@@ -638,49 +801,209 @@ impl ManagedDriver for Driver {
 }
 
 impl Driver {
-    /// The runner-specific half of `runner.json`.
-    ///
-    /// Separate from `run` so that a test can check both shapes without a
-    /// sandbox, a nix store, or a `devenv` on PATH.
-    ///
-    /// `wrap` hands the environment over as data. `session` hands over the argv
-    /// that enters it, and the agent's own `environ` is the environment (see
-    /// `hexecrunner::agent`). Both fingerprint the same capture.
-    fn runner_config(
-        &self,
-        def: &DevenvDef,
-        cwd: String,
-        captured: BTreeMap<String, String>,
-    ) -> serde_json::Value {
-        match def.mode {
-            Mode::Wrap => serde_json::json!({
-                "env": captured,
-            }),
-            Mode::Session => {
-                let mut launch = vec![self.devenv_bin.clone()];
-                if !def.profile.is_empty() {
-                    launch.push("--profile".to_string());
-                    launch.push(def.profile.clone());
-                }
-                launch.push("shell".to_string());
-                launch.push("--".to_string());
-                serde_json::json!({
-                    "launch": launch,
-                    // The same hashed snapshot the capture ran under, so the
-                    // session is launched the way the fingerprinted capture
-                    // was. Nothing else of heph's environment reaches it: the
-                    // session runner clears the rest.
-                    "launch_env": def.pass_env,
-                    // The launch resolves its environment relative to where it
-                    // runs. The runner target's sandbox is gone by then, so
-                    // this is the real tree, not the sandbox copy.
-                    "cwd": cwd,
-                })
+    /// What the options say, with the host's values of the variables they name.
+    fn def(&self, spec: &TargetSpec) -> anyhow::Result<DevenvDef> {
+        let host = |name: &String| self.host_var(name)?.into_string().ok();
+        let or_default = |names: &[String]| match names {
+            [] => DEFAULT_LAUNCH_PASS_ENV
+                .iter()
+                .map(ToString::to_string)
+                .collect(),
+            names => names.to_vec(),
+        };
+        let snapshot = |names: Vec<String>| {
+            let set = names.into_iter().filter_map(|n| host(&n).map(|v| (n, v)));
+            set.collect::<BTreeMap<_, _>>()
+        };
+        let is_ca = |name: &String| CA_VARS.contains(&name.as_str());
+        let mut def = DevenvDef {
+            mode: spec.mode,
+            root: spec.root.clone(),
+            profile: spec.profile.clone(),
+            pass_env: BTreeMap::new(),
+            shell_names: BTreeSet::new(),
+            launch_pass_env: BTreeMap::new(),
+            runtime_pass_env: BTreeSet::new(),
+        };
+        if !self.has_recorded_env {
+            older_heph::check_options(spec)?;
+            def.pass_env = snapshot(or_default(&spec.pass_env));
+            return Ok(def);
+        }
+
+        for name in &spec.pass_env {
+            // devenv takes the names as one list with commas.
+            anyhow::ensure!(
+                !name.is_empty() && !name.contains([',', '=']),
+                "devenv_runner: {name:?} in `pass_env` is not the name of a variable"
+            );
+            anyhow::ensure!(
+                !spec.runtime_pass_env.contains(name),
+                "devenv_runner: {name:?} is in `pass_env` and in `runtime_pass_env`. The first \
+                 puts its value in cache keys and the second keeps it out. Keep only one."
+            );
+        }
+        for (option, names) in [
+            ("pass_env", &spec.pass_env),
+            ("runtime_pass_env", &spec.runtime_pass_env),
+        ] {
+            for name in names {
+                anyhow::ensure!(
+                    recorded::never_passed().all(|never| never != name),
+                    "devenv_runner: {name:?} in `{option}` has no effect. The variable differs per \
+                     run, project or machine, so targets never get it from the runner. Remove it."
+                );
             }
         }
+        // No key may have a CA, so targets get these from the host when they run.
+        let (cas, shell): (BTreeSet<String>, BTreeSet<String>) =
+            spec.pass_env.iter().cloned().partition(is_ca);
+        def.shell_names = shell;
+        for name in &def.shell_names {
+            // Left out, it would be missing in targets with no sign of it. The value
+            // can be a secret, so the error does not show it.
+            anyhow::ensure!(
+                self.host_var(name)
+                    .is_none_or(|value| value.to_str().is_some()),
+                "devenv_runner: the value of {name:?}, which is in `pass_env`, is not UTF-8, so \
+                 runner.json cannot hold it"
+            );
+        }
+        def.pass_env = snapshot(def.shell_names.iter().cloned().collect());
+        let launch = or_default(&spec.launch_pass_env).into_iter();
+        // The def is in the runner's own key, which may have no CA. The run reads
+        // these variables again.
+        let launch = launch.map(|name| (host(&name).filter(|_| !is_ca(&name)), name));
+        def.launch_pass_env = launch.map(|(value, name)| (name, value)).collect();
+        def.runtime_pass_env = spec.runtime_pass_env.iter().cloned().chain(cas).collect();
+        Ok(def)
     }
 
-    /// Ask devenv what environment it provides.
+    /// The arguments of devenv that enter the environment. A command follows them.
+    fn shell_args(&self, def: &DevenvDef) -> Vec<String> {
+        let mut args = Vec::new();
+        if !def.profile.is_empty() {
+            args.extend(["--profile".to_string(), def.profile.clone()]);
+        }
+        args.push("shell".to_string());
+        if self.has_recorded_env {
+            let more = def.shell_names.iter().map(String::as_str);
+            let names: Vec<&str> = CA_VARS.iter().copied().chain(more).collect();
+            args.extend(["--clean".to_string(), names.join(",")]);
+        }
+        args.push("--".to_string());
+        args
+    }
+
+    /// The fingerprint of the environment, and the runner-specific half of
+    /// `runner.json`.
+    ///
+    /// The session is launched as the capture is, or the agent would refuse it.
+    async fn environment(
+        &self,
+        place: Place<'_>,
+        def: &DevenvDef,
+        cwd: String,
+        cas: &[(OsString, OsString)],
+        log: Option<&mut RunLog<'_>>,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<(String, serde_json::Value)> {
+        let mut launch = vec![self.devenv_bin.clone()];
+        launch.extend(self.shell_args(def));
+        if !self.has_recorded_env {
+            let env0 = self.capture_env(place.root, def, cas, log, ctoken);
+            let captured = older_heph::parse_env0(&env0.await?);
+            let config = older_heph::config(def, &launch, &cwd, &captured);
+            return Ok((older_heph::fingerprint_of(&captured), config));
+        }
+
+        // Before the capture, because `enterShell` can write files.
+        let files = match def.mode {
+            Mode::Wrap => None,
+            Mode::Session => {
+                let dir = place.declared.to_owned();
+                let hash = hcore::blocking::run(move || recorded::hash_files(&dir)).await;
+                Some(hash.context("hashing the declared files")?)
+            }
+        };
+        let env0 = self.capture_env(place.root, def, cas, log, ctoken);
+        let capture = recorded::Capture {
+            env0: recorded::printed_env(&env0.await?)?.to_vec(),
+            folders: place.folders,
+            files,
+        };
+        let def = def.clone();
+        let (recorded, config) = hcore::blocking::run(move || {
+            let recorded = Recorded::new(&def, capture);
+            let config = recorded.config(&def, launch, cwd);
+            (recorded, config)
+        })
+        .await;
+        for warning in &recorded.warnings {
+            tracing::warn!("{warning}");
+        }
+        Ok((recorded.fingerprint, config?))
+    }
+
+    /// Whether this devenv is too old to have the option `--clean`.
+    ///
+    /// devenv exits with 2 for an argument that it does not know, also before
+    /// `--help`.
+    async fn lacks_clean(
+        &self,
+        root: &Path,
+        env: Vec<(OsString, OsString)>,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> bool {
+        let spec = proc_exec::Spec {
+            program: PathBuf::from(&self.devenv_bin),
+            args: ["shell", "--clean", "HOME", "--help"]
+                .map(OsString::from)
+                .into(),
+            env,
+            cwd: root.to_path_buf(),
+            stdin: proc_exec::StdioSpec::Null,
+            stdout: proc_exec::StdioSpec::Piped,
+            stderr: proc_exec::StdioSpec::Piped,
+            setsid: true,
+            ctty: false,
+        };
+        let out = output_logging_stderr(None, spec, ctoken).await;
+        out.is_ok_and(|out| out.status.code() == Some(USAGE_ERROR))
+    }
+
+    /// What the devenv shell prints of its environment, as `runner.json` records it.
+    ///
+    /// With `cas`, devenv runs twice. The first run has them, so nix can download
+    /// on a network that intercepts TLS, and its stdout is thrown away. The second
+    /// run has none of them and finds everything in the store. Only its stdout is
+    /// recorded: neither the CAs nor whether there are any reach `runner.json`.
+    async fn capture_env(
+        &self,
+        root: &Path,
+        def: &DevenvDef,
+        cas: &[(OsString, OsString)],
+        mut log: Option<&mut RunLog<'_>>,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<Vec<u8>> {
+        if cas.is_empty() {
+            return self.shell_env(root, def, cas, log, ctoken).await;
+        }
+        self.shell_env(root, def, cas, log.as_deref_mut(), ctoken)
+            .await?;
+        self.shell_env(root, def, &[], log, ctoken)
+            .await
+            .map_err(|e| {
+                if ctoken.is_cancelled() {
+                    e
+                } else {
+                    e.context(RECORDED_RUN_WHY)
+                }
+            })
+    }
+
+    /// Print the environment of the devenv shell, which gets `cas` beside the
+    /// host's variables of the def.
     ///
     /// `env -0`, not `env`: a value may contain a newline, and a capture split by
     /// line would hand targets a truncated variable.
@@ -690,33 +1013,25 @@ impl Driver {
     /// then the exit status with no log path. An older host keeps no log. The
     /// stdout is the environment, which can hold any `pass_env` value, so it
     /// never goes to the log on either host.
-    async fn capture_env(
+    async fn shell_env(
         &self,
-        root: &std::path::Path,
+        root: &Path,
         def: &DevenvDef,
+        cas: &[(OsString, OsString)],
         log: Option<&mut RunLog<'_>>,
         ctoken: &(dyn Cancellable + Send + Sync),
-    ) -> anyhow::Result<BTreeMap<String, String>> {
-        let mut args: Vec<OsString> = Vec::new();
-        if !def.profile.is_empty() {
-            args.push(OsString::from("--profile"));
-            args.push(OsString::from(&def.profile));
-        }
-        args.push(OsString::from("shell"));
-        args.push(OsString::from("--"));
-        args.push(OsString::from("env"));
-        args.push(OsString::from("-0"));
-
+    ) -> anyhow::Result<Vec<u8>> {
+        let print_env: &[&str] = match self.has_recorded_env {
+            true => &recorded::PRINT_ENV,
+            false => &["env", "-0"],
+        };
+        let args = self.shell_args(def).into_iter().map(OsString::from);
         let spec = proc_exec::Spec {
             program: PathBuf::from(&self.devenv_bin),
-            args,
-            // Only the hashed snapshot. This makes the capture reproducible:
-            // the shell that ran the build does not reach it.
-            env: def
-                .pass_env
-                .iter()
-                .map(|(k, v)| (OsString::from(k), OsString::from(v)))
-                .collect(),
+            args: args.chain(print_env.iter().map(OsString::from)).collect(),
+            // Without `cas`, only the hashed snapshot. This makes the capture
+            // reproducible: the shell that ran the build does not reach it.
+            env: def.child_env(cas),
             cwd: root.to_path_buf(),
             stdin: proc_exec::StdioSpec::Null,
             stdout: proc_exec::StdioSpec::Piped,
@@ -730,13 +1045,24 @@ impl Driver {
             .await
             .with_context(|| format!("run `{} shell -- env -0`", self.devenv_bin))?;
         if !out.status.success() {
-            return Err(exit_failure(
+            let failure = exit_failure(
                 &out,
                 captured,
                 format!("`{} shell` failed in {root:?}", self.devenv_bin),
-            ));
+            );
+            let too_old = self.has_recorded_env
+                && out.status.code() == Some(USAGE_ERROR)
+                && self.lacks_clean(root, def.child_env(cas), ctoken).await;
+            return Err(match too_old {
+                true => failure.context(format!(
+                    "`{} shell` does not have the option `--clean`, which keeps the variables of \
+                     this machine out of the environment. Use a newer devenv: 2.4 has it",
+                    self.devenv_bin
+                )),
+                false => failure,
+            });
         }
-        Ok(parse_env0(&out.stdout))
+        Ok(out.stdout)
     }
 
     /// Root one store path whose closure covers every store path `doc` (the
@@ -775,7 +1101,7 @@ impl Driver {
     async fn root_store_paths(
         &self,
         doc: &[u8],
-        def: &DevenvDef,
+        env: Vec<(OsString, OsString)>,
         addr_hash: &str,
         sandbox_dir: &Path,
         log: Option<&mut RunLog<'_>>,
@@ -838,13 +1164,11 @@ impl Driver {
                 gcroot.clone().into_os_string(),
                 OsString::from("--print-out-paths"),
             ],
-            // The hashed snapshot devenv ran under, so `nix` is the one on the
-            // runner's PATH and talks to the same store.
-            env: def
-                .pass_env
-                .iter()
-                .map(|(k, v)| (OsString::from(k), OsString::from(v)))
-                .collect(),
+            // The hashed snapshot devenv ran under, so `nix` is found on the same
+            // PATH and talks to the same store. The CAs too, because
+            // `builtins.storePath` downloads a path that the store does not
+            // hold as valid. They do not change what this command returns.
+            env,
             cwd: sandbox_dir.to_path_buf(),
             stdin: proc_exec::StdioSpec::Null,
             stdout: proc_exec::StdioSpec::Piped,
@@ -862,10 +1186,14 @@ impl Driver {
                         .is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound)
                 });
                 if missing {
+                    let option = match self.has_recorded_env {
+                        true => "launch_pass_env",
+                        false => "pass_env",
+                    };
                     e.context(format!(
-                        "`{}` was not found on the runner's `pass_env` PATH. A runner whose \
+                        "`{}` was not found on the runner's `{option}` PATH. A runner whose \
                          output names nix store paths needs it to root them: add the directory \
-                         holding `nix` to the PATH its `pass_env` passes, as `{}` is found \
+                         holding `nix` to the PATH its `{option}` passes, as `{}` is found \
                          there. {ROOT_WHY}",
                         self.nix_bin, self.devenv_bin
                     ))
@@ -963,49 +1291,9 @@ fn check_root(root: &str) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Parse NUL-separated `KEY=VALUE` records, dropping per-process noise.
-fn parse_env0(bytes: &[u8]) -> BTreeMap<String, String> {
-    bytes
-        .split(|b| *b == 0)
-        .filter(|rec| !rec.is_empty())
-        .filter_map(|rec| {
-            let s = std::str::from_utf8(rec).ok()?;
-            let (k, v) = s.split_once('=')?;
-            if CAPTURE_DENY.contains(&k) {
-                return None;
-            }
-            Some((k.to_string(), normalize_value(v)))
-        })
-        .collect()
-}
-
-/// A fingerprint for the resolved environment.
-///
-/// Derived from what devenv produced, not from the files it read: `devenv.nix`
-/// can import files nobody declared, and a hash of the source files would miss a
-/// change in those.
-///
-/// Prefers `DEVENV_PROFILE`, the nix store path devenv resolved the environment
-/// to. It is content-addressed, so it changes when and only when the environment
-/// changes, and it is identical across machines and directories. A digest of the
-/// whole environment is not, however carefully the volatile parts are filtered.
-/// The digest is the fallback for a devenv that does not export the profile.
-fn fingerprint_of(env: &BTreeMap<String, String>) -> String {
-    if let Some(profile) = env.get(DEVENV_PROFILE)
-        && let Some(hash) = profile.rsplit('/').next()
-        && !hash.is_empty()
-    {
-        return format!("devenv:{hash}");
-    }
-    let mut h = Xxh3::new();
-    h.update(b"devenv/v2");
-    // `Hash` puts a boundary after each string, `update` does not.
-    env.hash(&mut h);
-    format!("devenv:{:016x}", h.digest())
-}
-
 #[cfg(test)]
 mod tests {
+    use super::older_heph::{DEVENV_PROFILE, fingerprint_of, normalize_value, parse_env0};
     use super::*;
 
     #[test]
@@ -1042,6 +1330,9 @@ mod tests {
             root: String::new(),
             profile: String::new(),
             pass_env: BTreeMap::new(),
+            shell_names: BTreeSet::new(),
+            launch_pass_env: BTreeMap::new(),
+            runtime_pass_env: BTreeSet::new(),
         }
     }
 
@@ -1060,14 +1351,20 @@ mod tests {
     /// `pass_env` snapshot the capture ran under, never the captured result.
     #[test]
     fn wrap_carries_the_environment_and_session_carries_the_way_in() {
-        let d = Driver::new(Path::new("/home"));
+        let mut d = Driver::new(Path::new("/home"));
+        d.has_recorded_env = false;
+        let config = |def: &DevenvDef| {
+            let mut launch = vec![d.devenv_bin.clone()];
+            launch.extend(d.shell_args(def));
+            older_heph::config(def, &launch, &launch_cwd("pkg", ""), &captured())
+        };
 
-        let wrap = d.runner_config(&def(Mode::Wrap), launch_cwd("pkg", ""), captured());
+        let wrap = config(&def(Mode::Wrap));
         assert_eq!(wrap["env"]["APP_CHANNEL"], "stable");
 
         let mut session_def = def(Mode::Session);
         session_def.pass_env = BTreeMap::from([("PATH".to_string(), "/host/bin".to_string())]);
-        let session = d.runner_config(&session_def, launch_cwd("pkg", ""), captured());
+        let session = config(&session_def);
         assert_eq!(session["cwd"], "pkg");
         assert_eq!(
             session["launch"],
@@ -1227,8 +1524,34 @@ mod tests {
     }
 }
 
+/// Runs each test once for each [`Format`](log_tests::Format), as
+/// `format_4::<name>` and `format_5::<name>`.
+#[cfg(test)]
+macro_rules! in_both_formats {
+    (#[$test:meta] $($name:ident),+ $(,)?) => {
+        in_both_formats!(@ format_4 Older #[$test] $($name)+);
+        in_both_formats!(@ format_5 Current #[$test] $($name)+);
+    };
+    (@ $format:ident $variant:ident #[$test:meta] $($name:ident)+) => {
+        mod $format {
+            $(
+                #[$test]
+                async fn $name() {
+                    super::$name(super::Format::$variant).await;
+                }
+            )+
+        }
+    };
+}
+
 #[cfg(test)]
 mod linked_tests;
+
+#[cfg(test)]
+mod ca_tests;
+
+#[cfg(test)]
+mod run_tests;
 
 /// Where devenv's output goes: its stderr is the run's log, its stdout (the
 /// environment) is data and never the log.
@@ -1239,6 +1562,24 @@ mod log_tests {
     use hplugin::driver::RunRequest;
     use hplugin::error::ProcessFailed;
     use std::sync::Arc;
+
+    in_both_formats!(
+        #[tokio::test]
+        root_and_profile_are_told_apart_in_the_def_hash,
+        deps_are_inputs_declared_in_deps,
+        runner_json_golden,
+        devenv_progress_reaches_the_log_and_the_environment_never_does,
+        a_failed_shell_is_logged_under_log_capture_and_unchanged_without,
+    );
+
+    /// Which heph runs the driver, and so which format it writes.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub(super) enum Format {
+        /// A heph without the feature `runner_json.recorded_env`: [`older_heph::FORMAT_VERSION`].
+        Older,
+        /// A heph with it: [`FORMAT_VERSION`].
+        Current,
+    }
 
     /// Write an executable `/bin/sh` script running `body` at `path`.
     pub(super) fn script(path: &std::path::Path, body: &str) {
@@ -1253,17 +1594,35 @@ mod log_tests {
     /// A stand-in `devenv` running `body` under `/bin/sh`, with its gcroots where
     /// an older heph's plugin had them in a home at `dir/home`, the store at
     /// `dir/store` and `nix` at `dir/nix` (which only a test that writes it has).
-    pub(super) fn fake(dir: &std::path::Path, body: &str) -> Driver {
-        faked(Driver::new(&dir.join("home/devenv-runner")), dir, body)
+    pub(super) fn fake(format: Format, dir: &std::path::Path, body: &str) -> Driver {
+        let driver = Driver::new(&dir.join("home/devenv-runner"));
+        faked(driver, format, dir, body)
     }
 
     /// `driver` with what [`fake`] stands in for.
-    pub(super) fn faked(mut driver: Driver, dir: &std::path::Path, body: &str) -> Driver {
+    pub(super) fn faked(
+        mut driver: Driver,
+        format: Format,
+        dir: &std::path::Path,
+        body: &str,
+    ) -> Driver {
+        driver.has_recorded_env = format == Format::Current;
+        // The real folder for temporary files holds `dir`, so the driver would drop
+        // each variable that names the store in `dir`.
+        driver.home = Some(dir.join("user"));
+        driver.temp = dir.join("tmp");
         let bin = dir.join("devenv");
-        script(&bin, body);
+        // The marks around the environment. An older heph's plugin ignores them.
+        let start = r"printf '\0heph-env\0'";
+        let end = r#"trap "printf '\\0heph-env-end\\0'" EXIT"#;
+        script(&bin, &format!("{end}\n{start}\n{body}"));
         driver.devenv_bin = bin.to_string_lossy().into_owned();
         driver.nix_bin = dir.join("nix").to_string_lossy().into_owned();
         driver.store_dir = dir.join("store").to_string_lossy().into_owned();
+        // The machine of a test may set a CA variable, and then devenv runs twice.
+        let host = std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v)));
+        let host = host.filter(|(k, _)| !CA_VARS.contains(&k.as_str()));
+        driver.host_env = Some(host.collect());
         driver
     }
 
@@ -1274,11 +1633,20 @@ mod log_tests {
     }
 
     /// The runner target `addr`, parsed from `config`.
-    async fn parse_config(
+    pub(super) async fn parse_config(
         driver: &dyn ManagedDriver,
         addr: &str,
         config: impl IntoIterator<Item = (&str, hcore::htvalue::Value)>,
     ) -> TargetDef {
+        try_parse(driver, addr, config).await.expect("parse")
+    }
+
+    /// [`parse_config`], which the driver can refuse.
+    pub(super) async fn try_parse(
+        driver: &dyn ManagedDriver,
+        addr: &str,
+        config: impl IntoIterator<Item = (&str, hcore::htvalue::Value)>,
+    ) -> anyhow::Result<TargetDef> {
         let config = config.into_iter().map(|(k, v)| (k.to_string(), v));
         let parse = ParseRequest {
             request_id: "test".to_string(),
@@ -1289,18 +1657,14 @@ mod log_tests {
                 ..Default::default()
             }),
         };
-        driver
-            .parse(parse, &StdCancellationToken::new())
-            .await
-            .expect("parse")
-            .target_def
+        let parsed = driver.parse(parse, &StdCancellationToken::new()).await?;
+        Ok(parsed.target_def)
     }
 
     /// The two configs put the same bytes one after the other.
-    #[tokio::test]
-    async fn root_and_profile_are_told_apart_in_the_def_hash() {
+    async fn root_and_profile_are_told_apart_in_the_def_hash(format: Format) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let driver = fake(dir.path(), "exit 0");
+        let driver = fake(format, dir.path(), "exit 0");
         let hash = async |root: &str, profile: &str| {
             let string = |v: &str| hcore::htvalue::Value::String(v.to_string());
             let parse = ParseRequest {
@@ -1327,10 +1691,9 @@ mod log_tests {
 
     /// Each of `deps` is an input a failure names as declared in `deps`. They
     /// are a set, so they share an id.
-    #[tokio::test]
-    async fn deps_are_inputs_declared_in_deps() {
+    async fn deps_are_inputs_declared_in_deps(format: Format) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let driver = fake(dir.path(), "exit 0");
+        let driver = fake(format, dir.path(), "exit 0");
         let parse = ParseRequest {
             request_id: "test".to_string(),
             target_spec: Arc::new(hplugin::provider::TargetSpec {
@@ -1387,13 +1750,25 @@ mod log_tests {
     }
 
     /// [`run`], of the target `def`.
-    async fn run_def(
+    pub(super) async fn run_def(
         driver: &dyn ManagedDriver,
         dir: &std::path::Path,
         log_capture: bool,
         def: &TargetDef,
     ) -> (anyhow::Result<ManagedRunResponse>, String, String) {
         let ctoken = StdCancellationToken::new();
+        run_with_cas(driver, dir, log_capture, def, None, &ctoken).await
+    }
+
+    /// [`run_def`], with the CA bundle that the engine gives the run.
+    pub(super) async fn run_with_cas(
+        driver: &dyn ManagedDriver,
+        dir: &std::path::Path,
+        log_capture: bool,
+        def: &TargetDef,
+        ca_bundle: Option<&Path>,
+        ctoken: &StdCancellationToken,
+    ) -> (anyhow::Result<ManagedRunResponse>, String, String) {
         let id = "test".to_string();
         let sandbox = dir.join("sandbox");
         let pkg = sandbox.join("ws").join(def.addr.package.as_str());
@@ -1405,6 +1780,7 @@ mod log_tests {
         // plugin's driver is refused.
         request.hashin = Some("k");
         request.log_capture = log_capture;
+        request.ca_bundle = ca_bundle.map(Path::to_owned);
         request.stdout = Some(&mut out);
         request.stderr = Some(&mut err);
         let req = ManagedRunRequest {
@@ -1414,7 +1790,7 @@ mod log_tests {
             sandbox_pkg_dir: pkg,
             inputs: vec![],
         };
-        let res = driver.run(req, &ctoken).await;
+        let res = driver.run(req, ctoken).await;
         (
             res,
             String::from_utf8_lossy(&out).into_owned(),
@@ -1425,12 +1801,13 @@ mod log_tests {
     /// The bytes of a `runner.json`, which are in the key of every target that
     /// runs there: they name neither the workspace's root nor heph's home, so
     /// two checkouts, on two machines, share those keys.
-    #[tokio::test]
-    async fn runner_json_golden() {
+    ///
+    /// The whole file of format 5 is in `run_tests/`.
+    async fn runner_json_golden(format: Format) {
         use hcore::htvalue::Value;
 
         let dir = tempfile::tempdir().expect("tempdir");
-        let driver = fake(dir.path(), "printf 'APP_CHANNEL=stable\\0'");
+        let driver = fake(format, dir.path(), "printf 'APP_CHANNEL=stable\\0'");
         let runner_json = async |addr: &str, mode: &str, root: &str| {
             let string = |v: &str| Value::String(v.to_string());
             // A variable nobody sets: the default ones are this machine's, and
@@ -1456,8 +1833,25 @@ mod log_tests {
             text
         };
 
+        let places = [
+            ("//:env", "", "."),
+            ("//:env", "nix/dev", "nix/dev"),
+            ("//pkg/a:env", "", "pkg/a"),
+            ("//pkg/a:env", "nix/dev", "pkg/a/nix/dev"),
+        ];
+        let wrap = runner_json("//pkg:env", "wrap", "nix").await;
+        if format == Format::Current {
+            assert!(wrap.contains(r#""APP_CHANNEL": "stable""#), "{wrap}");
+            for (addr, root, cwd) in places {
+                let json = runner_json(addr, "session", root).await;
+                let json: serde_json::Value = serde_json::from_str(&json).expect("json");
+                assert_eq!(json["config"]["cwd"], cwd, "{addr}");
+            }
+            return;
+        }
+
         assert_eq!(
-            runner_json("//pkg:env", "wrap", "nix").await,
+            wrap,
             r#"{
   "config": {
     "env": {
@@ -1469,12 +1863,7 @@ mod log_tests {
   "version": 1
 }"#
         );
-        for (addr, root, cwd) in [
-            ("//:env", "", "."),
-            ("//:env", "nix/dev", "nix/dev"),
-            ("//pkg/a:env", "", "pkg/a"),
-            ("//pkg/a:env", "nix/dev", "pkg/a/nix/dev"),
-        ] {
+        for (addr, root, cwd) in places {
             let want = r#"{
   "config": {
     "cwd": "CWD",
@@ -1497,10 +1886,10 @@ mod log_tests {
     /// Under `log_capture` building the shell reaches the log; the environment
     /// (stdout, which may hold a secret) never does, and still becomes the
     /// runner config.
-    #[tokio::test]
-    async fn devenv_progress_reaches_the_log_and_the_environment_never_does() {
+    async fn devenv_progress_reaches_the_log_and_the_environment_never_does(format: Format) {
         let dir = tempfile::tempdir().expect("tempdir");
         let driver = fake(
+            format,
             dir.path(),
             "echo 'building shell' >&2; printf 'APP_CHANNEL=stable\\0TOKEN=env-secret-value\\0'",
         );
@@ -1522,10 +1911,10 @@ mod log_tests {
     /// the error is the exit status, naming no log path and not repeating it.
     /// Under an older host the error has stderr in its message, and the writers
     /// see nothing.
-    #[tokio::test]
-    async fn a_failed_shell_is_logged_under_log_capture_and_unchanged_without() {
+    async fn a_failed_shell_is_logged_under_log_capture_and_unchanged_without(format: Format) {
         let dir = tempfile::tempdir().expect("tempdir");
         let driver = fake(
+            format,
             dir.path(),
             "echo 'error: devenv.nix is broken' >&2; printf 'PARTIAL=env\\0'; exit 1",
         );
@@ -1564,8 +1953,20 @@ mod log_tests {
 /// makes the out-link, so the root's references are readable back.
 #[cfg(test)]
 mod root_tests {
-    use super::log_tests::{fake, parse, run, run_mode, script};
+    use super::log_tests::{Format, fake, parse, run, run_mode, script};
     use super::*;
+
+    in_both_formats!(
+        #[tokio::test]
+        every_store_path_runner_json_names_is_in_the_declared_closure,
+        declares_exactly_the_covering_path_and_roots_it_under_home,
+        an_output_naming_no_store_path_roots_nothing_and_runs_no_nix,
+        a_session_runner_roots_what_its_launch_names_not_the_capture,
+        rooting_reaches_neither_the_def_hash_nor_runner_json,
+        a_failed_root_fails_the_run_and_writes_no_runner_json,
+        what_nix_would_refuse_at_the_gcroot_is_cleared,
+        missing_nix_fails_with_a_clear_message,
+    );
 
     /// A valid hash part: nix32 rotated by `n`.
     fn hash(n: usize) -> String {
@@ -1687,7 +2088,7 @@ echo '{root}'"#,
             ("DEVENV_PROFILE", profile.clone()),
             // Prose: the path is followed by a `.`, a byte nix allows in a name.
             ("MOTD", format!("profile at {profile}.")),
-            ("out", json.clone()),
+            ("SHELL_ENV", json.clone()),
             ("STALE", format!("{gone}/lib")),
         ]);
         let exist = [bash, cc, libc, python, profile, json]
@@ -1700,11 +2101,10 @@ echo '{root}'"#,
     /// and nothing it does not: each existing path once, an over-long read
     /// trimmed back to the path, the path that is not in the store and the
     /// placeholder left out.
-    #[tokio::test]
-    async fn every_store_path_runner_json_names_is_in_the_declared_closure() {
+    async fn every_store_path_runner_json_names_is_in_the_declared_closure(format: Format) {
         let dir = tempfile::tempdir().expect("tempdir");
         let (body, exist) = env_naming_store_paths(dir.path());
-        let driver = fake(dir.path(), &body);
+        let driver = fake(format, dir.path(), &body);
         fake_nix(dir.path());
 
         let (res, _, _) = run(&driver, dir.path(), false).await;
@@ -1734,11 +2134,10 @@ echo '{root}'"#,
     /// The declared path is the one `nix build` printed and rooted, and the root
     /// is a link to it at `<home>/devenv-runner/gcroots/<addr hash>`. A link an
     /// earlier run left there is replaced, not refused.
-    #[tokio::test]
-    async fn declares_exactly_the_covering_path_and_roots_it_under_home() {
+    async fn declares_exactly_the_covering_path_and_roots_it_under_home(format: Format) {
         let dir = tempfile::tempdir().expect("tempdir");
         let (body, _) = env_naming_store_paths(dir.path());
-        let driver = fake(dir.path(), &body);
+        let driver = fake(format, dir.path(), &body);
         fake_nix(dir.path());
         let (gcroot, _) = an_earlier_root(dir.path());
 
@@ -1772,10 +2171,13 @@ echo '{root}'"#,
 
     /// A `runner.json` naming no store path costs nothing: no `nix`, no gcroot,
     /// nothing declared.
-    #[tokio::test]
-    async fn an_output_naming_no_store_path_roots_nothing_and_runs_no_nix() {
+    async fn an_output_naming_no_store_path_roots_nothing_and_runs_no_nix(format: Format) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let driver = fake(dir.path(), "printf 'APP_CHANNEL=stable\\0PATH=/usr/bin\\0'");
+        let driver = fake(
+            format,
+            dir.path(),
+            "printf 'APP_CHANNEL=stable\\0PATH=/usr/bin\\0'",
+        );
         fake_nix(dir.path());
 
         let (res, _, _) = run(&driver, dir.path(), false).await;
@@ -1786,11 +2188,10 @@ echo '{root}'"#,
 
     /// A `session` runner's file names its launch, not the environment: the
     /// environment's store paths are not rooted, and a `bin:` in the store is.
-    #[tokio::test]
-    async fn a_session_runner_roots_what_its_launch_names_not_the_capture() {
+    async fn a_session_runner_roots_what_its_launch_names_not_the_capture(format: Format) {
         let dir = tempfile::tempdir().expect("tempdir");
         let (body, _) = env_naming_store_paths(dir.path());
-        let mut driver = fake(dir.path(), &body);
+        let mut driver = fake(format, dir.path(), &body);
         fake_nix(dir.path());
 
         let (res, _, _) = run_mode(&driver, dir.path(), false, Some("session")).await;
@@ -1799,7 +2200,8 @@ echo '{root}'"#,
 
         let devenv = store_dir_path(dir.path(), 7, "devenv-2.4.0");
         let bin = format!("{devenv}/bin/devenv");
-        script(Path::new(&bin), &body);
+        std::fs::create_dir(format!("{devenv}/bin")).expect("mkdir");
+        std::fs::copy(&driver.devenv_bin, &bin).expect("copy the stand-in");
         driver.devenv_bin = bin;
         let (res, _, _) = run_mode(&driver, dir.path(), false, Some("session")).await;
         let res = res.expect("run");
@@ -1812,15 +2214,14 @@ echo '{root}'"#,
     /// Rooting reaches no hash. The def hash and the `runner.json` bytes are
     /// the same whether a run roots or not, whichever home it roots under and
     /// whichever `nix` does it.
-    #[tokio::test]
-    async fn rooting_reaches_neither_the_def_hash_nor_runner_json() {
+    async fn rooting_reaches_neither_the_def_hash_nor_runner_json(format: Format) {
         let dir = tempfile::tempdir().expect("tempdir");
         let (body, _) = env_naming_store_paths(dir.path());
-        let rooting = fake(dir.path(), &body);
+        let rooting = fake(format, dir.path(), &body);
         fake_nix(dir.path());
 
         let other = tempfile::tempdir().expect("tempdir");
-        let mut elsewhere = fake(other.path(), &body);
+        let mut elsewhere = fake(format, other.path(), &body);
         // The same `devenv` and store, through another `nix` under another home.
         // `bin:` stays the same because it is hashed: it decides what the
         // capture is.
@@ -1828,7 +2229,7 @@ echo '{root}'"#,
         elsewhere.store_dir = rooting.store_dir.clone();
         fake_nix_rooting_in(other.path(), dir.path());
 
-        let mut not_rooting = fake(dir.path(), &body);
+        let mut not_rooting = fake(format, dir.path(), &body);
         not_rooting.store_dir = "/nowhere".to_string();
 
         let doc =
@@ -1851,11 +2252,10 @@ echo '{root}'"#,
     /// A root that cannot be made fails the run with what it was for, and no
     /// `runner.json` is left behind to be cached unrooted. The root an earlier
     /// run made is still there: nothing removed it before the build.
-    #[tokio::test]
-    async fn a_failed_root_fails_the_run_and_writes_no_runner_json() {
+    async fn a_failed_root_fails_the_run_and_writes_no_runner_json(format: Format) {
         let dir = tempfile::tempdir().expect("tempdir");
         let (body, _) = env_naming_store_paths(dir.path());
-        let driver = fake(dir.path(), &body);
+        let driver = fake(format, dir.path(), &body);
         script(
             &dir.path().join("nix"),
             "echo 'error: cannot connect to socket' >&2; exit 1",
@@ -1888,12 +2288,11 @@ echo '{root}'"#,
 
     /// Something at the gcroot that nix would refuse to replace (a file, a link
     /// out of the store) is cleared, so the run roots rather than fails.
-    #[tokio::test]
-    async fn what_nix_would_refuse_at_the_gcroot_is_cleared() {
+    async fn what_nix_would_refuse_at_the_gcroot_is_cleared(format: Format) {
         for plant in ["file", "link out of the store"] {
             let dir = tempfile::tempdir().expect("tempdir");
             let (body, _) = env_naming_store_paths(dir.path());
-            let driver = fake(dir.path(), &body);
+            let driver = fake(format, dir.path(), &body);
             fake_nix(dir.path());
             let gcroot = gcroot_of(dir.path());
             std::fs::create_dir_all(gcroot.parent().expect("parent")).expect("mkdir gcroots");
@@ -1916,21 +2315,24 @@ echo '{root}'"#,
     /// An output naming store paths with no `nix` to root them fails the run,
     /// saying what was missing, what to do about it and what it was for, and
     /// leaves no `runner.json` to be cached unrooted.
-    #[tokio::test]
-    async fn missing_nix_fails_with_a_clear_message() {
+    async fn missing_nix_fails_with_a_clear_message(format: Format) {
         let dir = tempfile::tempdir().expect("tempdir");
         let (body, _) = env_naming_store_paths(dir.path());
         // `fake` points `nix` at `dir/nix`, which nothing writes here.
-        let driver = fake(dir.path(), &body);
+        let driver = fake(format, dir.path(), &body);
 
         let (res, _, _) = run(&driver, dir.path(), false).await;
         let Err(e) = res else {
             panic!("the run fails without nix")
         };
         let msg = format!("{e:#}");
+        let option = match format {
+            Format::Older => "pass_env",
+            Format::Current => "launch_pass_env",
+        };
         let want = format!(
             "rooting the runner's store paths failed: `{}` was not found on the runner's \
-             `pass_env` PATH",
+             `{option}` PATH",
             driver.nix_bin
         );
         assert!(msg.starts_with(&want), "{msg}");

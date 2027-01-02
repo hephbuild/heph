@@ -102,6 +102,7 @@ async fn asked(
     request.options = options;
     request.scratch = run.scratch;
     request.credentials = run.credentials;
+    request.ca_bundle = run.ca_bundle;
     let ready = run.templates.into_iter();
     let ready = ready.map(|t| (t.text.clone(), DeferredValue::ready(t.value())));
     request.deferred = ready.collect();

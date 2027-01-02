@@ -939,6 +939,29 @@ BUILD file writes `<plugin>.greet` for the name `greet`. An empty name gives
 `<plugin>` itself, which is what a provider usually has. If a `config` fails, heph
 refuses the plugin.
 
+#### Commands and the CAs of the machine
+
+Some networks intercept TLS with a CA that an admin adds to each machine. A command
+that your driver starts doesn't know that CA, so its downloads fail there. heph gives
+each run one PEM file with every CA to trust, the public ones too. Pass it on with one
+line, before you set the variables of the target:
+
+```rust
+command.envs(request.request.ca_bundle.as_ref().map(|file| ("SSL_CERT_FILE", file)));
+command.envs(&target_env);
+```
+
+- Many tools read `SSL_CERT_FILE`. For another tool, use the variable or the option
+  that it has for a CA file.
+- A value that the target sets wins. That is why `target_env` comes second.
+- `None` means that there is nothing to add. Then set nothing.
+- The path and the CAs differ between machines. Never put them into an output, a key
+  or an environment that your plugin captures and keeps.
+
+A plugin gets the file if it is built with a `plugin_sdk` that has this field. For an
+older plugin, `heph inspect network <addr>` says `plugin_cannot_receive`. What is in the
+file: [EXEC_RUNNERS.md](EXEC_RUNNERS.md#the-cas-added-to-this-machine).
+
 #### Hooks
 
 You can't write a hook yet. `Hook::on_event` takes a `BuildEvent`, and
@@ -947,7 +970,7 @@ it. A later SDK can add the name without breaking a plugin.
 
 A plugin's hook gets the events that have a form in
 `proto/protocol/event.proto`, and no others. Three kinds that a builtin hook sees
-have no form in protocol numbers 1 and 2. This is what a plugin's hook sees in
+have no form in protocol numbers 1 to 3. This is what a plugin's hook sees in
 their place:
 
 | Not sent | What the hook sees |

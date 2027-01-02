@@ -92,6 +92,7 @@ mod tests {
             fingerprint: fingerprint.to_string(),
             runner: "wrap".to_string(),
             config,
+            failure_hint: String::new(),
         };
         let check = RunnerJsonCheck::default();
         let result = check.check("//t:runner", &cfg).map_err(|e| e.to_string());

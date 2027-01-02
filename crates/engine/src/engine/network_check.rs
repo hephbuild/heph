@@ -291,7 +291,7 @@ pub(crate) fn runner_of(target: &TargetDef) -> Option<TargetAddr> {
 }
 
 /// Whether `target` is a runner: its whole output is one [`RUNNER_JSON`].
-fn is_runner(target: &TargetDef) -> bool {
+pub(crate) fn is_runner(target: &TargetDef) -> bool {
     let mut paths = target.outputs.iter().flat_map(|o| o.paths.iter());
     match (paths.next(), paths.next()) {
         (Some(path), None) => match &path.content {

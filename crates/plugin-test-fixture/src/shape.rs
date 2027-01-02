@@ -34,6 +34,9 @@ pub enum Shape {
     Solid,
     Bool,
     Opt(Box<Shape>),
+    /// One of [`Shape::Fields`] that is left out where it has no value, because the
+    /// recordings of an older protocol number do not have it.
+    IfSet(Box<Shape>),
     List(Box<Shape>),
     Map(Box<Shape>),
     Pair(Box<(Shape, Shape)>),

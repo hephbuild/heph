@@ -1044,7 +1044,9 @@ impl Engine {
                     // can start a runner, whose future would otherwise be inlined
                     // into the future of every run.
                     let found = Box::pin(engine.ca_bundle(registered.id(), &target, &stop)).await;
-                    let refused = found.map(|outcome| req.ca_bundle = outcome.bundle()).err();
+                    let refused = found
+                        .map(|got| req.ca_bundle = got.for_driver(&*driver.driver).bundle())
+                        .err();
                     // A plain driver spawns straight from `run`. A managed one
                     // materializes its inputs first, and its layer fires the
                     // handover.
@@ -1106,6 +1108,7 @@ impl Engine {
                         }
                         res => res,
                     };
+                    let res = res.map_err(|e| registered.with_runner_hint(e));
                     // What the wrapper may print about a failed process while
                     // it still holds the terminal. A stop is not a failure.
                     let end = crate::engine::RunEnd {
