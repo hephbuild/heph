@@ -399,12 +399,16 @@ impl ManagedDriver for Driver {
         .await;
         let checked = fetched.map_err(|err| {
             // Read off the library's error before a refusal replaces it.
-            let stale = stale_url_hint(&err, def.url.raw(), &def.refresh);
+            let hint = stale_url_hint(&err, def.url.raw(), &def.refresh).or_else(|| {
+                hfetch::is_untrusted_certificate(&err)
+                    .then(|| untrusted_hint(&url, &addr))
+                    .flatten()
+            });
             let err = match Refused::of(&err, selected.as_ref(), &url) {
                 Some(refused) => anyhow::Error::new(refused),
                 None => err,
             };
-            match stale {
+            match hint {
                 Some(hint) => err.context(hint),
                 None => err,
             }
@@ -591,6 +595,32 @@ fn stale_url_hint(err: &anyhow::Error, raw: &str, refresh: &[String]) -> Option<
              with {commands} and build again"
         )
     })
+}
+
+/// What to add if the certificate of a server does not verify while the target `addr`
+/// downloads `url`. reqwest does not say which server failed after a redirect, so the
+/// text names only the host of `url`, and says that it can be another one.
+fn untrusted_hint(url: &str, addr: &str) -> Option<String> {
+    let url = url::Url::parse(url).ok()?;
+    let name = url.host_str()?;
+    let check = |host: &str| format!("`heph inspect network {addr} --check {host}`");
+    // Without TLS, the host itself has no certificate.
+    if url.scheme() != "https" {
+        return Some(format!(
+            "heph does not trust the certificate of a server that {name} redirects to. To see \
+             why, run {}",
+            check("<that server>")
+        ));
+    }
+    let host = match url.port() {
+        Some(port) => format!("{name}:{port}"),
+        None => name.to_string(),
+    };
+    Some(format!(
+        "heph does not trust the certificate of {host}, or of a server that it redirects to. \
+         To see why, run {}",
+        check(&host)
+    ))
 }
 
 /// [`fetch`], abandoned the moment `ctoken` fires.
@@ -2517,5 +2547,33 @@ mod tests {
         );
         assert_eq!(stale_url_hint(&missing, "https://x/tool", &refresh), None);
         assert_eq!(stale_url_hint(&forbidden, read, &refresh), None);
+    }
+
+    #[test]
+    fn an_untrusted_certificate_names_the_check_to_run() {
+        for (url, server, host) in [
+            (
+                "https://x.example/f?sig=s3cr3t",
+                "x.example, or",
+                "x.example",
+            ),
+            (
+                "https://u:pw@x.example:8443/f",
+                "x.example:8443, or",
+                "x.example:8443",
+            ),
+            ("https://[::1]:8443/f", "[::1]:8443, or", "[::1]:8443"),
+            (
+                "http://x.example/f",
+                "a server that x.example redirects to.",
+                "<that server>",
+            ),
+        ] {
+            let hint = untrusted_hint(url, "//p:t").expect(url);
+            let trust = format!("heph does not trust the certificate of {server}");
+            assert!(hint.starts_with(&trust), "{hint}");
+            let run = format!("run `heph inspect network //p:t --check {host}`");
+            assert!(hint.ends_with(&run), "{hint}");
+        }
     }
 }

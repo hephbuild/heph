@@ -83,12 +83,18 @@ fn a_broken_ca_file_gives_one_warning_for_all_downloads() {
 }
 
 #[test]
-fn without_a_variable_a_download_from_an_unknown_ca_fails() {
+fn without_a_variable_a_download_from_an_unknown_ca_fails_and_names_the_check_to_run() {
     let server = Interceptor::start_http(BODY).expect("start");
     let ws = workspace(&[&server]);
     let out = download(ws.path(), &[]);
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{stderr}");
-    assert!(stderr.contains("certificate"), "{stderr}");
+    assert_eq!(out.status.code(), Some(1), "{stderr}");
+    let addr = server.addr();
+    for part in [
+        format!("heph does not trust the certificate of {addr}, or of a server"),
+        format!("`heph inspect network //p:d0 --check {addr}`"),
+    ] {
+        assert!(stderr.contains(&part), "no {part:?} in {stderr}");
+    }
     assert_eq!(server.trusted(), 0);
 }

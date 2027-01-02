@@ -213,6 +213,26 @@ pub fn http_status(err: &anyhow::Error) -> Option<u16> {
         .map(|s| s.as_u16())
 }
 
+/// Whether a download failed because a server's certificate does not verify. After a
+/// redirect, that server can be another one than the URL names.
+pub fn is_untrusted_certificate(err: &anyhow::Error) -> bool {
+    matches!(tls_error(err), Some(rustls::Error::InvalidCertificate(_)))
+}
+
+fn tls_error(err: &anyhow::Error) -> Option<&rustls::Error> {
+    err.chain().find_map(|mut e| {
+        // `source()` of an `io::Error` skips the error that it holds, which can be an
+        // `io::Error` too.
+        while let Some(held) = e
+            .downcast_ref::<std::io::Error>()
+            .and_then(|io| io.get_ref())
+        {
+            e = held;
+        }
+        e.downcast_ref()
+    })
+}
+
 /// Why a request failed, in a few words that name no url: `HTTP 503`,
 /// `timed out`. `None` when the failure is not the request's (writing the
 /// body, for one).
@@ -637,6 +657,26 @@ mod tests {
         let url = serve_dribble(4, b"body", Duration::ZERO, Duration::ZERO);
         let err = get(&url, &mut Full).expect_err("write fails");
         assert!(!is_transient(&err), "{err:#}");
+    }
+
+    #[test]
+    fn only_a_certificate_that_does_not_verify_is_untrusted() {
+        let server = tls_testkit::Interceptor::start_http("body").unwrap();
+        let failed = |url: &str| get(url, &mut Vec::new()).expect_err(url);
+
+        let err = failed(&format!("https://{}/x", server.addr()));
+        assert!(is_untrusted_certificate(&err), "{err:#}");
+
+        let not_tls = serve_status("HTTP/1.1 200 OK").replace("http:", "https:");
+        let err = failed(&not_tls);
+        assert!(tls_error(&err).is_some(), "a TLS error: {err:#}");
+        assert!(!is_untrusted_certificate(&err), "{err:#}");
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let err = failed(&format!("https://{addr}/x"));
+        assert!(!is_untrusted_certificate(&err), "{err:#}");
     }
 
     /// Batches written one after another hash as the whole body, and land in

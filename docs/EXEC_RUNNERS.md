@@ -646,6 +646,9 @@ certificate.
 | Python | `CERTIFICATE_VERIFY_FAILED` | `REQUESTS_CA_BUNDLE`, for the `requests` library |
 | Nix | `SSL peer certificate or SSH remote key was not OK` | `NIX_SSL_CERT_FILE` |
 
+For `heph does not trust the certificate of …`, which an `http_fetch` prints, see
+[heph's own downloads](#hephs-own-downloads).
+
 First, check the server as the target connects to it. Take the host from the message, or
 from the URL near it in the log:
 
@@ -701,6 +704,10 @@ trust:
   only adds CAs, also on Linux. heph reads no other variable for this.
 
 `HEPH_ADDED_CAS` does not apply to these downloads, and no CA reaches a cache key.
+
+If an `http_fetch` fails because a certificate does not verify, the error has the
+`heph inspect network` command to run. The error names the host of the target's URL. If
+that server redirects, the certificate can be that of the other server: check that one too.
 
 heph adds no CA that the macOS Keychain denies for TLS ("Never Trust"). It reads the
 file once, before its first download. If heph cannot read the file or the settings of
