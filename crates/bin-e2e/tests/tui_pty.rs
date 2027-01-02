@@ -860,7 +860,7 @@ fn finish_while_dashboard_open_holds() {
 }
 
 /// The hint row while one ctrl-c has armed the stop on a full screen
-/// (`tui::stop_arm::ARMED_PROMPT`; this crate links no workspace crate).
+/// (`tui::stop_arm::ARMED_PROMPT`; this crate links no crate of heph).
 const ARMED_PROMPT: &str = "ctrl-c again to stop the build";
 const DOWN: &[u8] = b"\x1b[B";
 

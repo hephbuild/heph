@@ -11,7 +11,7 @@ use hplugin::diagnostic::Stage;
 use hplugin::driver::targetdef::TargetDef;
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, DriverSchema,
-    ParseRequest, ParseResponse,
+    NetworkCheck, NetworkCheckRequest, ParseRequest, ParseResponse,
 };
 use plugin_abi::convert::def::{target_def_from_pb, target_def_to_pb};
 use plugin_abi::convert::spec::{sandbox_to_pb, target_spec_to_pb_without_source};
@@ -106,6 +106,19 @@ impl ManagedDriver for RemoteDriver {
 
     fn forwards_transitive(&self) -> bool {
         self.forwards_transitive
+    }
+
+    /// The protocol has no op for this, and heph does not know whether the driver
+    /// starts commands. So no other answer would be true of every driver.
+    async fn check_network(
+        &self,
+        _: NetworkCheckRequest<'_>,
+        _: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<NetworkCheck> {
+        Ok(NetworkCheck::refused(format!(
+            "the driver {:?} is from a loaded plugin, and heph cannot ask it for a network check",
+            self.name
+        )))
     }
 
     /// The plugin gets no `source`, because a def must not depend on where its target was declared.

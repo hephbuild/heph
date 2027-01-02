@@ -2,7 +2,7 @@
 //!
 //! Every test here runs the *shipped* artifacts as a child process: the `heph`
 //! binary that CI uploads, and the plugin cdylibs published with it. Nothing in
-//! this crate links a workspace crate.
+//! this crate links a crate of heph.
 //!
 //! A test belongs here only if an in-process test cannot cover it. There are
 //! three such areas:

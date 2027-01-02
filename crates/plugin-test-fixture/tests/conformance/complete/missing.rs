@@ -329,6 +329,12 @@ pub const MEMBERS: &[Missing] = &[
         "the plugin's is never called, or `hooks` would say `drained`: plugin-runtime `hook.rs` has \
          one of its own, which waits for the event stream to end",
     ),
+    (
+        "ManagedDriver",
+        "check_network",
+        "the protocol has no op for it: plugin-runtime `driver.rs` refuses a check of a loaded \
+         driver",
+    ),
     ("ManagedDriver", "run_shell", NO_SHELL),
     (
         "RunRequest",

@@ -11,7 +11,8 @@ use async_trait::async_trait;
 use hcore::case_clash::CaseNames;
 use hcore::debug_hash::DebugHasher;
 use hcore::hasync::Cancellable;
-use hdriver_support::driver_managed::{ManagedRunRequest, ManagedRunResponse};
+use hdriver_support::driver_managed::{ManagedRunRequest, ManagedRunResponse, ws_dir};
+use hdriver_support::network_check::HelperOutput;
 use hdriver_support::redact;
 use hexecrunner::RunnerRef;
 use hexecrunner::machine::variables::CaVars;
@@ -21,11 +22,11 @@ use hplugin::driver::targetdef::{
     Input, InputMode, InputOrigin, Output, TargetDef as EngineTargetDef,
 };
 use hplugin::driver::{
-    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, ParseRequest,
-    ParseResponse, TargetAddr, outputartifact,
+    ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, NetworkCheck,
+    NetworkCheckRequest, ParseRequest, ParseResponse, RunRequest, TargetAddr, outputartifact,
 };
 use hproc::proc_exec;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::ffi::OsString;
 use std::hash::{Hash, Hasher};
 use std::io::Write;
@@ -2156,7 +2157,7 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
         req: ManagedRunRequest<'a, 'io>,
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ManagedRunResponse> {
-        self.run_inner(req, ctoken, false).await
+        self.run_inner(req, ctoken, Mode::Run).await
     }
 
     fn supports_shell(&self) -> bool {
@@ -2168,7 +2169,44 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
         req: ManagedRunRequest<'a, 'io>,
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<ManagedRunResponse> {
-        self.run_inner(req, ctoken, true).await
+        self.run_inner(req, ctoken, Mode::Shell).await
+    }
+
+    async fn check_network(
+        &self,
+        req: NetworkCheckRequest<'_>,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<NetworkCheck> {
+        let sandbox_ws_dir = ws_dir(&req.sandbox_dir);
+        let sandbox_pkg_dir = sandbox_ws_dir.join(req.target.addr.package.as_str());
+        std::fs::create_dir_all(&sandbox_pkg_dir)
+            .with_context(|| format!("create {}", sandbox_pkg_dir.display()))?;
+        let mut output = HelperOutput::default();
+        let mut unset = BTreeSet::new();
+        let request_id = req.request_id.to_string();
+        let mut run = RunRequest::new(&request_id, req.target, req.sandbox_dir.clone());
+        run.run_id = req.run_id;
+        run.ca_bundle = req.ca_bundle;
+        run.tree_root_path = req.tree_root_path;
+        run.options.cwd = req.cwd;
+        run.options.base_env = req.base_env;
+        // The writers get the output, and there is no log file.
+        run.log_capture = true;
+        run.stdout = Some(&mut output.stdout);
+        run.stderr = Some(&mut output.stderr);
+        let managed = ManagedRunRequest {
+            request: run,
+            sandbox_dir: req.sandbox_dir,
+            sandbox_ws_dir,
+            sandbox_pkg_dir,
+            inputs: Vec::new(),
+        };
+        let mode = Mode::NetworkCheck {
+            helper: req.helper,
+            unset: &mut unset,
+        };
+        let ran = self.run_inner(managed, ctoken, mode).await;
+        Ok(output.answer(ran, unset))
     }
 
     /// The clock runs from the spawn to the exit of the target's process, so
@@ -2176,6 +2214,34 @@ impl hdriver_support::driver_managed::ManagedDriver for Driver {
     /// timed (`docs/TIMEOUTS.md`).
     fn arms_run_clock(&self) -> bool {
         true
+    }
+}
+
+/// What [`Driver::run_inner`] starts.
+enum Mode<'m> {
+    /// The target's command.
+    Run,
+    /// A shell in place of it.
+    Shell,
+    /// heph's helper in place of it, without anything that needs a build.
+    NetworkCheck {
+        helper: &'m [String],
+        /// Collects the variables that this leaves unset.
+        unset: &'m mut BTreeSet<String>,
+    },
+}
+
+impl Mode<'_> {
+    /// Whether the variable `name` stays unset, because `value` needs a build
+    /// and this is a network check.
+    fn leaves_unset(&mut self, name: &str, value: &hplugin::driver::Deferred<String>) -> bool {
+        match self {
+            Self::NetworkCheck { unset, .. } if hcore::template::has_deferred_ref(value.raw()) => {
+                unset.insert(name.to_string());
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -2232,8 +2298,9 @@ impl Driver {
         &self,
         req: ManagedRunRequest<'a, 'io>,
         ctoken: &(dyn Cancellable + Send + Sync),
-        shell: bool,
+        mut mode: Mode<'_>,
     ) -> anyhow::Result<ManagedRunResponse> {
+        let shell = matches!(mode, Mode::Shell);
         hcore::hmemoizer::set_phase("pluginexec:sandbox_setup");
         let mut rreq = req.request;
         // The caller's side of the run (cwd, base env, args, stdio). Default
@@ -2248,11 +2315,14 @@ impl Driver {
         // Resolved only here, with the host's values. Without it the command
         // would get the text of the reference as an argument. A `Deferred` is
         // not a `String`, so leaving this out does not compile.
-        let resolved_run: Vec<String> = def
-            .run
-            .iter()
-            .map(|d| rreq.resolve(d).map(std::borrow::Cow::into_owned))
-            .collect::<anyhow::Result<_>>()?;
+        let resolved_run: Vec<String> = match &mode {
+            Mode::NetworkCheck { helper, .. } => helper.to_vec(),
+            Mode::Run | Mode::Shell => def
+                .run
+                .iter()
+                .map(|d| rreq.resolve(d).map(std::borrow::Cow::into_owned))
+                .collect::<anyhow::Result<_>>()?,
+        };
         // A run that accepts args gets them appended to the command; bash's
         // inline `-c` form needs a `$0` first so they land in `"$@"`. In
         // `--shell` they are the shell's positional parameters instead, and
@@ -2270,7 +2340,9 @@ impl Driver {
             }
             Some(args) => args.clone(),
         };
-        let run = {
+        let run = if matches!(mode, Mode::NetworkCheck { .. }) {
+            resolved_run
+        } else {
             let wrapped = if shell && options.args.is_some() {
                 self.args_mode_shell(&rreq.sandbox_dir, &resolved_run, def.runner.is_none())?
             } else if shell {
@@ -2317,7 +2389,9 @@ impl Driver {
         );
 
         for (k, v) in &def.env {
-            env.insert(k.clone(), rreq.resolve(v)?.to_string());
+            if !mode.leaves_unset(k, v) {
+                env.insert(k.clone(), rreq.resolve(v)?.to_string());
+            }
         }
 
         let pkg_prefix = {
@@ -2365,8 +2439,12 @@ impl Driver {
         // The files are listed by staged path, compared bytewise: no order a
         // target or a group lists its deps in reaches the run, which is what
         // lets the cache key leave it out.
-        let merged_dep_groups =
-            merged_dep_groups(&def.dep_group_inputs, &def.runtime_dep_group_inputs);
+        // A network check has no deps, so there is no list to write either.
+        let merged_dep_groups = if matches!(mode, Mode::NetworkCheck { .. }) {
+            Default::default()
+        } else {
+            merged_dep_groups(&def.dep_group_inputs, &def.runtime_dep_group_inputs)
+        };
 
         // The Dep-type ManagedRunInputs by origin_id, in `req.inputs` order. A
         // target may have both Dep outputs and Support files sharing the same
@@ -2625,7 +2703,12 @@ impl Driver {
 
         for (k, v) in &def.runtime_env {
             declared.insert(k.clone());
-            env.insert(k.clone(), rreq.resolve(v)?.to_string());
+            if mode.leaves_unset(k, v) {
+                // The target's own value replaces any other.
+                env.remove(k);
+            } else {
+                env.insert(k.clone(), rreq.resolve(v)?.to_string());
+            }
         }
 
         // After every passthrough, because heph owns these names. A declared or

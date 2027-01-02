@@ -519,6 +519,9 @@ What failed after the exit gets a line each, last, from the record's fields:
 
 Each error's frames are joined by `: ` on its line.
 
+If the log has a certificate error, such as `certificate signed by unknown authority`,
+see [Certificate errors](EXEC_RUNNERS.md#certificate-errors).
+
 `--json` prints one object (pretty on a terminal, as here; one line when
 piped). Paths are absolute, and an absent part is `null`. `--fields` picks
 keys and `--jq` filters it, as on every command (`docs/JSON_OUTPUT.md`):

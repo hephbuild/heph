@@ -9,7 +9,7 @@
 pub const MAIN_CA_VAR: &str = "SSL_CERT_FILE";
 
 /// The variables that hold a proxy, in upper or lower case.
-pub(super) const PROXY_VARS: [&str; 3] = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"];
+pub const PROXY_VARS: [&str; 3] = ["HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY"];
 
 /// Where a Linux distribution keeps the CAs that an admin adds.
 #[cfg(any(test, not(target_os = "macos")))]

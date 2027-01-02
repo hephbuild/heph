@@ -112,9 +112,9 @@ struct Session {
     /// teardown, but it can be skipped.
     _keepalive: Option<std::process::ChildStdin>,
     pgid: i32,
-    /// The variables of the agent's environment that can name a CA file.
-    /// `None` if the agent did not say. Then heph had nothing to add when the
-    /// session started, or the agent cannot see heph's bundle.
+    /// The variables of the agent's environment that can name a CA file. Empty
+    /// if heph had nothing to add when the session started. `None` if the agent
+    /// did not say, for example because it cannot see heph's bundle.
     env: Option<Vec<(OsString, OsString)>>,
 }
 
@@ -258,6 +258,7 @@ impl SessionRunner {
             ),
             handoff = self.handoff(cfg) => handoff,
         };
+        let nothing_to_add = handoff.is_none();
         let handoff = handoff.filter(|handoff| {
             let handed = files.hand_over(handoff);
             if let Err(e) = &handed {
@@ -379,6 +380,14 @@ impl SessionRunner {
             });
             answer.ok()
         });
+        // heph had nothing to add, so it did not ask the agent. The agent is a
+        // process on this machine all the same. The CA files that its environment
+        // names stay unknown, and heph would change nothing with them.
+        let env = if nothing_to_add {
+            Some(Vec::new())
+        } else {
+            env
+        };
         Ok(Session {
             socket,
             _keepalive: keepalive,

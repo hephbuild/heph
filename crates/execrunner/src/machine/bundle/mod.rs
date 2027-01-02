@@ -17,7 +17,8 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
 pub use format::pem_of;
-pub(crate) use store::{MACHINE_DIR, is_bundle_path, names_a_bundle, sweep};
+pub use store::{MACHINE_DIR, is_bundle_path};
+pub(crate) use store::{names_a_bundle, sweep};
 
 /// For each variable that names the bundle, the value that heph itself had for it,
 /// or `None` if it had none.

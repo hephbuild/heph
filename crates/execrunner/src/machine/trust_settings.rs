@@ -5,8 +5,12 @@
 //! it for every host. So a CA that is trusted only for mail, or only for one host,
 //! must stay out.
 
-use super::store::OsCas;
+use super::certs::CertSet;
+use super::store::{OsCas, Place};
 use rustls_pki_types::CertificateDer;
+
+const USERS_SETTINGS: &str = "the user's trust settings in the macOS Keychain";
+const ADMINS_SETTINGS: &str = "the admin's trust settings in the macOS Keychain";
 
 /// Whose settings they are.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -79,19 +83,32 @@ fn decide(settings: &[(Domain, Vec<Entry>)]) -> Option<Verdict> {
 
 /// Sort the certificates by what their settings say.
 fn sort(certs: impl IntoIterator<Item = (CertificateDer<'static>, Settings)>) -> OsCas {
-    let (mut added, mut public, mut denied) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut user, mut admin) = (Vec::new(), Vec::new());
+    let (mut public, mut denied) = (Vec::new(), Vec::new());
     for (cert, settings) in certs {
         match decide(&settings) {
-            Some(Verdict::Added) => added.push(cert),
+            // The settings of an admin decide, if there are any.
+            Some(Verdict::Added) if settings.iter().any(|(d, _)| *d == Domain::Admin) => {
+                admin.push(cert);
+            }
+            Some(Verdict::Added) => user.push(cert),
             Some(Verdict::Public) => public.push(cert),
             Some(Verdict::Denied) => denied.push(cert),
             None => {}
         }
     }
-    OsCas {
+    let looked_in = [(USERS_SETTINGS, user), (ADMINS_SETTINGS, admin)];
+    let looked_in = looked_in.map(|(name, added)| Place {
+        name: name.to_string(),
         added: added.into_iter().collect(),
+    });
+    OsCas {
+        added: looked_in
+            .iter()
+            .fold(CertSet::default(), |all, place| all.union(&place.added)),
         public: public.into_iter().collect(),
         denied: denied.into_iter().collect(),
+        looked_in: looked_in.into(),
     }
 }
 
@@ -308,7 +325,6 @@ mod keychain {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::machine::certs::CertSet;
     use crate::machine::certs::tests::der;
 
     const fn entry(tls: bool, limited: bool, answer: Answer) -> Entry {
@@ -395,8 +411,20 @@ mod tests {
             (der(3), vec![(Domain::System, vec![])]),
             (der(4), vec![(Domain::Admin, vec![DENY])]),
             (der(5), vec![(Domain::User, vec![MAIL_ONLY])]),
+            (
+                der(6),
+                vec![(Domain::User, vec![TLS]), (Domain::Admin, vec![TLS])],
+            ),
         ]);
-        assert_eq!(got.added, set(&[1, 2]));
+        assert_eq!(got.added, set(&[1, 2, 6]));
+        let place = |name: &str, certs| Place {
+            name: name.to_string(),
+            added: set(certs),
+        };
+        assert_eq!(
+            got.looked_in,
+            [place(USERS_SETTINGS, &[1]), place(ADMINS_SETTINGS, &[2, 6])]
+        );
         assert_eq!(got.public, set(&[3]));
         assert_eq!(got.denied, set(&[4]));
     }

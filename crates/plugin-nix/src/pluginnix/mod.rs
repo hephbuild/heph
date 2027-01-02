@@ -11,7 +11,7 @@ use hplugin::driver::targetdef::{
 };
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, HostPath,
-    ParseRequest, ParseResponse, TargetAddr,
+    NetworkCheck, NetworkCheckRequest, ParseRequest, ParseResponse, TargetAddr,
 };
 use hplugin::htspec::{Spec, SpecStruct, parse_cache_history};
 use hproc::proc_exec::{self, StreamId};
@@ -560,6 +560,18 @@ impl ManagedDriver for Driver {
         Ok(ApplyTransitiveResponse {
             target_def: req.target_def,
         })
+    }
+
+    /// Nix downloads in a process of its own, and maybe in a daemon, so a
+    /// connection from heph says nothing about it.
+    async fn check_network(
+        &self,
+        _req: NetworkCheckRequest<'_>,
+        _ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<NetworkCheck> {
+        Ok(NetworkCheck::refused(
+            "nix makes the connections of this target, with settings that heph does not know",
+        ))
     }
 
     async fn run<'a, 'io>(

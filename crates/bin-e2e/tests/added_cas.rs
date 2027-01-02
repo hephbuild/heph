@@ -148,6 +148,65 @@ fn a_session_has_the_bundle_and_its_targets_do_not_inherit_it() -> Result<()> {
     Ok(())
 }
 
+/// The session's agent starts heph again for the check. That heph connects with the
+/// CAs of the session, one of which only the launch names, and the target does not
+/// run.
+#[test]
+fn a_check_in_a_session_connects_with_the_cas_of_the_session() -> Result<()> {
+    let w = World::new()?;
+    let corp = tls_testkit::Interceptor::start()?;
+    w.ws.write("corp.pem", corp.ca_pem())?;
+    let setup = format!("export SSL_CERT_FILE={}", w.path("corp.pem").display());
+    let build = w.session(&setup, "")? + &w.target("t", "echo ran", IN_SESSION);
+    w.ws.write("p/BUILD", &build)?;
+
+    let host = corp.addr().to_string();
+    let args = ["inspect", "network", "//p:t", "--check", &host, "--json"];
+    let mut cmd = w.ws.cmd(&w.dist, &args);
+    with_cas(&mut cmd, &[("SSL_CERT_FILE", &w.path("1.pem"))]);
+    let cmd = cmd.stdin(Stdio::null()).stdout(Stdio::piped());
+    let child = cmd.stderr(Stdio::piped()).spawn().context("spawn heph")?;
+    let out = wait_output(child, RUN_DEADLINE)?;
+    let shown = describe(&out);
+    assert!(out.status.success(), "{shown}");
+    let record: serde_json::Value = serde_json::from_slice(&out.stdout).context("parse JSON")?;
+    let check = record.get("check").context("no check")?;
+    let is = |field: &str, value: &str| check.get(field).is_some_and(|v| v == value);
+    assert!(is("connected_from", "runner"), "{shown}");
+    assert!(is("result", "verified"), "{shown}");
+    let kind = check.pointer("/signed_by/from/0/kind");
+    assert!(kind.is_some_and(|k| k == "runner_variable"), "{shown}");
+    assert_eq!(corp.trusted(), 1, "{shown}");
+    assert!(!w.path("t.txt").exists(), "the check ran the target");
+    Ok(())
+}
+
+/// heph hands the session no bundle here, so the agent does not say which CAs it
+/// has. The check must still run in the session, whose shell names the CA.
+#[test]
+fn a_check_in_a_session_connects_from_the_session_with_nothing_to_add() -> Result<()> {
+    let w = World::new()?;
+    let corp = tls_testkit::Interceptor::start()?;
+    w.ws.write("corp.pem", corp.ca_pem())?;
+    let setup = format!("export SSL_CERT_FILE={}", w.path("corp.pem").display());
+    let build = w.session(&setup, "")? + &w.target("t", "echo ran", IN_SESSION);
+    w.ws.write("p/BUILD", &build)?;
+
+    // `Workspace::run` turns the CAs off, so heph has none to add on any machine.
+    let host = corp.addr().to_string();
+    let args = ["inspect", "network", "//p:t", "--check", &host, "--json"];
+    let out = w.ws.run(&w.dist, &args)?;
+    let shown = describe(&out);
+    assert!(out.status.success(), "{shown}");
+    let record: serde_json::Value = serde_json::from_slice(&out.stdout).context("parse JSON")?;
+    let field = |path: &str| record.pointer(path).and_then(|v| v.as_str());
+    assert_eq!(field("/check/connected_from"), Some("runner"), "{shown}");
+    assert_eq!(field("/check/result"), Some("verified"), "{shown}");
+    assert_eq!(corp.trusted(), 1, "{shown}");
+    assert!(!w.path("t.txt").exists(), "the check ran the target");
+    Ok(())
+}
+
 /// heph starts a session to learn its CAs. If the session does not start, heph
 /// must not start it again for the command.
 #[test]

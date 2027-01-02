@@ -151,9 +151,14 @@ pub trait ExecRunner: Send + Sync {
     /// Say whose network the targets of this runner are on, and which variables
     /// that the runner gives them can name a CA file.
     ///
-    /// heph asks at run time, once for each runner target, and only on a machine
-    /// that has CAs to add ([`crate::machine`]). The answer reaches no
-    /// `runner.json`, fingerprint or key. heph trusts it and does not check it.
+    /// heph asks at run time, at most once for each runner target. For a target's
+    /// own command it asks only on a machine that has CAs to add
+    /// ([`crate::machine`]). For `heph inspect network <target> --check` it asks on
+    /// every machine. The answer reaches no `runner.json`, fingerprint or key.
+    /// heph trusts it and does not check it.
+    ///
+    /// On a machine with nothing to add, a runner can leave its variables out of
+    /// the answer, as the session runner does: only whose network it is matters.
     ///
     /// Under a runner that does not say, targets run without the CAs added to
     /// this machine.

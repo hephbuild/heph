@@ -5161,6 +5161,80 @@ impl<T> std::fmt::Debug for Deferred<T> {
     }
 }
 
+/// What [`Driver::check_network`] is asked. This is plain data, so that it can go
+/// to a driver in another library.
+#[derive(Clone)]
+pub struct NetworkCheckRequest<'a> {
+    /// As [`RunRequest::request_id`].
+    pub request_id: &'a str,
+    /// Of this check, as [`RunRequest::run_id`].
+    pub run_id: &'a str,
+    pub target: &'a targetdef::TargetDef,
+    /// An empty folder, in place of the target's sandbox.
+    pub sandbox_dir: PathBuf,
+    /// As [`RunRequest::ca_bundle`]. A driver handles both in the same code, so that
+    /// a check trusts what a run trusts.
+    pub ca_bundle: Option<PathBuf>,
+    pub tree_root_path: PathBuf,
+    /// [`RunOptions::cwd`] of an entrypoint's run. `None` for any other target.
+    pub cwd: Option<PathBuf>,
+    /// [`RunOptions::base_env`], for the same targets as `cwd`.
+    pub base_env: Option<Vec<(std::ffi::OsString, std::ffi::OsString)>>,
+    /// The server, as the user wrote it.
+    pub host: &'a str,
+    /// The program and the arguments of heph's helper, which connects to `host`
+    /// and writes its report to standard output.
+    pub helper: &'a [String],
+    /// When heph cancels the check. The driver does not have to watch it.
+    pub limit: std::time::Duration,
+}
+
+/// Without `base_env`, which can hold secrets.
+impl std::fmt::Debug for NetworkCheckRequest<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NetworkCheckRequest")
+            .field("run_id", &self.run_id)
+            .field("target", &self.target.addr)
+            .field("cwd", &self.cwd)
+            .field("host", &self.host)
+            .field("helper", &self.helper)
+            .field("limit", &self.limit)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The answer of [`Driver::check_network`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum NetworkCheck {
+    /// The driver starts no command: it connects from heph's own process. heph
+    /// then makes the connection, with the CAs and the proxy of its own clients.
+    FromHeph,
+    /// The helper ran and exited 0.
+    Ran {
+        stdout: String,
+        /// The variables that the helper did not have, sorted, because their
+        /// values need a build.
+        unset_env: Vec<String>,
+    },
+    /// The helper cannot run where the target's command runs.
+    Refused {
+        reason: String,
+        /// The end of the helper's standard error. Apart from `reason`, because
+        /// heph has its own reason for a check that reached its limit.
+        said: String,
+    },
+}
+
+impl NetworkCheck {
+    /// A refusal before anything started.
+    pub fn refused(reason: impl Into<String>) -> Self {
+        Self::Refused {
+            reason: reason.into(),
+            said: String::new(),
+        }
+    }
+}
+
 /// Parses targets into defs, and runs them, without a sandbox from heph.
 ///
 /// Two heph processes may run one target at the same moment when it is not
@@ -5216,6 +5290,24 @@ pub trait Driver: Send + Sync {
         req: RunRequest<'a, 'io>,
         ctoken: &(dyn hasync::Cancellable + Send + Sync),
     ) -> anyhow::Result<RunResponse>;
+    /// Connect to a server from where the target connects, and report what came.
+    ///
+    /// A driver that starts a command for its targets starts `req.helper` in place
+    /// of it: in the same runner, and with the same environment. Nothing of the
+    /// target is built for a check, so there are no inputs, scratch caches,
+    /// credentials or deferred values. The driver keeps no log and collects no
+    /// output.
+    ///
+    /// The default is for a driver that connects from heph's own process. A driver
+    /// that starts commands and cannot start the helper must refuse instead:
+    /// otherwise the report is about another network than the target's.
+    async fn check_network(
+        &self,
+        _req: NetworkCheckRequest<'_>,
+        _ctoken: &(dyn hasync::Cancellable + Send + Sync),
+    ) -> anyhow::Result<NetworkCheck> {
+        Ok(NetworkCheck::FromHeph)
+    }
     /// Whether this driver's `run` starts and stops its [`RunRequest::clock`]
     /// around the target's process, so that a `timeout` covers the process
     /// alone. False (the default): the engine times the whole `run`. A driver

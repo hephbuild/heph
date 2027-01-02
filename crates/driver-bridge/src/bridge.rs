@@ -6,7 +6,8 @@ use hdriver_support::driver_managed::{ManagedDriver, ShellFallback};
 use hdriver_support::driver_managed_os::ManagedDriverOs;
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, Driver,
-    ParseRequest, ParseResponse, RunInput, RunRequest, RunResponse,
+    NetworkCheck, NetworkCheckRequest, ParseRequest, ParseResponse, RunInput, RunRequest,
+    RunResponse,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -157,6 +158,15 @@ impl Driver for ManagedDriverBridge {
                 fuse.run_inner(req, ctoken, true).await
             }
         }
+    }
+
+    /// Always in plain folders: there are no inputs that FUSE could serve.
+    async fn check_network(
+        &self,
+        req: NetworkCheckRequest<'_>,
+        ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<NetworkCheck> {
+        self.os.driver.check_network(req, ctoken).await
     }
 }
 

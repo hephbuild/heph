@@ -40,7 +40,8 @@ use hcore::htvalue::Value;
 use hcore::htvalue::signature::ParamType;
 use hplugin::driver::{
     ApplyTransitiveRequest, ApplyTransitiveResponse, ConfigRequest, ConfigResponse, DriverSchema,
-    ParseRequest, ParseResponse, RunRequest, RunResponse, targetdef::TargetDef,
+    NetworkCheck, NetworkCheckRequest, ParseRequest, ParseResponse, RunRequest, RunResponse,
+    targetdef::TargetDef,
 };
 use std::sync::Arc;
 use std::time::Duration;
@@ -308,6 +309,18 @@ impl hplugin::driver::Driver for Driver {
         ctoken: &(dyn Cancellable + Send + Sync),
     ) -> anyhow::Result<RunResponse> {
         self.run(req, ctoken).await
+    }
+
+    /// Each source of a credential connects in its own way: some from heph, and
+    /// some through a command.
+    async fn check_network(
+        &self,
+        _req: NetworkCheckRequest<'_>,
+        _ctoken: &(dyn Cancellable + Send + Sync),
+    ) -> anyhow::Result<NetworkCheck> {
+        Ok(NetworkCheck::refused(
+            "a credential connects only for a sign-in, and a check does not sign in",
+        ))
     }
 }
 

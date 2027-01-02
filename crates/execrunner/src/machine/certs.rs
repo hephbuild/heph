@@ -14,11 +14,11 @@ pub const MAX_SOURCE_BYTES: u64 = 8 * 1024 * 1024;
 
 pub type Sha = [u8; 32];
 
-pub(crate) fn sha256(bytes: &[u8]) -> Sha {
+pub fn sha256(bytes: &[u8]) -> Sha {
     Sha256::digest(bytes).into()
 }
 
-pub(crate) fn hex(sha: &Sha) -> String {
+pub fn hex(sha: &Sha) -> String {
     use std::fmt::Write as _;
     sha.iter().fold(String::with_capacity(64), |mut out, b| {
         // Writing to a `String` cannot fail.

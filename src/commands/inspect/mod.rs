@@ -7,6 +7,7 @@ pub mod functions;
 mod hashin;
 mod hashout;
 mod labels;
+pub(crate) mod network;
 mod outputs;
 mod packages;
 mod path;
@@ -222,6 +223,51 @@ pub enum InspectCommands {
     ///
     /// `heph inspect file cmd/server/main.go --explain`
     File(file::Args),
+    /// Check if a target accepts a server's certificate, and show the added CAs
+    ///
+    /// Use `--check <host>` when the log of a target has a certificate error,
+    /// such as `certificate signed by unknown authority`, `unable to get local
+    /// issuer certificate` or `CERTIFICATE_VERIFY_FAILED`. Take the host from
+    /// the message. heph connects to it as the target would, and says whether
+    /// the target accepts its certificate, who signed it, and what to do next.
+    ///
+    /// The check sends no request, and the command of the target does not run.
+    /// The port is 443 unless you give one. Without a target, heph connects as
+    /// a target without a runner would. The driver of a target decides how the
+    /// check connects, and some drivers refuse. Variables whose value needs a
+    /// build or a sign-in are not tested, and the report lists them.
+    ///
+    /// If the target accepts the certificate but its tool still fails, the tool
+    /// probably does not read `SSL_CERT_FILE`. Add the variable that it reads
+    /// to `caVariables`, an option of the `exec` plugin in `.hephconfig`.
+    ///
+    /// With or without `--check`, the report lists the CAs added to this
+    /// machine, where each one comes from, and the file that targets get with
+    /// them. Some networks intercept TLS with such a CA. The report also shows
+    /// the proxy variables of heph's own environment, without user name or
+    /// password. heph gives targets no proxy variable.
+    ///
+    /// With a target, the report is for runs in the runner of that target, or
+    /// on this machine without one. The target can also be a runner. This can
+    /// build the runner, but never the target.
+    ///
+    /// The report does not promise that the target uses the file. Its driver
+    /// decides that, and which variables name the file. The target or a
+    /// credential can also set the same variables. To see the variables of a
+    /// target, run `env` in it.
+    ///
+    /// Set `HEPH_ADDED_CAS` to `on` or `off` in the environment of heph to
+    /// change what targets get. docs/EXEC_RUNNERS.md has the details, under
+    /// "Certificate errors".
+    ///
+    /// Examples:
+    ///
+    /// `heph inspect network //web:e2e --check example.com`
+    ///
+    /// `heph inspect network --check example.com:8443`
+    ///
+    /// `heph inspect network //web:e2e --json`
+    Network(network::Args),
     /// Show the `provider_state(...)` declared across the package tree
     ///
     /// A `provider_state(provider="X", …)` call in a BUILD file configures
@@ -293,6 +339,7 @@ impl InspectCommands {
             InspectCommands::Path(args) => path::execute(args, sink, session, global),
             InspectCommands::Failure(args) => failure::execute(args, sink, session, global),
             InspectCommands::File(args) => file::execute(args, sink, session, global),
+            InspectCommands::Network(args) => network::execute(args, sink, session, global),
             InspectCommands::States(args) => states::execute(args, sink, session, global),
             InspectCommands::Functions(args) => functions::execute(args, sink, session, global),
         }

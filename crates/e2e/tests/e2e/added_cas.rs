@@ -11,6 +11,7 @@
     reason = "restriction/style lints scoped to production code; tests are exempt"
 )]
 
+use crate::run_json::run_json_cancel_on_file;
 use heph::{pluginbuildfile, pluginexec};
 use hexecrunner::machine::settings::{MachineConfig, Mode};
 use hexecrunner::machine::store::{OsCas, OsStore};
@@ -296,6 +297,88 @@ async fn a_run_cancelled_while_heph_looks_stops_at_once() -> anyhow::Result<()> 
     assert!(run.is_err());
     let took = cancelled.elapsed();
     assert!(took < std::time::Duration::from_secs(3), "{took:?}");
+    Ok(())
+}
+
+/// The failure of `addr`, as `heph inspect failure --json` has it.
+pub(super) async fn failure_of(
+    engine: &Arc<heph::engine::Engine>,
+    addr: &str,
+) -> anyhow::Result<serde_json::Value> {
+    let beside = Beside {
+        engine: Arc::clone(engine),
+    };
+    anyhow::ensure!(beside.show(addr).await.is_err(), "{addr} did not fail");
+    engine.failure_slots().writes_drained().await;
+    let addr = hmodel::htaddr::parse_addr(addr)?;
+    let view = heph::commands::inspect::failure::inspect_view(engine, &addr)?;
+    Ok(serde_json::to_value(view.expect("a recorded failure"))?)
+}
+
+/// A failure is not cached, so a cache hit cannot show that its key stays the
+/// same. This compares the keys that the failures record. The exit code says whether
+/// the command had the bundle.
+#[tokio::test]
+async fn no_setting_reaches_the_key_of_a_failure() -> anyhow::Result<()> {
+    let (_dir, one, two) = cas()?;
+    let ws = builder(MachineConfig::default())?.build()?;
+    let build = [
+        wrap("runner", "{}"),
+        r#"
+fails = '[ -z "${SSL_CERT_FILE:-}" ] || exit 4; exit 3'
+target(name = "plain", driver = "bash", run = fails)
+target(name = "wrapped", driver = "bash", run = fails, runner = "//p:runner")
+"#
+        .to_string(),
+    ];
+    ws.write_build_file("p", &build.concat());
+    let off = MachineConfig {
+        mode: Mode::Off,
+        ..machine(&Arc::default(), &one)
+    };
+    let settings = [
+        (off, "exit status 3"),
+        (machine(&Arc::default(), &one), "exit status 4"),
+        (machine(&Arc::default(), &two), "exit status 4"),
+    ];
+    for addr in ["//p:plain", "//p:wrapped"] {
+        let unset = failure_of(&ws.engine, addr).await?;
+        assert!(unset["hashin"].is_string(), "{addr}: {unset:#}");
+        for (cfg, exit) in &settings {
+            let engine = builder(cfg.clone())?.build_beside(&ws)?;
+            let failure = failure_of(&engine, addr).await?;
+            assert_eq!(failure["message"], *exit, "{addr}");
+            assert_eq!(failure["hashin"], unset["hashin"], "{addr}: {exit}");
+        }
+    }
+    Ok(())
+}
+
+/// The command has the bundle when the run stops. The run is then cancelled, and
+/// records no failure.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stopped_run_with_the_bundle_is_cancelled_and_not_failed() -> anyhow::Result<()> {
+    let (dir, one, _) = cas()?;
+    let started = dir.path().join("started");
+    let ws = builder(machine(&Arc::default(), &one))?.build()?;
+    ws.write_build_file(
+        "p",
+        &format!(
+            "target(name = \"t\", driver = \"bash\", run = '''[ -n \"$SSL_CERT_FILE\" ] && : > {}; sleep 60''')\n",
+            started.display()
+        ),
+    );
+    let addr = hmodel::htaddr::parse_addr("//p:t")?;
+    let matcher = heph::htmatcher::Matcher::Addr(addr.clone());
+    let run = run_json_cancel_on_file(&ws.engine, &matcher, &["--json"], &started);
+    let run = tokio::time::timeout(std::time::Duration::from_secs(30), run).await?;
+    let err = run.res.as_ref().expect_err("cancelled");
+    assert!(hplugin::error::is_cancelled(err), "{err:#}");
+    let entry = run.entry("//p:t");
+    assert_eq!(entry["outcome"], "cancelled", "{entry:#}");
+    ws.engine.failure_slots().writes_drained().await;
+    let view = heph::commands::inspect::failure::inspect_view(&ws.engine, &addr)?;
+    assert!(view.is_none(), "{view:?}");
     Ok(())
 }
 

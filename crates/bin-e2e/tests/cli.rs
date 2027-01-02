@@ -72,7 +72,7 @@ fn shipped_binary_launches_outside_a_workspace() {
 }
 
 /// `hcore::version::DEV_VERSION`, spelled out rather than imported: `bin-e2e`
-/// deliberately links no workspace crate, so that it tests the shipped
+/// deliberately links no crate of heph, so that it tests the shipped
 /// artifacts rather than this source tree (see `.claude/testing.md`).
 fn hcore_dev_version() -> &'static str {
     "v0.0.0-dev"

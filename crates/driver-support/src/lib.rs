@@ -18,6 +18,7 @@ pub mod credential;
 pub mod driver_managed;
 pub mod driver_managed_os;
 pub mod failure_out;
+pub mod network_check;
 mod output_glob;
 pub mod redact;
 pub mod run_log;

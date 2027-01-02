@@ -88,6 +88,13 @@ fn main() -> ExitCode {
         None => {}
     }
 
+    // `heph inspect network --check` inside a runner. It connects with the
+    // environment it is started with, so it comes before `restore` below, and
+    // stdout is its report's alone.
+    if let Some(host) = commands::net_check::parse(std::env::args_os()) {
+        commands::net_check::main(&host);
+    }
+
     // The credential helper. The *calling tool* defines its argv and its stdin: a
     // container tool appends `get`, git appends `get`/`store`/`erase`, and both
     // write a request on stdin. Parsing that as flags would misread the tool's
@@ -428,6 +435,16 @@ fn exit_code_for(e: &anyhow::Error, session: &SessionSlot, cancel_requested: boo
     // or 130 when the user stopped the check. Its failures are ordinary errors,
     // below: 1, or 130 for a cancel.
     if e.downcast_ref::<commands::tool::codegen::CodegenExit>()
+        .is_some()
+    {
+        return if cancel_requested {
+            commands::run::EXIT_CANCELLED
+        } else {
+            1
+        };
+    }
+    // `heph inspect network --check` printed why the check did not succeed.
+    if e.downcast_ref::<commands::net_check::CheckFailed>()
         .is_some()
     {
         return if cancel_requested {
